@@ -1,6 +1,7 @@
 package activation
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -16,6 +18,7 @@ import (
 )
 
 const manifestVersion = 1
+const approvedSchedulerScript = `C:\tools\agent-scheduler\agent-scheduler.ps1`
 
 type Manifest struct {
 	SchemaVersion      int      `json:"schema_version"`
@@ -29,6 +32,9 @@ type Manifest struct {
 	RollbackOwner      string   `json:"rollback_owner,omitempty"`
 	DispatchMode       string   `json:"dispatch_mode"`
 	Autostart          bool     `json:"autostart"`
+	NativeDelivery     string   `json:"native_delivery,omitempty"`
+	Scheduler          string   `json:"scheduler,omitempty"`
+	CanaryVerified     bool     `json:"canary_verified"`
 	PolicyVersion      int      `json:"policy_version"`
 	Revision           int      `json:"revision"`
 	UpdatedAt          string   `json:"updated_at"`
@@ -190,8 +196,16 @@ func PreflightReport(m Manifest) Preflight {
 	} else {
 		checks = append(checks, PreflightCheck{"enrollment", "PASS", "coordinator is explicitly approved"})
 	}
-	checks = append(checks, PreflightCheck{"native_delivery", "UNKNOWN", "native runtime delivery/readback must be observed by the operator"})
-	checks = append(checks, PreflightCheck{"scheduler", "UNKNOWN", "scheduler capability requires a verified adapter probe"})
+	nativeStatus, nativeDetail := "UNKNOWN", "native runtime delivery/readback must be observed by the operator"
+	if m.NativeDelivery == "PASS" {
+		nativeStatus, nativeDetail = "PASS", "observed enrolled project/session hook and MCP evidence"
+	}
+	schedulerStatus, schedulerDetail := "UNKNOWN", "scheduler capability requires a verified adapter probe"
+	if m.Scheduler == "PASS" {
+		schedulerStatus, schedulerDetail = "PASS", "read-only scheduler health returned queue capability"
+	}
+	checks = append(checks, PreflightCheck{"native_delivery", nativeStatus, nativeDetail})
+	checks = append(checks, PreflightCheck{"scheduler", schedulerStatus, schedulerDetail})
 	ready := true
 	for _, c := range checks {
 		if c.Status != "PASS" {
@@ -199,6 +213,47 @@ func PreflightReport(m Manifest) Preflight {
 		}
 	}
 	return Preflight{ProjectID: m.ProjectID, Mode: m.DispatchMode, Checks: checks, Ready: ready}
+}
+
+func RecordEvidence(m Manifest) (Manifest, error) {
+	if m.CoordinatorSession == "" {
+		return m, errors.New("approved coordinator session is required")
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		return m, err
+	}
+	observation, err := db.LatestObservation(m.CoordinatorSession, m.ProjectID)
+	_ = db.Close()
+	if err != nil {
+		return m, fmt.Errorf("native observation evidence unavailable: %w", err)
+	}
+	if observation["event_name"] == nil || observation["coverage"] == nil {
+		return m, errors.New("native observation evidence is incomplete")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	data, err := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", approvedSchedulerScript, "health").CombinedOutput()
+	if err != nil {
+		return m, fmt.Errorf("scheduler health probe failed: %w", err)
+	}
+	var health struct {
+		OK            bool   `json:"ok"`
+		TaskScheduler string `json:"taskScheduler"`
+		QueueCommand  bool   `json:"queueCommand"`
+		CodexPath     string `json:"codexPath"`
+	}
+	if err := json.Unmarshal(data, &health); err != nil {
+		return m, fmt.Errorf("scheduler health returned invalid JSON: %w", err)
+	}
+	if !health.OK || health.TaskScheduler != "Running" || !health.QueueCommand || health.CodexPath == "" {
+		return m, errors.New("scheduler health is not ready for activation")
+	}
+	m.NativeDelivery = "PASS"
+	m.Scheduler = "PASS"
+	m.Revision++
+	m.UpdatedAt = now()
+	return m, writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m)
 }
 
 func Activate(m Manifest, mode string, confirm bool) (Manifest, error) {
@@ -213,8 +268,11 @@ func Activate(m Manifest, mode string, confirm bool) (Manifest, error) {
 		return m, errors.New("activation blocked: preflight is not ready")
 	}
 	if mode == "canary" {
-		m.DispatchMode = "CANARY"
+		return m, errors.New("activation blocked: actual native canary result is not recorded")
 	} else {
+		if !m.CanaryVerified {
+			return m, errors.New("activation blocked: canary verification is required before dispatch")
+		}
 		m.DispatchMode = "ACTIVE"
 	}
 	m.Revision++

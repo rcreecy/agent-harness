@@ -78,6 +78,15 @@ func TestActivationRequiresConfirmationAndReadyPreflight(t *testing.T) {
 	}
 }
 
+func TestPreflightBecomesReadyOnlyWithRecordedEvidence(t *testing.T) {
+	base := t.TempDir()
+	m := Manifest{ProjectID: "project", ProjectRoot: base, StateRoot: base, ArtifactRoot: base, DispatchMode: "MANUAL", CoordinatorSession: "session", ApprovedSessions: []string{"session"}, NativeDelivery: "PASS", Scheduler: "PASS"}
+	p := PreflightReport(m)
+	if !p.Ready {
+		t.Fatalf("recorded evidence should make preflight ready: %+v", p)
+	}
+}
+
 func TestSetupRejectsConflictingExistingRegistration(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "one", "project")
