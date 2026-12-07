@@ -63,6 +63,82 @@ func TestSyntheticMissionRestartAndStaleGeneration(t *testing.T) {
 	}
 }
 
+func TestContinueMissionIsDurableIdempotentAndCompletes(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m := core.Mission{ProjectID: "project", MissionID: core.NewID(), Objective: "bounded mission", Authority: "fixture", PolicyVersion: 1}
+	task := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: "bounded task", RequiredGate: "G", RequiredRole: core.RoleCoordinator, Version: 1}
+	if err := s.Admit(m, task); err != nil {
+		t.Fatal(err)
+	}
+	first, err := s.ContinueMission(m.ProjectID, m.MissionID, "continue-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first["action"] != "DISPATCH" || first["task_id"] != task.ID {
+		t.Fatalf("unexpected dispatch decision: %#v", first)
+	}
+	replay, err := s.ContinueMission(m.ProjectID, m.MissionID, "continue-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if storeJSON(first) != storeJSON(replay) {
+		t.Fatalf("continuation replay changed result: first=%#v replay=%#v", first, replay)
+	}
+	if err := s.EnrollSessionForProject("coord", m.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.Claim(task.ID, "coord", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Checkpoint(a, "checkpoint"); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := s.SubmitEvidence(a, "G", "OBSERVED", "sha256:fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Accept(a, evidence); err != nil {
+		t.Fatal(err)
+	}
+	completed, err := s.ContinueMission(m.ProjectID, m.MissionID, "continue-2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if completed["action"] != "COMPLETE" || completed["mission_state"] != core.MissionCompleted {
+		t.Fatalf("unexpected completion decision: %#v", completed)
+	}
+}
+
+func TestContinueMissionNeverCompletesUnknownTaskState(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m := core.Mission{ProjectID: "project", MissionID: core.NewID(), Objective: "bounded mission", Authority: "fixture", PolicyVersion: 1}
+	task := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: "pending task", RequiredGate: "G", Version: 1}
+	if err := s.Admit(m, task); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE tasks SET state='PENDING' WHERE id=?`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.ContinueMission(m.ProjectID, m.MissionID, "unknown-state-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result["action"] != "WAIT" || result["mission_state"] != core.MissionActive {
+		t.Fatalf("unknown task state was not fenced: %#v", result)
+	}
+}
+
+func storeJSON(value map[string]any) string { return Marshal(value) }
+
 func TestStatusIncludesProjectHookObservationSummary(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "db"))
 	if err != nil {

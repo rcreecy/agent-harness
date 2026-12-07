@@ -20,6 +20,12 @@ const (
 )
 
 const (
+	MissionActive    = "ACTIVE"
+	MissionCompleted = "COMPLETED"
+	MissionBlocked   = "BLOCKED"
+)
+
+const (
 	SessionProvisional = "PROVISIONAL"
 	SessionEnrolled    = "ENROLLED"
 	SessionRetired     = "RETIRED"

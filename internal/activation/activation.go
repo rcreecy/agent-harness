@@ -625,10 +625,18 @@ func VerifyTaskCanary(m Manifest, evidence string, confirm bool) (Manifest, erro
 }
 
 func Reconcile(m Manifest, codexPath string, limit int, confirm bool) (map[string]any, error) {
-	return reconcileWithQueue(m, codexPath, limit, confirm, nativequeue.Queue)
+	return reconcileWithQueueForMissionTask(m, "", "", codexPath, limit, confirm, nativequeue.Queue)
 }
 
 func reconcileWithQueue(m Manifest, codexPath string, limit int, confirm bool, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
+	return reconcileWithQueueForMissionTask(m, "", "", codexPath, limit, confirm, queue)
+}
+
+func reconcileWithQueueForMission(m Manifest, missionID, codexPath string, limit int, confirm bool, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
+	return reconcileWithQueueForMissionTask(m, missionID, "", codexPath, limit, confirm, queue)
+}
+
+func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID, codexPath string, limit int, confirm bool, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
 	if !confirm {
 		return nil, errors.New("explicit confirmation is required")
 	}
@@ -656,7 +664,14 @@ func reconcileWithQueue(m Manifest, codexPath string, limit int, confirm bool, q
 			return nil, fmt.Errorf("reconcile blocked: coordinator session is not registered: %w", err)
 		}
 	}
-	tasks, err := db.ReadyTasks(m.ProjectID, limit)
+	var tasks []core.Task
+	if selectedTaskID != "" {
+		tasks, err = db.ReadyTaskForMission(m.ProjectID, missionID, selectedTaskID)
+	} else if missionID == "" {
+		tasks, err = db.ReadyTasks(m.ProjectID, limit)
+	} else {
+		tasks, err = db.ReadyTasksForMission(m.ProjectID, missionID, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -708,7 +723,68 @@ func reconcileWithQueue(m Manifest, codexPath string, limit int, confirm bool, q
 			break
 		}
 	}
-	return map[string]any{"project_id": m.ProjectID, "mode": m.DispatchMode, "limit": limit, "considered": len(tasks), "results": results}, nil
+	return map[string]any{"project_id": m.ProjectID, "mission_id": missionID, "mode": m.DispatchMode, "limit": limit, "considered": len(tasks), "results": results}, nil
+}
+
+// ContinueMission performs one durable mission decision and, only when the
+// decision selects a READY successor, performs one bounded native dispatch.
+// Unknown delivery is returned to the operator; it is never retried here.
+func ContinueMission(m Manifest, missionID, requestID, codexPath string, confirm bool) (map[string]any, error) {
+	if !confirm {
+		return nil, errors.New("explicit confirmation is required")
+	}
+	if m.DispatchMode != "ACTIVE" {
+		return nil, errors.New("mission continuation requires ACTIVE dispatch mode")
+	}
+	if !rollbackAuthorityValid(m.RollbackOwner) {
+		return nil, errors.New("mission continuation blocked: rollback authority is not recorded")
+	}
+	if strings.TrimSpace(missionID) == "" || strings.TrimSpace(requestID) == "" {
+		return nil, errors.New("mission and request IDs are required")
+	}
+	if strings.TrimSpace(codexPath) == "" {
+		return nil, errors.New("codex path is required")
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		return nil, err
+	}
+	decision, err := db.ContinueMission(m.ProjectID, missionID, requestID)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	if err := db.Close(); err != nil {
+		return nil, err
+	}
+	if decision["action"] != "DISPATCH" {
+		return map[string]any{"ok": true, "operation": "mission_continue", "decision": decision}, nil
+	}
+	if existing, ok := decision["dispatch"].(map[string]any); ok && existing != nil {
+		return map[string]any{"ok": true, "operation": "mission_continue", "decision": decision}, nil
+	}
+	taskID, _ := decision["task_id"].(string)
+	dispatch, err := reconcileWithQueueForMissionTask(m, missionID, taskID, codexPath, 1, confirm, nativequeue.Queue)
+	if err != nil {
+		return nil, err
+	}
+	if results, ok := dispatch["results"].([]map[string]any); !ok || len(results) == 0 {
+		return nil, errors.New("continuation dispatch produced no task outcome; manual reconciliation is required")
+	}
+	result, err := dbFinalizeMissionContinuation(m, missionID, requestID, dispatch)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "operation": "mission_continue", "decision": result}, nil
+}
+
+func dbFinalizeMissionContinuation(m Manifest, missionID, requestID string, dispatch map[string]any) (map[string]any, error) {
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	return db.FinalizeMissionContinuation(m.ProjectID, missionID, requestID, dispatch)
 }
 
 func validTaskCanaryEvidence(m Manifest, evidence string) bool {

@@ -42,7 +42,7 @@ Transport supplies its observed caller/session binding separately from payload; 
 
 ## Agent-facing MCP tools
 
-Use protocol-compatible names such as `mission_get` (not arbitrary punctuation) and verify actual installed MCP naming. Minimal first slice: status, mission_get, task_get, task_checkpoint, evidence_submit, acceptance_evaluate, blocker_report. Other tools introduced only when their milestone requires them. MCP responses bounded and typed. Mutation methods validate scope/generation and grant; explicit operator enrollment/admission/policy changes are not exposed as agent tools.
+Use protocol-compatible names such as `mission_get` (not arbitrary punctuation) and verify actual installed MCP naming. Minimal first slice: status, mission_get, task_get, task_checkpoint, evidence_submit, acceptance_evaluate, blocker_report. The bounded `mission_continue` tool evaluates one durable continuation decision and is idempotent by request ID; it never creates work or retries unknown delivery. Other tools introduced only when their milestone requires them. MCP responses bounded and typed. Mutation methods validate scope/generation and grant; explicit operator enrollment/admission/policy changes are not exposed as agent tools.
 
 | Tool | Effect | Input and output semantics |
 |---|---|---|

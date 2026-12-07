@@ -96,6 +96,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		}, nil
 	case "tools/list":
 		return map[string]interface{}{"tools": []interface{}{
+			map[string]interface{}{"name": "mission_continue", "description": "Evaluate one durable mission continuation decision for an enrolled coordinator; it never retries unknown delivery or creates work.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "mission_id": "string", "request_id": "string", "session_id": "string"}, "project_id", "mission_id", "request_id", "session_id")},
 			map[string]interface{}{"name": "session_register", "description": "Register this cooperative session provisionally for a project and role; this is not authentication or production approval.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "role": "string"}, "project_id", "session_id", "role")},
 			map[string]interface{}{"name": "reconcile_get", "description": "List bounded READY work for the registered session role.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "limit": "string"}, "project_id", "session_id", "limit")},
 			map[string]interface{}{"name": "task_claim", "description": "Claim one READY task for an explicitly registered session with version and role fencing.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "session_id": "string", "expected_version": "string", "request_id": "string"}, "project_id", "task_id", "session_id", "expected_version", "request_id")},
@@ -134,7 +135,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			Name      string
 			Arguments map[string]interface{}
 		}{Name: name, Arguments: arguments}
-		if p.Name != "session_register" && p.Name != "reconcile_get" && p.Name != "task_claim" && p.Name != "task_delivery_ack" && p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" && p.Name != "acceptance_evaluate" {
+		if p.Name != "mission_continue" && p.Name != "session_register" && p.Name != "reconcile_get" && p.Name != "task_claim" && p.Name != "task_delivery_ack" && p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" && p.Name != "acceptance_evaluate" {
 			return nil, errors.New("tool is not available")
 		}
 		if err := validateArguments(p.Name, p.Arguments); err != nil {
@@ -143,6 +144,21 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		project, _ := p.Arguments["project_id"].(string)
 		taskID, _ := p.Arguments["task_id"].(string)
 		sessionID, _ := p.Arguments["session_id"].(string)
+		if p.Name == "mission_continue" {
+			if project != s.Project {
+				return nil, errors.New("project_id must match the configured project")
+			}
+			missionID, _ := p.Arguments["mission_id"].(string)
+			requestID, _ := p.Arguments["request_id"].(string)
+			if err := s.Store.RequireEnrolledRole(project, sessionID, core.RoleCoordinator); err != nil {
+				return nil, err
+			}
+			result, err := s.Store.ContinueMission(project, missionID, requestID)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(result)}}, "isError": false}, nil
+		}
 		if p.Name == "session_register" {
 			if project != s.Project {
 				return nil, errors.New("project_id must match the configured project")
@@ -304,7 +320,12 @@ func validateArguments(tool string, args map[string]interface{}) error {
 	}
 	required := map[string]bool{"project_id": true}
 	allowed := map[string]bool{"project_id": true}
-	if tool == "session_register" {
+	if tool == "mission_continue" {
+		for _, key := range []string{"mission_id", "request_id", "session_id"} {
+			required[key] = true
+			allowed[key] = true
+		}
+	} else if tool == "session_register" {
 		for _, key := range []string{"session_id", "role"} {
 			required[key] = true
 			allowed[key] = true

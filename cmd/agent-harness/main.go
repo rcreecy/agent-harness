@@ -258,7 +258,7 @@ func runEnroll() {
 
 func runActivate() {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|reconcile|canary|dispatch|pause ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|canary|dispatch|pause ...")
 		os.Exit(2)
 	}
 	subcommand := os.Args[2]
@@ -269,6 +269,8 @@ func runActivate() {
 	procedure := f.String("procedure", "", "rollback procedure")
 	evidence := f.String("evidence", "", "operator-observed native canary evidence reference")
 	codexPath := f.String("codex-path", "", "absolute Codex executable path for task canary")
+	missionID := f.String("mission", "", "mission id for mission-continue")
+	requestID := f.String("request-id", "", "idempotent continuation request id")
 	limit := f.Int("limit", 1, "maximum tasks to reconcile (1-10)")
 	confirm := f.Bool("confirm", false, "explicit operator confirmation")
 	_ = f.Parse(os.Args[3:])
@@ -333,6 +335,17 @@ func runActivate() {
 			os.Exit(1)
 		}
 		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "reconcile", "result": result}))
+	case "mission-continue":
+		if *missionID == "" || *requestID == "" || *codexPath == "" {
+			fmt.Fprintln(os.Stderr, "--mission, --request-id and --codex-path are required")
+			os.Exit(2)
+		}
+		result, err := activation.ContinueMission(m, *missionID, *requestID, *codexPath, *confirm)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(result))
 	case "task-canary-verify":
 		updated, err := activation.VerifyTaskCanary(m, *evidence, *confirm)
 		if err != nil {
@@ -355,7 +368,7 @@ func runActivate() {
 		}
 		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "pause", "manifest": updated}))
 	default:
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|reconcile|canary|dispatch|pause ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|canary|dispatch|pause ...")
 		os.Exit(2)
 	}
 }

@@ -716,6 +716,195 @@ func (s *Store) Admit(m core.Mission, t core.Task) error {
 	return tx.Commit()
 }
 
+// ContinueMission evaluates one bounded continuation decision. It never
+// retries unknown delivery and never creates a task; it either selects the
+// oldest READY task, waits for in-flight work, or closes the mission based on
+// authoritative task states. The request ID makes a lost response replayable.
+func (s *Store) ContinueMission(projectID, missionID, requestID string) (map[string]any, error) {
+	if err := validateBoundedIdentifier("project", projectID); err != nil {
+		return nil, err
+	}
+	if err := validateBoundedIdentifier("mission", missionID); err != nil {
+		return nil, err
+	}
+	if err := validateBoundedIdentifier("request", requestID); err != nil {
+		return nil, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	scope := "mission_continue/" + missionID
+	payloadHash := hashMissionContinuation(projectID, missionID)
+	var storedHash, storedResponse string
+	if err := tx.QueryRow(`SELECT payload_hash,response FROM idempotency WHERE scope=? AND request_id=?`, scope, requestID).Scan(&storedHash, &storedResponse); err == nil {
+		if storedHash != payloadHash {
+			return nil, errors.New("idempotency key reused with different payload")
+		}
+		var replay map[string]any
+		if json.Unmarshal([]byte(storedResponse), &replay) != nil {
+			return nil, errors.New("invalid stored continuation response")
+		}
+		return replay, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	var missionProject, missionState string
+	var missionVersion int
+	if err := tx.QueryRow(`SELECT project_id,status,version FROM missions WHERE id=?`, missionID).Scan(&missionProject, &missionState, &missionVersion); err != nil {
+		return nil, errors.New("mission not found")
+	}
+	if missionProject != projectID {
+		return nil, errors.New("mission is not in project")
+	}
+	result := map[string]any{"project_id": projectID, "mission_id": missionID, "mission_state": missionState, "mission_version": missionVersion, "action": "NO_ACTION", "reason": "mission is not active"}
+	if missionState == core.MissionActive {
+		var ready, accepted, active, blocked, unknown, total int
+		rows, err := tx.Query(`SELECT state,count(*) FROM tasks WHERE mission_id=? GROUP BY state`, missionID)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var state string
+			var count int
+			if err := rows.Scan(&state, &count); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			total += count
+			switch state {
+			case core.Ready:
+				ready += count
+			case core.Accepted:
+				accepted += count
+			case core.Assigned, core.Running, core.Verifying:
+				active += count
+			case core.Blocked:
+				blocked += count
+			default:
+				unknown += count
+			}
+		}
+		if err := rows.Close(); err != nil {
+			return nil, err
+		}
+		result["task_counts"] = map[string]int{"total": total, "ready": ready, "accepted": accepted, "active": active, "blocked": blocked, "unknown": unknown}
+		switch {
+		case blocked > 0:
+			result["action"] = "BLOCK"
+			result["reason"] = "mission has blocked work"
+			if _, err := tx.Exec(`UPDATE missions SET status='BLOCKED',version=version+1 WHERE id=? AND status='ACTIVE'`, missionID); err != nil {
+				return nil, err
+			}
+			result["mission_state"] = core.MissionBlocked
+			result["mission_version"] = missionVersion + 1
+			if err := insertMissionEvent(tx, missionID, "MISSION_BLOCKED", result); err != nil {
+				return nil, err
+			}
+		case active > 0:
+			result["action"] = "WAIT"
+			result["reason"] = "task execution or verification is still in progress"
+		case unknown > 0:
+			result["action"] = "WAIT"
+			result["reason"] = "mission contains an unclassified task state"
+		case ready > 0:
+			var taskID, objective, requiredGate, requiredRole string
+			var version int
+			if err := tx.QueryRow(`SELECT id,objective,version,required_gate,required_role FROM tasks WHERE mission_id=? AND state='READY' ORDER BY created_at,id LIMIT 1`, missionID).Scan(&taskID, &objective, &version, &requiredGate, &requiredRole); err != nil {
+				return nil, err
+			}
+			result["action"] = "DISPATCH"
+			result["reason"] = "ready successor selected"
+			result["task_id"] = taskID
+			result["task_version"] = version
+			result["required_gate"] = requiredGate
+			result["required_role"] = requiredRole
+		case total == 0:
+			result["action"] = "BLOCK"
+			result["reason"] = "mission has blocked work or no admitted tasks"
+			if _, err := tx.Exec(`UPDATE missions SET status='BLOCKED',version=version+1 WHERE id=? AND status='ACTIVE'`, missionID); err != nil {
+				return nil, err
+			}
+			result["mission_state"] = core.MissionBlocked
+			result["mission_version"] = missionVersion + 1
+			if err := insertMissionEvent(tx, missionID, "MISSION_BLOCKED", result); err != nil {
+				return nil, err
+			}
+		default:
+			result["action"] = "COMPLETE"
+			result["reason"] = "all mission tasks are accepted"
+			if _, err := tx.Exec(`UPDATE missions SET status='COMPLETED',version=version+1 WHERE id=? AND status='ACTIVE'`, missionID); err != nil {
+				return nil, err
+			}
+			result["mission_state"] = core.MissionCompleted
+			result["mission_version"] = missionVersion + 1
+			if err := insertMissionEvent(tx, missionID, "MISSION_COMPLETED", result); err != nil {
+				return nil, err
+			}
+		}
+		if result["action"] == "DISPATCH" {
+			if err := insertMissionEvent(tx, missionID, "CONTINUATION_REQUESTED", result); err != nil {
+				return nil, err
+			}
+		}
+	}
+	response, _ := json.Marshal(result)
+	if _, err := tx.Exec(`INSERT INTO idempotency(scope,request_id,payload_hash,response,created_at) VALUES(?,?,?,?,?)`, scope, requestID, payloadHash, string(response), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+// FinalizeMissionContinuation attaches the observed native dispatch outcome to
+// an already-recorded continuation request. Replays return the same complete
+// response and cannot dispatch a later READY task.
+func (s *Store) FinalizeMissionContinuation(projectID, missionID, requestID string, dispatch map[string]any) (map[string]any, error) {
+	if len(dispatch) == 0 {
+		return nil, errors.New("empty continuation dispatch outcome requires manual reconciliation")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	scope := "mission_continue/" + missionID
+	var payloadHash, storedResponse string
+	if err := tx.QueryRow(`SELECT payload_hash,response FROM idempotency WHERE scope=? AND request_id=?`, scope, requestID).Scan(&payloadHash, &storedResponse); err != nil {
+		return nil, err
+	}
+	var result map[string]any
+	if err := json.Unmarshal([]byte(storedResponse), &result); err != nil {
+		return nil, errors.New("invalid stored continuation response")
+	}
+	if existing, ok := result["dispatch"].(map[string]any); ok && existing != nil {
+		return result, nil
+	}
+	if result["project_id"] != projectID || result["mission_id"] != missionID || result["action"] != "DISPATCH" {
+		return nil, errors.New("continuation request is not dispatchable")
+	}
+	result["dispatch"] = dispatch
+	response, err := json.Marshal(result)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE idempotency SET payload_hash=?,response=? WHERE scope=? AND request_id=?`, payloadHash, string(response), scope, requestID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func insertMissionEvent(tx *sql.Tx, missionID, kind string, payload map[string]any) error {
+	_, err := tx.Exec(`INSERT INTO events(id,kind,task_id,assignment_id,generation,payload,created_at) VALUES(?,?,?,?,?,?,?)`, core.NewID(), kind, "", "", 0, Marshal(map[string]any{"mission_id": missionID, "kind": kind, "result": payload}), time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
 func (s *Store) EnrollSession(id string) error {
 	return s.EnrollSessionWithRole(id, core.RoleCoordinator)
 }
@@ -828,6 +1017,21 @@ func (s *Store) SessionRole(projectID, sessionID string) (string, error) {
 	return role, nil
 }
 
+func (s *Store) RequireEnrolledRole(projectID, sessionID, requiredRole string) error {
+	role, err := core.NormalizeRole(requiredRole)
+	if err != nil {
+		return err
+	}
+	var status, storedRole string
+	if err := s.db.QueryRow(`SELECT status,role FROM sessions WHERE id=? AND project_id=?`, sessionID, projectID).Scan(&status, &storedRole); err != nil {
+		return errors.New("session is not enrolled for project")
+	}
+	if status != core.SessionEnrolled || storedRole != role {
+		return errors.New("session is not an enrolled coordinator")
+	}
+	return nil
+}
+
 func (s *Store) EnrolledSessionForRole(projectID, role string) (string, error) {
 	role, err := core.NormalizeRole(role)
 	if err != nil {
@@ -906,6 +1110,46 @@ func (s *Store) ReadyTasks(projectID string, limit int) ([]core.Task, error) {
 		return nil, errors.New("limit must be between 1 and 10")
 	}
 	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.state='READY' ORDER BY t.created_at,t.id LIMIT ?`, projectID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	tasks := []core.Task{}
+	for rows.Next() {
+		var t core.Task
+		if err := rows.Scan(&t.ID, &t.MissionID, &t.Objective, &t.State, &t.Version, &t.RequiredGate, &t.RequiredRole); err != nil {
+			return nil, err
+		}
+		tasks = append(tasks, t)
+	}
+	return tasks, rows.Err()
+}
+
+func (s *Store) ReadyTasksForMission(projectID, missionID string, limit int) ([]core.Task, error) {
+	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(missionID) == "" || limit < 1 || limit > 10 {
+		return nil, errors.New("invalid project, mission or limit")
+	}
+	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.mission_id=? AND t.state='READY' ORDER BY t.created_at,t.id LIMIT ?`, projectID, missionID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	tasks := []core.Task{}
+	for rows.Next() {
+		var t core.Task
+		if err := rows.Scan(&t.ID, &t.MissionID, &t.Objective, &t.State, &t.Version, &t.RequiredGate, &t.RequiredRole); err != nil {
+			return nil, err
+		}
+		tasks = append(tasks, t)
+	}
+	return tasks, rows.Err()
+}
+
+func (s *Store) ReadyTaskForMission(projectID, missionID, taskID string) ([]core.Task, error) {
+	if strings.TrimSpace(taskID) == "" {
+		return nil, errors.New("task is required")
+	}
+	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.mission_id=? AND t.id=? AND t.state='READY'`, projectID, missionID, taskID)
 	if err != nil {
 		return nil, err
 	}
@@ -1734,6 +1978,11 @@ func recordEffect(tx *sql.Tx, kind, taskID, assignmentID string, generation int,
 
 func hashPayload(taskID, sessionID string, expectedVersion int) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d", taskID, sessionID, expectedVersion)))
+	return hex.EncodeToString(sum[:])
+}
+
+func hashMissionContinuation(projectID, missionID string) string {
+	sum := sha256.Sum256([]byte(projectID + "|" + missionID))
 	return hex.EncodeToString(sum[:])
 }
 

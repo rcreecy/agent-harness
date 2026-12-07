@@ -35,6 +35,43 @@ func TestServeReadOnlyScopedTools(t *testing.T) {
 	}
 }
 
+func TestMissionContinueIsExposedAndScoped(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	m := core.Mission{ProjectID: "lab", MissionID: core.NewID(), Objective: "mission", Authority: "fixture", PolicyVersion: 1}
+	task := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: "task", RequiredGate: "G", RequiredRole: core.RoleCoordinator, Version: 1}
+	if err := s.Admit(m, task); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnrollSessionForProjectRole("coord", "lab", core.RoleCoordinator); err != nil {
+		t.Fatal(err)
+	}
+	request := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"mission_continue","arguments":{"project_id":"lab","mission_id":"` + m.MissionID + `","request_id":"mcp-continue-1","session_id":"coord"}}}`
+	var out strings.Builder
+	if err := (&Server{Store: s, Project: "lab"}).Serve(strings.NewReader(request+"\n"), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `DISPATCH`) || strings.Contains(out.String(), `"isError":true`) {
+		t.Fatalf("unexpected mission continuation response: %s", out.String())
+	}
+	wrong := strings.Replace(request, `"project_id":"lab"`, `"project_id":"other"`, 1)
+	out.Reset()
+	if err := (&Server{Store: s, Project: "lab"}).Serve(strings.NewReader(wrong+"\n"), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"code":-32602`) {
+		t.Fatalf("cross-project mission continuation was accepted: %s", out.String())
+	}
+	unenrolled := strings.Replace(request, `"session_id":"coord"`, `"session_id":"not-enrolled"`, 1)
+	out.Reset()
+	if err := (&Server{Store: s, Project: "lab"}).Serve(strings.NewReader(unenrolled+"\n"), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"code":-32602`) {
+		t.Fatalf("unenrolled mission continuation was accepted: %s", out.String())
+	}
+}
+
 func TestServeRejectsOversizeLine(t *testing.T) {
 	s := newTestStore(t)
 	defer s.Close()

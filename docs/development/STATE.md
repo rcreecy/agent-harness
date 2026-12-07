@@ -279,3 +279,10 @@ At each meaningful boundary update rather than append repetitive status:
 - This verifies native non-coordinator delivery/readback and safe UNKNOWN handling, but does not establish productive acquisition readiness, autonomous acceptance commit, autostart, or full production autonomy.
 
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.
+
+## 2026-12-07 checkpoint — durable mission continuation loop
+
+- Added `mission_continue` to the scoped MCP surface and `activate mission-continue` to the CLI. The operation evaluates authoritative mission/task state in one transaction, records a durable continuation event, and uses request-ID idempotency for replay.
+- Continuation ordering is safety-first: blocked work transitions the mission to `BLOCKED`; in-flight assignment/running/verification returns `WAIT`; the oldest READY successor returns `DISPATCH`; only an all-accepted mission transitions to `COMPLETED`. Empty missions block. Unknown delivery is never retried by continuation.
+- CLI continuation dispatches at most one successor and filters the native queue pass to the selected mission. It retains existing ACTIVE-mode, rollback-authority, explicit-confirmation, role-routing, outbox, and unknown-delivery fences. MCP `mission_continue` is decision-only so a worker cannot trigger native dispatch from the coordination surface.
+- Evidence: durable idempotent dispatch/completion fixture, blocked-before-ready ordering repair, MCP scope/tool integration coverage, full Go tests, vet, and trimmed Windows build pass. This closes the local mission-decision/continuation slice; actual scheduler wake/restart, process termination during native send, productive acceptance, mobile supervision, and bounded endurance remain empirical production gates. Autostart remains disabled.
