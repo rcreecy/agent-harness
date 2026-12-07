@@ -210,4 +210,10 @@ At each meaningful boundary update rather than append repetitive status:
 - Evidence: `go test ./... -count=1`, `go vet ./...`, trimmed Windows builds, project-fence regression, pause-fence regression, stale-manifest recovery, and paused-runtime activation refusal pass. Final independent source review reported no P0/P1 findings for the complete transition path, including canonical Windows mutex identity and propagated restoration failures.
 - Status: implementation is advancing toward the autonomous loop, but full production autonomy is not yet claimed. Remaining mandatory evidence includes crash/unknown-delivery recovery, duplicate/overlapping reconciliation, native productive-task acceptance through the MCP surface, actual mobile supervision for the target workflow, and bounded endurance. Autostart remains disabled.
 
+## 2026-12-07 checkpoint — reconciliation failure fencing
+
+- General reconciliation now accepts an injectable delivery function for deterministic failure testing. A successful native queue result is recorded as `SUBMITTED_UNKNOWN` and the assigned task is not blindly retried; a queue failure is recorded as `UNKNOWN` and terminates the current pass before later READY tasks are touched.
+- Evidence: two-task success/failure fixtures, no-retry assertion, later-task preservation, full Go tests, vet, trimmed Windows build, and diff check pass. Independent focused review found no P0/P1 findings.
+- This closes the bounded pass failure-fencing slice. Full autonomous production-loop acceptance still requires crash/restart injection around claim/send/receipt, overlapping wake coalescence, native productive-task completion/acceptance, actual mobile supervision for the target workflow, and bounded endurance.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.

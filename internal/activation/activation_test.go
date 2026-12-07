@@ -1,11 +1,15 @@
 package activation
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
+	"agent-harness/internal/nativequeue"
 	"agent-harness/internal/observe"
 	"agent-harness/internal/store"
 )
@@ -222,6 +226,140 @@ func TestActivateCannotOverridePausedRuntime(t *testing.T) {
 	m.CanaryEvidence = "native-session:session;marker=AGENT_HARNESS_CANARY_OK;schedule:schedule"
 	if _, err := Activate(m, "dispatch", true); err == nil {
 		t.Fatal("activation over paused runtime succeeded")
+	}
+}
+
+func TestReconcileRecordsSubmittedUnknownWithoutRetry(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "project")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := os.Getenv("LOCALAPPDATA")
+	defer os.Setenv("LOCALAPPDATA", old)
+	if err := os.Setenv("LOCALAPPDATA", filepath.Join(base, "localappdata")); err != nil {
+		t.Fatal(err)
+	}
+	m, err := Setup(root, "dogfood")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnrollSessionForProject("session", m.ProjectID); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	_, task, err := db.AdmitProjectTask(m.ProjectID, "bounded implementation", "IMPLEMENTATION")
+	if err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.CoordinatorSession = "session"
+	m.DispatchMode = "ACTIVE"
+	m.RollbackOwner = "operator;procedure=pause"
+	m.Revision = 4
+	called := 0
+	queue := func(_ context.Context, path, thread, message string) (nativequeue.Result, error) {
+		called++
+		if path != "codex.exe" || thread != "session" || !strings.Contains(message, task.ID) {
+			t.Fatalf("unexpected queue request: %q %q %q", path, thread, message)
+		}
+		return nativequeue.Result{QueuedID: "queued-1"}, nil
+	}
+	result, err := reconcileWithQueue(m, "codex.exe", 1, true, queue)
+	if err != nil || called != 1 {
+		t.Fatalf("reconcile failed: %#v %v calls=%d", result, err, called)
+	}
+	results := result["results"].([]map[string]any)
+	if len(results) != 1 || results[0]["state"] != "SUBMITTED_UNKNOWN" || results[0]["queued_message_id"] != "queued-1" {
+		t.Fatalf("successful queue outcome was not preserved: %#v", result)
+	}
+	db, err = store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	state, err := db.StatusForProject(task.ID, m.ProjectID)
+	if err != nil || state["state"] != "ASSIGNED" {
+		t.Fatalf("task was not assigned: %#v %v", state, err)
+	}
+	if report, err := db.ReconcileReport(m.ProjectID, m.ArtifactRoot); err != nil || report["unknown_outbox"].(int) != 0 {
+		t.Fatalf("submitted outbox state was not preserved: %#v %v", report, err)
+	}
+	if _, err := reconcileWithQueue(m, "codex.exe", 1, true, queue); err != nil {
+		t.Fatal(err)
+	}
+	if called != 1 {
+		t.Fatalf("assigned task was blindly retried: %d calls", called)
+	}
+}
+
+func TestReconcileRecordsUnknownOnQueueFailure(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "project")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := os.Getenv("LOCALAPPDATA")
+	defer os.Setenv("LOCALAPPDATA", old)
+	_ = os.Setenv("LOCALAPPDATA", filepath.Join(base, "localappdata"))
+	m, err := Setup(root, "dogfood")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnrollSessionForProject("session", m.ProjectID); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	_, _, err = db.AdmitProjectTask(m.ProjectID, "failed delivery", "IMPLEMENTATION")
+	if err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	_, _, err = db.AdmitProjectTask(m.ProjectID, "must remain ready", "IMPLEMENTATION")
+	if err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.CoordinatorSession = "session"
+	m.DispatchMode = "ACTIVE"
+	m.RollbackOwner = "operator;procedure=pause"
+	called := 0
+	queue := func(_ context.Context, _, _, _ string) (nativequeue.Result, error) {
+		called++
+		return nativequeue.Result{}, errors.New("transport unavailable")
+	}
+	if _, err := reconcileWithQueue(m, "codex.exe", 2, true, queue); err != nil {
+		t.Fatal(err)
+	}
+	if called != 1 {
+		t.Fatalf("reconcile continued after unknown delivery: %d calls", called)
+	}
+	db, err = store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	report, err := db.ReconcileReport(m.ProjectID, m.ArtifactRoot)
+	if err != nil || report["unknown_outbox"].(int) != 1 {
+		t.Fatalf("queue failure was not preserved as unknown: %#v %v", report, err)
+	}
+	ready, err := db.ReadyTasks(m.ProjectID, 10)
+	if err != nil || len(ready) != 1 {
+		t.Fatalf("later ready task was not left for a separate pass: %d %v", len(ready), err)
 	}
 }
 

@@ -538,6 +538,10 @@ func VerifyTaskCanary(m Manifest, evidence string, confirm bool) (Manifest, erro
 }
 
 func Reconcile(m Manifest, codexPath string, limit int, confirm bool) (map[string]any, error) {
+	return reconcileWithQueue(m, codexPath, limit, confirm, nativequeue.Queue)
+}
+
+func reconcileWithQueue(m Manifest, codexPath string, limit int, confirm bool, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
 	if !confirm {
 		return nil, errors.New("explicit confirmation is required")
 	}
@@ -576,14 +580,14 @@ func Reconcile(m Manifest, codexPath string, limit int, confirm bool) (map[strin
 		}
 		directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;task=%s;assignment=%s;generation=%d;objective=%s;next=perform the bounded assigned work and report through Agent Harness MCP;do not dispatch additional work", m.ProjectID, task.ID, assignment.ID, assignment.Generation, safeObjective)
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		queueResult, queueErr := nativequeue.Queue(ctx, codexPath, m.CoordinatorSession, directive)
+		queueResult, queueErr := queue(ctx, codexPath, m.CoordinatorSession, directive)
 		cancel()
 		if queueErr != nil {
 			if stateErr := db.SetOutboxState(outboxID, "UNKNOWN"); stateErr != nil {
 				return nil, fmt.Errorf("queue outcome and outbox state are unresolved: %w", stateErr)
 			}
 			results = append(results, map[string]any{"task_id": task.ID, "assignment_id": assignment.ID, "outbox_id": outboxID, "state": "UNKNOWN", "error": queueErr.Error()})
-			continue
+			break
 		}
 		if err := db.SetOutboxState(outboxID, "SUBMITTED_UNKNOWN"); err != nil {
 			return nil, fmt.Errorf("queue succeeded but outbox state is unresolved: %w", err)
