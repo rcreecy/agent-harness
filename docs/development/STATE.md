@@ -189,4 +189,10 @@ At each meaningful boundary update rather than append repetitive status:
 - Queued and verified one bounded read-only task canary: task `d4f2792b-838c-4014-ba45-d2baa2e1104b`, assignment `7c17d566-cc8e-474b-b26a-17e2eca09e80`, queued message `01a25157-6105-79a0-ba4b-22a02e72851b`, marker `AGENT_HARNESS_TASK_CANARY_OK`.
 - Handoff manifest remains `CANARY`, autostart `false`; active dispatch still requires explicit operator confirmation. No productive winbin task was dispatched.
 
+## 2026-12-07 checkpoint — winbin ACTIVE dispatch
+
+- Operator explicitly authorized ACTIVE dispatch for winbin-mcp while keeping autostart disabled.
+- CLI transition completed for project `a39c4eb2-ba26-4336-ad49-5c2e9c2a1047`; manifest mode is `ACTIVE`, revision `10`, native delivery `PASS`, scheduler `PASS`, canary verified, task canary verified, and preflight `ready=true`.
+- Autostart remains `false`. No additional productive task was dispatched during activation; the only task delivery was the bounded read-only canary recorded above.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.
