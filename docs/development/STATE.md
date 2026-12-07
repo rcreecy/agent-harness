@@ -154,4 +154,10 @@ At each meaningful boundary update rather than append repetitive status:
 - Re-run from `C:\Windows` passed: scheduler health `ok=true`, report path round-tripped, synthetic enrollment mode was explicit, and preflight remained correctly `ready=false` because native delivery/readback was not observed by the local fixture.
 - Final independent review pass: no P0/P1 findings remain in the verifier; the scheduler producer enforces the output limits while consuming data, with timeout and cleanup.
 
+## 2026-12-07 checkpoint — disposable dogfood dispatch enabled
+
+- After fresh native readback, `activate preflight` returned `ready=true` with project root, state root, artifact root, enrollment, native delivery, and scheduler all `PASS`.
+- Explicitly enabled dispatch for disposable project `5b40e4ac-03b8-4fb3-8296-4879cccd44ba`; manifest revision `12`, mode `ACTIVE`, autostart `false`, canary and task-canary verification retained.
+- This is not production enrollment or live-agent takeover. winbin-mcp, global configuration, autostart, and live scheduler jobs remain untouched.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.
