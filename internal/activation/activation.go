@@ -618,13 +618,20 @@ func reconcileWithQueue(m Manifest, codexPath string, limit int, confirm bool, q
 		return nil, err
 	}
 	defer db.Close()
+	coordinatorSession := m.CoordinatorSession
+	if strings.TrimSpace(coordinatorSession) == "" {
+		coordinatorSession, err = db.EnrolledSessionForRole(m.ProjectID, core.RoleCoordinator)
+		if err != nil {
+			return nil, fmt.Errorf("reconcile blocked: coordinator session is not registered: %w", err)
+		}
+	}
 	tasks, err := db.ReadyTasks(m.ProjectID, limit)
 	if err != nil {
 		return nil, err
 	}
 	results := []map[string]any{}
 	for _, task := range tasks {
-		targetSession := m.CoordinatorSession
+		targetSession := coordinatorSession
 		if task.RequiredRole != "" && task.RequiredRole != core.RoleCoordinator {
 			targetSession, err = db.EnrolledSessionForRole(m.ProjectID, task.RequiredRole)
 			if err != nil {

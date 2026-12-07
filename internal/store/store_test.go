@@ -623,8 +623,11 @@ func TestProvisionalSessionCanRouteButDoesNotDowngradeEnrollment(t *testing.T) {
 	if err != nil || role != core.RoleImplementation {
 		t.Fatalf("enrolled role was downgraded: %q %v", role, err)
 	}
-	if _, _, err := s.RegisterProvisionalSession("fresh-coordinator", "project", core.RoleCoordinator); err == nil {
-		t.Fatal("provisional coordinator registration was accepted")
+	if status, role, err := s.RegisterProvisionalSession("fresh-coordinator", "project", core.RoleCoordinator); err != nil || status != core.SessionProvisional || role != core.RoleCoordinator {
+		t.Fatalf("provisional coordinator registration failed: %s %s %v", status, role, err)
+	}
+	if _, _, err := s.RegisterProvisionalSession("second-coordinator", "project", core.RoleCoordinator); err == nil {
+		t.Fatal("second provisional coordinator registration was accepted")
 	}
 }
 

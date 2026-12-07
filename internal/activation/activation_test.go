@@ -386,6 +386,44 @@ func TestReconcileRoutesRoleTaskToEnrolledWorker(t *testing.T) {
 	}
 }
 
+func TestReconcileDiscoversSelfRegisteredCoordinator(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	m, err := Setup(t.TempDir(), "dogfood")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.DispatchMode = "ACTIVE"
+	m.RollbackOwner = "operator;procedure=pause"
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.RegisterProvisionalSession("self-coordinator", m.ProjectID, core.RoleCoordinator); err != nil {
+		t.Fatal(err)
+	}
+	_, task, err := db.AdmitProjectTaskForRole(m.ProjectID, "coordinator work", "IMPLEMENTATION", core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var target string
+	queue := func(_ context.Context, _ string, session, message string) (nativequeue.Result, error) {
+		target = session
+		if !strings.Contains(message, task.ID) {
+			t.Fatal("directive omitted task")
+		}
+		return nativequeue.Result{QueuedID: "coordinator-queued"}, nil
+	}
+	if _, err := reconcileWithQueue(m, "codex.exe", 1, true, queue); err != nil {
+		t.Fatal(err)
+	}
+	if target != "self-coordinator" {
+		t.Fatalf("self-registered coordinator was not used: %q", target)
+	}
+}
+
 func TestReconcileRecordsUnknownOnQueueFailure(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "project")

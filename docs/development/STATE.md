@@ -242,7 +242,7 @@ At each meaningful boundary update rather than append repetitive status:
 
 ## 2026-12-07 checkpoint — provisional ephemeral worker registration
 
-- Added MCP `session_register` for fresh cooperative worker sessions. It creates `PROVISIONAL` role metadata with `trusted=false`; it cannot downgrade an explicitly enrolled session, cross project boundaries, or grant production approval.
+- Added MCP `session_register` for fresh cooperative sessions. It creates `PROVISIONAL` role metadata with `trusted=false`; it cannot downgrade an explicitly enrolled session, cross project boundaries, or grant production approval. One provisional coordinator is allowed so the coordinator can self-register without an operator enrollment ceremony.
 - Provisional sessions participate in bounded role routing, task claims, and metadata-only observation. Existing explicit operator enrollment remains supported for trusted long-lived agents.
 - Evidence: provisional registration and role persistence fixtures, full Go test suite repeated three times, vet/build/diff checks, and no live project mutation. This does not create Codex sessions; the host/coordinator still supplies fresh native session creation.
 

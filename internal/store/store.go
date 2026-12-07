@@ -746,7 +746,7 @@ func (s *Store) EnrollSessionForProjectRole(id, projectID, role string) error {
 	return err
 }
 
-// RegisterProvisionalSession records a cooperative, task-scoped worker claim.
+// RegisterProvisionalSession records a cooperative provisional session claim.
 // It never downgrades an explicitly enrolled session and is not authentication.
 func (s *Store) RegisterProvisionalSession(id, projectID, role string) (string, string, error) {
 	if strings.TrimSpace(id) == "" || strings.TrimSpace(projectID) == "" {
@@ -755,9 +755,6 @@ func (s *Store) RegisterProvisionalSession(id, projectID, role string) (string, 
 	role, err := core.NormalizeRole(role)
 	if err != nil {
 		return "", "", err
-	}
-	if role == core.RoleCoordinator {
-		return "", "", errors.New("provisional registration cannot claim coordinator role")
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -781,6 +778,15 @@ func (s *Store) RegisterProvisionalSession(id, projectID, role string) (string, 
 			return "", "", err
 		}
 	} else if errors.Is(err, sql.ErrNoRows) {
+		if role == core.RoleCoordinator {
+			var coordinators int
+			if err := tx.QueryRow(`SELECT count(*) FROM sessions WHERE project_id=? AND status IN ('ENROLLED','PROVISIONAL') AND role=?`, projectID, core.RoleCoordinator).Scan(&coordinators); err != nil {
+				return "", "", err
+			}
+			if coordinators > 0 {
+				return "", "", errors.New("project already has an active coordinator")
+			}
+		}
 		if _, err := tx.Exec(`INSERT INTO sessions(id,project_id,status,role,created_at) VALUES(?,?,?, ?,?)`, id, projectID, core.SessionProvisional, role, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 			return "", "", err
 		}
