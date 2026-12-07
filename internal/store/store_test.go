@@ -434,6 +434,79 @@ func TestOutboxSubmissionCanBeReconciledAsDeliveredUnknown(t *testing.T) {
 	}
 }
 
+func TestReconcileReportIsReadOnlyAndBounded(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.EnrollSessionForProject("session", "project"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, assignment, err := s.CreateCanary("project", "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outboxID, err := s.QueueTaskDirective(assignment, "project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetOutboxState(outboxID, "SUBMITTED_UNKNOWN"); err != nil {
+		t.Fatal(err)
+	}
+	report, err := s.ReconcileReport("project", filepath.Join(t.TempDir(), "artifacts"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report["read_only"] != true || report["action"] != "MANUAL_RECONCILE_REQUIRED" {
+		t.Fatalf("unexpected report: %#v", report)
+	}
+	if report["pending_outbox"].(int) < 1 {
+		t.Fatalf("pending effects were not surfaced: %#v", report)
+	}
+	if report["unknown_outbox"].(int) != 0 {
+		t.Fatalf("submitted effect should not be unknown: %#v", report)
+	}
+	if err := s.SetOutboxState(outboxID, "UNKNOWN"); err != nil {
+		t.Fatal(err)
+	}
+	report, err = s.ReconcileReport("project", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if report["action"] != "MANUAL_RECONCILE_REQUIRED" || report["unknown_outbox"].(int) != 1 {
+		t.Fatalf("unknown effect was not surfaced: %#v", report)
+	}
+}
+
+func TestOpenReadOnlyDoesNotCreateMissingDatabase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing.db")
+	if _, err := OpenReadOnly(path); err == nil {
+		t.Fatal("missing database unexpectedly opened")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("read-only open created database: %v", err)
+	}
+}
+
+func TestReconcileReportRejectsMixedProjectDatabase(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, project := range []string{"project-a", "project-b"} {
+		mission := core.Mission{ProjectID: project, MissionID: core.NewID(), Objective: "mixed", Authority: "fixture", PolicyVersion: 1}
+		task := core.Task{ID: core.NewID(), MissionID: mission.MissionID, Objective: "mixed", RequiredGate: "G-TEST", Version: 1}
+		if err := s.Admit(mission, task); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.ReconcileReport("project-a", ""); err == nil {
+		t.Fatal("mixed-project database was not rejected")
+	}
+}
+
 func TestAcceptForSessionFencesAndTransitionsTask(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "db"))
 	if err != nil {

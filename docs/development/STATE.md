@@ -166,4 +166,11 @@ At each meaningful boundary update rather than append repetitive status:
 - Production-like rehearsal passed local build/test/vet, bootstrap, synthetic enrollment, metadata hook, accepted synthetic task, scheduler health, and pause fencing. Report: `lab/automated-production-like-78531fa71a264b388dc0a91387baaed6/agent-harness-verification.json`.
 - Disposition remains `LOCAL_AUTOMATION_PARTIAL_NATIVE_AND_PRODUCTION_GATES_PENDING`; no real production enrollment, live dispatch, autostart, or winbin-mcp change occurred.
 
+## 2026-12-07 checkpoint — bounded manual reconciliation report
+
+- Added read-only `reconcile --project <id> --artifacts <root>`, which reports runtime mode/generation, project task-state counts, pending and unknown outbox effects, unknown item identities, and orphan artifacts. It performs no dispatch or mutation.
+- Added a store fixture proving pending effects and unknown external effects are surfaced as `MANUAL_RECONCILE_REQUIRED`, while the command remains side-effect free. Full tests and vet pass; the build passed to a unique temporary executable because the shared MCP binary was in use.
+- This is the next M3 slice; autonomous general reconciliation and production dispatch remain gated on broader scheduler/authority evidence.
+- Independent review initially found cross-project leakage, unbounded orphan output, and read-only database creation; remediation now rejects zero/mixed/nonmatching project identities, caps orphan output at 100 items/1 MiB with truncation metadata, and uses an existing-database read-only open path. Final review found no P0/P1 blockers.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.

@@ -36,6 +36,27 @@ func Open(path string) (*Store, error) {
 	}
 	return s, nil
 }
+
+// OpenReadOnly opens an existing database without creating directories,
+// running migrations, or changing SQLite state.
+func OpenReadOnly(path string) (*Store, error) {
+	if path == "" {
+		return nil, errors.New("database path is required")
+	}
+	if _, err := os.Stat(path); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=query_only(1)")
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{db: db}
+	if err := db.Ping(); err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	return s, nil
+}
 func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) RegisterArtifact(projectID, taskID, root, relativePath string) (map[string]any, error) {
@@ -87,6 +108,145 @@ func (s *Store) RecoveryStatus(artifactRoot string) (map[string]any, error) {
 		return nil, err
 	}
 	return map[string]any{"dispatch_mode": mode, "generation": generation, "unknown_outbox": unknownOutbox, "unknown_outbox_items": unknowns, "orphan_artifacts": orphans}, nil
+}
+
+// ReconcileReport returns a bounded, read-only view of the work and external
+// effects that need operator reconciliation. It deliberately performs no
+// dispatch, retry, cancellation, or state transition.
+func (s *Store) ReconcileReport(projectID, artifactRoot string) (map[string]any, error) {
+	if strings.TrimSpace(projectID) == "" {
+		return nil, errors.New("project is required")
+	}
+	var projectTasks, projectCount int
+	var isolatedProject string
+	row := s.db.QueryRow(`SELECT count(*),COALESCE(min(project_id),'') FROM (
+		SELECT project_id FROM missions
+		UNION SELECT project_id FROM sessions WHERE project_id IS NOT NULL
+		UNION SELECT project_id FROM findings
+		UNION SELECT project_id FROM knowledge
+		UNION SELECT project_id FROM artifact_manifest
+	)`)
+	if err := row.Scan(&projectCount, &isolatedProject); err != nil {
+		return nil, err
+	}
+	if projectCount != 1 || isolatedProject != projectID {
+		return nil, errors.New("reconcile requires an isolated project database")
+	}
+	if err := s.db.QueryRow(`SELECT count(*) FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=?`, projectID).Scan(&projectTasks); err != nil {
+		return nil, err
+	}
+	counts := map[string]int{}
+	rows, err := s.db.Query(`SELECT t.state,count(*) FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? GROUP BY t.state`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var state string
+		var count int
+		if err := rows.Scan(&state, &count); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		counts[state] = count
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	var mode, generation string
+	if err := s.db.QueryRow(`SELECT value FROM runtime_state WHERE key='dispatch_mode'`).Scan(&mode); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRow(`SELECT value FROM runtime_state WHERE key='generation'`).Scan(&generation); err != nil {
+		return nil, err
+	}
+	var pending, unknown int
+	if err := s.db.QueryRow(`SELECT count(*) FROM outbox WHERE state='PENDING'`).Scan(&pending); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRow(`SELECT count(*) FROM outbox WHERE state='UNKNOWN'`).Scan(&unknown); err != nil {
+		return nil, err
+	}
+	unknownItems, err := s.UnknownOutbox()
+	if err != nil {
+		return nil, err
+	}
+	orphans, orphanBytes, orphanTruncated, err := s.findOrphanArtifactsBounded(artifactRoot, 100, 1<<20)
+	if err != nil {
+		return nil, err
+	}
+	action := "NO_ACTIONABLE_EXTERNAL_EFFECTS"
+	if unknown > 0 || pending > 0 || len(orphans) > 0 {
+		action = "MANUAL_RECONCILE_REQUIRED"
+	}
+	return map[string]any{
+		"project_id":                 projectID,
+		"read_only":                  true,
+		"dispatch_mode":              mode,
+		"generation":                 generation,
+		"task_count":                 projectTasks,
+		"task_states":                counts,
+		"pending_outbox":             pending,
+		"unknown_outbox":             unknown,
+		"unknown_outbox_items":       unknownItems,
+		"orphan_artifacts":           orphans,
+		"orphan_artifact_bytes":      orphanBytes,
+		"orphan_artifacts_truncated": orphanTruncated,
+		"action":                     action,
+	}, nil
+}
+
+func (s *Store) findOrphanArtifactsBounded(root string, maxItems, maxBytes int) ([]string, int64, bool, error) {
+	if root == "" {
+		return []string{}, 0, false, nil
+	}
+	known := map[string]bool{}
+	rows, err := s.db.Query(`SELECT relative_path FROM artifact_manifest`)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			rows.Close()
+			return nil, 0, false, err
+		}
+		known[filepath.Clean(path)] = true
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, false, err
+	}
+	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+		return []string{}, 0, false, nil
+	}
+	orphans := []string{}
+	var bytes int64
+	truncated := false
+	err = filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if info.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if known[filepath.Clean(rel)] {
+			return nil
+		}
+		if len(orphans) >= maxItems || bytes+info.Size() > int64(maxBytes) {
+			truncated = true
+			return filepath.SkipDir
+		}
+		orphans = append(orphans, filepath.Clean(rel))
+		bytes += info.Size()
+		return nil
+	})
+	if err != nil && !errors.Is(err, filepath.SkipDir) {
+		return nil, 0, false, err
+	}
+	return orphans, bytes, truncated, nil
 }
 
 func (s *Store) UnknownOutbox() ([]map[string]any, error) {

@@ -23,9 +23,11 @@ func main() {
 	if dbPath == "" {
 		dbPath = filepath.Join(os.TempDir(), "agent-harness", "lab.db")
 	}
-	_ = os.MkdirAll(filepath.Dir(dbPath), 0700)
+	if len(os.Args) < 2 || os.Args[1] != "reconcile" {
+		_ = os.MkdirAll(filepath.Dir(dbPath), 0700)
+	}
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|bootstrap|setup|enroll|activate|demo|status|hook|mcp")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|bootstrap|setup|enroll|activate|demo|status|reconcile|hook|mcp")
 		os.Exit(2)
 	}
 	if os.Args[1] == "doctor" {
@@ -59,6 +61,10 @@ func main() {
 	}
 	if os.Args[1] == "restore" {
 		runRestore()
+		return
+	}
+	if os.Args[1] == "reconcile" {
+		runReconcileReadOnly(dbPath)
 		return
 	}
 	s, err := store.Open(dbPath)
@@ -108,11 +114,49 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println(store.Marshal(v))
+	case "reconcile":
+		f := flag.NewFlagSet("reconcile", flag.ExitOnError)
+		project := f.String("project", "", "project id")
+		artifacts := f.String("artifacts", "", "artifact root")
+		_ = f.Parse(os.Args[2:])
+		if *project == "" {
+			fmt.Fprintln(os.Stderr, "--project required")
+			os.Exit(2)
+		}
+		v, e := s.ReconcileReport(*project, *artifacts)
+		if e != nil {
+			fmt.Fprintln(os.Stderr, e)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(v))
 	default:
 		_ = core.Pending
 		fmt.Fprintln(os.Stderr, "unsupported command")
 		os.Exit(2)
 	}
+}
+
+func runReconcileReadOnly(dbPath string) {
+	f := flag.NewFlagSet("reconcile", flag.ExitOnError)
+	project := f.String("project", "", "project id")
+	artifacts := f.String("artifacts", "", "artifact root")
+	_ = f.Parse(os.Args[2:])
+	if *project == "" {
+		fmt.Fprintln(os.Stderr, "--project required")
+		os.Exit(2)
+	}
+	s, err := store.OpenReadOnly(dbPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer s.Close()
+	v, err := s.ReconcileReport(*project, *artifacts)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println(store.Marshal(v))
 }
 
 func runSetup() {

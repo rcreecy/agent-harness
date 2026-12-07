@@ -29,6 +29,16 @@ $go = 'C:\dev\adguard-classifier\.tools\go\bin\go.exe'
 & $go build -trimpath -o .\bin\agent-harness.exe .\cmd\agent-harness
 ```
 
+For a side-effect-free manual reconciliation view, run:
+
+```powershell
+.\bin\agent-harness.exe reconcile `
+  --project $projectId `
+  --artifacts $artifactRoot
+```
+
+This reports task states, runtime generation, pending or unknown outbox effects, and orphan artifacts. It never dispatches, retries, cancels, or changes state.
+
 The executable is `.inagent-harness.exe`. Keep runtime databases outside source control.
 
 ## Runtime state
