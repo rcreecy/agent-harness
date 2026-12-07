@@ -106,11 +106,25 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 	case "tools/call":
 		var p struct {
 			Name      string                 `json:"name"`
+			Tool      string                 `json:"tool"`
+			ToolName  string                 `json:"tool_name"`
 			Arguments map[string]interface{} `json:"arguments"`
 		}
 		decoder := json.NewDecoder(bytes.NewReader(raw))
 		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&p); err != nil || p.Name == "" {
+		if err := decoder.Decode(&p); err != nil {
+			return nil, errors.New("tool name is required")
+		}
+		if p.Name == "" {
+			p.Name = p.Tool
+		}
+		if p.Name == "" {
+			p.Name = p.ToolName
+		}
+		if slash := strings.LastIndexByte(p.Name, '/'); slash >= 0 {
+			p.Name = p.Name[slash+1:]
+		}
+		if p.Name == "" {
 			return nil, errors.New("tool name is required")
 		}
 		if p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" {

@@ -80,6 +80,24 @@ func TestServeRejectsUnknownToolArgument(t *testing.T) {
 	}
 }
 
+func TestServeAcceptsNamespacedToolCallAlias(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	demo, err := s.DemoForProject("lab")
+	if err != nil {
+		t.Fatal(err)
+	}
+	taskID := demo["task_id"].(string)
+	request := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"tool":"agent_harness/status_get","arguments":{"project_id":"lab","task_id":"` + taskID + `"}}}`
+	var out strings.Builder
+	if err := (&Server{Store: s, Project: "lab"}).Serve(strings.NewReader(request+"\n"), &out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), `"code":-32602`) || !strings.Contains(out.String(), `"isError":false`) {
+		t.Fatalf("namespaced alias was rejected: %s", out.String())
+	}
+}
+
 func TestServeCheckpointAndEvidenceUseAssignmentFence(t *testing.T) {
 	s := newTestStore(t)
 	defer s.Close()
