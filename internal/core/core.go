@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 )
 
 const (
@@ -71,6 +72,9 @@ func NewID() string {
 func ValidateTask(t Task) error {
 	if strings.TrimSpace(t.ID) == "" || strings.TrimSpace(t.MissionID) == "" || strings.TrimSpace(t.Objective) == "" {
 		return errors.New("task id, mission id and objective are required")
+	}
+	if utf8.RuneCountInString(t.Objective) > 1000 || strings.IndexFunc(t.Objective, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return errors.New("task objective must be at most 1000 characters without control characters")
 	}
 	if t.Version < 1 {
 		return errors.New("task version must be positive")

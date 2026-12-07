@@ -497,6 +497,62 @@ func VerifyTaskCanary(m Manifest, evidence string, confirm bool) (Manifest, erro
 	return m, writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m)
 }
 
+func Reconcile(m Manifest, codexPath string, limit int, confirm bool) (map[string]any, error) {
+	if !confirm {
+		return nil, errors.New("explicit confirmation is required")
+	}
+	if m.DispatchMode != "ACTIVE" {
+		return nil, errors.New("reconcile requires ACTIVE dispatch mode")
+	}
+	if !rollbackAuthorityValid(m.RollbackOwner) {
+		return nil, errors.New("reconcile blocked: rollback authority is not recorded")
+	}
+	if limit < 1 || limit > 10 {
+		return nil, errors.New("limit must be between 1 and 10")
+	}
+	if strings.TrimSpace(codexPath) == "" {
+		return nil, errors.New("codex path is required")
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	tasks, err := db.ReadyTasks(m.ProjectID, limit)
+	if err != nil {
+		return nil, err
+	}
+	results := []map[string]any{}
+	for _, task := range tasks {
+		requestID := "reconcile/" + fmt.Sprint(m.Revision) + "/" + task.ID + "/" + fmt.Sprint(task.Version)
+		assignment, outboxID, objective, err := db.ClaimAndQueueTaskDirective(task.ID, m.CoordinatorSession, m.ProjectID, task.Version, requestID)
+		if err != nil {
+			results = append(results, map[string]any{"task_id": task.ID, "state": "SKIPPED", "error": err.Error()})
+			continue
+		}
+		safeObjective := strings.NewReplacer(";", " ", "\r", " ", "\n", " ").Replace(strings.TrimSpace(objective))
+		if len(safeObjective) > 500 {
+			safeObjective = safeObjective[:500]
+		}
+		directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;task=%s;assignment=%s;generation=%d;objective=%s;next=perform the bounded assigned work and report through Agent Harness MCP;do not dispatch additional work", m.ProjectID, task.ID, assignment.ID, assignment.Generation, safeObjective)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		queueResult, queueErr := nativequeue.Queue(ctx, codexPath, m.CoordinatorSession, directive)
+		cancel()
+		if queueErr != nil {
+			if stateErr := db.SetOutboxState(outboxID, "UNKNOWN"); stateErr != nil {
+				return nil, fmt.Errorf("queue outcome and outbox state are unresolved: %w", stateErr)
+			}
+			results = append(results, map[string]any{"task_id": task.ID, "assignment_id": assignment.ID, "outbox_id": outboxID, "state": "UNKNOWN", "error": queueErr.Error()})
+			continue
+		}
+		if err := db.SetOutboxState(outboxID, "SUBMITTED_UNKNOWN"); err != nil {
+			return nil, fmt.Errorf("queue succeeded but outbox state is unresolved: %w", err)
+		}
+		results = append(results, map[string]any{"task_id": task.ID, "assignment_id": assignment.ID, "outbox_id": outboxID, "queued_message_id": queueResult.QueuedID, "state": "SUBMITTED_UNKNOWN"})
+	}
+	return map[string]any{"project_id": m.ProjectID, "mode": m.DispatchMode, "limit": limit, "considered": len(tasks), "results": results}, nil
+}
+
 func validTaskCanaryEvidence(m Manifest, evidence string) bool {
 	fields := map[string]string{}
 	for _, part := range strings.Split(evidence, ";") {

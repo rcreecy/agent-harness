@@ -507,6 +507,33 @@ func TestReconcileReportRejectsMixedProjectDatabase(t *testing.T) {
 	}
 }
 
+func TestClaimAndQueueTaskDirectiveIsAtomicAndIdempotencyFenced(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.EnrollSessionForProject("session", "project"); err != nil {
+		t.Fatal(err)
+	}
+	mission := core.Mission{ProjectID: "project", MissionID: core.NewID(), Objective: "bounded", Authority: "fixture", PolicyVersion: 1}
+	task := core.Task{ID: core.NewID(), MissionID: mission.MissionID, Objective: "bounded implementation", RequiredGate: "G-TEST", Version: 1}
+	if err := s.Admit(mission, task); err != nil {
+		t.Fatal(err)
+	}
+	assignment, outboxID, objective, err := s.ClaimAndQueueTaskDirective(task.ID, "session", "project", 1, "reconcile-1")
+	if err != nil || assignment.ID == "" || outboxID == "" || objective != task.Objective {
+		t.Fatalf("atomic claim/queue failed: %+v %s %s %v", assignment, outboxID, objective, err)
+	}
+	if _, _, _, err := s.ClaimAndQueueTaskDirective(task.ID, "session", "project", 1, "reconcile-1"); err == nil {
+		t.Fatal("replayed reconcile request was accepted")
+	}
+	status, err := s.StatusForProject(task.ID, "project")
+	if err != nil || status["state"] != core.Assigned {
+		t.Fatalf("task state was not fenced after queue: %#v %v", status, err)
+	}
+}
+
 func TestAcceptForSessionFencesAndTransitionsTask(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "db"))
 	if err != nil {

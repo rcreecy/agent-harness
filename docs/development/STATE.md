@@ -189,6 +189,13 @@ At each meaningful boundary update rather than append repetitive status:
 - Queued and verified one bounded read-only task canary: task `d4f2792b-838c-4014-ba45-d2baa2e1104b`, assignment `7c17d566-cc8e-474b-b26a-17e2eca09e80`, queued message `01a25157-6105-79a0-ba4b-22a02e72851b`, marker `AGENT_HARNESS_TASK_CANARY_OK`.
 - Handoff manifest remains `CANARY`, autostart `false`; active dispatch still requires explicit operator confirmation. No productive winbin task was dispatched.
 
+## 2026-12-07 checkpoint — bounded general dispatch loop slice
+
+- Added bounded task admission and active manual reconciliation: `task admit` creates one validated task, while `activate reconcile` atomically claims READY work and creates a directive outbox entry before invoking the fixed native queue adapter.
+- Reconciliation is limited to 1–10 tasks, requires ACTIVE mode, rollback authority, an enrolled coordinator, explicit confirmation, and a 30-second native queue timeout. Request IDs include task version; objective input is bounded and rejects control characters.
+- Queue outcomes remain explicit: `SUBMITTED_UNKNOWN` on transport success, `UNKNOWN` on definitive queue failure, and unresolved outbox-state errors stop the pass. No automatic retry or scheduler replacement was added.
+- Evidence: full Go tests, vet, temporary Windows build, atomic claim/outbox test, and independent focused review pass. This advances the implementation loop but does not claim unattended production autonomy; native task acceptance and recovery/failure suites remain next gates.
+
 ## 2026-12-07 checkpoint — winbin ACTIVE dispatch
 
 - Operator explicitly authorized ACTIVE dispatch for winbin-mcp while keeping autostart disabled.

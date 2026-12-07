@@ -39,6 +39,24 @@ For a side-effect-free manual reconciliation view, run:
 
 This reports task states, runtime generation, pending or unknown outbox effects, and orphan artifacts. It never dispatches, retries, cancels, or changes state.
 
+For a bounded active-dispatch pass, admit one task and reconcile it through the enrolled coordinator:
+
+```powershell
+.\bin\agent-harness.exe task admit `
+  --project $projectId `
+  --objective 'Implement one bounded change and report through Agent Harness MCP' `
+  --gate IMPLEMENTATION `
+  --confirm
+
+.\bin\agent-harness.exe activate reconcile `
+  --project-root $projectRoot `
+  --codex-path 'C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\app\resources\codex.exe' `
+  --limit 1 `
+  --confirm
+```
+
+The pass atomically claims a READY task and creates its directive outbox entry, then queues one bounded native directive. Queue success remains `SUBMITTED_UNKNOWN` until native evidence is observed; queue failure becomes `UNKNOWN` and is not retried automatically.
+
 Record rollback authority before production-like activation:
 
 ```powershell

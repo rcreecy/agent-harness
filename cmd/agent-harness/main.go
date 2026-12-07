@@ -27,7 +27,7 @@ func main() {
 		_ = os.MkdirAll(filepath.Dir(dbPath), 0700)
 	}
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|bootstrap|setup|enroll|activate|demo|status|reconcile|hook|mcp")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|bootstrap|setup|enroll|activate|demo|status|task|reconcile|hook|mcp")
 		os.Exit(2)
 	}
 	if os.Args[1] == "doctor" {
@@ -114,6 +114,8 @@ func main() {
 			os.Exit(1)
 		}
 		fmt.Println(store.Marshal(v))
+	case "task":
+		runTask(s)
 	case "reconcile":
 		f := flag.NewFlagSet("reconcile", flag.ExitOnError)
 		project := f.String("project", "", "project id")
@@ -134,6 +136,29 @@ func main() {
 		fmt.Fprintln(os.Stderr, "unsupported command")
 		os.Exit(2)
 	}
+}
+
+func runTask(s *store.Store) {
+	if len(os.Args) < 3 || os.Args[2] != "admit" {
+		fmt.Fprintln(os.Stderr, "usage: agent-harness task admit --project <id> --objective <text> --gate <id> --confirm")
+		os.Exit(2)
+	}
+	f := flag.NewFlagSet("task admit", flag.ExitOnError)
+	project := f.String("project", "", "project id")
+	objective := f.String("objective", "", "bounded task objective")
+	gate := f.String("gate", "", "required acceptance gate")
+	confirm := f.Bool("confirm", false, "explicit operator confirmation")
+	_ = f.Parse(os.Args[3:])
+	if !*confirm {
+		fmt.Fprintln(os.Stderr, "explicit confirmation is required")
+		os.Exit(1)
+	}
+	mission, task, err := s.AdmitProjectTask(*project, *objective, *gate)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "task_admit", "mission_id": mission.MissionID, "task_id": task.ID, "project_id": project, "state": task.State, "required_gate": task.RequiredGate}))
 }
 
 func runReconcileReadOnly(dbPath string) {
@@ -210,7 +235,7 @@ func runEnroll() {
 
 func runActivate() {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|canary|dispatch|pause ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|reconcile|canary|dispatch|pause ...")
 		os.Exit(2)
 	}
 	subcommand := os.Args[2]
@@ -221,6 +246,7 @@ func runActivate() {
 	procedure := f.String("procedure", "", "rollback procedure")
 	evidence := f.String("evidence", "", "operator-observed native canary evidence reference")
 	codexPath := f.String("codex-path", "", "absolute Codex executable path for task canary")
+	limit := f.Int("limit", 1, "maximum tasks to reconcile (1-10)")
 	confirm := f.Bool("confirm", false, "explicit operator confirmation")
 	_ = f.Parse(os.Args[3:])
 	m, err := activation.Load(*root)
@@ -277,6 +303,13 @@ func runActivate() {
 			os.Exit(1)
 		}
 		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "task_canary_start", "manifest": updated, "queue": result}))
+	case "reconcile":
+		result, err := activation.Reconcile(m, *codexPath, *limit, *confirm)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "reconcile", "result": result}))
 	case "task-canary-verify":
 		updated, err := activation.VerifyTaskCanary(m, *evidence, *confirm)
 		if err != nil {
@@ -299,7 +332,7 @@ func runActivate() {
 		}
 		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "pause", "manifest": updated}))
 	default:
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|canary|dispatch|pause ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|reconcile|canary|dispatch|pause ...")
 		os.Exit(2)
 	}
 }

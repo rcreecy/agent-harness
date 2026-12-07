@@ -614,33 +614,73 @@ func (s *Store) CreateCanary(projectID, sessionID string) (core.Mission, core.Ta
 }
 
 func (s *Store) QueueTaskDirective(a core.Assignment, projectID string) (string, error) {
+	_, id, err := s.QueueTaskDirectiveWithPayload(a, projectID)
+	return id, err
+}
+
+func (s *Store) QueueTaskDirectiveWithPayload(a core.Assignment, projectID string) (string, string, error) {
 	if a.ID == "" || a.TaskID == "" || a.SessionID == "" || projectID == "" || a.Generation < 1 {
-		return "", errors.New("assignment and project are required")
+		return "", "", errors.New("assignment and project are required")
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer tx.Rollback()
 	if err = ensureDispatchEnabled(tx); err != nil {
-		return "", err
+		return "", "", err
 	}
 	var taskProject, objective, state string
 	if err = tx.QueryRow(`SELECT m.project_id,t.objective,a.state FROM assignments a JOIN tasks t ON t.id=a.task_id JOIN missions m ON m.id=t.mission_id WHERE a.id=? AND a.task_id=? AND a.generation=? AND a.session_id=?`, a.ID, a.TaskID, a.Generation, a.SessionID).Scan(&taskProject, &objective, &state); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if taskProject != projectID || state != "CLAIMED" {
-		return "", errors.New("assignment is not eligible for task directive")
+		return "", "", errors.New("assignment is not eligible for task directive")
 	}
 	id := core.NewID()
 	payload := Marshal(map[string]any{"project_id": projectID, "task_id": a.TaskID, "assignment_id": a.ID, "generation": a.Generation, "session_id": a.SessionID, "objective": objective})
 	if _, err = tx.Exec(`INSERT INTO outbox(id,kind,payload,state,created_at) VALUES(?,?,?,'PENDING',?)`, id, "TASK_DIRECTIVE", payload, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if err = tx.Commit(); err != nil {
-		return "", err
+		return "", "", err
 	}
-	return id, nil
+	return payload, id, nil
+}
+
+func (s *Store) ReadyTasks(projectID string, limit int) ([]core.Task, error) {
+	if strings.TrimSpace(projectID) == "" {
+		return nil, errors.New("project is required")
+	}
+	if limit < 1 || limit > 10 {
+		return nil, errors.New("limit must be between 1 and 10")
+	}
+	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.state='READY' ORDER BY t.created_at,t.id LIMIT ?`, projectID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	tasks := []core.Task{}
+	for rows.Next() {
+		var t core.Task
+		if err := rows.Scan(&t.ID, &t.MissionID, &t.Objective, &t.State, &t.Version, &t.RequiredGate); err != nil {
+			return nil, err
+		}
+		tasks = append(tasks, t)
+	}
+	return tasks, rows.Err()
+}
+
+func (s *Store) AdmitProjectTask(projectID, objective, requiredGate string) (core.Mission, core.Task, error) {
+	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(objective) == "" || strings.TrimSpace(requiredGate) == "" {
+		return core.Mission{}, core.Task{}, errors.New("project, objective and required gate are required")
+	}
+	m := core.Mission{ProjectID: projectID, MissionID: core.NewID(), Objective: objective, Authority: "operator", PolicyVersion: 1, MaxDispatches: 1}
+	t := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: objective, State: core.Ready, Version: 1, RequiredGate: requiredGate}
+	if err := s.Admit(m, t); err != nil {
+		return core.Mission{}, core.Task{}, err
+	}
+	return m, t, nil
 }
 
 func (s *Store) CheckpointForSession(a core.Assignment, payload string) (string, error) {
@@ -909,6 +949,70 @@ func (s *Store) Claim(taskID, sessionID string, expectedVersion int) (core.Assig
 
 func (s *Store) ClaimIdempotent(taskID, sessionID string, expectedVersion int, requestID string) (core.Assignment, error) {
 	return s.claim(taskID, sessionID, expectedVersion, requestID)
+}
+
+// ClaimAndQueueTaskDirective atomically claims one ready task and creates its
+// directive outbox entry. Native delivery happens after this transaction.
+func (s *Store) ClaimAndQueueTaskDirective(taskID, sessionID, projectID string, expectedVersion int, requestID string) (core.Assignment, string, string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return core.Assignment{}, "", "", err
+	}
+	defer tx.Rollback()
+	var state, objective, taskProject string
+	var version, generation int
+	if err = tx.QueryRow(`SELECT t.state,t.version,t.generation,t.objective,m.project_id FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=?`, taskID).Scan(&state, &version, &generation, &objective, &taskProject); err != nil {
+		return core.Assignment{}, "", "", err
+	}
+	if taskProject != projectID {
+		return core.Assignment{}, "", "", errors.New("task is not in project")
+	}
+	if err = ensureDispatchEnabled(tx); err != nil {
+		return core.Assignment{}, "", "", err
+	}
+	var sessionState string
+	var sessionProject sql.NullString
+	if err = tx.QueryRow(`SELECT status,project_id FROM sessions WHERE id=?`, sessionID).Scan(&sessionState, &sessionProject); err != nil || sessionState != "ENROLLED" || !sessionProject.Valid || sessionProject.String != projectID {
+		return core.Assignment{}, "", "", errors.New("session is not enrolled for task project")
+	}
+	payloadHash := hashPayload(taskID, sessionID, expectedVersion)
+	var storedHash, storedResponse string
+	if err = tx.QueryRow(`SELECT payload_hash,response FROM idempotency WHERE scope=? AND request_id=?`, sessionID, requestID).Scan(&storedHash, &storedResponse); err == nil {
+		if storedHash != payloadHash {
+			return core.Assignment{}, "", "", errors.New("idempotency key reused with different payload")
+		}
+		return core.Assignment{}, "", "", errors.New("reconcile request already submitted")
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return core.Assignment{}, "", "", err
+	}
+	if version != expectedVersion || state != core.Ready {
+		return core.Assignment{}, "", "", core.ErrStaleVersion
+	}
+	generation++
+	a := core.Assignment{ID: core.NewID(), TaskID: taskID, SessionID: sessionID, Generation: generation, State: "CLAIMED"}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err = tx.Exec(`INSERT INTO assignments(id,task_id,session_id,generation,state,created_at) VALUES(?,?,?,?,?,?)`, a.ID, a.TaskID, a.SessionID, a.Generation, a.State, now); err != nil {
+		return core.Assignment{}, "", "", err
+	}
+	if _, err = tx.Exec(`UPDATE tasks SET state='ASSIGNED',version=version+1,generation=? WHERE id=? AND version=?`, generation, taskID, expectedVersion); err != nil {
+		return core.Assignment{}, "", "", err
+	}
+	if err = recordEffect(tx, "TASK_CLAIMED", taskID, a.ID, generation, `{"state":"ASSIGNED"}`, now); err != nil {
+		return core.Assignment{}, "", "", err
+	}
+	directivePayload := Marshal(map[string]any{"project_id": projectID, "task_id": taskID, "assignment_id": a.ID, "generation": generation, "session_id": sessionID, "objective": objective})
+	outboxID := core.NewID()
+	if _, err = tx.Exec(`INSERT INTO outbox(id,kind,payload,state,created_at) VALUES(?,?,?,'PENDING',?)`, outboxID, "TASK_DIRECTIVE", directivePayload, now); err != nil {
+		return core.Assignment{}, "", "", err
+	}
+	response, _ := json.Marshal(a)
+	if _, err = tx.Exec(`INSERT INTO idempotency(scope,request_id,payload_hash,response,created_at) VALUES(?,?,?,?,?)`, sessionID, requestID, payloadHash, string(response), now); err != nil {
+		return core.Assignment{}, "", "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return core.Assignment{}, "", "", err
+	}
+	return a, outboxID, objective, nil
 }
 
 func (s *Store) claim(taskID, sessionID string, expectedVersion int, requestID string) (core.Assignment, error) {
