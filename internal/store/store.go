@@ -487,7 +487,13 @@ func (s *Store) SetOutboxState(id, state string) error {
 	if id == "" || (state != "SUBMITTED_UNKNOWN" && state != "DELIVERED_UNKNOWN" && state != "UNKNOWN") {
 		return errors.New("invalid outbox state")
 	}
-	result, err := s.db.Exec(`UPDATE outbox SET state=? WHERE id=? AND state='PENDING'`, state, id)
+	from := "state='PENDING'"
+	if state == "DELIVERED_UNKNOWN" {
+		from = "state='SUBMITTED_UNKNOWN'"
+	} else if state == "UNKNOWN" {
+		from = "state IN ('PENDING','SUBMITTED_UNKNOWN')"
+	}
+	result, err := s.db.Exec(`UPDATE outbox SET state=? WHERE id=? AND `+from, state, id)
 	if err != nil {
 		return err
 	}

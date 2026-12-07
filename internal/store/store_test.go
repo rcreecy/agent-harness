@@ -408,3 +408,28 @@ func TestObservationRequiresScopedSessionAndPersistsRejectionMetadata(t *testing
 		t.Fatalf("rejection was not replayable: %v %v", duplicate, err)
 	}
 }
+
+func TestOutboxSubmissionCanBeReconciledAsDeliveredUnknown(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.EnrollSessionForProject("session", "project"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, assignment, err := s.CreateCanary("project", "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outboxID, err := s.QueueTaskDirective(assignment, "project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetOutboxState(outboxID, "SUBMITTED_UNKNOWN"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetOutboxState(outboxID, "DELIVERED_UNKNOWN"); err != nil {
+		t.Fatalf("submitted outbox could not be reconciled: %v", err)
+	}
+}
