@@ -96,7 +96,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		}, nil
 	case "tools/list":
 		return map[string]interface{}{"tools": []interface{}{
-			map[string]interface{}{"name": "reconcile_get", "description": "List bounded READY work for the explicitly enrolled coordinator session.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "limit": "string"}, "project_id", "session_id", "limit")},
+			map[string]interface{}{"name": "reconcile_get", "description": "List bounded READY work for the explicitly enrolled session role.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "limit": "string"}, "project_id", "session_id", "limit")},
 			map[string]interface{}{"name": "task_claim", "description": "Claim one READY task for an explicitly enrolled session with version fencing.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "session_id": "string", "expected_version": "string", "request_id": "string"}, "project_id", "task_id", "session_id", "expected_version", "request_id")},
 			map[string]interface{}{"name": "status_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "task_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
@@ -154,7 +154,11 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			if err != nil {
 				return nil, err
 			}
-			b, _ := json.Marshal(map[string]interface{}{"project_id": project, "session_id": sessionID, "tasks": tasks, "read_only": true})
+			role, err := s.Store.SessionRole(project, sessionID)
+			if err != nil {
+				return nil, err
+			}
+			b, _ := json.Marshal(map[string]interface{}{"project_id": project, "session_id": sessionID, "session_role": role, "tasks": tasks, "read_only": true})
 			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": string(b)}}, "isError": false}, nil
 		}
 		if p.Name == "task_claim" {
@@ -167,7 +171,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 				return nil, errors.New("expected_version must be a positive integer")
 			}
 			requestID, _ := p.Arguments["request_id"].(string)
-		assignment, err := s.Store.ClaimIdempotentForProject(taskID, project, sessionID, expected, requestID)
+			assignment, err := s.Store.ClaimIdempotentForProject(taskID, project, sessionID, expected, requestID)
 			if err != nil {
 				return nil, err
 			}

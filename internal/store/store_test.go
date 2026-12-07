@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -531,6 +532,68 @@ func TestClaimAndQueueTaskDirectiveIsAtomicAndIdempotencyFenced(t *testing.T) {
 	status, err := s.StatusForProject(task.ID, "project")
 	if err != nil || status["state"] != core.Assigned {
 		t.Fatalf("task state was not fenced after queue: %#v %v", status, err)
+	}
+}
+
+func TestRoleFencesReconcileAndClaim(t *testing.T) {
+	s, err := Open(t.TempDir() + "\\roles.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.EnrollSessionForProjectRole("implementation-session", "project", core.RoleImplementation); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnrollSessionForProjectRole("reviewer-session", "project", core.RoleReviewer); err != nil {
+		t.Fatal(err)
+	}
+	_, task, err := s.AdmitProjectTaskForRole("project", "bounded implementation", "IMPLEMENTATION", core.RoleImplementation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready, err := s.ReadyTasksForSession("project", "reviewer-session", 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ready) != 0 {
+		t.Fatalf("reviewer saw implementation task: %#v", ready)
+	}
+	if _, err := s.ClaimIdempotentForProject(task.ID, "project", "reviewer-session", 1, "wrong-role"); err == nil || !strings.Contains(err.Error(), "cannot claim task requiring") {
+		t.Fatalf("reviewer claim unexpectedly succeeded: %v", err)
+	}
+	a, err := s.ClaimIdempotentForProject(task.ID, "project", "implementation-session", 1, "right-role")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a.SessionID != "implementation-session" {
+		t.Fatalf("unexpected assignment: %#v", a)
+	}
+}
+
+func TestRoleMigrationDefaultsLegacyRecordsToCoordinator(t *testing.T) {
+	dbPath := t.TempDir() + "\\legacy.db"
+	db, err := sql.Open("sqlite", "file:"+dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, project_id TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL); CREATE TABLE tasks (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL, objective TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0, required_gate TEXT NOT NULL, created_at TEXT NOT NULL);`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	s, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if role, err := s.SessionRole("project", "missing"); err == nil || role != "" {
+		t.Fatalf("missing session unexpectedly resolved: %q %v", role, err)
+	}
+	if err := s.EnrollSessionForProject("session", "project"); err != nil {
+		t.Fatal(err)
+	}
+	role, err := s.SessionRole("project", "session")
+	if err != nil || role != core.RoleCoordinator {
+		t.Fatalf("legacy default role=%q err=%v", role, err)
 	}
 }
 

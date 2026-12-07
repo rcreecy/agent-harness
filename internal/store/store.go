@@ -621,8 +621,8 @@ func (s *Store) SetDispatchModeWithManifest(mode string, writeManifest func() (f
 func (s *Store) migrate() error {
 	_, err := s.db.Exec(`PRAGMA journal_mode=WAL;
 CREATE TABLE IF NOT EXISTS missions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL, authority TEXT NOT NULL, policy_version INTEGER NOT NULL, status TEXT NOT NULL, version INTEGER NOT NULL, created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, project_id TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id), objective TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0, required_gate TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, project_id TEXT, status TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'coordinator', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id), objective TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0, required_gate TEXT NOT NULL, required_role TEXT NOT NULL DEFAULT 'coordinator', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS assignments (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), session_id TEXT NOT NULL, generation INTEGER NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(task_id, generation));
 CREATE UNIQUE INDEX IF NOT EXISTS one_live_assignment ON assignments(task_id) WHERE state IN ('CLAIMED','ACTIVE','HANDOFF','QUARANTINED');
 CREATE TABLE IF NOT EXISTS checkpoints (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -639,7 +639,37 @@ CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, kind TEXT NOT NULL, task
 CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS observations (id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, dedupe_key TEXT NOT NULL, event_name TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(instance_id,dedupe_key));
 CREATE TABLE IF NOT EXISTS idempotency (scope TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, response TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(scope, request_id));`)
-	return err
+	if err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = s.db.Exec(`ROLLBACK`)
+		}
+	}()
+	for _, column := range []struct{ table, name, definition string }{
+		{"sessions", "role", "TEXT NOT NULL DEFAULT 'coordinator'"},
+		{"tasks", "required_role", "TEXT NOT NULL DEFAULT 'coordinator'"},
+	} {
+		var count int
+		if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, column.table, column.name).Scan(&count); err != nil {
+			return err
+		}
+		if count == 0 {
+			if _, err := s.db.Exec(`ALTER TABLE ` + column.table + ` ADD COLUMN ` + column.name + ` ` + column.definition); err != nil {
+				return err
+			}
+		}
+	}
+	if _, err := s.db.Exec(`COMMIT`); err != nil {
+		return err
+	}
+	committed = true
+	return nil
 }
 
 func (s *Store) Admit(m core.Mission, t core.Task) error {
@@ -666,7 +696,15 @@ func (s *Store) Admit(m core.Mission, t core.Task) error {
 	} else {
 		return missionErr
 	}
-	_, err = tx.Exec(`INSERT INTO tasks(id,mission_id,objective,state,version,generation,required_gate,created_at) VALUES(?,?,?,'READY',1,0,?,?)`, t.ID, t.MissionID, t.Objective, t.RequiredGate, now)
+	role := t.RequiredRole
+	if role == "" {
+		role = core.RoleCoordinator
+	}
+	role, err = core.NormalizeRole(role)
+	if err != nil {
+		return err
+	}
+	_, err = tx.Exec(`INSERT INTO tasks(id,mission_id,objective,state,version,generation,required_gate,required_role,created_at) VALUES(?,?,?,'READY',1,0,?,?,?)`, t.ID, t.MissionID, t.Objective, t.RequiredGate, role, now)
 	if err != nil {
 		return err
 	}
@@ -677,19 +715,47 @@ func (s *Store) Admit(m core.Mission, t core.Task) error {
 }
 
 func (s *Store) EnrollSession(id string) error {
+	return s.EnrollSessionWithRole(id, core.RoleCoordinator)
+}
+
+func (s *Store) EnrollSessionWithRole(id, role string) error {
 	if id == "" {
 		return errors.New("session id is required")
 	}
-	_, err := s.db.Exec(`INSERT INTO sessions(id,project_id,status,created_at) VALUES(?,NULL,'ENROLLED',?) ON CONFLICT(id) DO UPDATE SET status='ENROLLED'`, id, time.Now().UTC().Format(time.RFC3339Nano))
+	role, err := core.NormalizeRole(role)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO sessions(id,project_id,status,role,created_at) VALUES(?,NULL,'ENROLLED',?,?) ON CONFLICT(id) DO UPDATE SET status='ENROLLED',role=excluded.role`, id, role, time.Now().UTC().Format(time.RFC3339Nano))
 	return err
 }
 
 func (s *Store) EnrollSessionForProject(id, projectID string) error {
+	return s.EnrollSessionForProjectRole(id, projectID, core.RoleCoordinator)
+}
+
+func (s *Store) EnrollSessionForProjectRole(id, projectID, role string) error {
 	if id == "" || projectID == "" {
 		return errors.New("session and project are required")
 	}
-	_, err := s.db.Exec(`INSERT INTO sessions(id,project_id,status,created_at) VALUES(?,?,'ENROLLED',?) ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,status='ENROLLED'`, id, projectID, time.Now().UTC().Format(time.RFC3339Nano))
+	role, err := core.NormalizeRole(role)
+	if err != nil {
+		return err
+	}
+	_, err = s.db.Exec(`INSERT INTO sessions(id,project_id,status,role,created_at) VALUES(?,?, 'ENROLLED',?,?) ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,status='ENROLLED',role=excluded.role`, id, projectID, role, time.Now().UTC().Format(time.RFC3339Nano))
 	return err
+}
+
+func (s *Store) SessionRole(projectID, sessionID string) (string, error) {
+	var status, role string
+	var enrolledProject sql.NullString
+	if err := s.db.QueryRow(`SELECT status,project_id,role FROM sessions WHERE id=?`, sessionID).Scan(&status, &enrolledProject, &role); err != nil || status != "ENROLLED" || !enrolledProject.Valid || enrolledProject.String != projectID {
+		return "", errors.New("session is not enrolled for project")
+	}
+	if role == "" {
+		role = core.RoleCoordinator
+	}
+	return role, nil
 }
 
 func (s *Store) CreateCanary(projectID, sessionID string) (core.Mission, core.Task, core.Assignment, error) {
@@ -750,7 +816,7 @@ func (s *Store) ReadyTasks(projectID string, limit int) ([]core.Task, error) {
 	if limit < 1 || limit > 10 {
 		return nil, errors.New("limit must be between 1 and 10")
 	}
-	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.state='READY' ORDER BY t.created_at,t.id LIMIT ?`, projectID, limit)
+	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.state='READY' ORDER BY t.created_at,t.id LIMIT ?`, projectID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -758,7 +824,7 @@ func (s *Store) ReadyTasks(projectID string, limit int) ([]core.Task, error) {
 	tasks := []core.Task{}
 	for rows.Next() {
 		var t core.Task
-		if err := rows.Scan(&t.ID, &t.MissionID, &t.Objective, &t.State, &t.Version, &t.RequiredGate); err != nil {
+		if err := rows.Scan(&t.ID, &t.MissionID, &t.Objective, &t.State, &t.Version, &t.RequiredGate, &t.RequiredRole); err != nil {
 			return nil, err
 		}
 		tasks = append(tasks, t)
@@ -767,20 +833,42 @@ func (s *Store) ReadyTasks(projectID string, limit int) ([]core.Task, error) {
 }
 
 func (s *Store) ReadyTasksForSession(projectID, sessionID string, limit int) ([]core.Task, error) {
-	var status string
-	var enrolledProject sql.NullString
-	if err := s.db.QueryRow(`SELECT status,project_id FROM sessions WHERE id=?`, sessionID).Scan(&status, &enrolledProject); err != nil || status != "ENROLLED" || !enrolledProject.Valid || enrolledProject.String != projectID {
-		return nil, errors.New("session is not enrolled for project")
+	role, err := s.SessionRole(projectID, sessionID)
+	if err != nil {
+		return nil, err
 	}
-	return s.ReadyTasks(projectID, limit)
+	if strings.TrimSpace(projectID) == "" || limit < 1 || limit > 10 {
+		return nil, errors.New("invalid project or limit")
+	}
+	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.state='READY' AND t.required_role=? ORDER BY t.created_at,t.id LIMIT ?`, projectID, role, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := []core.Task{}
+	for rows.Next() {
+		var t core.Task
+		if err := rows.Scan(&t.ID, &t.MissionID, &t.Objective, &t.State, &t.Version, &t.RequiredGate, &t.RequiredRole); err != nil {
+			return nil, err
+		}
+		result = append(result, t)
+	}
+	return result, rows.Err()
 }
 
 func (s *Store) AdmitProjectTask(projectID, objective, requiredGate string) (core.Mission, core.Task, error) {
+	return s.AdmitProjectTaskForRole(projectID, objective, requiredGate, core.RoleCoordinator)
+}
+
+func (s *Store) AdmitProjectTaskForRole(projectID, objective, requiredGate, role string) (core.Mission, core.Task, error) {
 	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(objective) == "" || strings.TrimSpace(requiredGate) == "" {
 		return core.Mission{}, core.Task{}, errors.New("project, objective and required gate are required")
 	}
 	m := core.Mission{ProjectID: projectID, MissionID: core.NewID(), Objective: objective, Authority: "operator", PolicyVersion: 1, MaxDispatches: 1}
-	t := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: objective, State: core.Ready, Version: 1, RequiredGate: requiredGate}
+	if err := core.ValidateRole(role); err != nil {
+		return core.Mission{}, core.Task{}, err
+	}
+	t := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: objective, State: core.Ready, Version: 1, RequiredGate: requiredGate, RequiredRole: role}
 	if err := s.Admit(m, t); err != nil {
 		return core.Mission{}, core.Task{}, err
 	}
@@ -1069,9 +1157,9 @@ func (s *Store) ClaimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 		return core.Assignment{}, "", "", err
 	}
 	defer tx.Rollback()
-	var state, objective, taskProject string
+	var state, objective, taskProject, requiredRole string
 	var version, generation int
-	if err = tx.QueryRow(`SELECT t.state,t.version,t.generation,t.objective,m.project_id FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=?`, taskID).Scan(&state, &version, &generation, &objective, &taskProject); err != nil {
+	if err = tx.QueryRow(`SELECT t.state,t.version,t.generation,t.objective,t.required_role,m.project_id FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=?`, taskID).Scan(&state, &version, &generation, &objective, &requiredRole, &taskProject); err != nil {
 		return core.Assignment{}, "", "", err
 	}
 	if taskProject != projectID {
@@ -1080,10 +1168,13 @@ func (s *Store) ClaimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 	if err = ensureDispatchEnabled(tx); err != nil {
 		return core.Assignment{}, "", "", err
 	}
-	var sessionState string
+	var sessionState, sessionRole string
 	var sessionProject sql.NullString
-	if err = tx.QueryRow(`SELECT status,project_id FROM sessions WHERE id=?`, sessionID).Scan(&sessionState, &sessionProject); err != nil || sessionState != "ENROLLED" || !sessionProject.Valid || sessionProject.String != projectID {
+	if err = tx.QueryRow(`SELECT status,project_id,role FROM sessions WHERE id=?`, sessionID).Scan(&sessionState, &sessionProject, &sessionRole); err != nil || sessionState != "ENROLLED" || !sessionProject.Valid || sessionProject.String != projectID {
 		return core.Assignment{}, "", "", errors.New("session is not enrolled for task project")
+	}
+	if sessionRole != requiredRole {
+		return core.Assignment{}, "", "", fmt.Errorf("session role %q cannot claim task requiring %q", sessionRole, requiredRole)
 	}
 	payloadHash := hashPayload(taskID, sessionID, expectedVersion)
 	var storedHash, storedResponse string
@@ -1131,17 +1222,17 @@ func (s *Store) claim(taskID, sessionID string, expectedVersion int, requestID, 
 		return core.Assignment{}, err
 	}
 	defer tx.Rollback()
-	var state string
+	var state, requiredRole string
 	var version, generation int
-	if err = tx.QueryRow(`SELECT state,version,generation FROM tasks WHERE id=?`, taskID).Scan(&state, &version, &generation); err != nil {
+	if err = tx.QueryRow(`SELECT state,version,generation,required_role FROM tasks WHERE id=?`, taskID).Scan(&state, &version, &generation, &requiredRole); err != nil {
 		return core.Assignment{}, err
 	}
 	if err = ensureDispatchEnabled(tx); err != nil {
 		return core.Assignment{}, err
 	}
-	var sessionState string
+	var sessionState, sessionRole string
 	var sessionProject sql.NullString
-	if err = tx.QueryRow(`SELECT status,project_id FROM sessions WHERE id=?`, sessionID).Scan(&sessionState, &sessionProject); err != nil {
+	if err = tx.QueryRow(`SELECT status,project_id,role FROM sessions WHERE id=?`, sessionID).Scan(&sessionState, &sessionProject, &sessionRole); err != nil {
 		return core.Assignment{}, errors.New("session is not enrolled")
 	}
 	if sessionState != "ENROLLED" {
@@ -1153,6 +1244,9 @@ func (s *Store) claim(taskID, sessionID string, expectedVersion int, requestID, 
 	}
 	if configuredProject != "" && taskProject != configuredProject {
 		return core.Assignment{}, errors.New("task project does not match configured project")
+	}
+	if sessionRole != requiredRole {
+		return core.Assignment{}, fmt.Errorf("session role %q cannot claim task requiring %q", sessionRole, requiredRole)
 	}
 	payloadHash := hashPayload(taskID, sessionID, expectedVersion)
 	var storedHash, storedResponse string

@@ -145,6 +145,30 @@ func TestServeReconcileGetAndTaskClaimAreScoped(t *testing.T) {
 	}
 }
 
+func TestServeRoleFencesClaimAndReconcile(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	if err := s.EnrollSessionForProjectRole("implementation", "lab", core.RoleImplementation); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnrollSessionForProjectRole("reviewer", "lab", core.RoleReviewer); err != nil {
+		t.Fatal(err)
+	}
+	_, task, err := s.AdmitProjectTaskForRole("lab", "implement fixture", "IMPLEMENTATION", core.RoleImplementation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"reconcile_get","arguments":{"project_id":"lab","session_id":"reviewer","limit":"1"}}}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_claim","arguments":{"project_id":"lab","task_id":"` + task.ID + `","session_id":"reviewer","expected_version":"1","request_id":"role-mismatch"}}}` + "\n"
+	var out strings.Builder
+	if err := (&Server{Store: s, Project: "lab"}).Serve(strings.NewReader(request), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `session_role`) || !strings.Contains(out.String(), `cannot claim task requiring`) {
+		t.Fatalf("role fence missing: %s", out.String())
+	}
+}
+
 func TestServeTaskClaimRejectsTaskOutsideConfiguredProject(t *testing.T) {
 	s := newTestStore(t)
 	defer s.Close()

@@ -19,6 +19,30 @@ const (
 	Blocked   = "BLOCKED"
 )
 
+const (
+	RoleCoordinator    = "coordinator"
+	RoleImplementation = "implementation"
+	RoleReviewer       = "reviewer"
+	RoleWatchdog       = "watchdog"
+	RoleAcquisition    = "acquisition"
+	RoleSecurity       = "security"
+)
+
+func NormalizeRole(role string) (string, error) {
+	role = strings.ToLower(strings.TrimSpace(role))
+	if role == "worker" {
+		role = RoleImplementation
+	}
+	switch role {
+	case RoleCoordinator, RoleImplementation, RoleReviewer, RoleWatchdog, RoleAcquisition, RoleSecurity:
+		return role, nil
+	default:
+		return "", errors.New("invalid role")
+	}
+}
+
+func ValidateRole(role string) error { _, err := NormalizeRole(role); return err }
+
 var ErrStaleVersion = errors.New("stale version")
 var ErrStaleGeneration = errors.New("stale generation")
 var ErrInvalidTransition = errors.New("invalid state transition")
@@ -42,6 +66,7 @@ type Task struct {
 	Version      int
 	Dependencies []string
 	RequiredGate string
+	RequiredRole string
 }
 
 type Assignment struct {

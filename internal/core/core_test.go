@@ -18,3 +18,15 @@ func TestTransitionsAndAcceptance(t *testing.T) {
 		t.Fatal("missing evidence should block")
 	}
 }
+
+func TestNormalizeRoleCanonicalizesLegacyAndOperatorInput(t *testing.T) {
+	for input, want := range map[string]string{" worker ": RoleImplementation, "IMPLEMENTATION": RoleImplementation, "reviewer": RoleReviewer} {
+		got, err := NormalizeRole(input)
+		if err != nil || got != want {
+			t.Fatalf("NormalizeRole(%q)=%q, %v; want %q", input, got, err, want)
+		}
+	}
+	if _, err := NormalizeRole("unknown"); err == nil {
+		t.Fatal("unknown role accepted")
+	}
+}

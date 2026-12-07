@@ -232,4 +232,12 @@ At each meaningful boundary update rather than append repetitive status:
 - Evidence: full Go tests, vet, trimmed Windows build, diff check, and final independent review pass with no P0/P1 findings.
 - Production-loop status: code-level loop safety is substantially complete, but the specification still requires empirical gates before claiming full unattended autonomy: process termination during native send, actual scheduler wake/cancel/restart behavior, productive native task completion and acceptance, target mobile supervision, and bounded endurance. Autostart remains disabled by explicit scope.
 
+## 2026-12-07 checkpoint — role-aware worker lanes
+
+- Added durable role metadata to sessions and tasks with migration-safe defaults for existing records.
+- Supported roles mirror the historical project stack: `coordinator`, `implementation`, `reviewer`, `watchdog`, `acquisition`, and `security`. Legacy `worker` enrollment normalizes to `implementation`.
+- Reconciliation filters READY work by the enrolled session role; storage-level claim and atomic directive paths reject role mismatches. Coordinator approval remains explicit and worker sessions cannot self-authorize.
+- Evidence: role mismatch/reconciliation MCP tests, enrollment persistence test, legacy-schema migration fixture, full Go tests, and formatting pass. Independent review and Windows vet/build remain pending for this working slice.
+- Status: role ownership semantics are implemented locally; multi-session native delivery beyond the coordinator remains an observed capability gate, and no live winbin-mcp task or configuration was changed.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.

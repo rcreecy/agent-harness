@@ -46,6 +46,7 @@ For a bounded active-dispatch pass, admit one task and reconcile it through the 
   --project $projectId `
   --objective 'Implement one bounded change and report through Agent Harness MCP' `
   --gate IMPLEMENTATION `
+  --role implementation `
   --confirm
 
 .\bin\agent-harness.exe activate reconcile `
@@ -92,8 +93,21 @@ The hook command requires its database to resolve under `AGENT_HARNESS_STATE_ROO
 .\bin\agent-harness.exe status --project lab --task <TASK_ID>
 
 # Explicitly enroll a native session; there is no automatic enrollment
-.\bin\agent-harness.exe session enroll --session <NATIVE_SESSION_ID> --project lab
+.\bin\agent-harness.exe session enroll --session <NATIVE_SESSION_ID> --project lab --role coordinator
 ```
+
+### Role-aware worker loop
+
+Tasks and enrolled sessions are role-fenced. The supported roles mirror the historical project stack: `coordinator`, `implementation`, `reviewer`, `watchdog`, `acquisition`, and `security`. Enrollment is still an explicit operator-approved action; a coordinator cannot enroll or authorize another session through MCP.
+
+Enroll each observed native session with its approved role, then admit work for the same role:
+
+```powershell
+.\bin\agent-harness.exe session enroll --session <IMPLEMENTATION_SESSION_ID> --project $projectId --role implementation
+.\bin\agent-harness.exe task admit --project $projectId --objective 'Implement one bounded roadmap slice' --gate IMPLEMENTATION --role implementation --confirm
+```
+
+`reconcile_get` returns only READY tasks matching the enrolled session role, and `task_claim` derives the role from the durable enrollment record. A mismatched role is rejected at the storage boundary. This establishes distinct ownership and review lanes; native delivery to non-coordinator sessions remains a separate, explicitly observed capability gate.
 
 ## Guarded activation workflow
 

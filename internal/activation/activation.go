@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"agent-harness/internal/core"
 	"agent-harness/internal/nativequeue"
 	"agent-harness/internal/scheduler"
 	"agent-harness/internal/store"
@@ -235,11 +236,10 @@ func SelfEnroll(m Manifest, sessionID, role string) (Enrollment, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return Enrollment{}, errors.New("observed native session is required")
 	}
-	if role == "" {
-		role = "coordinator"
-	}
-	if role != "coordinator" && role != "worker" && role != "reviewer" {
-		return Enrollment{}, errors.New("invalid enrollment role")
+	var err error
+	role, err = core.NormalizeRole(role)
+	if err != nil {
+		return Enrollment{}, err
 	}
 	code := randomCode()
 	e := Enrollment{SchemaVersion: 1, Code: code, ProjectID: m.ProjectID, SessionID: sessionID, Role: role, Status: "PENDING", ExpiresAt: time.Now().UTC().Add(10 * time.Minute).Format(time.RFC3339Nano), CreatedAt: now()}
@@ -251,7 +251,10 @@ func Approve(m Manifest, code string) (Manifest, Enrollment, error) {
 	if err != nil {
 		return m, Enrollment{}, err
 	}
-	if e.Status == "APPROVED" && e.Code == code && m.CoordinatorSession == e.SessionID {
+	if e.Role, err = core.NormalizeRole(e.Role); err != nil {
+		return m, e, err
+	}
+	if e.Status == "APPROVED" && e.Code == code {
 		if err := syncEnrollment(m, e); err != nil {
 			return m, e, err
 		}
@@ -267,7 +270,9 @@ func Approve(m Manifest, code string) (Manifest, Enrollment, error) {
 	if err := syncEnrollment(m, e); err != nil {
 		return m, e, err
 	}
-	m.CoordinatorSession = e.SessionID
+	if e.Role == core.RoleCoordinator {
+		m.CoordinatorSession = e.SessionID
+	}
 	m.ApprovedSessions = appendUnique(m.ApprovedSessions, e.SessionID)
 	m.Revision++
 	m.UpdatedAt = now()
@@ -282,7 +287,7 @@ func syncEnrollment(m Manifest, e Enrollment) error {
 	if err != nil {
 		return fmt.Errorf("open Agent Harness database for enrollment sync: %w", err)
 	}
-	if err := db.EnrollSessionForProject(e.SessionID, m.ProjectID); err != nil {
+	if err := db.EnrollSessionForProjectRole(e.SessionID, m.ProjectID, e.Role); err != nil {
 		_ = db.Close()
 		return fmt.Errorf("sync approved enrollment to Agent Harness database: %w", err)
 	}

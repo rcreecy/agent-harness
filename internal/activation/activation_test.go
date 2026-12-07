@@ -62,6 +62,43 @@ func TestSetupSelfEnrollApproveAndPreflight(t *testing.T) {
 	}
 }
 
+func TestRoleEnrollmentPersistsWithoutReplacingCoordinator(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	m, err := Setup(root, "dogfood")
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator, err := SelfEnroll(m, "coord", "coordinator")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _, err = Approve(m, coordinator.Code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := SelfEnroll(m, "review", "reviewer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, approved, err := Approve(m, worker.Code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if approved.Role != "reviewer" || m.CoordinatorSession != "coord" {
+		t.Fatalf("role enrollment changed coordinator: %#v", m)
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	role, err := db.SessionRole(m.ProjectID, "review")
+	if err != nil || role != "reviewer" {
+		t.Fatalf("persisted worker role=%q err=%v", role, err)
+	}
+}
+
 func TestActivationRequiresConfirmationAndReadyPreflight(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "project")

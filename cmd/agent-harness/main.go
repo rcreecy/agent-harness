@@ -140,25 +140,26 @@ func main() {
 
 func runTask(s *store.Store) {
 	if len(os.Args) < 3 || os.Args[2] != "admit" {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness task admit --project <id> --objective <text> --gate <id> --confirm")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness task admit --project <id> --objective <text> --gate <id> [--role coordinator|implementation|reviewer|watchdog|acquisition|security] --confirm")
 		os.Exit(2)
 	}
 	f := flag.NewFlagSet("task admit", flag.ExitOnError)
 	project := f.String("project", "", "project id")
 	objective := f.String("objective", "", "bounded task objective")
 	gate := f.String("gate", "", "required acceptance gate")
+	role := f.String("role", "coordinator", "required worker role")
 	confirm := f.Bool("confirm", false, "explicit operator confirmation")
 	_ = f.Parse(os.Args[3:])
 	if !*confirm {
 		fmt.Fprintln(os.Stderr, "explicit confirmation is required")
 		os.Exit(1)
 	}
-	mission, task, err := s.AdmitProjectTask(*project, *objective, *gate)
+	mission, task, err := s.AdmitProjectTaskForRole(*project, *objective, *gate, *role)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "task_admit", "mission_id": mission.MissionID, "task_id": task.ID, "project_id": project, "state": task.State, "required_gate": task.RequiredGate}))
+	fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "task_admit", "mission_id": mission.MissionID, "task_id": task.ID, "project_id": project, "state": task.State, "required_gate": task.RequiredGate, "required_role": task.RequiredRole}))
 }
 
 func runReconcileReadOnly(dbPath string) {
@@ -212,13 +213,13 @@ func runBootstrap() {
 
 func runEnroll() {
 	if len(os.Args) < 3 || os.Args[2] != "self" {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness enroll self --project-root <path> --session <id> [--role coordinator|worker|reviewer]")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness enroll self --project-root <path> --session <id> [--role coordinator|implementation|reviewer|watchdog|acquisition|security]")
 		os.Exit(2)
 	}
 	f := flag.NewFlagSet("enroll self", flag.ExitOnError)
 	root := f.String("project-root", "", "registered project root")
 	session := f.String("session", "", "observed native session binding")
-	role := f.String("role", "coordinator", "coordinator, worker or reviewer")
+	role := f.String("role", "coordinator", "coordinator, implementation, reviewer, watchdog, acquisition or security")
 	_ = f.Parse(os.Args[3:])
 	m, err := activation.Load(*root)
 	if err != nil {
@@ -364,22 +365,23 @@ func runRestore() {
 
 func runSession(s *store.Store) {
 	if len(os.Args) < 3 || os.Args[2] != "enroll" {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness session enroll --session <id> --project <id>")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness session enroll --session <id> --project <id> [--role coordinator|implementation|reviewer|watchdog|acquisition|security]")
 		os.Exit(2)
 	}
 	f := flag.NewFlagSet("session enroll", flag.ExitOnError)
 	sessionID := f.String("session", "", "native session id")
 	projectID := f.String("project", "", "explicit project id")
+	role := f.String("role", "coordinator", "session role")
 	_ = f.Parse(os.Args[3:])
 	if strings.TrimSpace(*sessionID) == "" || strings.TrimSpace(*projectID) == "" {
 		fmt.Fprintln(os.Stderr, "--session and --project are required")
 		os.Exit(2)
 	}
-	if err := s.EnrollSessionForProject(*sessionID, *projectID); err != nil {
+	if err := s.EnrollSessionForProjectRole(*sessionID, *projectID, *role); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	fmt.Println(store.Marshal(map[string]any{"ok": true, "session_id": *sessionID, "project_id": *projectID, "mode": "operator_enrolled"}))
+	fmt.Println(store.Marshal(map[string]any{"ok": true, "session_id": *sessionID, "project_id": *projectID, "role": *role, "mode": "operator_enrolled"}))
 }
 
 func runFinding(s *store.Store) {
