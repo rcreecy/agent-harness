@@ -182,4 +182,11 @@ At each meaningful boundary update rather than append repetitive status:
 - Remaining handoff gate: a fresh native session must provide its session ID for explicit self-enrollment, followed by operator approval and native readback. Rollback owner/procedure must also be recorded before production-like activation.
 - Recorded rollback authority as `operator via authenticated chat` with a pause/preserve/separate-validated-restore procedure. The winbin-mcp handoff manifest remains `MANUAL`, with no approved sessions, dispatch, or autostart.
 
+## 2026-12-07 checkpoint — winbin native canary verified
+
+- Added project-local `UserPromptSubmit` hook bridge for the enrolled coordinator; a bounded test event produced observation `2444a07b-8f41-470d-b4cd-e6def81a2b61` with exact project/session binding, `observed_metadata_only`, and `unsupported=false`.
+- Approved coordinator enrollment, recorded native and scheduler capability evidence, and verified wake canary `sch_52302d9ef7fa4937acdb` using exact native session and `AGENT_HARNESS_CANARY_OK` evidence.
+- Queued and verified one bounded read-only task canary: task `d4f2792b-838c-4014-ba45-d2baa2e1104b`, assignment `7c17d566-cc8e-474b-b26a-17e2eca09e80`, queued message `01a25157-6105-79a0-ba4b-22a02e72851b`, marker `AGENT_HARNESS_TASK_CANARY_OK`.
+- Handoff manifest remains `CANARY`, autostart `false`; active dispatch still requires explicit operator confirmation. No productive winbin task was dispatched.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.
