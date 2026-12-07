@@ -149,7 +149,7 @@ func runEnroll() {
 
 func runActivate() {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|evidence|canary-start|canary-verify|canary|dispatch|pause ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|canary|dispatch|pause ...")
 		os.Exit(2)
 	}
 	subcommand := os.Args[2]
@@ -157,6 +157,7 @@ func runActivate() {
 	root := f.String("project-root", "", "registered project root")
 	code := f.String("code", "", "pending enrollment approval code")
 	evidence := f.String("evidence", "", "operator-observed native canary evidence reference")
+	codexPath := f.String("codex-path", "", "absolute Codex executable path for task canary")
 	confirm := f.Bool("confirm", false, "explicit operator confirmation")
 	_ = f.Parse(os.Args[3:])
 	m, err := activation.Load(*root)
@@ -195,6 +196,24 @@ func runActivate() {
 			os.Exit(1)
 		}
 		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "canary_verify", "manifest": updated, "schedule": result}))
+	case "task-canary-start":
+		if *codexPath == "" {
+			fmt.Fprintln(os.Stderr, "--codex-path is required")
+			os.Exit(2)
+		}
+		updated, result, err := activation.StartTaskCanary(m, *codexPath, *confirm)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "task_canary_start", "manifest": updated, "queue": result}))
+	case "task-canary-verify":
+		updated, err := activation.VerifyTaskCanary(m, *evidence, *confirm)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "task_canary_verify", "manifest": updated}))
 	case "canary", "dispatch":
 		updated, err := activation.Activate(m, subcommand, *confirm)
 		if err != nil {
@@ -210,7 +229,7 @@ func runActivate() {
 		}
 		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "pause", "manifest": updated}))
 	default:
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|evidence|canary-start|canary-verify|canary|dispatch|pause ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|canary|dispatch|pause ...")
 		os.Exit(2)
 	}
 }

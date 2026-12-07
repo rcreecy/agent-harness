@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"agent-harness/internal/nativequeue"
 	"agent-harness/internal/scheduler"
 	"agent-harness/internal/store"
 )
@@ -38,6 +39,11 @@ type Manifest struct {
 	CanaryVerified     bool     `json:"canary_verified"`
 	CanaryScheduleID   string   `json:"canary_schedule_id,omitempty"`
 	CanaryEvidence     string   `json:"canary_evidence,omitempty"`
+	TaskCanaryTaskID   string   `json:"task_canary_task_id,omitempty"`
+	TaskCanaryAssignID string   `json:"task_canary_assignment_id,omitempty"`
+	TaskCanaryOutboxID string   `json:"task_canary_outbox_id,omitempty"`
+	TaskCanaryQueueID  string   `json:"task_canary_queue_id,omitempty"`
+	TaskCanaryVerified bool     `json:"task_canary_verified"`
 	PolicyVersion      int      `json:"policy_version"`
 	Revision           int      `json:"revision"`
 	UpdatedAt          string   `json:"updated_at"`
@@ -342,6 +348,98 @@ func VerifyCanary(m Manifest, evidence string, confirm bool) (Manifest, schedule
 		return m, result, err
 	}
 	return m, result, nil
+}
+
+func StartTaskCanary(m Manifest, codexPath string, confirm bool) (Manifest, nativequeue.Result, error) {
+	if !confirm {
+		return m, nativequeue.Result{}, errors.New("explicit confirmation is required")
+	}
+	if !m.CanaryVerified || m.DispatchMode != "CANARY" {
+		return m, nativequeue.Result{}, errors.New("task canary requires a verified native-wake canary")
+	}
+	if m.TaskCanaryOutboxID != "" && !m.TaskCanaryVerified {
+		return m, nativequeue.Result{}, errors.New("task canary already pending; verify or reconcile the existing delivery")
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		return m, nativequeue.Result{}, err
+	}
+	mission, task, assignment, err := db.CreateCanary(m.ProjectID, m.CoordinatorSession)
+	if err != nil {
+		_ = db.Close()
+		return m, nativequeue.Result{}, err
+	}
+	outboxID, err := db.QueueTaskDirective(assignment, m.ProjectID)
+	if err != nil {
+		_ = db.Close()
+		return m, nativequeue.Result{}, err
+	}
+	directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;mission=%s;task=%s;assignment=%s;generation=%d;objective=read-only task canary;next=perform one bounded read-only reconciliation and reply AGENT_HARNESS_TASK_CANARY_OK;do not modify files or dispatch work", m.ProjectID, mission.MissionID, task.ID, assignment.ID, assignment.Generation)
+	queueResult, queueErr := nativequeue.Queue(context.Background(), codexPath, m.CoordinatorSession, directive)
+	if queueErr != nil {
+		_ = db.SetOutboxState(outboxID, "UNKNOWN")
+		_ = db.Close()
+		return m, queueResult, queueErr
+	}
+	if err := db.SetOutboxState(outboxID, "SUBMITTED_UNKNOWN"); err != nil {
+		_ = db.Close()
+		return m, queueResult, err
+	}
+	if err := db.Close(); err != nil {
+		return m, queueResult, err
+	}
+	m.TaskCanaryTaskID = task.ID
+	m.TaskCanaryAssignID = assignment.ID
+	m.TaskCanaryOutboxID = outboxID
+	m.TaskCanaryQueueID = queueResult.QueuedID
+	m.TaskCanaryVerified = false
+	m.Revision++
+	m.UpdatedAt = now()
+	if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m); err != nil {
+		return m, queueResult, err
+	}
+	return m, queueResult, nil
+}
+
+func VerifyTaskCanary(m Manifest, evidence string, confirm bool) (Manifest, error) {
+	if !confirm {
+		return m, errors.New("explicit confirmation is required")
+	}
+	if m.TaskCanaryOutboxID == "" || m.TaskCanaryQueueID == "" {
+		return m, errors.New("no task canary delivery is pending")
+	}
+	if !validTaskCanaryEvidence(m, evidence) {
+		return m, errors.New("task canary evidence must include the exact coordinator session, success marker, and queued message ID")
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		return m, err
+	}
+	if err := db.SetOutboxState(m.TaskCanaryOutboxID, "DELIVERED_UNKNOWN"); err != nil {
+		_ = db.Close()
+		return m, err
+	}
+	if err := db.Close(); err != nil {
+		return m, err
+	}
+	m.TaskCanaryVerified = true
+	m.Revision++
+	m.UpdatedAt = now()
+	return m, writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m)
+}
+
+func validTaskCanaryEvidence(m Manifest, evidence string) bool {
+	fields := map[string]string{}
+	for _, part := range strings.Split(evidence, ";") {
+		key, value, ok := strings.Cut(part, ":")
+		if !ok {
+			key, value, ok = strings.Cut(part, "=")
+		}
+		if ok {
+			fields[strings.TrimSpace(key)] = strings.TrimSpace(value)
+		}
+	}
+	return fields["native-session"] == m.CoordinatorSession && fields["marker"] == "AGENT_HARNESS_TASK_CANARY_OK" && fields["queued"] == m.TaskCanaryQueueID
 }
 
 func validCanaryEvidence(m Manifest, evidence string) bool {

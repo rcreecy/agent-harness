@@ -1,0 +1,49 @@
+package nativequeue
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os/exec"
+	"regexp"
+	"strings"
+)
+
+type Runner func(context.Context, string, []string) ([]byte, error)
+
+type Result struct {
+	QueuedID string `json:"queued_message_id,omitempty"`
+	Output   string `json:"output,omitempty"`
+}
+
+var queuedPattern = regexp.MustCompile(`Queued message ([^ ]+) for thread ([^ .]+)`)
+
+func Queue(ctx context.Context, codexPath, thread, message string) (Result, error) {
+	return queueWithRunner(ctx, codexPath, thread, message, func(ctx context.Context, path string, args []string) ([]byte, error) {
+		return exec.CommandContext(ctx, path, args...).CombinedOutput()
+	})
+}
+
+func QueueWithRunner(ctx context.Context, codexPath, thread, message string, runner Runner) (Result, error) {
+	return queueWithRunner(ctx, codexPath, thread, message, runner)
+}
+
+func queueWithRunner(ctx context.Context, codexPath, thread, message string, runner Runner) (Result, error) {
+	if strings.TrimSpace(codexPath) == "" || strings.TrimSpace(thread) == "" || strings.TrimSpace(message) == "" {
+		return Result{}, errors.New("codex path, thread and message are required")
+	}
+	if len(message) > 2000 || strings.ContainsAny(thread, "\r\n\\/\x00") {
+		return Result{}, errors.New("invalid native queue input")
+	}
+	data, err := runner(ctx, codexPath, []string{"queue", "--thread", thread, "--message", message})
+	result := Result{Output: strings.TrimSpace(string(data))}
+	if err != nil {
+		return result, err
+	}
+	match := queuedPattern.FindStringSubmatch(result.Output)
+	if len(match) != 3 || match[2] != thread {
+		return result, fmt.Errorf("native queue returned no verified queued message for target")
+	}
+	result.QueuedID = match[1]
+	return result, nil
+}

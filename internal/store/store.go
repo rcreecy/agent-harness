@@ -437,6 +437,67 @@ func (s *Store) EnrollSessionForProject(id, projectID string) error {
 	return err
 }
 
+func (s *Store) CreateCanary(projectID, sessionID string) (core.Mission, core.Task, core.Assignment, error) {
+	if projectID == "" || sessionID == "" {
+		return core.Mission{}, core.Task{}, core.Assignment{}, errors.New("project and session are required")
+	}
+	m := core.Mission{ProjectID: projectID, MissionID: core.NewID(), Objective: "Agent Harness task canary", Authority: "operator-dogfood", PolicyVersion: 1, MaxDispatches: 1}
+	t := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: "Perform one read-only Agent Harness task canary and report AGENT_HARNESS_TASK_CANARY_OK", State: core.Ready, Version: 1, RequiredGate: "CANARY"}
+	if err := s.Admit(m, t); err != nil {
+		return core.Mission{}, core.Task{}, core.Assignment{}, err
+	}
+	a, err := s.Claim(t.ID, sessionID, 1)
+	if err != nil {
+		return core.Mission{}, core.Task{}, core.Assignment{}, err
+	}
+	return m, t, a, nil
+}
+
+func (s *Store) QueueTaskDirective(a core.Assignment, projectID string) (string, error) {
+	if a.ID == "" || a.TaskID == "" || a.SessionID == "" || projectID == "" || a.Generation < 1 {
+		return "", errors.New("assignment and project are required")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if err = ensureDispatchEnabled(tx); err != nil {
+		return "", err
+	}
+	var taskProject, objective, state string
+	if err = tx.QueryRow(`SELECT m.project_id,t.objective,a.state FROM assignments a JOIN tasks t ON t.id=a.task_id JOIN missions m ON m.id=t.mission_id WHERE a.id=? AND a.task_id=? AND a.generation=? AND a.session_id=?`, a.ID, a.TaskID, a.Generation, a.SessionID).Scan(&taskProject, &objective, &state); err != nil {
+		return "", err
+	}
+	if taskProject != projectID || state != "CLAIMED" {
+		return "", errors.New("assignment is not eligible for task directive")
+	}
+	id := core.NewID()
+	payload := Marshal(map[string]any{"project_id": projectID, "task_id": a.TaskID, "assignment_id": a.ID, "generation": a.Generation, "session_id": a.SessionID, "objective": objective})
+	if _, err = tx.Exec(`INSERT INTO outbox(id,kind,payload,state,created_at) VALUES(?,?,?,'PENDING',?)`, id, "TASK_DIRECTIVE", payload, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return "", err
+	}
+	if err = tx.Commit(); err != nil {
+		return "", err
+	}
+	return id, nil
+}
+
+func (s *Store) SetOutboxState(id, state string) error {
+	if id == "" || (state != "SUBMITTED_UNKNOWN" && state != "DELIVERED_UNKNOWN" && state != "UNKNOWN") {
+		return errors.New("invalid outbox state")
+	}
+	result, err := s.db.Exec(`UPDATE outbox SET state=? WHERE id=? AND state='PENDING'`, state, id)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil || count != 1 {
+		return errors.New("outbox item was not pending")
+	}
+	return nil
+}
+
 func (s *Store) RecordObservation(event observe.Event) (string, bool, error) {
 	payload := Marshal(event)
 	tx, err := s.db.Begin()

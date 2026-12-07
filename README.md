@@ -69,12 +69,16 @@ The activation workflow derives dedicated per-user roots and keeps the runtime i
 .\bin\agent-harness.exe activate preflight --project-root C:\path\to\project
 .\bin\agent-harness.exe activate canary-start --project-root C:\path\to\project --confirm
 .\bin\agent-harness.exe activate canary-verify --project-root C:\path\to\project --evidence native-readback:<reference> --confirm
+.\bin\agent-harness.exe activate task-canary-start --project-root C:\path\to\project --codex-path '<absolute codex.exe>' --confirm
+.\bin\agent-harness.exe activate task-canary-verify --project-root C:\path\to\project --evidence native-session:<id>;marker=AGENT_HARNESS_TASK_CANARY_OK;queued:<id> --confirm
 .\bin\agent-harness.exe activate pause --project-root C:\path\to\project
 ```
 
 `enroll self` creates a pending proposal; it does not activate dispatch. Current preflight intentionally reports native delivery and scheduler capability as `UNKNOWN` until those capabilities are independently observed, so the canary command remains blocked on an unverified host.
 
 `canary-start` registers one bounded reconcile wake for the approved coordinator and returns the scheduler registration. The operator must observe the fresh native response and then run `canary-verify` with a bounded evidence reference. Scheduler submission alone is not proof of native execution.
+
+`task-canary-start` creates one synthetic task, claims it for the approved coordinator, persists a fixed task directive in the outbox, and queues it through the explicit Codex executable path. The native session must return `AGENT_HARNESS_TASK_CANARY_OK`; only then may `task-canary-verify` mark the delivery as observed. The task canary is dogfood-only and read-only.
 
 ## Hook observation
 
