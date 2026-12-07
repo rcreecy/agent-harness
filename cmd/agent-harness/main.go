@@ -149,13 +149,14 @@ func runEnroll() {
 
 func runActivate() {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|evidence|canary|dispatch|pause ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|evidence|canary-start|canary-verify|canary|dispatch|pause ...")
 		os.Exit(2)
 	}
 	subcommand := os.Args[2]
 	f := flag.NewFlagSet("activate "+subcommand, flag.ExitOnError)
 	root := f.String("project-root", "", "registered project root")
 	code := f.String("code", "", "pending enrollment approval code")
+	evidence := f.String("evidence", "", "operator-observed native canary evidence reference")
 	confirm := f.Bool("confirm", false, "explicit operator confirmation")
 	_ = f.Parse(os.Args[3:])
 	m, err := activation.Load(*root)
@@ -180,6 +181,20 @@ func runActivate() {
 			os.Exit(1)
 		}
 		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "evidence", "manifest": updated}))
+	case "canary-start":
+		updated, result, err := activation.StartCanary(m, *confirm)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "canary_start", "manifest": updated, "schedule": result}))
+	case "canary-verify":
+		updated, result, err := activation.VerifyCanary(m, *evidence, *confirm)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "canary_verify", "manifest": updated, "schedule": result}))
 	case "canary", "dispatch":
 		updated, err := activation.Activate(m, subcommand, *confirm)
 		if err != nil {
@@ -195,7 +210,7 @@ func runActivate() {
 		}
 		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "pause", "manifest": updated}))
 	default:
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|evidence|canary|dispatch|pause ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|evidence|canary-start|canary-verify|canary|dispatch|pause ...")
 		os.Exit(2)
 	}
 }

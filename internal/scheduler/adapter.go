@@ -41,6 +41,12 @@ const approvedScriptPath = `C:\tools\agent-scheduler\agent-scheduler.ps1`
 
 func NewAdapter() Adapter { return Adapter{} }
 
+// NewVerifiedAdapter enables the reviewed fixed-path adapter for an approved
+// coordinator. It does not create a scheduler registration by itself.
+func NewVerifiedAdapter(coordinator string) Adapter {
+	return Adapter{coordinator: coordinator, verified: coordinator != ""}
+}
+
 func (a Adapter) EnsureWake(ctx context.Context, spec TriggerSpec) (Result, error) {
 	if err := validate(spec); err != nil {
 		return Result{}, err

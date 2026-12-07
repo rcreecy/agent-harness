@@ -112,4 +112,10 @@ At each meaningful boundary update rather than append repetitive status:
 - Evidence: activation package tests, `go test ./... -count=1`, `go vet ./...`, trimmed Windows build, and a disposable CLI setup → pending enrollment → approval → preflight → blocked canary → pause flow passed. No live project, scheduler job, native session, autostart configuration, or global configuration changed.
 - Remaining scope: trusted runtime session binding, observed native delivery/readback, scheduler adapter enablement, production handoff, and autostart. No production-readiness claim.
 
+## 2026-12-07 checkpoint — native-wake canary slice
+
+- Added the reviewed scheduler adapter constructor and guarded `canary-start` / `canary-verify` CLI paths. `canary-start` registers one bounded reconcile wake for the approved coordinator; `canary-verify` requires scheduler readback plus an operator-observed native evidence reference before setting `canary_verified`.
+- Dispatch remains fenced until canary verification. Scheduler submission alone is not treated as native execution, and no automatic schedule was registered during implementation testing.
+- Final local gates after this slice: `go test ./... -count=1`, `go vet ./...`, trimmed Windows build, and `git diff --check` PASS. Dogfood host evidence already shows native delivery and scheduler health PASS; the canary registration/readback path remains operator-run.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.

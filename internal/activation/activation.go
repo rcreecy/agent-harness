@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"agent-harness/internal/scheduler"
 	"agent-harness/internal/store"
 )
 
@@ -35,6 +36,8 @@ type Manifest struct {
 	NativeDelivery     string   `json:"native_delivery,omitempty"`
 	Scheduler          string   `json:"scheduler,omitempty"`
 	CanaryVerified     bool     `json:"canary_verified"`
+	CanaryScheduleID   string   `json:"canary_schedule_id,omitempty"`
+	CanaryEvidence     string   `json:"canary_evidence,omitempty"`
 	PolicyVersion      int      `json:"policy_version"`
 	Revision           int      `json:"revision"`
 	UpdatedAt          string   `json:"updated_at"`
@@ -278,6 +281,64 @@ func Activate(m Manifest, mode string, confirm bool) (Manifest, error) {
 	m.Revision++
 	m.UpdatedAt = now()
 	return m, writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m)
+}
+
+func StartCanary(m Manifest, confirm bool) (Manifest, scheduler.Result, error) {
+	if !confirm {
+		return m, scheduler.Result{}, errors.New("explicit confirmation is required")
+	}
+	if m.NativeDelivery != "PASS" || m.Scheduler != "PASS" {
+		return m, scheduler.Result{}, errors.New("canary blocked: capability evidence is incomplete")
+	}
+	if m.CoordinatorSession == "" {
+		return m, scheduler.Result{}, errors.New("canary blocked: coordinator session is missing")
+	}
+	if m.CanaryScheduleID != "" && !m.CanaryVerified {
+		return m, scheduler.Result{}, errors.New("canary already pending; verify or reconcile the existing registration")
+	}
+	instance := filepath.Base(m.ProjectRoot)
+	nowUTC := time.Now().UTC()
+	spec := scheduler.TriggerSpec{Instance: instance, Project: m.ProjectID, Mission: "activation-canary", TriggerID: "activation-canary-" + fmt.Sprint(m.Revision+1), Generation: 1, Thread: m.CoordinatorSession, Earliest: nowUTC.Add(10 * time.Second), Expires: nowUTC.Add(5 * time.Minute)}
+	result, err := scheduler.NewVerifiedAdapter(m.CoordinatorSession).EnsureWake(context.Background(), spec)
+	if err != nil {
+		return m, result, err
+	}
+	m.CanaryScheduleID = result.ID
+	m.CanaryVerified = false
+	m.DispatchMode = "CANARY"
+	m.Revision++
+	m.UpdatedAt = now()
+	if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m); err != nil {
+		return m, result, err
+	}
+	return m, result, nil
+}
+
+func VerifyCanary(m Manifest, evidence string, confirm bool) (Manifest, scheduler.Result, error) {
+	if !confirm {
+		return m, scheduler.Result{}, errors.New("explicit confirmation is required")
+	}
+	if m.CanaryScheduleID == "" {
+		return m, scheduler.Result{}, errors.New("no canary registration is pending")
+	}
+	if strings.TrimSpace(evidence) == "" {
+		return m, scheduler.Result{}, errors.New("observed native canary evidence reference is required")
+	}
+	result, err := scheduler.NewVerifiedAdapter(m.CoordinatorSession).InspectWake(context.Background(), m.CanaryScheduleID)
+	if err != nil {
+		return m, result, err
+	}
+	if result.Status == "failed" || result.Status == "canceled" || result.DeliveryState == "transport_failed" {
+		return m, result, errors.New("canary registration did not reach a usable terminal state")
+	}
+	m.CanaryVerified = true
+	m.CanaryEvidence = evidence
+	m.Revision++
+	m.UpdatedAt = now()
+	if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m); err != nil {
+		return m, result, err
+	}
+	return m, result, nil
 }
 
 func Pause(m Manifest) (Manifest, error) {

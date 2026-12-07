@@ -67,11 +67,14 @@ The activation workflow derives dedicated per-user roots and keeps the runtime i
 .\bin\agent-harness.exe enroll self --project-root C:\path\to\project --session <OBSERVED_SESSION_ID>
 .\bin\agent-harness.exe activate approve --project-root C:\path\to\project --code <ONE_TIME_CODE>
 .\bin\agent-harness.exe activate preflight --project-root C:\path\to\project
-.\bin\agent-harness.exe activate canary --project-root C:\path\to\project --confirm
+.\bin\agent-harness.exe activate canary-start --project-root C:\path\to\project --confirm
+.\bin\agent-harness.exe activate canary-verify --project-root C:\path\to\project --evidence native-readback:<reference> --confirm
 .\bin\agent-harness.exe activate pause --project-root C:\path\to\project
 ```
 
 `enroll self` creates a pending proposal; it does not activate dispatch. Current preflight intentionally reports native delivery and scheduler capability as `UNKNOWN` until those capabilities are independently observed, so the canary command remains blocked on an unverified host.
+
+`canary-start` registers one bounded reconcile wake for the approved coordinator and returns the scheduler registration. The operator must observe the fresh native response and then run `canary-verify` with a bounded evidence reference. Scheduler submission alone is not proof of native execution.
 
 ## Hook observation
 
