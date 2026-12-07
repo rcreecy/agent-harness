@@ -244,6 +244,7 @@ At each meaningful boundary update rather than append repetitive status:
 
 - Added MCP `session_register` for fresh cooperative sessions. It creates `PROVISIONAL` role metadata with `trusted=false`; it cannot downgrade an explicitly enrolled session, cross project boundaries, or grant production approval. One provisional coordinator is allowed so the coordinator can self-register without an operator enrollment ceremony.
 - Provisional sessions participate in bounded role routing, task claims, and metadata-only observation. Existing explicit operator enrollment remains supported for trusted long-lived agents.
+- A provisional coordinator may operate the coordination loop, but preflight reports `UNKNOWN` and production evidence/canary/activation still require explicit trusted enrollment; this preserves the one-time production approval boundary.
 - Evidence: provisional registration and role persistence fixtures, full Go test suite repeated three times, vet/build/diff checks, and no live project mutation. This does not create Codex sessions; the host/coordinator still supplies fresh native session creation.
 
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.
