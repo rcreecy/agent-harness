@@ -105,4 +105,11 @@ At each meaningful boundary update rather than append repetitive status:
 - Failure fixtures PASS: corrupted backup, foreign SQLite database, existing destination, invalid destination shape, and orphan artifact reporting. Endurance sample PASS: 1,000/1,000 inert hook events, 25.69 seconds, 38.93 events/sec, 2.2 MB database.
 - Race detector is unsupported on this host because Go race requires CGO and the approved toolchain has CGO disabled. A 24-hour endurance run was not performed. Production enrollment, autostart, and live scheduler enablement remain disabled by authority and scope.
 
+## 2026-12-07 checkpoint — guarded activation workflow
+
+- Implemented the narrow setup/enrollment/preflight slice described in `docs/ACTIVATION.md`. New CLI paths derive dedicated per-user state and artifact roots, persist a versioned manifest, create pending self-enrollment proposals, require one-time approval, emit structured preflight checks, and support explicit pause.
+- Activation remains guarded: canary/dispatch transitions require confirmation and a fully passing preflight. Native delivery and scheduler capability are intentionally `UNKNOWN` until independently observed, so the disposable canary remains blocked on an unverified host.
+- Evidence: activation package tests, `go test ./... -count=1`, `go vet ./...`, trimmed Windows build, and a disposable CLI setup → pending enrollment → approval → preflight → blocked canary → pause flow passed. No live project, scheduler job, native session, autostart configuration, or global configuration changed.
+- Remaining scope: trusted runtime session binding, observed native delivery/readback, scheduler adapter enablement, production handoff, and autostart. No production-readiness claim.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.

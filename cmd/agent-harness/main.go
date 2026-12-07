@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"agent-harness/internal/activation"
 	"agent-harness/internal/core"
 	"agent-harness/internal/mcp"
 	"agent-harness/internal/observe"
@@ -24,7 +25,7 @@ func main() {
 	}
 	_ = os.MkdirAll(filepath.Dir(dbPath), 0700)
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|demo|status|hook|mcp")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|setup|enroll|activate|demo|status|hook|mcp")
 		os.Exit(2)
 	}
 	if os.Args[1] == "doctor" {
@@ -38,6 +39,18 @@ func main() {
 	}
 	if os.Args[1] == "mcp" {
 		runMCP(dbPath)
+		return
+	}
+	if os.Args[1] == "setup" {
+		runSetup()
+		return
+	}
+	if os.Args[1] == "enroll" {
+		runEnroll()
+		return
+	}
+	if os.Args[1] == "activate" {
+		runActivate()
 		return
 	}
 	if os.Args[1] == "restore" {
@@ -94,6 +107,88 @@ func main() {
 	default:
 		_ = core.Pending
 		fmt.Fprintln(os.Stderr, "unsupported command")
+		os.Exit(2)
+	}
+}
+
+func runSetup() {
+	f := flag.NewFlagSet("setup", flag.ExitOnError)
+	root := f.String("project-root", "", "canonical project root")
+	profile := f.String("profile", "dogfood", "disposable, dogfood or production-like")
+	_ = f.Parse(os.Args[2:])
+	m, err := activation.Setup(*root, *profile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "setup", "manifest": m, "dispatch": "MANUAL"}))
+}
+
+func runEnroll() {
+	if len(os.Args) < 3 || os.Args[2] != "self" {
+		fmt.Fprintln(os.Stderr, "usage: agent-harness enroll self --project-root <path> --session <id> [--role coordinator|worker|reviewer]")
+		os.Exit(2)
+	}
+	f := flag.NewFlagSet("enroll self", flag.ExitOnError)
+	root := f.String("project-root", "", "registered project root")
+	session := f.String("session", "", "observed native session binding")
+	role := f.String("role", "coordinator", "coordinator, worker or reviewer")
+	_ = f.Parse(os.Args[3:])
+	m, err := activation.Load(*root)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	e, err := activation.SelfEnroll(m, *session, *role)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "enroll", "status": "PENDING", "approval_code": e.Code, "expires_at": e.ExpiresAt, "project_id": m.ProjectID, "session_id": e.SessionID, "role": e.Role}))
+}
+
+func runActivate() {
+	if len(os.Args) < 3 {
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|canary|dispatch|pause ...")
+		os.Exit(2)
+	}
+	subcommand := os.Args[2]
+	f := flag.NewFlagSet("activate "+subcommand, flag.ExitOnError)
+	root := f.String("project-root", "", "registered project root")
+	code := f.String("code", "", "pending enrollment approval code")
+	confirm := f.Bool("confirm", false, "explicit operator confirmation")
+	_ = f.Parse(os.Args[3:])
+	m, err := activation.Load(*root)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	switch subcommand {
+	case "preflight":
+		fmt.Println(store.Marshal(activation.PreflightReport(m)))
+	case "approve":
+		updated, enrollment, err := activation.Approve(m, *code)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "approve", "manifest": updated, "enrollment": enrollment}))
+	case "canary", "dispatch":
+		updated, err := activation.Activate(m, subcommand, *confirm)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": subcommand, "manifest": updated}))
+	case "pause":
+		updated, err := activation.Pause(m)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "pause", "manifest": updated}))
+	default:
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|canary|dispatch|pause ...")
 		os.Exit(2)
 	}
 }

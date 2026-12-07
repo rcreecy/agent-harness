@@ -1,0 +1,310 @@
+package activation
+
+import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const manifestVersion = 1
+
+type Manifest struct {
+	SchemaVersion      int      `json:"schema_version"`
+	ProjectID          string   `json:"project_id"`
+	ProjectRoot        string   `json:"project_root"`
+	Profile            string   `json:"profile"`
+	StateRoot          string   `json:"state_root"`
+	ArtifactRoot       string   `json:"artifact_root"`
+	CoordinatorSession string   `json:"coordinator_session,omitempty"`
+	ApprovedSessions   []string `json:"approved_sessions"`
+	RollbackOwner      string   `json:"rollback_owner,omitempty"`
+	DispatchMode       string   `json:"dispatch_mode"`
+	Autostart          bool     `json:"autostart"`
+	PolicyVersion      int      `json:"policy_version"`
+	Revision           int      `json:"revision"`
+	UpdatedAt          string   `json:"updated_at"`
+}
+
+type Enrollment struct {
+	SchemaVersion int    `json:"schema_version"`
+	Code          string `json:"code"`
+	ProjectID     string `json:"project_id"`
+	SessionID     string `json:"session_id"`
+	Role          string `json:"role"`
+	Status        string `json:"status"`
+	ExpiresAt     string `json:"expires_at"`
+	CreatedAt     string `json:"created_at"`
+}
+
+type PreflightCheck struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	Detail string `json:"detail"`
+}
+
+type Preflight struct {
+	ProjectID string           `json:"project_id"`
+	Mode      string           `json:"mode"`
+	Checks    []PreflightCheck `json:"checks"`
+	Ready     bool             `json:"ready"`
+}
+
+func Setup(projectRoot, profile string) (Manifest, error) {
+	if profile == "" {
+		profile = "dogfood"
+	}
+	root, err := canonicalRoot(projectRoot)
+	if err != nil {
+		return Manifest{}, err
+	}
+	key := filepath.Base(root)
+	if key == "." || key == string(filepath.Separator) || key == "" {
+		return Manifest{}, errors.New("project root has no usable directory name")
+	}
+	stateRoot := filepath.Join(os.Getenv("LOCALAPPDATA"), "AgentHarness", "instances", key)
+	if os.Getenv("LOCALAPPDATA") == "" {
+		stateRoot = filepath.Join(os.TempDir(), "AgentHarness", "instances", key)
+	}
+	artifactRoot := filepath.Join(filepath.Dir(stateRoot), "..", "artifacts", key)
+	stateRoot, _ = filepath.Abs(stateRoot)
+	artifactRoot, _ = filepath.Abs(artifactRoot)
+	if err := os.MkdirAll(stateRoot, 0700); err != nil {
+		return Manifest{}, err
+	}
+	if err := os.MkdirAll(artifactRoot, 0700); err != nil {
+		return Manifest{}, err
+	}
+	path := filepath.Join(stateRoot, "manifest.json")
+	if existing, err := readManifest(path); err == nil {
+		if !samePath(existing.ProjectRoot, root) {
+			return Manifest{}, errors.New("project root conflicts with existing registration")
+		}
+		return existing, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Manifest{}, err
+	}
+	m := Manifest{SchemaVersion: manifestVersion, ProjectID: newUUID(), ProjectRoot: root, Profile: profile, StateRoot: stateRoot, ArtifactRoot: artifactRoot, ApprovedSessions: []string{}, DispatchMode: "MANUAL", PolicyVersion: 1, Revision: 1, UpdatedAt: now()}
+	if err := writeManifest(path, m); err != nil {
+		return Manifest{}, err
+	}
+	return m, nil
+}
+
+func Load(projectRoot string) (Manifest, error) {
+	root, err := canonicalRoot(projectRoot)
+	if err != nil {
+		return Manifest{}, err
+	}
+	key := filepath.Base(root)
+	base := os.Getenv("LOCALAPPDATA")
+	if base == "" {
+		base = os.TempDir()
+	}
+	m, err := readManifest(filepath.Join(base, "AgentHarness", "instances", key, "manifest.json"))
+	if err != nil {
+		return Manifest{}, err
+	}
+	if !samePath(m.ProjectRoot, root) {
+		return Manifest{}, errors.New("manifest project root does not match requested root")
+	}
+	return m, nil
+}
+
+func SelfEnroll(m Manifest, sessionID, role string) (Enrollment, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return Enrollment{}, errors.New("observed native session is required")
+	}
+	if role == "" {
+		role = "coordinator"
+	}
+	if role != "coordinator" && role != "worker" && role != "reviewer" {
+		return Enrollment{}, errors.New("invalid enrollment role")
+	}
+	code := randomCode()
+	e := Enrollment{SchemaVersion: 1, Code: code, ProjectID: m.ProjectID, SessionID: sessionID, Role: role, Status: "PENDING", ExpiresAt: time.Now().UTC().Add(10 * time.Minute).Format(time.RFC3339Nano), CreatedAt: now()}
+	return e, writeEnrollment(m, e)
+}
+
+func Approve(m Manifest, code string) (Manifest, Enrollment, error) {
+	e, err := readEnrollment(m)
+	if err != nil {
+		return m, Enrollment{}, err
+	}
+	if e.Status != "PENDING" || e.Code != code {
+		return m, e, errors.New("enrollment code is invalid or already used")
+	}
+	if time.Now().UTC().After(parseTime(e.ExpiresAt)) {
+		return m, e, errors.New("enrollment code has expired")
+	}
+	e.Status = "APPROVED"
+	m.CoordinatorSession = e.SessionID
+	m.ApprovedSessions = appendUnique(m.ApprovedSessions, e.SessionID)
+	m.Revision++
+	m.UpdatedAt = now()
+	if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m); err != nil {
+		return m, e, err
+	}
+	return m, e, writeEnrollment(m, e)
+}
+
+func PreflightReport(m Manifest) Preflight {
+	checks := []PreflightCheck{}
+	checks = append(checks, pathCheck("project_root", m.ProjectRoot, true))
+	checks = append(checks, pathCheck("state_root", m.StateRoot, true))
+	checks = append(checks, pathCheck("artifact_root", m.ArtifactRoot, true))
+	if m.CoordinatorSession == "" || len(m.ApprovedSessions) == 0 {
+		checks = append(checks, PreflightCheck{"enrollment", "FAIL", "no approved coordinator session"})
+	} else {
+		checks = append(checks, PreflightCheck{"enrollment", "PASS", "coordinator is explicitly approved"})
+	}
+	checks = append(checks, PreflightCheck{"native_delivery", "UNKNOWN", "native runtime delivery/readback must be observed by the operator"})
+	checks = append(checks, PreflightCheck{"scheduler", "UNKNOWN", "scheduler capability requires a verified adapter probe"})
+	ready := true
+	for _, c := range checks {
+		if c.Status != "PASS" {
+			ready = false
+		}
+	}
+	return Preflight{ProjectID: m.ProjectID, Mode: m.DispatchMode, Checks: checks, Ready: ready}
+}
+
+func Activate(m Manifest, mode string, confirm bool) (Manifest, error) {
+	if mode != "canary" && mode != "dispatch" {
+		return m, errors.New("activation mode must be canary or dispatch")
+	}
+	if !confirm {
+		return m, errors.New("explicit confirmation is required")
+	}
+	p := PreflightReport(m)
+	if !p.Ready {
+		return m, errors.New("activation blocked: preflight is not ready")
+	}
+	if mode == "canary" {
+		m.DispatchMode = "CANARY"
+	} else {
+		m.DispatchMode = "ACTIVE"
+	}
+	m.Revision++
+	m.UpdatedAt = now()
+	return m, writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m)
+}
+
+func Pause(m Manifest) (Manifest, error) {
+	m.DispatchMode = "PAUSED"
+	m.Revision++
+	m.UpdatedAt = now()
+	return m, writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m)
+}
+
+func pathCheck(name, path string, required bool) PreflightCheck {
+	if path == "" {
+		return PreflightCheck{name, "FAIL", "path is empty"}
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		status := "FAIL"
+		if !required {
+			status = "UNKNOWN"
+		}
+		return PreflightCheck{name, status, err.Error()}
+	}
+	if !info.IsDir() {
+		return PreflightCheck{name, "FAIL", "path is not a directory"}
+	}
+	return PreflightCheck{name, "PASS", path}
+}
+
+func canonicalRoot(path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", errors.New("project root is required")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	info, err := os.Stat(abs)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", errors.New("project root is not a directory")
+	}
+	return filepath.Clean(abs), nil
+}
+
+func readManifest(path string) (Manifest, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return Manifest{}, err
+	}
+	var m Manifest
+	if err := json.Unmarshal(b, &m); err != nil {
+		return Manifest{}, err
+	}
+	if m.SchemaVersion != manifestVersion || m.ProjectID == "" || m.ProjectRoot == "" || m.StateRoot == "" || m.ArtifactRoot == "" {
+		return Manifest{}, errors.New("invalid activation manifest")
+	}
+	return m, nil
+}
+
+func writeManifest(path string, m Manifest) error { return writeJSON(path, m) }
+
+func readEnrollment(m Manifest) (Enrollment, error) {
+	b, err := os.ReadFile(filepath.Join(m.StateRoot, "enrollment.json"))
+	if err != nil {
+		return Enrollment{}, err
+	}
+	var e Enrollment
+	err = json.Unmarshal(b, &e)
+	return e, err
+}
+
+func writeEnrollment(m Manifest, e Enrollment) error {
+	return writeJSON(filepath.Join(m.StateRoot, "enrollment.json"), e)
+}
+
+func writeJSON(path string, value any) error {
+	b, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return err
+	}
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, append(b, '\n'), 0600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, path)
+}
+
+func samePath(a, b string) bool        { return strings.EqualFold(filepath.Clean(a), filepath.Clean(b)) }
+func now() string                      { return time.Now().UTC().Format(time.RFC3339Nano) }
+func parseTime(value string) time.Time { t, _ := time.Parse(time.RFC3339Nano, value); return t }
+func appendUnique(values []string, value string) []string {
+	for _, existing := range values {
+		if existing == value {
+			return values
+		}
+	}
+	return append(values, value)
+}
+func randomCode() string {
+	b := make([]byte, 6)
+	if _, err := rand.Read(b); err != nil {
+		digest := sha256.Sum256([]byte(now()))
+		return hex.EncodeToString(digest[:])[:12]
+	}
+	return hex.EncodeToString(b)
+}
+func newUUID() string {
+	b := make([]byte, 16)
+	_, _ = rand.Read(b)
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%s-%s-%s-%s-%s", hex.EncodeToString(b[0:4]), hex.EncodeToString(b[4:6]), hex.EncodeToString(b[6:8]), hex.EncodeToString(b[8:10]), hex.EncodeToString(b[10:16]))
+}

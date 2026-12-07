@@ -2,7 +2,7 @@
 
 Agent Harness is a local, Windows-first companion for native Codex. It provides durable mission, task, session, evidence, finding, hook-observation, recovery, and acceptance records without replacing Codex inference, permissions, approvals, compaction, Desktop, or iOS Remote.
 
-The current implementation is suitable for local and disposable lab use. Production enrollment, automatic dispatch, autostart, and live-agent integration remain disabled by default.
+The current implementation is suitable for local and disposable lab use. Guarded setup, pending self-enrollment, explicit approval, preflight, and pause are available; production enrollment, automatic dispatch, autostart, and live-agent integration remain disabled by default.
 
 ## Safety boundary
 
@@ -57,6 +57,21 @@ The hook command requires its database to resolve under `AGENT_HARNESS_STATE_ROO
 # Explicitly enroll a native session; there is no automatic enrollment
 .\bin\agent-harness.exe session enroll --session <NATIVE_SESSION_ID> --project lab
 ```
+
+## Guarded activation workflow
+
+The activation workflow derives dedicated per-user roots and keeps the runtime in manual mode until explicit approval and capability evidence exist. See [Activation specification](docs/ACTIVATION.md) for the contract and gates.
+
+```powershell
+.\bin\agent-harness.exe setup --project-root C:\path\to\project --profile dogfood
+.\bin\agent-harness.exe enroll self --project-root C:\path\to\project --session <OBSERVED_SESSION_ID>
+.\bin\agent-harness.exe activate approve --project-root C:\path\to\project --code <ONE_TIME_CODE>
+.\bin\agent-harness.exe activate preflight --project-root C:\path\to\project
+.\bin\agent-harness.exe activate canary --project-root C:\path\to\project --confirm
+.\bin\agent-harness.exe activate pause --project-root C:\path\to\project
+```
+
+`enroll self` creates a pending proposal; it does not activate dispatch. Current preflight intentionally reports native delivery and scheduler capability as `UNKNOWN` until those capabilities are independently observed, so the canary command remains blocked on an unverified host.
 
 ## Hook observation
 
