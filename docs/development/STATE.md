@@ -141,6 +141,12 @@ At each meaningful boundary update rather than append repetitive status:
 - Verification run `c88b3fd18c52480e99a00a72ea07e9fe` passed all local/disposable gates. Report: `lab/automated-dogfood-c88b3fd18c52480e99a00a72ea07e9fe/agent-harness-verification.json`.
 - The verifier deliberately reports native runtime readback, production handoff authority, autostart/reboot validation, and live-agent scope approval as pending. It does not touch winbin-mcp, register live schedules, modify global Codex configuration, or claim production readiness.
 
+## 2026-12-07 checkpoint — fresh native dogfood readback
+
+- Operator-observed fresh-session read-only verification succeeded for project `5b40e4ac-03b8-4fb3-8296-4879cccd44ba`, session `01a250ca-b85e-7122-ab54-560b92d0d089`, and task `2a4a66f6-cec0-41ff-9e1e-460a0860fa69`.
+- Observed values: `ACCEPTED`, generation `1`, version `4`, event `UserPromptSubmit`, coverage `observed_metadata_only`, unsupported `false`; project, session, and task bindings matched.
+- No files, tasks, activation, or configuration were changed by the verification. Native disposable readback is now `VERIFIED`; production handoff, live-agent scope approval, autostart/reboot validation, and any production enrollment remain pending.
+
 ## 2026-12-07 checkpoint — verifier review remediation
 
 - Independent review of the verifier found and the implementation repaired: unrestricted project-root creation, ambiguous synthetic approval semantics, unbounded/unidentified scheduler probing, missing failure fencing, misleading pass disposition, and missing persisted report path.
