@@ -433,3 +433,32 @@ func TestOutboxSubmissionCanBeReconciledAsDeliveredUnknown(t *testing.T) {
 		t.Fatalf("submitted outbox could not be reconciled: %v", err)
 	}
 }
+
+func TestAcceptForSessionFencesAndTransitionsTask(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.EnrollSessionForProject("session", "project"); err != nil {
+		t.Fatal(err)
+	}
+	_, task, assignment, err := s.CreateCanary("project", "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CheckpointForSession(assignment, `{"progress":"complete"}`); err != nil {
+		t.Fatal(err)
+	}
+	evidenceID, err := s.SubmitEvidenceForSession(assignment, "CANARY", "OBSERVED", "PASS", "sha256:canary")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AcceptForSession(assignment, evidenceID); err != nil {
+		t.Fatal(err)
+	}
+	status, err := s.StatusForProject(task.ID, "project")
+	if err != nil || status["state"] != core.Accepted {
+		t.Fatalf("task was not accepted: %#v %v", status, err)
+	}
+}

@@ -102,6 +102,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			map[string]interface{}{"name": "knowledge_query", "description": "Read proposed, provenance-bearing knowledge within the explicitly scoped project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "terms": "string"}, "project_id", "terms")},
 			map[string]interface{}{"name": "task_checkpoint", "description": "Record a bounded checkpoint for an explicitly enrolled assignment.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "payload": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "payload")},
 			map[string]interface{}{"name": "evidence_submit", "description": "Submit bounded evidence for an explicitly enrolled assignment.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "kind": "string", "assurance": "string", "outcome": "string", "digest": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "kind", "assurance", "outcome", "digest")},
+			map[string]interface{}{"name": "acceptance_evaluate", "description": "Commit acceptance for an explicitly fenced assignment and observed evidence.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "evidence_id": "string", "commit": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "evidence_id", "commit")},
 		}}, nil
 	case "tools/call":
 		var envelope map[string]json.RawMessage
@@ -129,7 +130,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			Name      string
 			Arguments map[string]interface{}
 		}{Name: name, Arguments: arguments}
-		if p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" {
+		if p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" && p.Name != "acceptance_evaluate" {
 			return nil, errors.New("tool is not available")
 		}
 		if err := validateArguments(p.Name, p.Arguments); err != nil {
@@ -138,7 +139,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		project, _ := p.Arguments["project_id"].(string)
 		taskID, _ := p.Arguments["task_id"].(string)
 		sessionID, _ := p.Arguments["session_id"].(string)
-		if p.Name == "task_checkpoint" || p.Name == "evidence_submit" {
+		if p.Name == "task_checkpoint" || p.Name == "evidence_submit" || p.Name == "acceptance_evaluate" {
 			if project != s.Project {
 				return nil, errors.New("project_id must match the configured project")
 			}
@@ -155,6 +156,17 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 					return nil, err
 				}
 				return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(map[string]string{"checkpoint_id": id, "task_id": taskID, "assignment_id": assignmentID, "generation": generationText})}}, "isError": false}, nil
+			}
+			if p.Name == "acceptance_evaluate" {
+				evidenceID, _ := p.Arguments["evidence_id"].(string)
+				commit, _ := p.Arguments["commit"].(string)
+				if commit != "true" {
+					return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(map[string]string{"task_id": taskID, "state": "VERIFYING", "disposition": "NOT_COMMITTED"})}}, "isError": false}, nil
+				}
+				if err := s.Store.AcceptForSession(core.Assignment{TaskID: taskID, ID: assignmentID, Generation: generation, SessionID: sessionID}, evidenceID); err != nil {
+					return nil, err
+				}
+				return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(map[string]string{"task_id": taskID, "state": "ACCEPTED", "evidence_id": evidenceID})}}, "isError": false}, nil
 			}
 			kind, _ := p.Arguments["kind"].(string)
 			assurance, _ := p.Arguments["assurance"].(string)
@@ -226,6 +238,11 @@ func validateArguments(tool string, args map[string]interface{}) error {
 		}
 	} else if tool == "evidence_submit" {
 		for _, key := range []string{"task_id", "assignment_id", "generation", "session_id", "kind", "assurance", "outcome", "digest"} {
+			required[key] = true
+			allowed[key] = true
+		}
+	} else if tool == "acceptance_evaluate" {
+		for _, key := range []string{"task_id", "assignment_id", "generation", "session_id", "evidence_id", "commit"} {
 			required[key] = true
 			allowed[key] = true
 		}
