@@ -96,6 +96,8 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		}, nil
 	case "tools/list":
 		return map[string]interface{}{"tools": []interface{}{
+			map[string]interface{}{"name": "reconcile_get", "description": "List bounded READY work for the explicitly enrolled coordinator session.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "limit": "string"}, "project_id", "session_id", "limit")},
+			map[string]interface{}{"name": "task_claim", "description": "Claim one READY task for an explicitly enrolled session with version fencing.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "session_id": "string", "expected_version": "string", "request_id": "string"}, "project_id", "task_id", "session_id", "expected_version", "request_id")},
 			map[string]interface{}{"name": "status_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "task_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "observation_get", "description": "Read the latest metadata-only hook observation for an enrolled session and project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string"}, "project_id", "session_id")},
@@ -130,7 +132,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			Name      string
 			Arguments map[string]interface{}
 		}{Name: name, Arguments: arguments}
-		if p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" && p.Name != "acceptance_evaluate" {
+		if p.Name != "reconcile_get" && p.Name != "task_claim" && p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" && p.Name != "acceptance_evaluate" {
 			return nil, errors.New("tool is not available")
 		}
 		if err := validateArguments(p.Name, p.Arguments); err != nil {
@@ -139,6 +141,39 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		project, _ := p.Arguments["project_id"].(string)
 		taskID, _ := p.Arguments["task_id"].(string)
 		sessionID, _ := p.Arguments["session_id"].(string)
+		if p.Name == "reconcile_get" {
+			if project != s.Project {
+				return nil, errors.New("project_id must match the configured project")
+			}
+			limitText, _ := p.Arguments["limit"].(string)
+			limit, err := strconv.Atoi(limitText)
+			if err != nil || limit < 1 || limit > 10 {
+				return nil, errors.New("limit must be between 1 and 10")
+			}
+			tasks, err := s.Store.ReadyTasksForSession(project, sessionID, limit)
+			if err != nil {
+				return nil, err
+			}
+			b, _ := json.Marshal(map[string]interface{}{"project_id": project, "session_id": sessionID, "tasks": tasks, "read_only": true})
+			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": string(b)}}, "isError": false}, nil
+		}
+		if p.Name == "task_claim" {
+			if project != s.Project {
+				return nil, errors.New("project_id must match the configured project")
+			}
+			expectedText, _ := p.Arguments["expected_version"].(string)
+			expected, err := strconv.Atoi(expectedText)
+			if err != nil || expected < 1 {
+				return nil, errors.New("expected_version must be a positive integer")
+			}
+			requestID, _ := p.Arguments["request_id"].(string)
+		assignment, err := s.Store.ClaimIdempotentForProject(taskID, project, sessionID, expected, requestID)
+			if err != nil {
+				return nil, err
+			}
+			b, _ := json.Marshal(map[string]interface{}{"project_id": project, "task_id": taskID, "assignment_id": assignment.ID, "session_id": sessionID, "generation": assignment.Generation, "state": assignment.State})
+			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": string(b)}}, "isError": false}, nil
+		}
 		if p.Name == "task_checkpoint" || p.Name == "evidence_submit" || p.Name == "acceptance_evaluate" {
 			if project != s.Project {
 				return nil, errors.New("project_id must match the configured project")
@@ -231,7 +266,17 @@ func validateArguments(tool string, args map[string]interface{}) error {
 	}
 	required := map[string]bool{"project_id": true}
 	allowed := map[string]bool{"project_id": true}
-	if tool == "task_checkpoint" {
+	if tool == "reconcile_get" {
+		for _, key := range []string{"session_id", "limit"} {
+			required[key] = true
+			allowed[key] = true
+		}
+	} else if tool == "task_claim" {
+		for _, key := range []string{"task_id", "session_id", "expected_version", "request_id"} {
+			required[key] = true
+			allowed[key] = true
+		}
+	} else if tool == "task_checkpoint" {
 		for _, key := range []string{"task_id", "assignment_id", "generation", "session_id", "payload"} {
 			required[key] = true
 			allowed[key] = true

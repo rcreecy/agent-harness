@@ -671,6 +671,15 @@ func (s *Store) ReadyTasks(projectID string, limit int) ([]core.Task, error) {
 	return tasks, rows.Err()
 }
 
+func (s *Store) ReadyTasksForSession(projectID, sessionID string, limit int) ([]core.Task, error) {
+	var status string
+	var enrolledProject sql.NullString
+	if err := s.db.QueryRow(`SELECT status,project_id FROM sessions WHERE id=?`, sessionID).Scan(&status, &enrolledProject); err != nil || status != "ENROLLED" || !enrolledProject.Valid || enrolledProject.String != projectID {
+		return nil, errors.New("session is not enrolled for project")
+	}
+	return s.ReadyTasks(projectID, limit)
+}
+
 func (s *Store) AdmitProjectTask(projectID, objective, requiredGate string) (core.Mission, core.Task, error) {
 	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(objective) == "" || strings.TrimSpace(requiredGate) == "" {
 		return core.Mission{}, core.Task{}, errors.New("project, objective and required gate are required")
@@ -944,11 +953,17 @@ func (s *Store) QueryKnowledge(projectID, terms string, limit int) ([]map[string
 }
 
 func (s *Store) Claim(taskID, sessionID string, expectedVersion int) (core.Assignment, error) {
-	return s.claim(taskID, sessionID, expectedVersion, core.NewID())
+	return s.claim(taskID, sessionID, expectedVersion, core.NewID(), "")
 }
 
 func (s *Store) ClaimIdempotent(taskID, sessionID string, expectedVersion int, requestID string) (core.Assignment, error) {
-	return s.claim(taskID, sessionID, expectedVersion, requestID)
+	return s.claim(taskID, sessionID, expectedVersion, requestID, "")
+}
+
+// ClaimIdempotentForProject adds a configured-project fence at the storage
+// boundary. Callers serving a project-scoped surface must use this variant.
+func (s *Store) ClaimIdempotentForProject(taskID, projectID, sessionID string, expectedVersion int, requestID string) (core.Assignment, error) {
+	return s.claim(taskID, sessionID, expectedVersion, requestID, projectID)
 }
 
 // ClaimAndQueueTaskDirective atomically claims one ready task and creates its
@@ -1015,7 +1030,7 @@ func (s *Store) ClaimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 	return a, outboxID, objective, nil
 }
 
-func (s *Store) claim(taskID, sessionID string, expectedVersion int, requestID string) (core.Assignment, error) {
+func (s *Store) claim(taskID, sessionID string, expectedVersion int, requestID, configuredProject string) (core.Assignment, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return core.Assignment{}, err
@@ -1040,6 +1055,9 @@ func (s *Store) claim(taskID, sessionID string, expectedVersion int, requestID s
 	var taskProject string
 	if err = tx.QueryRow(`SELECT m.project_id FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=?`, taskID).Scan(&taskProject); err != nil || !sessionProject.Valid || sessionProject.String != taskProject {
 		return core.Assignment{}, errors.New("session is not enrolled for task project")
+	}
+	if configuredProject != "" && taskProject != configuredProject {
+		return core.Assignment{}, errors.New("task project does not match configured project")
 	}
 	payloadHash := hashPayload(taskID, sessionID, expectedVersion)
 	var storedHash, storedResponse string

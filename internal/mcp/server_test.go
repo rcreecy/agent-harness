@@ -5,6 +5,7 @@ import (
 	"strings"
 	"testing"
 
+	"agent-harness/internal/core"
 	"agent-harness/internal/observe"
 	"agent-harness/internal/store"
 )
@@ -116,6 +117,55 @@ func TestServeCheckpointAndEvidenceUseAssignmentFence(t *testing.T) {
 	}
 	if strings.Count(out.String(), `"isError":false`) != 2 || !strings.Contains(out.String(), "checkpoint_id") || !strings.Contains(out.String(), "evidence_id") {
 		t.Fatalf("checkpoint/evidence mutation failed: %s", out.String())
+	}
+}
+
+func TestServeReconcileGetAndTaskClaimAreScoped(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	if err := s.EnrollSessionForProject("native-session", "lab"); err != nil {
+		t.Fatal(err)
+	}
+	_, task, err := s.AdmitProjectTask("lab", "bounded MCP implementation", "IMPLEMENTATION")
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"reconcile_get","arguments":{"project_id":"lab","session_id":"native-session","limit":"1"}}}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_claim","arguments":{"project_id":"lab","task_id":"` + task.ID + `","session_id":"native-session","expected_version":"1","request_id":"mcp-reconcile-1"}}}` + "\n"
+	var out strings.Builder
+	if err := (&Server{Store: s, Project: "lab"}).Serve(strings.NewReader(input), &out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(out.String(), `isError`) != 2 || !strings.Contains(out.String(), task.ID) || !strings.Contains(out.String(), `assignment_id`) {
+		t.Fatalf("reconcile/claim failed: %s", out.String())
+	}
+	status, err := s.StatusForProject(task.ID, "lab")
+	if err != nil || status["state"] != core.Assigned {
+		t.Fatalf("task was not claimed: %#v %v", status, err)
+	}
+}
+
+func TestServeTaskClaimRejectsTaskOutsideConfiguredProject(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	if err := s.EnrollSessionForProject("other-session", "other"); err != nil {
+		t.Fatal(err)
+	}
+	_, task, err := s.AdmitProjectTask("other", "cross-project claim", "IMPLEMENTATION")
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_claim","arguments":{"project_id":"lab","task_id":"` + task.ID + `","session_id":"other-session","expected_version":"1","request_id":"cross-project-claim"}}}` + "\n"
+	var out strings.Builder
+	if err := (&Server{Store: s, Project: "lab"}).Serve(strings.NewReader(input), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `task project does not match configured project`) {
+		t.Fatalf("cross-project claim was not rejected: %s", out.String())
+	}
+	status, err := s.StatusForProject(task.ID, "other")
+	if err != nil || status["state"] != core.Ready {
+		t.Fatalf("cross-project claim changed task: %#v %v", status, err)
 	}
 }
 
