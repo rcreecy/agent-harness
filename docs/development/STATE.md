@@ -271,4 +271,11 @@ At each meaningful boundary update rather than append repetitive status:
 - Added bounded control-character/size checks for receipt identifiers and MCP request coverage for the replay path.
 - Validation: full Go tests, vet, Windows build, and diff check pass. Race testing remains unsupported on this host because CGO is disabled. No winbin-mcp state or configuration was touched.
 
+## 2026-12-07 checkpoint — native worker delivery/readback validation
+
+- Operator validation against the explicitly authorized winbin-mcp handoff reached a live acquisition session after discovering and unarchiving the prior provisional worker thread. Scheduler health was PASS; the first route correctly became UNKNOWN because the recipient was archived, and recovery returned the task to READY without retrying blindly.
+- A subsequent route delivered to acquisition session `01a25206-b989-7971-8218-0ba6cc2132cb`; assignment `214bef74-ce46-44f1-81cc-3fd4e6403f4a`, generation `7`, outbox `5355533c-be67-4a6e-a87e-02af7db72488`, queued message `01a2523d-eae8-7503-90cf-6ca446abcad8` was acknowledged as `DELIVERED` through `task_delivery_ack`.
+- The bounded B1 worker validation passed `npm run check` (642/642, zero failures/skips) and produced checkpoint `d881c74c-f44c-47ea-a8d1-a460c74703ca` plus evidence `624441b3-a070-4652-ba6f-9cbbaf80f36b`, with outcome `UNKNOWN` because required acquisition manifest facts are absent. Acceptance dry run returned `NOT_COMMITTED`/`VERIFYING`; no product, network, acquisition, remote write, or configuration action occurred.
+- This verifies native non-coordinator delivery/readback and safe UNKNOWN handling, but does not establish productive acquisition readiness, autonomous acceptance commit, autostart, or full production autonomy.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.
