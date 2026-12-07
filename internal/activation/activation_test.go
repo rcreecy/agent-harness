@@ -431,6 +431,23 @@ func TestCanaryEvidenceRequiresExactBinding(t *testing.T) {
 	}
 }
 
+func TestNativeObservationEvidenceRejectsDegradedCoverage(t *testing.T) {
+	valid := map[string]any{"event_name": "UserPromptSubmit", "coverage": "observed_metadata_only", "unsupported": false}
+	if !validNativeObservationEvidence(valid) {
+		t.Fatal("valid native observation was rejected")
+	}
+	for _, degraded := range []map[string]any{
+		{"event_name": "UserPromptSubmit", "coverage": "rejected_payload", "unsupported": false},
+		{"event_name": "UserPromptSubmit", "coverage": "metadata_truncated", "unsupported": false},
+		{"event_name": "Unknown", "coverage": "observed_metadata_only", "unsupported": false},
+		{"event_name": "UserPromptSubmit", "coverage": "observed_metadata_only", "unsupported": true},
+	} {
+		if validNativeObservationEvidence(degraded) {
+			t.Fatalf("degraded native observation was accepted: %#v", degraded)
+		}
+	}
+}
+
 func TestSetupRejectsConflictingExistingRegistration(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "one", "project")
