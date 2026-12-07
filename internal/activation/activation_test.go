@@ -117,3 +117,28 @@ func TestSetupRejectsConflictingExistingRegistration(t *testing.T) {
 		t.Fatal("conflicting registration was accepted")
 	}
 }
+
+func TestBootstrapIsIdempotentAndDoesNotOverwriteConfig(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "project")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := os.Getenv("LOCALAPPDATA")
+	defer os.Setenv("LOCALAPPDATA", old)
+	_ = os.Setenv("LOCALAPPDATA", filepath.Join(base, "localappdata"))
+	first, err := Bootstrap(root, "dogfood")
+	if err != nil || first.Config != "CREATED" {
+		t.Fatalf("bootstrap failed: %+v %v", first, err)
+	}
+	second, err := Bootstrap(root, "dogfood")
+	if err != nil || second.Config != "EXISTS" {
+		t.Fatalf("bootstrap was not idempotent: %+v %v", second, err)
+	}
+	if err := os.WriteFile(first.ConfigPath, []byte("different"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Bootstrap(root, "dogfood"); err == nil {
+		t.Fatal("bootstrap overwrote conflicting project config")
+	}
+}

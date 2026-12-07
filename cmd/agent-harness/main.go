@@ -25,7 +25,7 @@ func main() {
 	}
 	_ = os.MkdirAll(filepath.Dir(dbPath), 0700)
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|setup|enroll|activate|demo|status|hook|mcp")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|bootstrap|setup|enroll|activate|demo|status|hook|mcp")
 		os.Exit(2)
 	}
 	if os.Args[1] == "doctor" {
@@ -43,6 +43,10 @@ func main() {
 	}
 	if os.Args[1] == "setup" {
 		runSetup()
+		return
+	}
+	if os.Args[1] == "bootstrap" {
+		runBootstrap()
 		return
 	}
 	if os.Args[1] == "enroll" {
@@ -122,6 +126,19 @@ func runSetup() {
 		os.Exit(1)
 	}
 	fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "setup", "manifest": m, "dispatch": "MANUAL"}))
+}
+
+func runBootstrap() {
+	f := flag.NewFlagSet("bootstrap", flag.ExitOnError)
+	root := f.String("project-root", "", "canonical project root")
+	profile := f.String("profile", "dogfood", "disposable, dogfood or production-like")
+	_ = f.Parse(os.Args[2:])
+	result, err := activation.Bootstrap(*root, *profile)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "bootstrap", "result": result, "next": "start a fresh native session in this project; approve enrollment when prompted"}))
 }
 
 func runEnroll() {

@@ -73,6 +73,12 @@ type Preflight struct {
 	Ready     bool             `json:"ready"`
 }
 
+type BootstrapResult struct {
+	Manifest   Manifest `json:"manifest"`
+	ConfigPath string   `json:"config_path"`
+	Config     string   `json:"config_status"`
+}
+
 func Setup(projectRoot, profile string) (Manifest, error) {
 	if profile == "" {
 		profile = "dogfood"
@@ -112,6 +118,46 @@ func Setup(projectRoot, profile string) (Manifest, error) {
 		return Manifest{}, err
 	}
 	return m, nil
+}
+
+func Bootstrap(projectRoot, profile string) (BootstrapResult, error) {
+	m, err := Setup(projectRoot, profile)
+	if err != nil {
+		return BootstrapResult{}, err
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		return BootstrapResult{}, err
+	}
+	if err := db.Close(); err != nil {
+		return BootstrapResult{}, err
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return BootstrapResult{}, err
+	}
+	executable, err = filepath.Abs(executable)
+	if err != nil {
+		return BootstrapResult{}, err
+	}
+	configDir := filepath.Join(m.ProjectRoot, ".codex")
+	configPath := filepath.Join(configDir, "config.toml")
+	config := fmt.Sprintf("[mcp_servers.agent_harness]\ncommand = %q\nargs = [\"mcp\", \"--project\", \"%s\", \"--db\", %q]\ncwd = %q\n", executable, m.ProjectID, filepath.Join(m.StateRoot, "agent-harness.db"), filepath.Dir(executable))
+	if existing, err := os.ReadFile(configPath); err == nil {
+		if string(existing) != config {
+			return BootstrapResult{}, errors.New("project MCP configuration exists and differs; refusing to overwrite")
+		}
+		return BootstrapResult{Manifest: m, ConfigPath: configPath, Config: "EXISTS"}, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return BootstrapResult{}, err
+	}
+	if err := os.MkdirAll(configDir, 0700); err != nil {
+		return BootstrapResult{}, err
+	}
+	if err := os.WriteFile(configPath, []byte(config), 0600); err != nil {
+		return BootstrapResult{}, err
+	}
+	return BootstrapResult{Manifest: m, ConfigPath: configPath, Config: "CREATED"}, nil
 }
 
 func Load(projectRoot string) (Manifest, error) {

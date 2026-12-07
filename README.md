@@ -62,6 +62,14 @@ The hook command requires its database to resolve under `AGENT_HARNESS_STATE_ROO
 
 The activation workflow derives dedicated per-user roots and keeps the runtime in manual mode until explicit approval and capability evidence exist. See [Activation specification](docs/ACTIVATION.md) for the contract and gates.
 
+For a new disposable project, one-time bootstrap prepares the project-local MCP configuration without changing global Codex settings:
+
+```powershell
+.\bin\agent-harness.exe bootstrap --project-root C:\path\to\project --profile dogfood
+```
+
+Start a fresh native session in that project after bootstrap. The session should discover the project-local `agent_harness` server; enrollment and activation remain explicit gates.
+
 ```powershell
 .\bin\agent-harness.exe setup --project-root C:\path\to\project --profile dogfood
 .\bin\agent-harness.exe enroll self --project-root C:\path\to\project --session <OBSERVED_SESSION_ID>

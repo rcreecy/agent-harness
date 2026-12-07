@@ -130,4 +130,9 @@ At each meaningful boundary update rather than append repetitive status:
 - Evidence: MCP checkpoint/evidence integration test, full Go tests, vet, trimmed Windows build, and diff check pass. The surface remains cooperative and does not authenticate a caller beyond the enrolled-session contract; no live project was changed.
 - Next: use the task canary session to submit a checkpoint/evidence result through these tools, then implement bounded general reconciliation. Automatic production dispatch and autostart remain disabled.
 
+## 2026-12-07 checkpoint — one-time bootstrap
+
+- Added idempotent `bootstrap --project-root <path> --profile <profile>`. It derives roots, initializes the project database, and writes a matching project-local `.codex/config.toml` for the built Agent Harness MCP executable; it refuses to overwrite a differing config and does not edit global Codex settings.
+- Bootstrap tests pass for creation, repeat execution, and conflict refusal. Full Go tests, vet, and trimmed Windows build pass. Native session self-registration still requires the runtime-provided session binding; production/live-agent handoff and autostart remain explicit gates.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.
