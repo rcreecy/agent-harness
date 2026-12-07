@@ -1,0 +1,95 @@
+# Interface contracts v1
+
+These are product interfaces to implement, not claims about existing Codex or scheduler commands. Exact flags and schema names may be refined by a reviewed compatibility decision; semantics and requirement IDs remain. Use versioned JSON with UTF-8, bounded reads, strict field validation, deterministic ordering, UTC timestamps, and opaque IDs. Reject unknown required-version fields/operations; additive optional fields may be tolerated on read with explicit version support. No arbitrary code or command strings in agent-facing mutation endpoints.
+
+## Common envelope
+
+```
+request: { schema_version: 1, request_id: UUID, operation: string,
+           project_id: UUID, expected_version: integer|null,
+           assignment_id: UUID|null, generation: integer|null,
+           payload: object }
+response: { schema_version: 1, request_id: UUID, ok: boolean,
+            result: object|null, error: {code,message,retryable}|null,
+            event_id: UUID|null, state_version: integer|null }
+```
+
+Transport supplies its observed caller/session binding separately from payload; supplied role/thread/user fields are assertions, not authentication. For unenrolled or ambiguous callers, deny mutation, permit only explicitly scoped public-to-that-instance diagnostic output. Mutations require expected version where applicable and assignment generation for assignment-owned work. Replaying same `(caller scope, request_id)` and canonical payload returns stored outcome; same key/different payload rejects `CONFLICT`. Use standard JSON canonicalization or hash stored canonical normalized fields; test order-independent equality. Persist idempotency, state transition, event and outbox in a single transaction. Queries may return cursor and bounded results; cursors scoped to operation/project. Never return other project data by default.
+
+### Error codes
+
+`INVALID_ARGUMENT`, `UNSUPPORTED_VERSION`, `NOT_ENROLLED`, `FORBIDDEN`, `NOT_FOUND`, `CONFLICT`, `STALE_GENERATION`, `STALE_VERSION`, `DEPENDENCY_UNMET`, `BUDGET_EXHAUSTED`, `CAPABILITY_UNVERIFIED`, `EVIDENCE_GAP`, `UNKNOWN_OUTCOME`, `UNAVAILABLE`, `RESOURCE_LIMIT`, `INTERNAL`. `retryable` true only if the operation was definitively not applied or replay is idempotent under the same request ID. A lost reply does not prove non-effect. Error messages redact credentials and private payloads. CLI exit 0 indicates successful command/record read, not acceptance or native delivery. Distinguish a blocked task from transport failure in result data.
+
+## CLI (minimum surface by milestone)
+
+| Command | Semantics |
+|---|---|
+| `agent-harness doctor --json` | Read-only environment/capability status; never print secrets |
+| `agent-harness serve --instance lab` | Foreground local runtime, single instance lock; no network listener |
+| `agent-harness status --project <id> --json` | Compact mission/task/session/delivery/evidence-gap snapshot |
+| `agent-harness project register --config <file>` | Local operator-controlled registration; verify roots, policy and uniqueness; no global enrollment |
+| `agent-harness mission admit --file <file>` | Validate explicit contract, dependency DAG, finite grants and budgets; no authority inferred from file alone |
+| `agent-harness session enroll ...` | Explicit operator enrollment of observed native session and allowed role; reconcile actual runtime identity before use |
+| `agent-harness reconcile --project <id> --trigger <id>` | Bounded idempotent pass; no new grant; manual or verified scheduler-triggered |
+| `agent-harness hook <event>` | Read documented hook input from stdin, bounded parse, validate and emit event; return native documented response shape; no arbitrary command execution |
+| `agent-harness mcp --project <id>` | stdio MCP server with local IPC client; scoped to explicit project, no TCP |
+| `agent-harness backup/restore ...` | Explicit local operator workflow, verify backup and dry-run restore; destructive restore requires authorization |
+| `agent-harness scheduler inspect` | Report discovered adapter capability, schedules created by this instance only; no live job mutation |
+
+`doctor` and `status` must not start threads or perform side effects beyond unavoidable local diagnostics. Host config generation is a preview; do not automatically install hooks/plugins or alter active config. Implement only commands needed by a milestone; later commands may be absent rather than stubbed as working.
+
+## Agent-facing MCP tools
+
+Use protocol-compatible names such as `mission_get` (not arbitrary punctuation) and verify actual installed MCP naming. Minimal first slice: status, mission_get, task_get, task_checkpoint, evidence_submit, acceptance_evaluate, blocker_report. Other tools introduced only when their milestone requires them. MCP responses bounded and typed. Mutation methods validate scope/generation and grant; explicit operator enrollment/admission/policy changes are not exposed as agent tools.
+
+| Tool | Effect | Input and output semantics |
+|---|---|---|
+| `mission_get` | Read | project/mission ID -> versioned contract, constraints, concise state |
+| `task_get` | Read | task ID -> gates, ownership, checkpoint, blockers |
+| `status_get` | Read | project ID -> compact status and confidence |
+| `task_claim` | Mutate | task + expected version + observed session binding -> assignment/generation, or conflict |
+| `task_checkpoint` | Mutate | assignment/generation + snapshot/evidence/remaining gates/next action -> checkpoint ID |
+| `task_handoff` | Mutate | assignment/generation + revision + checkpoint -> transition to verifying, release cooperative writer ownership |
+| `evidence_submit` | Mutate | typed claim/observation metadata, bounded artifact reference -> evidence ID, assurance class; cannot self-assign independent class |
+| `evidence_verify` | Read/verify | evidence ID -> digest/provenance check and limitations; no execution of artifacts |
+| `finding_record` | Mutate | stable source/revision, invariant, impact, confidence, proof -> finding ID |
+| `finding_disposition` | Mutate | expected version, evidence, disposition -> allowed transition, provenance |
+| `knowledge_query` | Read | bounded scoped terms -> validated facts/decisions/hypotheses with evidence IDs; no semantic promotion |
+| `knowledge_propose` | Mutate | type, scope, source and confidence -> proposed record, not established fact |
+| `acceptance_evaluate` | Read/evaluate | task + revision -> per-gate PASS/FAIL/UNKNOWN and recommended disposition; service commits acceptance only with authorized transition |
+| `blocker_report` | Mutate | missing prerequisite, exact unblock trigger, owner, proposed action -> state/event |
+| `budget_status` | Read | mission/task -> reserved/consumed/remaining and unknown metering |
+| `reconcile_request` | Mutate | valid trigger ID (or explicit manual request) -> bounded pass; never creates new scope |
+
+No arbitrary `session_message` or general scheduler creation tool in v1. Delivery is generated from admitted tasks and templated directives by the engine, targeting pre-enrolled sessions. No generic shell execution, Git write, HTTP fetch or arbitrary file access endpoint. Evidence submissions reference only allowlisted task artifact roots, with canonicalization and file-size checks; preferably upload/capture bounded bytes through a specific trusted collector, not caller-controlled absolute paths. A same-user shell can bypass cooperative tools; document the limitation.
+
+## Hook event normalization
+
+Minimum fields: schema version, instance ID, project/session IDs (when enrolled), native event name, turn ID/tool-use ID/agent ID (when available), received time, source version, dedupe key, redaction status, bounded payload metadata. Prefer native correlation ID when available; otherwise use a stable hash of semantic identifiers and documented payload fields, acknowledging collision/duplicate ambiguity. Do not dedupe distinct repeated calls solely by tool name/arguments. Model request events may have no unique attempt identity; record coverage/approximation, not fabricated exact counts. Unknown events are accepted only as limited metadata with an unsupported flag; they never trigger authority changes.
+
+### Directive envelope (text transported through native Codex)
+
+```
+AGENT-HARNESS v1
+kind=TASK_DIRECTIVE
+id=<delivery/directive UUID>
+project=<UUID>
+mission=<UUID>
+task=<UUID>
+assignment=<UUID>
+generation=<integer>
+policy_version=<integer>
+expires_at=<UTC timestamp>
+objective=<bounded plain text from admitted contract>
+next=retrieve current task contract through Agent Harness; validate generation before acting
+```
+
+No secret, arbitrary external command, or full evidence payload. Recipient verifies current assignment/grant/version, then acknowledges via an enrolled tool if supported. Stale, expired, duplicate or mismatched directive -> no execution; record disposition. A scheduler wake directive contains only trigger ID and instruction to reconcile, not a task grant.
+
+## Limits (initial defaults, adjustable only by approved config)
+
+- IPC/MCP request body <= 256 KiB; hook input <= 1 MiB, parse bounded; metadata fields <= 8 KiB; query page <= 50 records. Truncated/oversize observations explicitly marked; required evidence not silently accepted.
+- Artifact <= 16 MiB each, 64 MiB per task, instance soft cap 1 GiB; stop capture at limit, report missing evidence, never silently retain unbounded output. No whole transcript ingest by default.
+- Automatic context capsule <= 4 KiB UTF-8; detailed evidence on demand. Do not estimate tokens as measured context occupancy.
+- One active writer per task/workspace/branch, default two concurrent assignments per project and four instance-wide, one reconciliation pass per project, maximum 10 actions per pass. Default one delivery attempt plus one proven-non-effect retry. Default one stop-hook continuation per turn, two per task; max three repair rounds with explicit third-round justification. No unlimited budgets.
+- Default native command timeout 15 s, hook target <= 250 ms p95 on test host with hard bound 2 s or lower native limit, IPC request 2 s (normal), long operations outside hook path. Set native timeout seconds according to documented version. Timeouts on external mutations are UNKNOWN. Limits are proposals to validate on CMDCNTR, not measured current performance.

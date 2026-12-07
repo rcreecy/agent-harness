@@ -1,0 +1,146 @@
+package scheduler
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os/exec"
+	"strings"
+	"time"
+)
+
+type TriggerSpec struct {
+	Instance   string
+	Project    string
+	Mission    string
+	TriggerID  string
+	Generation int
+	Thread     string
+	Earliest   time.Time
+	Expires    time.Time
+}
+
+type Result struct {
+	ID            string `json:"id,omitempty"`
+	Status        string `json:"status,omitempty"`
+	DeliveryState string `json:"deliveryState,omitempty"`
+	Revision      int    `json:"revision,omitempty"`
+	Raw           string `json:"raw,omitempty"`
+}
+
+type CommandRunner func(context.Context, []string) ([]byte, error)
+
+type Adapter struct {
+	run         CommandRunner
+	coordinator string
+	verified    bool
+}
+
+const approvedScriptPath = `C:\tools\agent-scheduler\agent-scheduler.ps1`
+
+func NewAdapter() Adapter { return Adapter{} }
+
+func (a Adapter) EnsureWake(ctx context.Context, spec TriggerSpec) (Result, error) {
+	if err := validate(spec); err != nil {
+		return Result{}, err
+	}
+	if !a.verified || a.coordinator == "" {
+		return Result{}, errors.New("scheduler adapter disabled: verified reuse gate is missing")
+	}
+	if spec.Thread != a.coordinator {
+		return Result{}, errors.New("trigger target is not the enrolled coordinator")
+	}
+	args := []string{"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", approvedScriptPath, "schedule", "-Thread", spec.Thread, "-At", spec.Earliest.UTC().Format(time.RFC3339Nano), "-Expires", spec.Expires.UTC().Format(time.RFC3339Nano), "-DedupeKey", dedupe(spec), "-Message", directive(spec)}
+	return a.invoke(ctx, args)
+}
+
+func (a Adapter) InspectWake(ctx context.Context, registrationID string) (Result, error) {
+	if !validID(registrationID) || !a.verified {
+		return Result{}, errors.New("scheduler adapter disabled or invalid registration")
+	}
+	result, err := a.invoke(ctx, []string{"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", approvedScriptPath, "status", "-Id", registrationID})
+	if err != nil {
+		return Result{}, err
+	}
+	if result.ID != registrationID || result.Revision < 1 {
+		return Result{}, errors.New("scheduler readback identity or revision mismatch")
+	}
+	return result, nil
+}
+
+func (a Adapter) Cancel(ctx context.Context, registrationID string, expectedRevision int) (Result, error) {
+	if !validID(registrationID) || expectedRevision < 1 {
+		return Result{}, errors.New("invalid scheduler cancellation fence")
+	}
+	current, err := a.InspectWake(ctx, registrationID)
+	if err != nil {
+		return Result{}, err
+	}
+	if current.Revision != expectedRevision {
+		return Result{}, errors.New("stale scheduler revision")
+	}
+	return a.invoke(ctx, []string{"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", approvedScriptPath, "cancel", "-Id", registrationID, "-Revision", fmt.Sprint(expectedRevision)})
+}
+
+func (a Adapter) invoke(ctx context.Context, args []string) (Result, error) {
+	runner := a.run
+	if runner == nil {
+		runner = func(ctx context.Context, args []string) ([]byte, error) {
+			return exec.CommandContext(ctx, "powershell.exe", args...).CombinedOutput()
+		}
+	}
+	data, err := runner(ctx, args)
+	if err != nil {
+		return Result{Raw: string(data)}, err
+	}
+	var envelope struct {
+		OK       bool `json:"ok"`
+		Schedule struct {
+			ID            string `json:"id"`
+			Status        string `json:"status"`
+			DeliveryState string `json:"deliveryState"`
+			Revision      int    `json:"revision"`
+		} `json:"schedule"`
+	}
+	if err := json.Unmarshal(data, &envelope); err != nil {
+		return Result{Raw: string(data)}, fmt.Errorf("scheduler returned invalid JSON: %w", err)
+	}
+	if !envelope.OK || envelope.Schedule.ID == "" || envelope.Schedule.Status == "" || envelope.Schedule.Revision < 1 {
+		return Result{Raw: string(data)}, errors.New("scheduler rejected request")
+	}
+	return Result{ID: envelope.Schedule.ID, Status: envelope.Schedule.Status, DeliveryState: envelope.Schedule.DeliveryState, Revision: envelope.Schedule.Revision, Raw: string(data)}, nil
+}
+
+func validate(s TriggerSpec) error {
+	for name, value := range map[string]string{"instance": s.Instance, "project": s.Project, "mission": s.Mission, "trigger": s.TriggerID, "thread": s.Thread} {
+		if !validID(value) {
+			return fmt.Errorf("invalid %s", name)
+		}
+	}
+	if s.Generation < 1 || s.Earliest.IsZero() || s.Expires.IsZero() || !s.Expires.After(s.Earliest) {
+		return errors.New("invalid generation or trigger window")
+	}
+	if s.Expires.Sub(s.Earliest) > 7*24*time.Hour {
+		return errors.New("trigger window exceeds scheduler lease bound")
+	}
+	return nil
+}
+
+func validID(v string) bool {
+	if v == "" || len(v) > 128 || strings.ContainsAny(v, "\r\n\\/\x00") {
+		return false
+	}
+	for _, r := range v {
+		if !(r == '-' || r == '_' || r == '.' || r >= '0' && r <= '9' || r >= 'A' && r <= 'Z' || r >= 'a' && r <= 'z') {
+			return false
+		}
+	}
+	return true
+}
+func dedupe(s TriggerSpec) string {
+	return "agent-harness/" + s.Instance + "/" + s.TriggerID + "/" + fmt.Sprint(s.Generation)
+}
+func directive(s TriggerSpec) string {
+	return "AGENT-HARNESS v1;kind=RECONCILE_WAKE;instance=" + s.Instance + ";project=" + s.Project + ";mission=" + s.Mission + ";trigger=" + s.TriggerID + ";generation=" + fmt.Sprint(s.Generation) + ";next=reconcile current authoritative state once; do not dispatch from this message"
+}

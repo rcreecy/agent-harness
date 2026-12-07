@@ -1,0 +1,20 @@
+package core
+
+import "testing"
+
+func TestTransitionsAndAcceptance(t *testing.T) {
+	for _, tc := range [][2]string{{Pending, Ready}, {Ready, Assigned}, {Assigned, Running}, {Running, Verifying}, {Verifying, Accepted}} {
+		if !CanTransition(tc[0], tc[1]) {
+			t.Fatalf("expected %s -> %s", tc[0], tc[1])
+		}
+	}
+	if CanTransition(Ready, Accepted) {
+		t.Fatal("illegal transition accepted")
+	}
+	if ok, _ := EvaluateAcceptance([]Gate{{ID: "G", Required: true, Outcome: "PASS", EvidenceID: "E"}}); !ok {
+		t.Fatal("gate should pass")
+	}
+	if ok, _ := EvaluateAcceptance([]Gate{{ID: "G", Required: true, Outcome: "PASS"}}); ok {
+		t.Fatal("missing evidence should block")
+	}
+}

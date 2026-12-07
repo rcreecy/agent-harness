@@ -1,0 +1,354 @@
+package main
+
+import (
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"agent-harness/internal/core"
+	"agent-harness/internal/mcp"
+	"agent-harness/internal/observe"
+	"agent-harness/internal/store"
+)
+
+func main() {
+	dbPath := os.Getenv("AGENT_HARNESS_DB")
+	if dbPath == "" {
+		dbPath = filepath.Join(os.TempDir(), "agent-harness", "lab.db")
+	}
+	_ = os.MkdirAll(filepath.Dir(dbPath), 0700)
+	if len(os.Args) < 2 {
+		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|demo|status|hook|mcp")
+		os.Exit(2)
+	}
+	if os.Args[1] == "doctor" {
+		b, _ := json.Marshal(map[string]any{"schema_version": 1, "runtime": "go", "mode": "manual", "scheduler": "UNKNOWN", "network_listener": false})
+		fmt.Println(string(b))
+		return
+	}
+	if os.Args[1] == "hook" {
+		runHook()
+		return
+	}
+	if os.Args[1] == "mcp" {
+		runMCP(dbPath)
+		return
+	}
+	if os.Args[1] == "restore" {
+		runRestore()
+		return
+	}
+	s, err := store.Open(dbPath)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer s.Close()
+	switch os.Args[1] {
+	case "session":
+		runSession(s)
+	case "finding":
+		runFinding(s)
+	case "knowledge":
+		runKnowledge(s)
+	case "backup":
+		runBackup(s)
+	case "demo":
+		project := ""
+		if len(os.Args) > 2 && os.Args[2] == "--project" && len(os.Args) > 3 {
+			project = os.Args[3]
+		}
+		var v map[string]any
+		var e error
+		if project == "" {
+			v, e = s.Demo()
+		} else {
+			v, e = s.DemoForProject(project)
+		}
+		if e != nil {
+			fmt.Fprintln(os.Stderr, e)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(v))
+	case "status":
+		f := flag.NewFlagSet("status", flag.ExitOnError)
+		id := f.String("task", "", "task id")
+		project := f.String("project", "", "project id")
+		_ = f.Parse(os.Args[2:])
+		if *id == "" || *project == "" {
+			fmt.Fprintln(os.Stderr, "--task and --project required")
+			os.Exit(2)
+		}
+		v, e := s.StatusForProject(*id, *project)
+		if e != nil {
+			fmt.Fprintln(os.Stderr, e)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(v))
+	default:
+		_ = core.Pending
+		fmt.Fprintln(os.Stderr, "unsupported command")
+		os.Exit(2)
+	}
+}
+
+func runBackup(s *store.Store) {
+	f := flag.NewFlagSet("backup", flag.ExitOnError)
+	out := f.String("out", "", "new backup database path")
+	artifacts := f.String("artifacts", "", "optional artifact root to copy")
+	_ = f.Parse(os.Args[2:])
+	if err := s.BackupWithArtifacts(*out, *artifacts); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "backup", "path": *out, "integrity": "ok"}))
+}
+
+func runRestore() {
+	f := flag.NewFlagSet("restore", flag.ExitOnError)
+	in := f.String("in", "", "source backup database path")
+	out := f.String("out", "", "new restored database path")
+	artifacts := f.String("artifacts", "", "optional restored artifact root")
+	_ = f.Parse(os.Args[2:])
+	if err := store.RestoreWithArtifacts(*in, *out, *artifacts); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "restore", "path": *out, "integrity": "ok"}))
+}
+
+func runSession(s *store.Store) {
+	if len(os.Args) < 3 || os.Args[2] != "enroll" {
+		fmt.Fprintln(os.Stderr, "usage: agent-harness session enroll --session <id> --project <id>")
+		os.Exit(2)
+	}
+	f := flag.NewFlagSet("session enroll", flag.ExitOnError)
+	sessionID := f.String("session", "", "native session id")
+	projectID := f.String("project", "", "explicit project id")
+	_ = f.Parse(os.Args[3:])
+	if strings.TrimSpace(*sessionID) == "" || strings.TrimSpace(*projectID) == "" {
+		fmt.Fprintln(os.Stderr, "--session and --project are required")
+		os.Exit(2)
+	}
+	if err := s.EnrollSessionForProject(*sessionID, *projectID); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println(store.Marshal(map[string]any{"ok": true, "session_id": *sessionID, "project_id": *projectID, "mode": "operator_enrolled"}))
+}
+
+func runFinding(s *store.Store) {
+	if len(os.Args) < 3 {
+		fmt.Fprintln(os.Stderr, "usage: agent-harness finding record|disposition ...")
+		os.Exit(2)
+	}
+	switch os.Args[2] {
+	case "record":
+		f := flag.NewFlagSet("finding record", flag.ExitOnError)
+		project := f.String("project", "", "project id")
+		task := f.String("task", "", "optional task id")
+		revision := f.String("revision", "", "exact source revision")
+		invariant := f.String("invariant", "", "invariant under review")
+		impact := f.String("impact", "", "impact classification")
+		confidence := f.String("confidence", "", "confidence classification")
+		_ = f.Parse(os.Args[3:])
+		v, err := s.RecordFinding(*project, *task, *revision, *invariant, *impact, *confidence)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(v))
+	case "disposition":
+		f := flag.NewFlagSet("finding disposition", flag.ExitOnError)
+		id := f.String("id", "", "finding id")
+		project := f.String("project", "", "project id")
+		version := f.Int("version", 0, "expected finding version")
+		disposition := f.String("disposition", "", "VERIFIED, REJECTED or SUPERSEDED")
+		evidence := f.String("evidence", "", "bounded evidence reference")
+		currentRevision := f.String("current-revision", "", "revision where disposition was verified")
+		_ = f.Parse(os.Args[3:])
+		v, err := s.DispositionFinding(*id, *project, *version, *currentRevision, *disposition, *evidence)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(v))
+	default:
+		fmt.Fprintln(os.Stderr, "usage: agent-harness finding record|disposition ...")
+		os.Exit(2)
+	}
+}
+
+func runKnowledge(s *store.Store) {
+	if len(os.Args) < 3 {
+		fmt.Fprintln(os.Stderr, "usage: agent-harness knowledge propose|query ...")
+		os.Exit(2)
+	}
+	switch os.Args[2] {
+	case "propose":
+		f := flag.NewFlagSet("knowledge propose", flag.ExitOnError)
+		project := f.String("project", "", "project id")
+		kind := f.String("kind", "", "knowledge type")
+		scope := f.String("scope", "", "scope")
+		source := f.String("source", "", "evidence/source reference")
+		confidence := f.String("confidence", "", "low, medium, high or unknown")
+		proposition := f.String("proposition", "", "bounded proposition")
+		_ = f.Parse(os.Args[3:])
+		v, err := s.ProposeKnowledge(*project, *kind, *scope, *source, *confidence, *proposition)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(v))
+	case "query":
+		f := flag.NewFlagSet("knowledge query", flag.ExitOnError)
+		project := f.String("project", "", "project id")
+		terms := f.String("terms", "", "bounded search terms")
+		limit := f.Int("limit", 50, "maximum results")
+		_ = f.Parse(os.Args[3:])
+		v, err := s.QueryKnowledge(*project, *terms, *limit)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(v))
+	default:
+		fmt.Fprintln(os.Stderr, "usage: agent-harness knowledge propose|query ...")
+		os.Exit(2)
+	}
+}
+
+func runMCP(dbPath string) {
+	f := flag.NewFlagSet("mcp", flag.ExitOnError)
+	project := f.String("project", "", "explicit project scope")
+	db := f.String("db", dbPath, "local database path")
+	_ = f.Parse(os.Args[2:])
+	if strings.TrimSpace(*project) == "" {
+		fmt.Fprintln(os.Stderr, "--project required")
+		os.Exit(2)
+	}
+	s, err := store.Open(*db)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	defer s.Close()
+	if err := (&mcp.Server{Store: s, Project: *project}).Serve(os.Stdin, os.Stdout); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+}
+
+func runHook() {
+	f := flag.NewFlagSet("hook", flag.ExitOnError)
+	db := f.String("db", "", "local database path")
+	instance := f.String("instance", "", "enrolled instance id")
+	project := f.String("project", "", "optional project id")
+	session := f.String("session", "", "optional enrolled session id")
+	eventName := f.String("event", "", "native event name")
+	source := f.String("source-version", "", "native source version")
+	_ = f.Parse(os.Args[2:])
+	if *db == "" || *instance == "" || *eventName == "" {
+		fmt.Fprintln(os.Stderr, "--db, --instance and --event are required")
+		os.Exit(2)
+	}
+	raw, err := readHookInput(os.Stdin)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	event, normalizeErr := observe.Normalize(*instance, *project, *session, *eventName, *source, raw, time.Now().UTC())
+	root := os.Getenv("AGENT_HARNESS_STATE_ROOT")
+	if root == "" {
+		root = filepath.Join(os.Getenv("LOCALAPPDATA"), "AgentHarness", "instances")
+	}
+	validatedDB, err := validateScopedDBPath(root, *db)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(2)
+	}
+	s, openErr := store.Open(validatedDB)
+	if openErr != nil {
+		fmt.Fprintln(os.Stderr, openErr)
+		os.Exit(1)
+	}
+	defer s.Close()
+	id, duplicate, recordErr := s.RecordObservation(event)
+	if normalizeErr != nil {
+		fmt.Println(store.Marshal(map[string]any{"ok": false, "error": "INVALID_HOOK", "event": event}))
+		os.Exit(2)
+	}
+	if recordErr != nil {
+		fmt.Fprintln(os.Stderr, recordErr)
+		os.Exit(1)
+	}
+	fmt.Println(store.Marshal(map[string]any{"ok": true, "observation_id": id, "duplicate": duplicate, "event": event}))
+}
+
+func readHookInput(r io.Reader) ([]byte, error) {
+	type result struct {
+		data []byte
+		err  error
+	}
+	ch := make(chan result, 1)
+	go func() { b, err := io.ReadAll(io.LimitReader(r, observe.MaxHookBytes+1)); ch <- result{b, err} }()
+	select {
+	case v := <-ch:
+		return v.data, v.err
+	case <-time.After(2 * time.Second):
+		return nil, errors.New("hook input deadline exceeded")
+	}
+}
+
+func validateScopedDBPath(root, db string) (string, error) {
+	if root == "" || db == "" {
+		return "", errors.New("state root and db path are required")
+	}
+	if strings.HasPrefix(db, `\\`) || strings.HasPrefix(db, `//`) || strings.HasPrefix(db, `\\?\`) || strings.HasPrefix(db, `\\.\`) {
+		return "", errors.New("UNC/device db paths are not allowed")
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return "", err
+	}
+	if err = os.MkdirAll(rootAbs, 0700); err != nil {
+		return "", err
+	}
+	rootReal, err := filepath.EvalSymlinks(rootAbs)
+	if err != nil {
+		return "", err
+	}
+	dbAbs, err := filepath.Abs(db)
+	if err != nil {
+		return "", err
+	}
+	volume := filepath.VolumeName(dbAbs)
+	if strings.Contains(strings.TrimPrefix(dbAbs, volume), ":") {
+		return "", errors.New("alternate data streams are not allowed")
+	}
+	parentReal, err := filepath.EvalSymlinks(filepath.Dir(dbAbs))
+	if err != nil {
+		return "", errors.New("db parent must exist inside state root")
+	}
+	rootPrefix := strings.ToLower(filepath.Clean(rootReal) + string(os.PathSeparator))
+	if !strings.HasPrefix(strings.ToLower(filepath.Clean(parentReal)+string(os.PathSeparator)), rootPrefix) {
+		return "", errors.New("db must be inside AGENT_HARNESS_STATE_ROOT")
+	}
+	if _, statErr := os.Stat(dbAbs); statErr == nil {
+		dbReal, evalErr := filepath.EvalSymlinks(dbAbs)
+		if evalErr != nil {
+			return "", evalErr
+		}
+		if !strings.HasPrefix(strings.ToLower(filepath.Clean(dbReal)), rootPrefix) {
+			return "", errors.New("db resolves outside AGENT_HARNESS_STATE_ROOT")
+		}
+		return dbReal, nil
+	}
+	return filepath.Join(parentReal, filepath.Base(dbAbs)), nil
+}

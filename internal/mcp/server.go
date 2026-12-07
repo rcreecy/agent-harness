@@ -1,0 +1,229 @@
+package mcp
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"errors"
+	"io"
+	"strings"
+
+	"agent-harness/internal/store"
+)
+
+const MaxMessageBytes = 256 * 1024
+
+type Server struct {
+	Store   *store.Store
+	Project string
+}
+
+type request struct {
+	JSONRPC string          `json:"jsonrpc"`
+	ID      json.RawMessage `json:"id"`
+	Method  string          `json:"method"`
+	Params  json.RawMessage `json:"params"`
+}
+
+type response struct {
+	JSONRPC string      `json:"jsonrpc"`
+	ID      interface{} `json:"id,omitempty"`
+	Result  interface{} `json:"result,omitempty"`
+	Error   interface{} `json:"error,omitempty"`
+}
+
+func (s *Server) Serve(in io.Reader, out io.Writer) error {
+	scanner := bufio.NewScanner(in)
+	scanner.Buffer(make([]byte, 4096), MaxMessageBytes)
+	enc := json.NewEncoder(out)
+	for scanner.Scan() {
+		line := scanner.Bytes()
+		if len(line) == 0 {
+			continue
+		}
+		var req request
+		decoder := json.NewDecoder(bytes.NewReader(line))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&req); err != nil {
+			if err := enc.Encode(response{JSONRPC: "2.0", Error: rpcError(-32700, "invalid JSON")}); err != nil {
+				return err
+			}
+			continue
+		}
+		var trailing interface{}
+		if err := decoder.Decode(&trailing); err != io.EOF || !validID(req.ID) {
+			if len(req.ID) > 0 {
+				if err := enc.Encode(response{JSONRPC: "2.0", ID: nil, Error: rpcError(-32600, "invalid request framing or id")}); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		if req.JSONRPC != "2.0" || req.Method == "" {
+			if len(req.ID) > 0 {
+				if err := enc.Encode(response{JSONRPC: "2.0", ID: rawID(req.ID), Error: rpcError(-32600, "invalid request")}); err != nil {
+					return err
+				}
+			}
+			continue
+		}
+		result, err := s.dispatch(req.Method, req.Params)
+		if strings.HasPrefix(req.Method, "notifications/") || len(req.ID) == 0 {
+			continue
+		}
+		resp := response{JSONRPC: "2.0", ID: rawID(req.ID)}
+		if err != nil {
+			resp.Error = rpcError(-32602, err.Error())
+		} else {
+			resp.Result = result
+		}
+		if err := enc.Encode(resp); err != nil {
+			return err
+		}
+	}
+	return scanner.Err()
+}
+
+func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, error) {
+	switch method {
+	case "initialize":
+		return map[string]interface{}{
+			"protocolVersion": "2024-11-05",
+			"capabilities":    map[string]interface{}{"tools": map[string]interface{}{}},
+			"serverInfo":      map[string]string{"name": "agent-harness", "version": "0.1.0"},
+		}, nil
+	case "tools/list":
+		return map[string]interface{}{"tools": []interface{}{
+			map[string]interface{}{"name": "status_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
+			map[string]interface{}{"name": "task_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
+			map[string]interface{}{"name": "observation_get", "description": "Read the latest metadata-only hook observation for an enrolled session and project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string"}, "project_id", "session_id")},
+			map[string]interface{}{"name": "knowledge_query", "description": "Read proposed, provenance-bearing knowledge within the explicitly scoped project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "terms": "string"}, "project_id", "terms")},
+		}}, nil
+	case "tools/call":
+		var p struct {
+			Name      string                 `json:"name"`
+			Arguments map[string]interface{} `json:"arguments"`
+		}
+		decoder := json.NewDecoder(bytes.NewReader(raw))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&p); err != nil || p.Name == "" {
+			return nil, errors.New("tool name is required")
+		}
+		if p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" {
+			return nil, errors.New("tool is not available")
+		}
+		if err := validateArguments(p.Name, p.Arguments); err != nil {
+			return nil, err
+		}
+		project, _ := p.Arguments["project_id"].(string)
+		taskID, _ := p.Arguments["task_id"].(string)
+		sessionID, _ := p.Arguments["session_id"].(string)
+		if p.Name == "knowledge_query" {
+			if strings.TrimSpace(project) == "" || project != s.Project {
+				return nil, errors.New("project_id must match the configured project")
+			}
+			terms, _ := p.Arguments["terms"].(string)
+			knowledge, err := s.Store.QueryKnowledge(project, terms, 50)
+			if err != nil {
+				return nil, err
+			}
+			b, _ := json.Marshal(knowledge)
+			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": string(b)}}, "isError": false}, nil
+		}
+		if p.Name == "observation_get" {
+			if strings.TrimSpace(project) == "" || project != s.Project || strings.TrimSpace(sessionID) == "" {
+				return nil, errors.New("project_id must match the configured project and session_id is required")
+			}
+			observation, err := s.Store.LatestObservation(sessionID, project)
+			if err != nil {
+				return nil, err
+			}
+			b, _ := json.Marshal(observation)
+			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": string(b)}}, "isError": false}, nil
+		}
+		if strings.TrimSpace(project) == "" || project != s.Project || strings.TrimSpace(taskID) == "" {
+			return nil, errors.New("project_id must match the configured project and task_id is required")
+		}
+		status, err := s.Store.StatusForProject(taskID, project)
+		if err != nil {
+			return nil, errors.New("task not found")
+		}
+		b, _ := json.Marshal(status)
+		return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": string(b)}}, "isError": false}, nil
+	default:
+		return nil, errors.New("method not found")
+	}
+}
+
+func validateArguments(tool string, args map[string]interface{}) error {
+	if args == nil {
+		return errors.New("arguments are required")
+	}
+	required := map[string]bool{"project_id": true}
+	allowed := map[string]bool{"project_id": true}
+	if tool == "observation_get" {
+		required["session_id"] = true
+		allowed["session_id"] = true
+	} else if tool == "knowledge_query" {
+		required["terms"] = true
+		allowed["terms"] = true
+	} else {
+		required["task_id"] = true
+		allowed["task_id"] = true
+	}
+	for key := range args {
+		if !allowed[key] {
+			return errors.New("unknown tool argument")
+		}
+		if _, ok := args[key].(string); !ok {
+			return errors.New("tool arguments must be strings")
+		}
+	}
+	for key := range required {
+		value, ok := args[key].(string)
+		if !ok || strings.TrimSpace(value) == "" {
+			return errors.New("required tool argument is empty")
+		}
+	}
+	return nil
+}
+
+func objectSchema(properties map[string]string) map[string]interface{} {
+	return objectSchemaRequired(properties, "project_id", "task_id")
+}
+
+func objectSchemaRequired(properties map[string]string, required ...string) map[string]interface{} {
+	props := map[string]interface{}{}
+	for k, v := range properties {
+		props[k] = map[string]string{"type": v}
+	}
+	return map[string]interface{}{"type": "object", "properties": props, "required": required, "additionalProperties": false}
+}
+
+func rawID(raw json.RawMessage) interface{} {
+	var v interface{}
+	if json.Unmarshal(raw, &v) == nil {
+		return v
+	}
+	return nil
+}
+
+func validID(raw json.RawMessage) bool {
+	if len(raw) == 0 || string(raw) == "null" {
+		return true
+	}
+	var value interface{}
+	if json.Unmarshal(raw, &value) != nil {
+		return false
+	}
+	switch value.(type) {
+	case string, float64:
+		return true
+	default:
+		return false
+	}
+}
+
+func rpcError(code int, message string) map[string]interface{} {
+	return map[string]interface{}{"code": code, "message": message}
+}

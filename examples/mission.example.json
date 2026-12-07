@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "example_only": true,
+  "project_id": "f5e4d3c2-b1a0-4d11-8001-000000000001",
+  "mission_id": "f5e4d3c2-b1a0-4d11-8001-000000000002",
+  "version": 1,
+  "objective": "Demonstrate one local, deterministic vertical slice in a disposable repository.",
+  "authority_reference": "EXAMPLE-NOT-A-GRANT",
+  "scope": ["Implement a deterministic string-normalization function", "Run an approved local test recipe", "Produce a revision-bound handoff"],
+  "non_goals": ["Remote publication", "Network services", "New dependencies", "Existing project modifications"],
+  "deadline_utc": null,
+  "budget": {"max_dispatches": 4, "max_continuations": 2, "max_repair_rounds": 2, "max_concurrent_assignments": 1, "max_artifact_bytes": 16777216},
+  "tasks": [
+    {
+      "task_id": "f5e4d3c2-b1a0-4d11-8001-000000000003",
+      "objective": "Implement and test the specified deterministic behavior.",
+      "role": "implementer",
+      "dependencies": [],
+      "priority": 100,
+      "allowed_operations": ["read_enrolled_workspace", "edit_assigned_workspace", "run_approved_test_recipe", "submit_checkpoint", "submit_evidence", "handoff"],
+      "gates": [
+        {"gate_id": "G-TEST", "type": "structured_test_result", "mandatory": true, "required_assurance": "OBSERVED", "predicate": {"recipe_id": "approved-local-unit-tests", "exit_code": 0, "revision_match": true}},
+        {"gate_id": "G-REVIEW", "type": "semantic_review", "mandatory": true, "required_assurance": "DOCUMENTED_REVIEW_PROCESS", "predicate": {"scope": "exact candidate revision and stated behavior", "blocking_findings": 0}},
+        {"gate_id": "G-OWNERSHIP", "type": "handoff_reconciled", "mandatory": true, "predicate": {"unknown_mutations": 0, "writer_relinquished": true}}
+      ]
+    }
+  ],
+  "mission_acceptance": {"all_mandatory_tasks_accepted": true, "unresolved_material_findings": 0, "unknown_external_effects": 0}
+}

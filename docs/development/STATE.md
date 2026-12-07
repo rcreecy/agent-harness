@@ -1,0 +1,108 @@
+# Execution state — initial checkpoint
+
+**Baseline:** 0.1.0 | **Date:** 2026-12-06 | **Project:** Agent Harness
+
+## Current state
+
+- Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.
+- Host evidence: Windows 11 Pro build 26300, `CMDCNTR\\ryanc`, Git 2.52.0.windows.1, Codex CLI 0.173.0-alpha.4.1, Go 1.27.4 from `C:\dev\adguard-classifier\.tools\go\bin`, ripgrep 15.2.0. Go and SQLite CLI are not on PATH; the application uses the reviewed pure-Go `modernc.org/sqlite` v1.39.1 driver.
+- Scheduler source is identified at `C:\tools\agent-scheduler\agent-scheduler.ps1` (latest patched SHA-256 `847C855E6AA5D2A7F94C389C1D4B1943B1F20EE8C8D3A4542216B4FFDC353DC1`). The authorized patch adds durable registration/cancellation intent, canonical state roots, task identity/readback checks, submission/revision fencing, scoped uninstall, bounded in-flight reconciliation, and revision-checked cancellation. Health was observed PASS after patch: Task Scheduler Running and queue command available. Existing schedules count remains 2 and was not modified. A disposable Luna 5.6 CLI wake was subsequently observed through the Agent Harness adapter; automatic enablement remains scoped/disabled by default pending native hook/MCP and mobile gates.
+- Native Codex Desktop and iOS Remote, current subscription sign-in and native controls are mandatory target behavior. Actual installed capabilities and interoperability remain unknown.
+- Existing winbin-mcp agent sessions/jobs/source workspaces must not be disturbed.
+
+## Milestone tracker
+
+| Milestone | Status | Evidence / next |
+|---|---|---|
+| M0 | ACCEPTED/PARTIAL | Host/toolchain inventory and scheduler source review recorded; scheduler health, isolated validation and disposable native wake evidence pass; native Desktop/iOS product gates remain partial |
+| M1 | ACCEPTED (local core) | Go/SQLite durable vertical slice, restart, stale generation, duplicate claim, idempotent replay and independent review findings/remediation |
+| M2 | ACCEPTED/PARTIAL | Bounded metadata-only hook normalization and durable observation path pass local gates; read-only stdio MCP and a native `UserPromptSubmit` hook producer are verified in disposable Luna 5.6 runs; enrolled session/project correlation remains partial |
+| M3 | ACCEPTED/PARTIAL | Scheduler source patched; lab race/reconcile tests pass; disposable `gpt-5.6-luna` CLI target received the fixed reconcile wake and returned `NATIVE_WAKE_OBSERVED`; adapter remains disabled by default pending broader native gates |
+| M4 | ACCEPTED/PARTIAL | Disposable iPhone Remote MCP supervision is evidenced by the operator screenshot; exact-revision/finding lifecycle and hook coverage remain incomplete |
+| M5 | ACCEPTED/PARTIAL | Failure/recovery, backup/restore, artifact integrity, pause fencing, unknown-outbox inspection, resource bounds, and bounded endurance sample pass; 24-hour endurance and production enrollment remain unclaimed |
+
+## Execution checkpoint template
+
+At each meaningful boundary update rather than append repetitive status:
+
+- Date/time; current milestone; local revision/dirty snapshot; actual scope and authorized operation.
+- Completed requirements and verification IDs; artifact references; commands and actual results; independent review provenance or explicitly unavailable.
+- Active work, owner/session if applicable, policy version, outstanding delivery/side-effect uncertainty, budget consumed/remaining.
+- P0/P1 findings; deferred nonblocking findings; blockers and exact unblock triggers.
+- Next smallest independent task; remaining scope; acceptance disposition.
+
+## 2026-12-06 checkpoint — M0/M1
+
+- Scope: extracted specification, inventoried host/toolchain, performed targeted scheduler discovery, implemented and tested local M1 core only. No native Codex messaging, hooks, MCP, scheduler adapter, automatic wake-up, network listener, or live project enrollment.
+- Evidence: `go test ./...` PASS; `go vet ./...` PASS; `go build -trimpath -o bin/agent-harness.exe ./cmd/agent-harness` PASS; disposable `agent-harness.exe doctor` reports `mode=manual`, `scheduler=UNKNOWN`, `network_listener=false`; disposable `demo` reaches `ACCEPTED` at generation 1. Tests cover restart recovery, stale generation denial, duplicate claim denial, idempotent claim replay, deterministic gate evidence requirement, and transactional event/outbox writes.
+- Dependency/source: `modernc.org/sqlite v1.39.1` and its checksummed transitive module set from `go.mod`/`go.sum`; no Symphony dependency. Build used Go 1.27.4 on Windows amd64.
+- Review: independent reviewer found P1 defects across two review rounds; all reported blockers were remediated (idempotent replay ordering, assignment/evidence binding, persisted gate/outcome and assurance checks, enrolled-session enforcement). Local post-remediation gates pass; independent verification of the final patch is not claimed. No independent native or mobile evidence exists.
+- Deferred review risks: caller-supplied DB path root enforcement and explicit versioned migration metadata remain P2 follow-ups for the operational/storage milestone; they are not claimed verified.
+- Blockers: native hooks/MCP and iPhone supervision remain unobserved. Closed Desktop-owned thread activation remains unsupported. Automatic scheduler enablement stays scoped/disabled by default until those gates are satisfied; M1 local core remains accepted.
+
+## 2026-12-06 checkpoint — M2 local observation slice
+
+- Scope: added `hook` CLI, bounded JSON metadata normalization, correlation IDs, payload digest, scope-aware dedupe, durable observation records, transactional observation/outbox event, enrolled session/project binding, and metadata-only rejection records. No raw hook payload or transcript is stored.
+- Evidence: `go test ./...` PASS; `go vet ./...` PASS; trimmed Windows build PASS. Disposable CLI probe PASS for first observation, duplicate replay with same observation ID, malformed JSON rejection with `rejected_payload`, and out-of-scope DB rejection. Tests cover unknown event degradation, metadata overflow, cross-session dedupe separation, scoped session binding, malformed rejection persistence, and path containment.
+- Runtime contract: `agent-harness hook --db <scoped-db> --instance <id> --event <name>` reads at most 1 MiB plus one byte, applies a 2-second input deadline, stores only bounded metadata/digest, and reports `INVALID_HOOK` for rejected input. State root defaults to `%LOCALAPPDATA%\AgentHarness\instances` and may be explicitly set for disposable lab fixtures.
+- Review: separate review-agent pass supplied P1 findings; all reported blockers were remediated and local gates rerun. Review-agent environment reported Go unavailable, so its final output is source review only; independent execution of the final patch is not claimed.
+- Limitations: native hook schema/correlation, stdio MCP protocol interoperability, actual Desktop session enrollment, and iPhone supervision remain UNKNOWN. Hook observation is cooperative and advisory, not a security boundary.
+
+## 2026-12-07 checkpoint — scheduler remediation / M3 native disposable wake
+
+- Authorized operation: created `lab\scheduler` disposable copy and fake queue transport; patched maintained `C:\tools\agent-scheduler\agent-scheduler.ps1`. No live scheduler jobs, watchdog registration, winbin-mcp sessions, or Codex private state were changed.
+- Lab evidence: baseline concurrent-run test reproduced duplicate delivery (`queueInvocations=2`); patched copy passed with `queueInvocations=1`. Cancellation race passed with final `status=canceled` and `deliveryState=canceled_after_submission_unknown`. In-flight reconciliation fixture passed with `status=unknown`, `delivery=unknown`. Both patched source copies parse successfully. Lab orphan tasks were verified against the lab script path and removed; no live tasks were removed.
+- Agent Harness adapter: `internal/scheduler` now pins the maintained script path, requires a non-empty reuse evidence reference and enrolled coordinator thread, emits only a fixed reconcile directive, supports inspect/readback, and carries a revision fence for cancellation. Adapter defaults disabled until reuse evidence and native delivery are verified.
+- Maintained-host evidence: scheduler `health` PASS after patch; Task Scheduler `Running`, queue command `true`; the two pre-existing schedule records were not modified. The disposable native probe added one canceled record, which remains auditable in scheduler state; its OS task was cleaned up.
+- Native disposable evidence: with explicit approval, `codex exec -m gpt-5.6-luna` created a read-only disposable target; the Agent Harness native probe registered a one-shot wake, observed scheduler completion as `completed_unknown/turn_start_unknown`, and cleaned up the task. Resuming the same CLI thread produced `Authoritative state reconciled once; no dispatch issued.` and `NATIVE_WAKE_OBSERVED`. No live watchdog or winbin-mcp schedule was changed.
+- Final gates: local `go test ./...`, `go vet ./...`, and trimmed Windows build PASS after the final patch; maintained scheduler parse/health PASS. Native hook/MCP correlation and actual iPhone Remote supervision remain UNKNOWN and require operator-observed disposable targets. Legacy schedules created before revision-bearing task arguments may remain non-cancellable until explicitly renewed; this is intentionally surfaced as `cancel_unknown` rather than force-removed.
+
+## 2026-12-07 checkpoint — M2 stdio MCP probe
+
+- Implemented the smallest read-only stdio MCP surface: `initialize`, `tools/list`, `status_get`, and `task_get`, with a 256 KiB line bound and explicit project scope. Local unit tests and native build pass.
+- Native CLI probe used per-invocation configuration only, with a disposable fixed-argument wrapper and lab database. Codex discovered `agent_harness` and issued `status_get`; the call was refused because the run used `approval=never` and native Codex required approval for the MCP tool. No approval bypass was used and no global MCP configuration changed.
+- Exact blocker: rerun the disposable MCP probe in an interactive/native-approved context, then invoke the same read-only tool from the disposable iOS Remote session. Hook correlation remains pending because no native hook producer has been configured or observed.
+- Approved native MCP evidence: rerun with `codex exec --approve-for-me` returned `MCP_NATIVE_APPROVED_OK`; Codex recorded a completed `status_get` call with scoped task state `ACCEPTED`, generation `1`, version `4`. The project-local disposable config was trusted only for this lab probe; no global MCP configuration changed.
+
+## 2026-12-07 checkpoint — iPhone Remote MCP observation
+
+- Operator-provided iPhone screenshot (`Photo 1.jpg`) shows the actual native Remote session `Test MCP connectivity` in project `native-mcp`, reporting “Agent harness MCP connectivity is working” and a successful probe against project `lab`: task `ffe335eb-c350-416d-a30e-9e6aed85b30e`, state `ACCEPTED`, generation `1`, version `4`.
+- Disposition: native iOS MCP read observation is `VERIFIED` for this disposable target as operator-provided evidence. It does not prove native hook delivery/correlation, independent reviewer identity, or production enrollment.
+- Two-way coordination evidence: queued test message `01a24ea8-8878-7bb0-8c19-189581eb9505` was answered by the connected native-MCP session with exact values `state=ACCEPTED`, `generation=1`, `version=4`. The thread remained under its native active-writer ownership; no competing resume was forced.
+
+## 2026-12-07 checkpoint — native hook producer probe
+
+- Official installed hook schema was verified against the current Codex hooks documentation: trusted project `.codex/hooks.json`, structured stdin, `UserPromptSubmit` and `SessionStart` command events, and explicit hook trust review.
+- Disposable native run used project-local hook configuration and explicitly authorized hook-trust bypass. `UserPromptSubmit` fired; the metadata-only bridge returned `bridge_exit=0`, `observation_ok=true`, `observation_id_present=true`, and `duplicate=false`. The same turn completed the MCP read with `state=ACCEPTED`, `generation=1`, `version=4`.
+- Limitation: the probe intentionally omitted project/session binding because the operator enrollment API is not yet exposed in the CLI. Native producer and durable observation are verified; enrolled native session/project correlation remains `UNKNOWN/PARTIAL`. No raw hook payload or transcript was persisted.
+- Enrollment-bound evidence: disposable thread `01a24eb4-6eb9-7a40-ab4e-a1399a109b42` was rejected before enrollment, then explicitly enrolled to project `lab` with `session enroll`; resume returned `ENROLLMENT_BOUND`, and the native hook marker reported `bridge_exit=0`, `observation_ok=true`, observation ID present, `duplicate=false`. This verifies the local enrolled correlation path without auto-enrollment.
+- Observation readback evidence: native Codex called the new scoped `observation_get` tool for the enrolled disposable session and received `event_name=UserPromptSubmit`, `coverage=observed_metadata_only`, `unsupported=false`, with an observation ID. The identical readback is queued to the active iOS thread as message `01a24eb6-b7b8-7ca3-b73e-818c287fdcb5`.
+- iOS follow-up evidence: operator screenshot shows the active native thread still returns `status_get` values `ACCEPTED / generation 1 / version 4`, but reports `observation_get` unavailable because its connected Agent Harness MCP surface is stale. Refresh/reconnect is queued as message `01a24eb7-8e95-7f02-bdad-694309a7bb0f`; no claim of iOS hook readback is made.
+- Compatibility fallback: `status_get` now includes a bounded project-scoped `hook_observation` summary when available; local tests pass. A final status-only readback is queued to the iOS thread as message `01a24eb9-465a-7cd0-b3be-7d865dd213b6` to avoid requiring MCP surface refresh.
+- Scope remediation and fresh-process evidence: `status_get` now rejects task/project mismatches. A new correctly scoped `lab` task `6cc2f30c-078c-419c-9911-4ffb103c6642` was verified through a fresh MCP process with `ACCEPTED / 1 / 4` plus `UserPromptSubmit`, `observed_metadata_only`, `unsupported=false`. The corrected iOS probe is queued as `01a24ebb-b4ec-7192-8118-73c23cc0a515`.
+- Final iOS result: the active thread returned `ACCEPTED / 1 / 4` for the corrected task but still omitted `hook_observation`; event name, coverage and unsupported remain unavailable. This confirms the active iOS MCP process has not reloaded the updated Agent Harness binary. No further in-thread refresh control is exposed.
+- Refreshed iOS result: a new native-MCP session returned `state=ACCEPTED`, `generation=1`, `version=4`, with `hook_observation.present=true`, `event_name=UserPromptSubmit`, `coverage=observed_metadata_only`, and `unsupported=false`. The stale-process blocker is cleared for a fresh disposable native-MCP session.
+
+## 2026-12-07 checkpoint — M4 finding lifecycle / compatibility retry
+
+- Implemented durable finding records and dispositions with exact source revision, invariant, impact, confidence, optimistic version fencing, structured current-revision/applicability evidence, and restricted assurance. Added operator-only `finding record` / `finding disposition` CLI paths; no finding mutation is exposed through MCP without a stronger caller/session mutation contract.
+- Implemented provenance-bearing `knowledge propose/query`; proposals remain `PROPOSED` and queries are project-scoped. Added project-bound CLI status and strict MCP framing/argument validation.
+- Added project-bound status validation and bounded `hook_observation` summary compatibility in `status_get`. Local tests, vet, and Windows build pass.
+- Disposable lab MCP processes holding the updated executable were stopped by exact command-line scope only; no live scheduler or winbin-mcp process was touched. Retry message `01a24ec3-617a-7ff1-a9d8-5b1aed6b07e7` was queued to the active native thread.
+- Independent review found P1 cross-project claim/finding scope and weak finding evidence validation, plus P2 MCP argument validation. Repairs now enforce enrolled session/project match, task/finding project match, structured current-revision/applicability/assurance evidence, nullable project-level findings, enum validation, and strict MCP fields. Post-repair `go test ./...`, `go vet ./...`, and build pass. The reviewer did not rerun after the second repair round; no independent final acceptance claim is made.
+- Final narrow independent review passed after the complete repair set: JSON-RPC framing/IDs, mission immutability, claim replay authority, project-scoped CLI status, evidence assurance, nullable finding output, and `knowledge_query` all passed. Reviewer independently ran `go test ./... -count=1`, `go vet ./...`, and trimmed build; no P0/P1 findings.
+
+## 2026-12-07 checkpoint — M5 backup/restore slice
+
+- Added non-destructive `backup` and `restore` CLI operations using SQLite `VACUUM INTO`, source/destination integrity checks, and refusal to overwrite an existing destination.
+- Evidence: store tests and disposable CLI run both passed; backup and restored databases reported `integrity=ok`. No live or production database was used.
+- Remaining M5 scope: corruption/disk-full fixtures, artifact recovery, resource bounds, and bounded endurance. Production restore/autostart remains disabled.
+- M5 follow-up evidence: corrupted backup fixture was rejected by integrity validation. A disposable 100-event `UserPromptSubmit` hook probe completed successfully with p95 `30.91 ms` and max `58.68 ms`; this is a single local sample, not endurance or production readiness.
+
+## 2026-12-07 checkpoint — M5 local/disposable acceptance
+
+- Final M5 review PASS: `go test ./... -count=1`, `go vet ./...`, and trimmed Windows build pass. Restore validates application schema marker, required tables/runtime rows, artifact manifests and SHA-256 hashes; restored dispatch is paused with generation increment; pending outbox entries become `UNKNOWN`; task mutations are fenced while paused; unknown outbox items and orphan artifacts are reportable; artifact copy is bounded per-file and in total.
+- Failure fixtures PASS: corrupted backup, foreign SQLite database, existing destination, invalid destination shape, and orphan artifact reporting. Endurance sample PASS: 1,000/1,000 inert hook events, 25.69 seconds, 38.93 events/sec, 2.2 MB database.
+- Race detector is unsupported on this host because Go race requires CGO and the approved toolchain has CGO disabled. A 24-hour endurance run was not performed. Production enrollment, autostart, and live scheduler enablement remain disabled by authority and scope.
+
+Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.

@@ -1,0 +1,171 @@
+# Agent Harness
+
+Agent Harness is a local, Windows-first companion for native Codex. It provides durable mission, task, session, evidence, finding, hook-observation, recovery, and acceptance records without replacing Codex inference, permissions, approvals, compaction, Desktop, or iOS Remote.
+
+The current implementation is suitable for local and disposable lab use. Production enrollment, automatic dispatch, autostart, and live-agent integration remain disabled by default.
+
+## Safety boundary
+
+Agent Harness is a cooperative governance layer, not a sandbox or authentication perimeter. Native Codex and operating-system approvals remain authoritative. Hooks are advisory observation, not enforcement. Do not use caller-supplied IDs, thread claims, or model messages as proof of independent authority.
+
+The harness does not integrate with Symphony, does not replace the standalone scheduler, and must not be connected to active `winbin-mcp` agents without separate authorization.
+
+## Requirements
+
+- Windows 10/11 amd64.
+- Go 1.27 or compatible. The validated host uses `C:\dev\adguard-classifier\.tools\go\bin\go.exe`.
+- Native Codex CLI for optional MCP, hook, scheduler, and iOS Remote tests.
+- No SQLite CLI is required; the application uses the pinned pure-Go `modernc.org/sqlite` driver.
+
+## Build
+
+From `C:\dev\agent-harness`:
+
+```powershell
+$go = 'C:\dev\adguard-classifier\.tools\go\bin\go.exe'
+& $go fmt ./...
+& $go test ./...
+& $go vet ./...
+& $go build -trimpath -o .\bin\agent-harness.exe .\cmd\agent-harness
+```
+
+The executable is `.inagent-harness.exe`. Keep runtime databases outside source control.
+
+## Runtime state
+
+Use a separate database and state root for each disposable project or test:
+
+```powershell
+$env:AGENT_HARNESS_DB = 'C:\dev\agent-harness\lab\native-mcp\harness.db'
+$env:AGENT_HARNESS_STATE_ROOT = 'C:\dev\agent-harness\lab\native-mcp'
+```
+
+The hook command requires its database to resolve under `AGENT_HARNESS_STATE_ROOT`.
+
+## Core commands
+
+```powershell
+# Read-only capability summary
+.\bin\agent-harness.exe doctor
+
+# Create and accept a synthetic mission
+.\bin\agent-harness.exe demo --project lab
+
+# Read one task, with mandatory project scope
+.\bin\agent-harness.exe status --project lab --task <TASK_ID>
+
+# Explicitly enroll a native session; there is no automatic enrollment
+.\bin\agent-harness.exe session enroll --session <NATIVE_SESSION_ID> --project lab
+```
+
+## Hook observation
+
+The hook bridge accepts bounded JSON on stdin and stores metadata only. It does not retain raw prompts, transcripts, credentials, or arbitrary command text.
+
+```powershell
+'{"turn_id":"turn-1"}' |
+  .\bin\agent-harness.exe hook `
+    --db $env:AGENT_HARNESS_DB `
+    --instance lab `
+    --project lab `
+    --session <ENROLLED_SESSION_ID> `
+    --event UserPromptSubmit `
+    --source-version codex
+```
+
+Project-scoped observations require an enrolled session bound to the same project. Unknown or malformed events become explicit metadata-only rejection records.
+
+## MCP
+
+Run a project-scoped stdio MCP server:
+
+```powershell
+.\bin\agent-harness.exe mcp --project lab --db $env:AGENT_HARNESS_DB
+```
+
+The read-only MCP surface includes:
+
+- `status_get` / `task_get` — project-scoped task state;
+- `observation_get` — latest metadata-only hook observation for an enrolled session;
+- `knowledge_query` — provenance-bearing proposed knowledge.
+
+MCP requests are bounded and strictly validated. Mutating finding and knowledge operations remain operator CLI paths until a stronger caller/session mutation contract is available.
+
+## Findings and knowledge
+
+```powershell
+# Record a finding against an exact source revision
+.\bin\agent-harness.exe finding record `
+  --project lab --revision rev-1 `
+  --invariant 'required evidence is present' `
+  --impact P2 --confidence high
+
+# Dispose it with revision, applicability, reference, and assurance evidence
+.\bin\agent-harness.exe finding disposition `
+  --id <FINDING_ID> --project lab --version 1 `
+  --current-revision rev-1 --disposition VERIFIED `
+  --evidence 'revision=rev-1;applies_to=rev-1;ref=lab-test;assurance=OBSERVED'
+
+# Propose and query bounded knowledge; proposals never become facts automatically
+.\bin\agent-harness.exe knowledge propose `
+  --project lab --kind decision --scope M4 --source evidence-1 `
+  --confidence high --proposition 'hook coverage is metadata-only'
+.\bin\agent-harness.exe knowledge query --project lab --terms hook
+```
+
+## Backup and restore
+
+Backups and restores never overwrite an existing destination. Restored databases are paused, receive a new recovery generation, and convert pending outbox work to `UNKNOWN` until reconciled.
+
+```powershell
+.\bin\agent-harness.exe backup --out C:\lab\backup.db
+.\bin\agent-harness.exe restore --in C:\lab\backup.db --out C:\lab\restored.db
+```
+
+For artifact manifests and files, pass an artifact root to both operations:
+
+```powershell
+.\bin\agent-harness.exe backup --out C:\lab\backup.db --artifacts C:\lab\artifacts
+.\bin\agent-harness.exe restore --in C:\lab\backup.db --out C:\lab\restored.db --artifacts C:\lab\restored-artifacts
+```
+
+Artifact files are bounded per file and in total, and manifest hashes are verified after restore. Orphan artifacts and unknown outbox entries are reported; they are not silently deleted or replayed.
+
+## Native Codex and iOS Remote testing
+
+Use only a disposable project and an explicitly enrolled session. A project-local MCP configuration must be trusted and reviewed by the operator. Native tests should report task state, generation, version, hook event, coverage, unsupported status, and session/project binding.
+
+The validated disposable path has demonstrated native Luna 5.6 CLI MCP calls, `UserPromptSubmit` hook capture, and iPhone Remote MCP readback. A stale native MCP process may require a new disposable session; the harness does not force-restart a connected native thread.
+
+## Scheduler policy
+
+The existing standalone scheduler at `C:\tools\agent-scheduler` is a temporal trigger only. Agent Harness owns admission, reconciliation, authority, and task state. Scheduler reuse is capability-gated, tested in disposable namespaces, and disabled by default until required evidence exists. Do not modify existing schedules or use the scheduler to dispatch arbitrary task directives.
+
+## Validation
+
+The standard local gate is:
+
+```powershell
+$go = 'C:\dev\adguard-classifier\.tools\go\bin\go.exe'
+& $go test ./... -count=1
+& $go vet ./...
+& $go build -trimpath -o .\bin\agent-harness.exe .\cmd\agent-harness
+```
+
+Current lab evidence also covers corruption rejection, foreign-database rejection, destination overwrite protection, artifact hash/copy bounds, paused restore fencing, unknown outbox inspection, orphan reporting, and a 1,000-event inert hook sample. The Go race detector is unavailable on the validated host because CGO is disabled.
+
+## Documentation map
+
+- [AGENTS.md](AGENTS.md) — execution and authority contract
+- [Requirements](docs/REQUIREMENTS.md) — normative scope and non-goals
+- [Architecture](docs/ARCHITECTURE.md) — components and authority boundaries
+- [Contracts](docs/CONTRACTS.md) — CLI, MCP, hook, and data semantics
+- [Codex integration](docs/CODEX-INTEGRATION.md) — native hooks, MCP, queue, and Remote
+- [Scheduler](docs/SCHEDULER.md) — reuse and safety rules
+- [Security](docs/SECURITY.md) — trust boundaries and limitations
+- [Verification](docs/VERIFICATION.md) — acceptance matrix
+- [Roadmap](docs/ROADMAP.md) — milestone exit gates
+- [State](docs/development/STATE.md) — factual execution state and evidence
+- [Research ledger](docs/development/RESEARCH.md) — capability findings and unknowns
+
+Do not treat a successful command exit, fixture result, or model assertion as proof of production readiness. Consult the state and research ledgers for the current evidence disposition.

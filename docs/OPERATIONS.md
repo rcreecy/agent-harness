@@ -1,0 +1,56 @@
+# Operations and mobile workflow
+
+## Install and operate in controlled phases
+
+1. Work in `C:\dev\agent-harness` only; do not create a remote or modify existing source trees. Build/test locally, using pinned toolchain and dependencies. Use a disposable project and a separate private runtime instance named `lab`.
+2. Run read-only `doctor`, review host compatibility and scheduler discovery report. Start the foreground service under the existing interactive user. Verify instance lock, private state, no listener, IPC access scope and rollback instructions.
+3. Register a disposable repository and enroll only disposable native Desktop threads. Generate project-scoped hook and MCP configuration as preview; install/trust only within authorized disposable project, and require the user to approve native trust/permission prompts. Do not merge into global `~/.codex` configuration or disrupt other projects.
+4. Use a synthetic mission with small deterministic feature and local tests. Start/inspect/handoff from native Desktop, then repeat using actual iPhone Remote. Record evidence and limitations. Do not require a separate PWA; Tailscale is existing infrastructure but not needed by v1 Agent Harness, and no endpoint is exposed.
+5. Enable native dispatch and scheduler adapter only after their capability gates pass. Use namespace isolation, bounded test trigger, observe actual delivery, verify cleanup. No active winbin-mcp threads or scheduler jobs.
+6. Run bounded failure-injection and endurance test with inert workloads first. Real unattended Codex runs require explicit usage budget and permission; no unlimited overnight loop. Stop at missing user approval or plan limit.
+7. Consider optional user-session startup only after validation and explicit authorization. Do not assume Windows Service Session 0 has Desktop access. Existing scheduler may already have suitable process supervision; review without altering it. Do not add a competing timer; a startup launcher (if separately approved) is not a task scheduler. Document manual startup/recovery before persistence.
+
+## Status contract for iOS
+
+Native session can invoke `status_get` or local CLI; output compact and mobile-readable. Example (synthetic):
+
+```
+Agent Harness | lab | mission M-1 | ACTIVE | observation age 12s
+Tasks: ready=1 running=1 verifying=0 waiting=1 blocked=0 accepted=2
+Delivery: one unconfirmed; no blind retry
+Evidence: two required gates remain; no confirmed P0/P1 findings
+Scheduler: VERIFIED in lab; next trigger 21:05Z; expires 21:30Z
+Next: T-7 -> review after test evidence; T-8 independent ready
+Human action: none
+Coverage: hooks partial; independent test required for acceptance
+```
+
+When values unknown, report `unknown`; no invented percentages, token cost or uptime. Show exact next action, elapsed/remaining budget where measured, blocked prerequisites, unresolved delivery and capability status. Prefer summary under 2 KiB, details on demand. Native Desktop/mobile remains sole interaction UI in initial scope. User can request pause, status, plan or approve native prompts; any grant change uses an explicit human-controlled procedure, not automatic interpretation of agent text.
+
+## Restart and failure runbook
+
+| Condition | Response |
+|---|---|
+| Service restart | Acquire exclusive instance lock; validate schema and state, reconcile pending external operations, then process eligible events; do not replay ATTEMPTING as new send |
+| Codex host/daemon unavailable | Record capability unavailable and delivery state; pause dependent work; no second server or unauthorized restart |
+| Hook or MCP outage | Mark observation gap when detected; native session can continue under native controls; required acceptance remains unresolved until actual evidence recovered |
+| Scheduler unavailable | Disable auto wake; keep manual/material-event reconciliation; no duplicate temporal engine |
+| Unknown queue/registration/cancel outcome | Inspect actual target/scheduler state, record evidence; if cannot resolve, quarantine and request operator decision |
+| Expired assignment/unknown writer | Do not take over; verify thread and Git/workspace ownership; use independent clean workspace only if scope allows and old ownership safely fenced |
+| Authority revoked/paused or usage limit | Cancel future eligible triggers where safely verified, invalidate pending directives, stop new dispatch; reconcile in-flight effects; never auto-resume against explicit interruption |
+| Database corruption/disk full | Pause service mutations/dispatch; preserve diagnostic copy, no auto-delete; restore validated backup with operator approval |
+| Artifact missing or mismatched | Quarantine evidence, invalidate dependent gates, reproduce narrowly if authorized |
+
+Backups use supported consistent SQLite backup mechanism plus artifact manifest; include schema/runtime version, hashes, backup time, last sequence, and verify a restore into a separate disposable state root. Keep backups private. Restore can resurrect stale intent; restored instance begins paused with new instance generation and reconciles external delivery/registration before reactivation. Do not restore over live DB automatically. Default retention proposal: 30 days for nonessential diagnostic metadata, preserve task/acceptance/evidence referenced by active mission, and keep tombstones/dedupe keys for at least the maximum retry/replay horizon. Explicit operator review before deleting referenced artifacts; document measured storage and retention decisions.
+
+## Metrics (not goals to optimize at expense of correctness)
+
+- Runnable task stranded past approved reconcile deadline, count and age; denominator eligible tasks.
+- Delivery intents, definitive failures, unconfirmed/unknown and duplicate effects (distinct). Time to confirmed observation, not CLI exit.
+- Safe recoveries / attempted recovery scenarios; report actual sample size and failure classes.
+- Acceptance-to-handoff latency, repair rounds per accepted task, nonblocking remediation ratio, scope expansions.
+- Findings verified but unclosed, reopened tasks and escaped P0/P1 defects.
+- Human operational interventions per mission/hour of active execution; distinguish human product/authority decisions from routine recovery.
+- Hook ingestion coverage/latency, DB/storage growth, outstanding queues, token usage only when native telemetry supplies it.
+
+Baseline prior workflow from actual available data if authorized; otherwise label unknown. Compare in matched lab tasks with fixed objective, policy, model and time budgets where possible; report sample size and confounders. Proposed thresholds in VERIFICATION are acceptance targets, not results or evidence of improvement.

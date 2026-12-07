@@ -1,0 +1,947 @@
+package store
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"agent-harness/internal/core"
+	"agent-harness/internal/observe"
+	_ "modernc.org/sqlite"
+)
+
+type Store struct{ db *sql.DB }
+
+const MaxArtifactBytes = 16 << 20
+const MaxArtifactCopyBytes = 64 << 20
+
+func Open(path string) (*Store, error) {
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(2000)&_pragma=synchronous(FULL)")
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	s := &Store{db: db}
+	if err := s.migrate(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+func (s *Store) Close() error { return s.db.Close() }
+
+func (s *Store) RegisterArtifact(projectID, taskID, root, relativePath string) (map[string]any, error) {
+	if projectID == "" || root == "" || relativePath == "" {
+		return nil, errors.New("project, artifact root and relative path are required")
+	}
+	clean := filepath.Clean(relativePath)
+	if filepath.IsAbs(relativePath) || clean == "." || clean == ".." || strings.HasPrefix(clean, ".."+string(os.PathSeparator)) {
+		return nil, errors.New("artifact path escapes root")
+	}
+	rootAbs, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	path := filepath.Join(rootAbs, clean)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > MaxArtifactBytes {
+		return nil, errors.New("artifact exceeds size limit")
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(data))
+	id := core.NewID()
+	if _, err = s.db.Exec(`INSERT INTO artifact_manifest(id,project_id,task_id,relative_path,sha256,size,created_at) VALUES(?,?,?,?,?,?,?) ON CONFLICT(project_id,relative_path) DO UPDATE SET task_id=excluded.task_id,sha256=excluded.sha256,size=excluded.size`, id, projectID, taskID, clean, digest, len(data), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return nil, err
+	}
+	return map[string]any{"artifact_id": id, "project_id": projectID, "task_id": taskID, "relative_path": clean, "sha256": digest, "size": len(data)}, nil
+}
+
+func (s *Store) RecoveryStatus(artifactRoot string) (map[string]any, error) {
+	var mode, generation string
+	if err := s.db.QueryRow(`SELECT value FROM runtime_state WHERE key='dispatch_mode'`).Scan(&mode); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRow(`SELECT value FROM runtime_state WHERE key='generation'`).Scan(&generation); err != nil {
+		return nil, err
+	}
+	var unknownOutbox int
+	if err := s.db.QueryRow(`SELECT count(*) FROM outbox WHERE state='UNKNOWN'`).Scan(&unknownOutbox); err != nil {
+		return nil, err
+	}
+	orphans, err := s.findOrphanArtifacts(artifactRoot)
+	if err != nil {
+		return nil, err
+	}
+	unknowns, err := s.UnknownOutbox()
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"dispatch_mode": mode, "generation": generation, "unknown_outbox": unknownOutbox, "unknown_outbox_items": unknowns, "orphan_artifacts": orphans}, nil
+}
+
+func (s *Store) UnknownOutbox() ([]map[string]any, error) {
+	rows, err := s.db.Query(`SELECT id,kind,created_at FROM outbox WHERE state='UNKNOWN' ORDER BY created_at LIMIT 50`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []map[string]any{}
+	for rows.Next() {
+		var id, kind, createdAt string
+		if err := rows.Scan(&id, &kind, &createdAt); err != nil {
+			return nil, err
+		}
+		items = append(items, map[string]any{"outbox_id": id, "kind": kind, "created_at": createdAt, "disposition": "UNKNOWN_REQUIRES_RECONCILIATION"})
+	}
+	return items, rows.Err()
+}
+
+func (s *Store) findOrphanArtifacts(root string) ([]string, error) {
+	if root == "" {
+		return []string{}, nil
+	}
+	known := map[string]bool{}
+	rows, err := s.db.Query(`SELECT relative_path FROM artifact_manifest`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var path string
+		if err := rows.Scan(&path); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		known[filepath.Clean(path)] = true
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	orphans := []string{}
+	if _, err := os.Stat(root); errors.Is(err, os.ErrNotExist) {
+		return orphans, nil
+	}
+	err = filepath.Walk(root, func(path string, info os.FileInfo, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if info.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(root, path)
+		if err != nil {
+			return err
+		}
+		if !known[filepath.Clean(rel)] {
+			orphans = append(orphans, filepath.Clean(rel))
+		}
+		return nil
+	})
+	return orphans, err
+}
+
+func (s *Store) Backup(destination string) error {
+	return s.BackupWithArtifacts(destination, "")
+}
+
+func (s *Store) BackupWithArtifacts(destination, artifactRoot string) error {
+	if err := validateNewDatabasePath(destination); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`VACUUM INTO ?`, destination); err != nil {
+		return err
+	}
+	if artifactRoot != "" {
+		if err := copyTree(artifactRoot, destination+".artifacts"); err != nil {
+			return err
+		}
+	}
+	return verifyDatabaseIntegrity(destination)
+}
+
+func Restore(source, destination string) error {
+	return RestoreWithArtifacts(source, destination, "")
+}
+
+func RestoreWithArtifacts(source, destination, artifactRoot string) error {
+	if _, err := os.Stat(source); err != nil {
+		return err
+	}
+	if err := validateNewDatabasePath(destination); err != nil {
+		return err
+	}
+	db, err := sql.Open("sqlite", "file:"+source+"?mode=ro")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var integrity string
+	if err = db.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		return err
+	}
+	if integrity != "ok" {
+		return fmt.Errorf("source integrity check failed: %s", integrity)
+	}
+	if err = validateApplicationSchema(db); err != nil {
+		return err
+	}
+	if _, err = db.Exec(`VACUUM INTO ?`, destination); err != nil {
+		return err
+	}
+	if err = markRestoredPaused(destination); err != nil {
+		return err
+	}
+	if artifactRoot != "" && fileExists(source+".artifacts") {
+		if err = copyTree(source+".artifacts", artifactRoot); err != nil {
+			return err
+		}
+	}
+	if err = verifyDatabaseIntegrity(destination); err != nil {
+		return err
+	}
+	return verifyArtifactManifests(destination, artifactRoot)
+}
+
+func validateNewDatabasePath(path string) error {
+	if strings.TrimSpace(path) == "" {
+		return errors.New("database path is required")
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	if _, err = os.Stat(abs); err == nil {
+		return errors.New("destination already exists")
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err = os.MkdirAll(filepath.Dir(abs), 0700); err != nil {
+		return err
+	}
+	return nil
+}
+
+func verifyDatabaseIntegrity(path string) error {
+	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var integrity string
+	if err = db.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		return err
+	}
+	if integrity != "ok" {
+		return fmt.Errorf("database integrity check failed: %s", integrity)
+	}
+	return validateApplicationSchema(db)
+}
+
+func markRestoredPaused(path string) error {
+	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(2000)&_pragma=synchronous(FULL)")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	if _, err = db.Exec(`UPDATE runtime_state SET value='PAUSED' WHERE key='dispatch_mode'; UPDATE runtime_state SET value=CAST(value AS INTEGER)+1 WHERE key='generation'; UPDATE outbox SET state='UNKNOWN' WHERE state='PENDING'`); err != nil {
+		return err
+	}
+	return nil
+}
+
+func copyTree(source, destination string) error {
+	if _, err := os.Stat(destination); err == nil {
+		return errors.New("artifact destination already exists")
+	}
+	if err := os.MkdirAll(destination, 0700); err != nil {
+		return err
+	}
+	var total int64
+	return filepath.Walk(source, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(source, path)
+		if err != nil {
+			return err
+		}
+		target := filepath.Join(destination, rel)
+		if info.IsDir() {
+			return os.MkdirAll(target, 0700)
+		}
+		if !info.Mode().IsRegular() {
+			return errors.New("non-regular artifact is not supported")
+		}
+		if info.Size() > MaxArtifactBytes || total+info.Size() > MaxArtifactCopyBytes {
+			return errors.New("artifact copy exceeds bounded quota")
+		}
+		data, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		total += int64(len(data))
+		return os.WriteFile(target, data, 0600)
+	})
+}
+
+func fileExists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func verifyArtifactManifests(dbPath, artifactRoot string) error {
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro")
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	rows, err := db.Query(`SELECT relative_path,sha256,size FROM artifact_manifest`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var relative, expected string
+		var size int64
+		if err = rows.Scan(&relative, &expected, &size); err != nil {
+			return err
+		}
+		if artifactRoot == "" {
+			return errors.New("artifact root required for manifest verification")
+		}
+		path := filepath.Join(artifactRoot, relative)
+		data, readErr := os.ReadFile(path)
+		if readErr != nil {
+			return readErr
+		}
+		if int64(len(data)) != size || fmt.Sprintf("%x", sha256.Sum256(data)) != expected {
+			return fmt.Errorf("artifact hash mismatch: %s", relative)
+		}
+	}
+	return rows.Err()
+}
+
+func validateApplicationSchema(db *sql.DB) error {
+	var version string
+	if err := db.QueryRow(`SELECT value FROM schema_meta WHERE key='application_schema'`).Scan(&version); err != nil {
+		return errors.New("application schema marker is missing")
+	}
+	if version != "1" {
+		return fmt.Errorf("unsupported application schema version: %s", version)
+	}
+	for _, table := range []string{"missions", "sessions", "tasks", "assignments", "checkpoints", "evidence", "findings", "knowledge", "events", "outbox", "observations", "idempotency", "runtime_state", "artifact_manifest"} {
+		var count int
+		if err := db.QueryRow(`SELECT count(*) FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&count); err != nil || count != 1 {
+			return fmt.Errorf("required application table missing: %s", table)
+		}
+	}
+	var runtimeRows int
+	if err := db.QueryRow(`SELECT count(*) FROM runtime_state WHERE key IN ('dispatch_mode','generation')`).Scan(&runtimeRows); err != nil || runtimeRows != 2 {
+		return errors.New("required runtime state rows missing")
+	}
+	return nil
+}
+
+func ensureDispatchEnabled(tx *sql.Tx) error {
+	var mode string
+	if err := tx.QueryRow(`SELECT value FROM runtime_state WHERE key='dispatch_mode'`).Scan(&mode); err != nil {
+		return errors.New("dispatch state unavailable")
+	}
+	if mode != "ENABLED" {
+		return errors.New("dispatch is paused pending restore reconciliation")
+	}
+	return nil
+}
+
+func (s *Store) migrate() error {
+	_, err := s.db.Exec(`PRAGMA journal_mode=WAL;
+CREATE TABLE IF NOT EXISTS missions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL, authority TEXT NOT NULL, policy_version INTEGER NOT NULL, status TEXT NOT NULL, version INTEGER NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, project_id TEXT, status TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id), objective TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0, required_gate TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS assignments (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), session_id TEXT NOT NULL, generation INTEGER NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(task_id, generation));
+CREATE UNIQUE INDEX IF NOT EXISTS one_live_assignment ON assignments(task_id) WHERE state IN ('CLAIMED','ACTIVE','HANDOFF','QUARANTINED');
+CREATE TABLE IF NOT EXISTS checkpoints (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS evidence (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, kind TEXT NOT NULL, assurance TEXT NOT NULL, outcome TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS findings (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT, source_revision TEXT NOT NULL, invariant TEXT NOT NULL, impact TEXT NOT NULL, confidence TEXT NOT NULL, status TEXT NOT NULL, disposition TEXT, evidence TEXT, version INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS knowledge (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, kind TEXT NOT NULL, scope TEXT NOT NULL, source TEXT NOT NULL, confidence TEXT NOT NULL, proposition TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT OR IGNORE INTO schema_meta(key,value) VALUES('application_schema','1');
+CREATE TABLE IF NOT EXISTS runtime_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+INSERT OR IGNORE INTO runtime_state(key,value) VALUES('dispatch_mode','ENABLED');
+INSERT OR IGNORE INTO runtime_state(key,value) VALUES('generation','1');
+CREATE TABLE IF NOT EXISTS artifact_manifest (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT, relative_path TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL, UNIQUE(project_id,relative_path));
+CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, kind TEXT NOT NULL, task_id TEXT, assignment_id TEXT, generation INTEGER, payload TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS observations (id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, dedupe_key TEXT NOT NULL, event_name TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(instance_id,dedupe_key));
+CREATE TABLE IF NOT EXISTS idempotency (scope TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, response TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(scope, request_id));`)
+	return err
+}
+
+func (s *Store) Admit(m core.Mission, t core.Task) error {
+	if err := core.ValidateTask(t); err != nil {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	var projectID, objective, authority string
+	var policyVersion int
+	missionErr := tx.QueryRow(`SELECT project_id,objective,authority,policy_version FROM missions WHERE id=?`, m.MissionID).Scan(&projectID, &objective, &authority, &policyVersion)
+	if missionErr == nil {
+		if projectID != m.ProjectID || objective != m.Objective || authority != m.Authority || policyVersion != m.PolicyVersion {
+			return errors.New("mission identity conflicts with existing immutable record")
+		}
+	} else if errors.Is(missionErr, sql.ErrNoRows) {
+		if _, err = tx.Exec(`INSERT INTO missions(id,project_id,objective,authority,policy_version,status,version,created_at) VALUES(?,?,?,?,?,'ACTIVE',1,?)`, m.MissionID, m.ProjectID, m.Objective, m.Authority, m.PolicyVersion, now); err != nil {
+			return err
+		}
+	} else {
+		return missionErr
+	}
+	_, err = tx.Exec(`INSERT INTO tasks(id,mission_id,objective,state,version,generation,required_gate,created_at) VALUES(?,?,?,'READY',1,0,?,?)`, t.ID, t.MissionID, t.Objective, t.RequiredGate, now)
+	if err != nil {
+		return err
+	}
+	if err = recordEffect(tx, "TASK_ADMITTED", t.ID, "", 0, `{"state":"READY"}`, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) EnrollSession(id string) error {
+	if id == "" {
+		return errors.New("session id is required")
+	}
+	_, err := s.db.Exec(`INSERT INTO sessions(id,project_id,status,created_at) VALUES(?,NULL,'ENROLLED',?) ON CONFLICT(id) DO UPDATE SET status='ENROLLED'`, id, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+func (s *Store) EnrollSessionForProject(id, projectID string) error {
+	if id == "" || projectID == "" {
+		return errors.New("session and project are required")
+	}
+	_, err := s.db.Exec(`INSERT INTO sessions(id,project_id,status,created_at) VALUES(?,?,'ENROLLED',?) ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,status='ENROLLED'`, id, projectID, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
+}
+
+func (s *Store) RecordObservation(event observe.Event) (string, bool, error) {
+	payload := Marshal(event)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", false, err
+	}
+	defer tx.Rollback()
+	if event.SessionID != "" {
+		var status string
+		if err = tx.QueryRow(`SELECT status FROM sessions WHERE id=?`, event.SessionID).Scan(&status); err != nil || status != "ENROLLED" {
+			return "", false, errors.New("observation session is not enrolled")
+		}
+	}
+	var id string
+	if event.ProjectID != "" {
+		if event.SessionID == "" {
+			return "", false, errors.New("project-scoped observation requires enrolled session")
+		}
+		var project sql.NullString
+		if err = tx.QueryRow(`SELECT project_id FROM sessions WHERE id=? AND status='ENROLLED'`, event.SessionID).Scan(&project); err != nil || !project.Valid || project.String != event.ProjectID {
+			return "", false, errors.New("session is not enrolled for project")
+		}
+	}
+	id = core.NewID()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err = tx.Exec(`INSERT OR IGNORE INTO observations(id,instance_id,dedupe_key,event_name,payload,created_at) VALUES(?,?,?,?,?,?)`, id, event.InstanceID, event.DedupeKey, event.EventName, payload, now); err != nil {
+		return "", false, err
+	}
+	var stored string
+	if err = tx.QueryRow(`SELECT id FROM observations WHERE instance_id=? AND dedupe_key=?`, event.InstanceID, event.DedupeKey).Scan(&stored); err != nil {
+		return "", false, err
+	}
+	if stored != id {
+		return stored, true, nil
+	}
+	if err = recordEffect(tx, "HOOK_OBSERVED", event.ProjectID, event.SessionID, 0, payload, now); err != nil {
+		return "", false, err
+	}
+	return id, false, tx.Commit()
+}
+
+func (s *Store) LatestObservation(sessionID, projectID string) (map[string]any, error) {
+	if sessionID == "" || projectID == "" {
+		return nil, errors.New("session and project are required")
+	}
+	var enrolledProject, status string
+	if err := s.db.QueryRow(`SELECT project_id,status FROM sessions WHERE id=?`, sessionID).Scan(&enrolledProject, &status); err != nil || status != "ENROLLED" || enrolledProject != projectID {
+		return nil, errors.New("session is not enrolled for project")
+	}
+	rows, err := s.db.Query(`SELECT id,event_name,payload,created_at FROM observations ORDER BY created_at DESC LIMIT 50`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, eventName, payload, createdAt string
+		if err := rows.Scan(&id, &eventName, &payload, &createdAt); err != nil {
+			return nil, err
+		}
+		var event observe.Event
+		if json.Unmarshal([]byte(payload), &event) != nil || event.SessionID != sessionID || event.ProjectID != projectID {
+			continue
+		}
+		return map[string]any{"observation_id": id, "event_name": eventName, "session_id": sessionID, "project_id": projectID, "coverage": event.Coverage, "unsupported": event.Unsupported, "created_at": createdAt}, nil
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("no observation found")
+}
+
+func (s *Store) RecordFinding(projectID, taskID, sourceRevision, invariant, impact, confidence string) (map[string]any, error) {
+	if projectID == "" || sourceRevision == "" || invariant == "" || impact == "" || confidence == "" {
+		return nil, errors.New("project, source revision, invariant, impact and confidence are required")
+	}
+	if !validFindingImpact(impact) || !validFindingConfidence(confidence) {
+		return nil, errors.New("invalid finding impact or confidence")
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	id := core.NewID()
+	if taskID != "" {
+		var matches int
+		if err := s.db.QueryRow(`SELECT count(*) FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=? AND m.project_id=?`, taskID, projectID).Scan(&matches); err != nil {
+			return nil, err
+		}
+		if matches != 1 {
+			return nil, errors.New("task is not in project")
+		}
+	}
+	if _, err := s.db.Exec(`INSERT INTO findings(id,project_id,task_id,source_revision,invariant,impact,confidence,status,version,created_at,updated_at) VALUES(?,?,?,?,?,?,?,'OPEN',1,?,?)`, id, projectID, taskID, sourceRevision, invariant, impact, confidence, now, now); err != nil {
+		return nil, err
+	}
+	return s.Finding(id, projectID)
+}
+
+func (s *Store) DispositionFinding(id, projectID string, expectedVersion int, currentRevision, disposition, evidence string) (map[string]any, error) {
+	if id == "" || projectID == "" || expectedVersion < 1 || currentRevision == "" || evidence == "" {
+		return nil, errors.New("finding, project, expected version, current revision and evidence are required")
+	}
+	if disposition != "VERIFIED" && disposition != "REJECTED" && disposition != "SUPERSEDED" {
+		return nil, errors.New("invalid finding disposition")
+	}
+	var sourceRevision, taskID string
+	if err := s.db.QueryRow(`SELECT source_revision,task_id FROM findings WHERE id=? AND project_id=? AND status='OPEN' AND version=?`, id, projectID, expectedVersion).Scan(&sourceRevision, &taskID); err != nil {
+		return nil, errors.New("stale or unknown finding")
+	}
+	if !validFindingEvidence(sourceRevision, currentRevision, evidence) {
+		return nil, errors.New("evidence must include current revision, applicability revision, reference and assurance")
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	result, err := s.db.Exec(`UPDATE findings SET status='DISPOSED',disposition=?,evidence=?,version=version+1,updated_at=? WHERE id=? AND project_id=? AND version=? AND status='OPEN'`, disposition, evidence, now, id, projectID, expectedVersion)
+	if err != nil {
+		return nil, err
+	}
+	if affected, _ := result.RowsAffected(); affected != 1 {
+		return nil, errors.New("stale or already disposed finding")
+	}
+	return s.Finding(id, projectID)
+}
+
+func validFindingImpact(value string) bool {
+	return value == "P0" || value == "P1" || value == "P2" || value == "P3" || value == "P4"
+}
+
+func validFindingConfidence(value string) bool {
+	return value == "low" || value == "medium" || value == "high" || value == "unknown"
+}
+
+func validFindingEvidence(sourceRevision, currentRevision, evidence string) bool {
+	parts := strings.Split(evidence, ";")
+	seenRevision, seenApplicable, seenReference, seenAssurance := false, false, false, false
+	for _, part := range parts {
+		key, value, ok := strings.Cut(part, "=")
+		if !ok || value == "" {
+			continue
+		}
+		switch key {
+		case "revision":
+			seenRevision = value == currentRevision
+		case "applies_to":
+			seenApplicable = value == sourceRevision
+		case "ref":
+			seenReference = len(value) <= 512
+		case "assurance":
+			seenAssurance = value == "OBSERVED" || value == "INDEPENDENT"
+		}
+	}
+	return seenRevision && seenApplicable && seenReference && seenAssurance
+}
+
+func (s *Store) Finding(id, projectID string) (map[string]any, error) {
+	var taskIDNull sql.NullString
+	var sourceRevision, invariant, impact, confidence, status string
+	var disposition, evidence sql.NullString
+	var version int
+	if err := s.db.QueryRow(`SELECT task_id,source_revision,invariant,impact,confidence,status,disposition,evidence,version FROM findings WHERE id=? AND project_id=?`, id, projectID).Scan(&taskIDNull, &sourceRevision, &invariant, &impact, &confidence, &status, &disposition, &evidence, &version); err != nil {
+		return nil, err
+	}
+	var taskValue, dispositionValue, evidenceValue any
+	if taskIDNull.Valid {
+		taskValue = taskIDNull.String
+	}
+	if disposition.Valid {
+		dispositionValue = disposition.String
+	}
+	if evidence.Valid {
+		evidenceValue = evidence.String
+	}
+	return map[string]any{"finding_id": id, "project_id": projectID, "task_id": taskValue, "source_revision": sourceRevision, "invariant": invariant, "impact": impact, "confidence": confidence, "status": status, "disposition": dispositionValue, "evidence": evidenceValue, "version": version}, nil
+}
+
+func (s *Store) ProposeKnowledge(projectID, kind, scope, source, confidence, proposition string) (map[string]any, error) {
+	if projectID == "" || kind == "" || scope == "" || source == "" || proposition == "" || !validFindingConfidence(confidence) {
+		return nil, errors.New("project, kind, scope, source, valid confidence and proposition are required")
+	}
+	id := core.NewID()
+	if _, err := s.db.Exec(`INSERT INTO knowledge(id,project_id,kind,scope,source,confidence,proposition,status,created_at) VALUES(?,?,?,?,?,?,?,'PROPOSED',?)`, id, projectID, kind, scope, source, confidence, proposition, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return nil, err
+	}
+	return map[string]any{"knowledge_id": id, "project_id": projectID, "kind": kind, "scope": scope, "source": source, "confidence": confidence, "proposition": proposition, "status": "PROPOSED"}, nil
+}
+
+func (s *Store) QueryKnowledge(projectID, terms string, limit int) ([]map[string]any, error) {
+	if projectID == "" {
+		return nil, errors.New("project is required")
+	}
+	if limit < 1 || limit > 50 {
+		limit = 50
+	}
+	pattern := "%" + strings.TrimSpace(terms) + "%"
+	rows, err := s.db.Query(`SELECT id,kind,scope,source,confidence,proposition,status,created_at FROM knowledge WHERE project_id=? AND (proposition LIKE ? OR kind LIKE ? OR source LIKE ?) ORDER BY created_at DESC LIMIT ?`, projectID, pattern, pattern, pattern, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	result := make([]map[string]any, 0)
+	for rows.Next() {
+		var id, kind, scope, source, confidence, proposition, status, createdAt string
+		if err := rows.Scan(&id, &kind, &scope, &source, &confidence, &proposition, &status, &createdAt); err != nil {
+			return nil, err
+		}
+		result = append(result, map[string]any{"knowledge_id": id, "project_id": projectID, "kind": kind, "scope": scope, "source": source, "confidence": confidence, "proposition": proposition, "status": status, "created_at": createdAt})
+	}
+	return result, rows.Err()
+}
+
+func (s *Store) Claim(taskID, sessionID string, expectedVersion int) (core.Assignment, error) {
+	return s.claim(taskID, sessionID, expectedVersion, core.NewID())
+}
+
+func (s *Store) ClaimIdempotent(taskID, sessionID string, expectedVersion int, requestID string) (core.Assignment, error) {
+	return s.claim(taskID, sessionID, expectedVersion, requestID)
+}
+
+func (s *Store) claim(taskID, sessionID string, expectedVersion int, requestID string) (core.Assignment, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return core.Assignment{}, err
+	}
+	defer tx.Rollback()
+	var state string
+	var version, generation int
+	if err = tx.QueryRow(`SELECT state,version,generation FROM tasks WHERE id=?`, taskID).Scan(&state, &version, &generation); err != nil {
+		return core.Assignment{}, err
+	}
+	if err = ensureDispatchEnabled(tx); err != nil {
+		return core.Assignment{}, err
+	}
+	var sessionState string
+	var sessionProject sql.NullString
+	if err = tx.QueryRow(`SELECT status,project_id FROM sessions WHERE id=?`, sessionID).Scan(&sessionState, &sessionProject); err != nil {
+		return core.Assignment{}, errors.New("session is not enrolled")
+	}
+	if sessionState != "ENROLLED" {
+		return core.Assignment{}, errors.New("session is unavailable")
+	}
+	var taskProject string
+	if err = tx.QueryRow(`SELECT m.project_id FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=?`, taskID).Scan(&taskProject); err != nil || !sessionProject.Valid || sessionProject.String != taskProject {
+		return core.Assignment{}, errors.New("session is not enrolled for task project")
+	}
+	payloadHash := hashPayload(taskID, sessionID, expectedVersion)
+	var storedHash, storedResponse string
+	if err = tx.QueryRow(`SELECT payload_hash,response FROM idempotency WHERE scope=? AND request_id=?`, sessionID, requestID).Scan(&storedHash, &storedResponse); err == nil {
+		if storedHash != payloadHash {
+			return core.Assignment{}, fmt.Errorf("idempotency key reused with different payload")
+		}
+		var replay core.Assignment
+		if json.Unmarshal([]byte(storedResponse), &replay) != nil {
+			return core.Assignment{}, errors.New("invalid stored idempotency response")
+		}
+		return replay, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return core.Assignment{}, err
+	}
+	if version != expectedVersion {
+		return core.Assignment{}, core.ErrStaleVersion
+	}
+	if state != core.Ready {
+		return core.Assignment{}, fmt.Errorf("task not claimable: %s", state)
+	}
+	generation++
+	a := core.Assignment{ID: core.NewID(), TaskID: taskID, SessionID: sessionID, Generation: generation, State: "CLAIMED"}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err = tx.Exec(`INSERT INTO assignments(id,task_id,session_id,generation,state,created_at) VALUES(?,?,?,?,?,?)`, a.ID, a.TaskID, a.SessionID, a.Generation, a.State, now); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return a, err
+		}
+		return a, core.ErrDuplicateClaim
+	}
+	if _, err = tx.Exec(`UPDATE tasks SET state='ASSIGNED',version=version+1,generation=? WHERE id=? AND version=?`, generation, taskID, expectedVersion); err != nil {
+		return core.Assignment{}, err
+	}
+	if err = recordEffect(tx, "TASK_CLAIMED", taskID, a.ID, generation, `{"state":"ASSIGNED"}`, now); err != nil {
+		return core.Assignment{}, err
+	}
+	response, _ := json.Marshal(a)
+	if _, err = tx.Exec(`INSERT INTO idempotency(scope,request_id,payload_hash,response,created_at) VALUES(?,?,?,?,?)`, sessionID, requestID, payloadHash, string(response), now); err != nil {
+		return core.Assignment{}, err
+	}
+	return a, tx.Commit()
+}
+
+func (s *Store) Checkpoint(a core.Assignment, payload string) (string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if err = ensureDispatchEnabled(tx); err != nil {
+		return "", err
+	}
+	var current int
+	var state string
+	if err = tx.QueryRow(`SELECT generation,state FROM assignments WHERE id=? AND task_id=?`, a.ID, a.TaskID).Scan(&current, &state); err != nil {
+		return "", err
+	}
+	if current != a.Generation {
+		return "", core.ErrStaleGeneration
+	}
+	if state != "CLAIMED" && state != "ACTIVE" {
+		return "", fmt.Errorf("assignment not writable: %s", state)
+	}
+	id := core.NewID()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err = tx.Exec(`INSERT INTO checkpoints(id,task_id,assignment_id,generation,payload,created_at) VALUES(?,?,?,?,?,?)`, id, a.TaskID, a.ID, a.Generation, payload, now); err != nil {
+		return "", err
+	}
+	if _, err = tx.Exec(`UPDATE assignments SET state='HANDOFF' WHERE id=? AND generation=?`, a.ID, a.Generation); err != nil {
+		return "", err
+	}
+	if _, err = tx.Exec(`UPDATE tasks SET state='VERIFYING',version=version+1 WHERE id=? AND generation=?`, a.TaskID, a.Generation); err != nil {
+		return "", err
+	}
+	if err = recordEffect(tx, "CHECKPOINT_HANDOFF", a.TaskID, a.ID, a.Generation, `{"state":"VERIFYING"}`, now); err != nil {
+		return "", err
+	}
+	return id, tx.Commit()
+}
+
+func (s *Store) SubmitEvidence(a core.Assignment, kind, assurance, digest string) (string, error) {
+	return s.SubmitEvidenceResult(a, kind, assurance, "PASS", digest)
+}
+
+func (s *Store) SubmitEvidenceResult(a core.Assignment, kind, assurance, outcome, digest string) (string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if err = ensureDispatchEnabled(tx); err != nil {
+		return "", err
+	}
+	var gen int
+	if err = tx.QueryRow(`SELECT generation FROM assignments WHERE id=? AND task_id=?`, a.ID, a.TaskID).Scan(&gen); err != nil {
+		return "", err
+	}
+	if gen != a.Generation {
+		return "", core.ErrStaleGeneration
+	}
+	id := core.NewID()
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if outcome != "PASS" && outcome != "FAIL" && outcome != "UNKNOWN" {
+		return "", errors.New("invalid evidence outcome")
+	}
+	if assurance != "OBSERVED" && assurance != "FIXTURE" {
+		return "", errors.New("invalid evidence assurance")
+	}
+	if _, err = tx.Exec(`INSERT INTO evidence(id,task_id,assignment_id,generation,kind,assurance,outcome,digest,created_at) VALUES(?,?,?,?,?,?,?,?,?)`, id, a.TaskID, a.ID, a.Generation, kind, assurance, outcome, digest, now); err != nil {
+		return "", err
+	}
+	if err = recordEffect(tx, "EVIDENCE_SUBMITTED", a.TaskID, a.ID, a.Generation, `{"assurance":"`+assurance+`"}`, now); err != nil {
+		return "", err
+	}
+	return id, tx.Commit()
+}
+
+func (s *Store) Accept(a core.Assignment, evidenceID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err = ensureDispatchEnabled(tx); err != nil {
+		return err
+	}
+	var state string
+	var gen int
+	var requiredGate string
+	if err = tx.QueryRow(`SELECT state,generation,required_gate FROM tasks WHERE id=?`, a.TaskID).Scan(&state, &gen, &requiredGate); err != nil {
+		return err
+	}
+	if gen != a.Generation {
+		return core.ErrStaleGeneration
+	}
+	if state != core.Verifying {
+		return fmt.Errorf("task not verifying: %s", state)
+	}
+	var assignmentState string
+	if err = tx.QueryRow(`SELECT state FROM assignments WHERE id=? AND task_id=? AND generation=?`, a.ID, a.TaskID, a.Generation).Scan(&assignmentState); err != nil {
+		return errors.New("assignment not found")
+	}
+	if assignmentState != "HANDOFF" {
+		return fmt.Errorf("assignment not handed off: %s", assignmentState)
+	}
+	var count int
+	var assurance string
+	var evidenceAssignment string
+	var evidenceKind string
+	var outcome string
+	if err = tx.QueryRow(`SELECT count(*),COALESCE(max(assurance),''),COALESCE(max(assignment_id),''),COALESCE(max(kind),''),COALESCE(max(outcome),'') FROM evidence WHERE id=? AND task_id=? AND generation=?`, evidenceID, a.TaskID, a.Generation).Scan(&count, &assurance, &evidenceAssignment, &evidenceKind, &outcome); err != nil {
+		return err
+	}
+	if count != 1 || evidenceAssignment != a.ID || evidenceKind != requiredGate || outcome != "PASS" || assurance != "OBSERVED" {
+		return errors.New("required evidence not found")
+	}
+	ok, reason := core.EvaluateAcceptance([]core.Gate{{ID: requiredGate, Required: requiredGate != "", Outcome: outcome, EvidenceID: evidenceID}})
+	if !ok {
+		return errors.New(reason)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	result, err := tx.Exec(`UPDATE tasks SET state='ACCEPTED',version=version+1 WHERE id=? AND generation=? AND state='VERIFYING'`, a.TaskID, a.Generation)
+	if err != nil {
+		return err
+	}
+	if affected, _ := result.RowsAffected(); affected != 1 {
+		return errors.New("acceptance state changed concurrently")
+	}
+	if _, err = tx.Exec(`UPDATE assignments SET state='RELEASED' WHERE id=? AND generation=? AND state='HANDOFF'`, a.ID, a.Generation); err != nil {
+		return err
+	}
+	if err = recordEffect(tx, "TASK_ACCEPTED", a.TaskID, a.ID, a.Generation, `{"state":"ACCEPTED"}`, now); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func recordEffect(tx *sql.Tx, kind, taskID, assignmentID string, generation int, payload, now string) error {
+	if _, err := tx.Exec(`INSERT INTO events(id,kind,task_id,assignment_id,generation,payload,created_at) VALUES(?,?,?,?,?,?,?)`, core.NewID(), kind, taskID, assignmentID, generation, payload, now); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`INSERT INTO outbox(id,kind,payload,state,created_at) VALUES(?,?,?,'PENDING',?)`, core.NewID(), kind, payload, now)
+	return err
+}
+
+func hashPayload(taskID, sessionID string, expectedVersion int) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d", taskID, sessionID, expectedVersion)))
+	return hex.EncodeToString(sum[:])
+}
+
+func (s *Store) Status(taskID string) (map[string]any, error) {
+	var state string
+	var version, gen int
+	var objective, projectID string
+	if err := s.db.QueryRow(`SELECT t.state,t.version,t.generation,t.objective,m.project_id FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=?`, taskID).Scan(&state, &version, &gen, &objective, &projectID); err != nil {
+		return nil, err
+	}
+	result := map[string]any{"task_id": taskID, "objective": objective, "state": state, "version": version, "generation": gen}
+	if observation, err := s.latestProjectObservation(projectID); err == nil {
+		result["hook_observation"] = observation
+	}
+	return result, nil
+}
+
+func (s *Store) StatusForProject(taskID, projectID string) (map[string]any, error) {
+	var matches int
+	if err := s.db.QueryRow(`SELECT count(*) FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=? AND m.project_id=?`, taskID, projectID).Scan(&matches); err != nil {
+		return nil, err
+	}
+	if matches != 1 {
+		return nil, errors.New("task is not in project")
+	}
+	return s.Status(taskID)
+}
+
+func (s *Store) latestProjectObservation(projectID string) (map[string]any, error) {
+	rows, err := s.db.Query(`SELECT id,event_name,payload,created_at FROM observations ORDER BY created_at DESC LIMIT 50`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, eventName, payload, createdAt string
+		if err := rows.Scan(&id, &eventName, &payload, &createdAt); err != nil {
+			return nil, err
+		}
+		var event observe.Event
+		if json.Unmarshal([]byte(payload), &event) != nil || event.ProjectID != projectID {
+			continue
+		}
+		return map[string]any{"observation_id": id, "event_name": eventName, "coverage": event.Coverage, "unsupported": event.Unsupported, "created_at": createdAt}, nil
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return nil, errors.New("no project observation found")
+}
+
+func (s *Store) Demo() (map[string]any, error) {
+	return s.DemoForProject(core.NewID())
+}
+
+func (s *Store) DemoForProject(projectID string) (map[string]any, error) {
+	m := core.Mission{ProjectID: projectID, MissionID: core.NewID(), Objective: "synthetic local mission", Authority: "operator-lab", PolicyVersion: 1}
+	t := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: "deterministic acceptance", RequiredGate: "G-TEST", Version: 1}
+	if err := s.Admit(m, t); err != nil {
+		return nil, err
+	}
+	if err := s.EnrollSessionForProject("disposable-session", m.ProjectID); err != nil {
+		return nil, err
+	}
+	a, err := s.Claim(t.ID, "disposable-session", 1)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = s.Checkpoint(a, `{"progress":"complete","remaining_gates":[]}`); err != nil {
+		return nil, err
+	}
+	e, err := s.SubmitEvidence(a, "G-TEST", "OBSERVED", "sha256:fixture-pass")
+	if err != nil {
+		return nil, err
+	}
+	if err = s.Accept(a, e); err != nil {
+		return nil, err
+	}
+	return s.Status(t.ID)
+}
+
+func Marshal(v any) string { b, _ := json.Marshal(v); return string(b) }

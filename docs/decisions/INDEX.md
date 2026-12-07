@@ -1,0 +1,27 @@
+# Architecture decision record — baseline
+
+Status: accepted **design baseline**, subject to the user's authority and the explicit M0 feasibility gates. These decisions are not evidence of implementation or deployment. Reopen only when a material requirement, verified limitation, or security issue warrants it. Record the alternative, evidence, consequences and updated requirement/test traceability; avoid speculative refactoring.
+
+| ID | Decision | Rationale / rejected alternative | Reopen if |
+|---|---|---|---|
+| ADR-001 | Companion to native Codex Desktop and iOS Remote | Keep inference, model selection, authentication and context compaction native; reject alternate inference provider or UI | Native documented integration cannot support a mandatory requirement and operator explicitly changes scope |
+| ADR-002 | Windows-first local runtime, Go default, SQLite local state | Small deployable executable, reliable typed state and transactions; reject service farm or mandatory WSL | Measured host/toolchain/dependency incompatibility; documented simpler viable option |
+| ADR-003 | Explicit local IPC, scoped stdio MCP, no TCP listener | Retain native mobile control without adding remote attack surface; reject PWA/HTTP relay | Operator explicitly authorizes a new interface after threat-model review |
+| ADR-004 | One authoritative task-dispatch engine; existing standalone scheduler provides temporal triggers only | Avoid competing timers, duplicate ownership and model-driven heartbeat loops; **no Symphony integration or replacement scheduler** | Existing scheduler fails isolated reuse gate; manual mode remains until operator selects a different temporal mechanism |
+| ADR-005 | Separate project/mission/task, assignment, native session, turn and tool invocation | Prevent transcript lifecycle from driving work lifecycle; support replacement and recovery | Actual new lifecycle state cannot be represented without loss |
+| ADR-006 | Transactional state/event/outbox and optimistic versions/generations | Atomic local intent; avoid blind retries of uncertain external side effects and stale writes | Measured persistence issue or verified stronger native delivery contract |
+| ADR-007 | Hooks are partial observation and bounded assistance, not a sandbox | Preserve native permissions; avoid false coverage and auto-approval | Native product documents and proves additional enforceable guarantees |
+| ADR-008 | Context capsule from durable authoritative records | Native compaction retained; no custom compaction, transcript ingestion or token extraction | Documented supported interface plus demonstrated unmet requirement |
+| ADR-009 | Explicit evidence provenance and exact revision binding | Agent claims and hashes cannot prove independent validation; reject text-only acceptance | Trusted verification source or new gate type becomes necessary |
+| ADR-010 | Sufficiency and bounded review cycles | Avoid speculative implementation, endless repairs and nonblocking findings blocking acceptance | Measured escapes demonstrate inadequate risk-specific gate or budget |
+| ADR-011 | Same-account cooperative trust boundary | Prevent accidental scope drift; do not promise hostile-process isolation or authenticated reviewer identity | Operator requires isolated principals and authorizes separate deployment model |
+| ADR-012 | Foreground per-user process first, production startup later | Native Desktop association and permissions must be tested; no unverified Session 0 service | Native integration and recovery verified, operator approves persistence |
+| ADR-013 | No automatic remote writes or merge in v1 | Keep authority in human/native approval boundary, use read-only exact CI evidence | Separate explicit mission defines protected external mutation and exact-base/head handling |
+| ADR-014 | Existing live projects and scheduler jobs excluded from bootstrap | Avoid disrupting winbin-mcp; validate in disposable namespaces and projects | Operator expressly authorizes integration/migration after acceptance |
+| ADR-015 | Research sources are design references, not runtime dependencies | Borrow shared engineering patterns without copying implementations; avoid license/provenance and dependency risks | Specific maintained dependency needed, license/ownership and risk reviewed |
+| ADR-016 | Use `modernc.org/sqlite` v1.39.1 as the M1 pure-Go SQLite driver | Go 1.27.4 is available in a local toolchain but CGO/SQLite CLI are not; pure-Go Windows build keeps the single executable and avoids a native toolchain requirement | Verified incompatibility, license concern, or measured filesystem/runtime defect |
+| ADR-017 | Reuse `C:\tools\agent-scheduler` only as a capability-gated temporal trigger | Authorized patch adds canonical state/task identity, intent/revision fencing, scoped uninstall, unknown reconciliation and the Agent Harness fixed-directive adapter; native wake and correlated delivery still gate enablement | Disposable native target proves trigger/readback/delivery and actual Agent Harness observation, or new scheduler defect is found |
+
+## Decision evidence
+
+See [research review](../RESEARCH-REVIEW.md), [requirements](../REQUIREMENTS.md), [architecture](../ARCHITECTURE.md), [scheduler](../SCHEDULER.md), [security](../SECURITY.md), and [verification](../VERIFICATION.md). M0 records the selected dependency versions and actual host integrations as subsequent ADRs. Do not infer installed capabilities from a design decision.

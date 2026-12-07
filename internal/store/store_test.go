@@ -1,0 +1,410 @@
+package store
+
+import (
+	"database/sql"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"agent-harness/internal/core"
+	"agent-harness/internal/observe"
+)
+
+func TestSyntheticMissionRestartAndStaleGeneration(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "lab.db")
+	s, err := Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := core.Mission{ProjectID: core.NewID(), MissionID: core.NewID(), Objective: "test", Authority: "fixture", PolicyVersion: 1}
+	task := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: "one task", RequiredGate: "G", Version: 1}
+	if err = s.Admit(m, task); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.EnrollSessionForProject("session", m.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.Claim(task.ID, "session", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Checkpoint(a, `{"x":1}`); err != nil {
+		t.Fatal(err)
+	}
+	e, err := s.SubmitEvidence(a, "G", "OBSERVED", "sha256:test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Accept(a, e); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Claim(task.ID, "session", 1); err == nil {
+		t.Fatal("accepted task must not be claimed")
+	}
+	if _, err = s.Checkpoint(core.Assignment{ID: a.ID, TaskID: a.TaskID, Generation: a.Generation + 1}, `{}`); err != core.ErrStaleGeneration {
+		t.Fatalf("got %v", err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	v, err := s.Status(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v["state"] != "ACCEPTED" {
+		t.Fatalf("restart lost state: %#v", v)
+	}
+}
+
+func TestStatusIncludesProjectHookObservationSummary(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m := core.Mission{ProjectID: "lab", MissionID: core.NewID(), Objective: "test", Authority: "fixture", PolicyVersion: 1}
+	task := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: "one task", RequiredGate: "G", Version: 1}
+	if err = s.Admit(m, task); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.EnrollSessionForProject("native", "lab"); err != nil {
+		t.Fatal(err)
+	}
+	event, err := observe.Normalize("instance", "lab", "native", "UserPromptSubmit", "fixture", []byte(`{"session_id":"native"}`), time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = s.RecordObservation(event); err != nil {
+		t.Fatal(err)
+	}
+	status, err := s.Status(task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status["hook_observation"] == nil {
+		t.Fatalf("missing hook observation summary: %#v", status)
+	}
+}
+
+func TestFindingDispositionRequiresVersionAndEvidence(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	f, err := s.RecordFinding("lab", "", "rev-1", "required gate is proven", "P1", "high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.DispositionFinding(f["finding_id"].(string), "lab", 1, "rev-1", "VERIFIED", "revision=rev-1;applies_to=rev-1;ref=test-evidence;assurance=OBSERVED"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.DispositionFinding(f["finding_id"].(string), "lab", 1, "rev-1", "VERIFIED", "revision=rev-1;applies_to=rev-1;ref=replay;assurance=OBSERVED"); err == nil {
+		t.Fatal("stale disposition unexpectedly succeeded")
+	}
+}
+
+func TestClaimRejectsSessionFromOtherProject(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m := core.Mission{ProjectID: "project-a", MissionID: core.NewID(), Objective: "test", Authority: "fixture", PolicyVersion: 1}
+	task := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: "one task", RequiredGate: "G", Version: 1}
+	if err = s.Admit(m, task); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.EnrollSessionForProject("session-b", "project-b"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Claim(task.ID, "session-b", 1); err == nil {
+		t.Fatal("cross-project claim unexpectedly succeeded")
+	}
+}
+
+func TestFindingRejectsCrossProjectTask(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m := core.Mission{ProjectID: "project-a", MissionID: core.NewID(), Objective: "test", Authority: "fixture", PolicyVersion: 1}
+	task := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: "one task", RequiredGate: "G", Version: 1}
+	if err = s.Admit(m, task); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.RecordFinding("project-b", task.ID, "rev", "invariant", "P1", "high"); err == nil {
+		t.Fatal("cross-project finding unexpectedly succeeded")
+	}
+}
+
+func TestKnowledgeRemainsProposedAndProjectScoped(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	proposal, err := s.ProposeKnowledge("lab", "decision", "M4", "evidence-1", "high", "hook coverage is metadata-only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if proposal["status"] != "PROPOSED" {
+		t.Fatalf("proposal was promoted: %#v", proposal)
+	}
+	rows, err := s.QueryKnowledge("lab", "metadata-only", 50)
+	if err != nil || len(rows) != 1 || rows[0]["status"] != "PROPOSED" {
+		t.Fatalf("query mismatch: %#v %v", rows, err)
+	}
+	other, err := s.QueryKnowledge("other", "metadata-only", 50)
+	if err != nil || len(other) != 0 {
+		t.Fatalf("cross-project knowledge leaked: %#v %v", other, err)
+	}
+}
+
+func TestAdmitRejectsMissionIdentityConflict(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	missionID := core.NewID()
+	first := core.Mission{ProjectID: "project-a", MissionID: missionID, Objective: "one", Authority: "operator", PolicyVersion: 1}
+	if err = s.Admit(first, core.Task{ID: core.NewID(), MissionID: missionID, Objective: "task-a", RequiredGate: "G", Version: 1}); err != nil {
+		t.Fatal(err)
+	}
+	conflict := core.Mission{ProjectID: "project-b", MissionID: missionID, Objective: "one", Authority: "operator", PolicyVersion: 1}
+	if err = s.Admit(conflict, core.Task{ID: core.NewID(), MissionID: missionID, Objective: "task-b", RequiredGate: "G", Version: 1}); err == nil {
+		t.Fatal("mission identity conflict unexpectedly accepted")
+	}
+}
+
+func TestIdempotentReplayRevalidatesProjectEnrollment(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m := core.Mission{ProjectID: "project-a", MissionID: core.NewID(), Objective: "test", Authority: "fixture", PolicyVersion: 1}
+	task := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: "task", RequiredGate: "G", Version: 1}
+	if err = s.Admit(m, task); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.EnrollSessionForProject("session", "project-a"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.ClaimIdempotent(task.ID, "session", 1, "request"); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.EnrollSessionForProject("session", "project-b"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.ClaimIdempotent(task.ID, "session", 1, "request"); err == nil {
+		t.Fatal("replay bypassed changed project enrollment")
+	}
+}
+
+func TestBackupAndRestoreVerifyIntegrityAndRefuseOverwrite(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source.db")
+	backup := filepath.Join(root, "backup.db")
+	restored := filepath.Join(root, "restored.db")
+	artifactRoot := filepath.Join(root, "artifacts")
+	restoredArtifacts := filepath.Join(root, "restored-artifacts")
+	if err := os.MkdirAll(artifactRoot, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(artifactRoot, "evidence.txt"), []byte("evidence"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	s, err := Open(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.DemoForProject("lab"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.RegisterArtifact("lab", "", artifactRoot, "evidence.txt"); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.BackupWithArtifacts(backup, artifactRoot); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Backup(backup); err == nil {
+		t.Fatal("backup overwrite unexpectedly allowed")
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = RestoreWithArtifacts(backup, restored, restoredArtifacts); err != nil {
+		t.Fatal(err)
+	}
+	if err = Restore(backup, restored); err == nil {
+		t.Fatal("restore overwrite unexpectedly allowed")
+	}
+	r, err := Open(restored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	if _, err = r.QueryKnowledge("lab", "", 50); err != nil {
+		t.Fatal(err)
+	}
+	recovery, err := r.RecoveryStatus(restoredArtifacts)
+	if err != nil || recovery["dispatch_mode"] != "PAUSED" || recovery["unknown_outbox"].(int) == 0 || len(recovery["orphan_artifacts"].([]string)) != 0 {
+		t.Fatalf("restore recovery state incorrect: %#v %v", recovery, err)
+	}
+	if _, err = os.Stat(filepath.Join(restoredArtifacts, "evidence.txt")); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(filepath.Join(restoredArtifacts, "orphan.txt"), []byte("orphan"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	recovery, err = r.RecoveryStatus(restoredArtifacts)
+	if err != nil || len(recovery["orphan_artifacts"].([]string)) != 1 || recovery["orphan_artifacts"].([]string)[0] != "orphan.txt" {
+		t.Fatalf("orphan artifact was not reported: %#v %v", recovery, err)
+	}
+}
+
+func TestRestoreRejectsCorruptedBackup(t *testing.T) {
+	root := t.TempDir()
+	source := filepath.Join(root, "source.db")
+	backup := filepath.Join(root, "backup.db")
+	corrupt := filepath.Join(root, "corrupt.db")
+	s, err := Open(source)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Backup(backup); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data[0] ^= 0xff
+	if err = os.WriteFile(corrupt, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = Restore(corrupt, filepath.Join(root, "rejected.db")); err == nil {
+		t.Fatal("corrupted backup was restored")
+	}
+}
+
+func TestBackupRejectsUnwritableDestinationShape(t *testing.T) {
+	root := t.TempDir()
+	s, err := Open(filepath.Join(root, "source.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	parentFile := filepath.Join(root, "parent-file")
+	if err = os.WriteFile(parentFile, []byte("not a directory"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.Backup(filepath.Join(parentFile, "backup.db")); err == nil {
+		t.Fatal("unwritable destination shape unexpectedly accepted")
+	}
+}
+
+func TestRestoreRejectsForeignSQLiteDatabase(t *testing.T) {
+	root := t.TempDir()
+	foreign := filepath.Join(root, "foreign.db")
+	db, err := sql.Open("sqlite", "file:"+foreign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec(`CREATE TABLE unrelated(value TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err = Restore(foreign, filepath.Join(root, "restored.db")); err == nil {
+		t.Fatal("foreign SQLite database was accepted")
+	}
+}
+
+func TestDuplicateClaimDoesNotCreateSecondAssignment(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m := core.Mission{ProjectID: core.NewID(), MissionID: core.NewID(), Objective: "test", Authority: "fixture", PolicyVersion: 1}
+	task := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: "one task", RequiredGate: "G", Version: 1}
+	if err = s.Admit(m, task); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.EnrollSessionForProject("one", m.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Claim(task.ID, "one", 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.Claim(task.ID, "two", 1); err == nil {
+		t.Fatal("duplicate claim unexpectedly succeeded")
+	}
+}
+
+func TestIdempotentClaimReplaysSameAssignment(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m := core.Mission{ProjectID: core.NewID(), MissionID: core.NewID(), Objective: "test", Authority: "fixture", PolicyVersion: 1}
+	task := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: "one task", RequiredGate: "G", Version: 1}
+	if err = s.Admit(m, task); err != nil {
+		t.Fatal(err)
+	}
+	if err = s.EnrollSessionForProject("session", m.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	one, err := s.ClaimIdempotent(task.ID, "session", 1, "request-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	two, err := s.ClaimIdempotent(task.ID, "session", 1, "request-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if one.ID != two.ID || one.Generation != two.Generation {
+		t.Fatalf("replay changed assignment: %#v %#v", one, two)
+	}
+}
+
+func TestObservationRequiresScopedSessionAndPersistsRejectionMetadata(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	e, normalizeErr := observe.Normalize("instance", "project", "session", "PostToolUse", "test", []byte("{"), time.Now())
+	if normalizeErr == nil || !e.Unsupported || e.Coverage != "rejected_payload" {
+		t.Fatalf("rejection not classified: %#v %v", e, normalizeErr)
+	}
+	if _, _, err = s.RecordObservation(e); err == nil {
+		t.Fatal("unbound session accepted")
+	}
+	if err = s.EnrollSessionForProject("session", "project"); err != nil {
+		t.Fatal(err)
+	}
+	id, duplicate, err := s.RecordObservation(e)
+	if err != nil || duplicate || id == "" {
+		t.Fatalf("rejection was not persisted: %s %v %v", id, duplicate, err)
+	}
+	_, duplicate, err = s.RecordObservation(e)
+	if err != nil || !duplicate {
+		t.Fatalf("rejection was not replayable: %v %v", duplicate, err)
+	}
+}
