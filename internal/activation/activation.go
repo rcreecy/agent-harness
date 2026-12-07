@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"agent-harness/internal/store"
 )
 
 const manifestVersion = 1
@@ -137,6 +139,12 @@ func Approve(m Manifest, code string) (Manifest, Enrollment, error) {
 	if err != nil {
 		return m, Enrollment{}, err
 	}
+	if e.Status == "APPROVED" && e.Code == code && m.CoordinatorSession == e.SessionID {
+		if err := syncEnrollment(m, e); err != nil {
+			return m, e, err
+		}
+		return m, e, nil
+	}
 	if e.Status != "PENDING" || e.Code != code {
 		return m, e, errors.New("enrollment code is invalid or already used")
 	}
@@ -144,6 +152,9 @@ func Approve(m Manifest, code string) (Manifest, Enrollment, error) {
 		return m, e, errors.New("enrollment code has expired")
 	}
 	e.Status = "APPROVED"
+	if err := syncEnrollment(m, e); err != nil {
+		return m, e, err
+	}
 	m.CoordinatorSession = e.SessionID
 	m.ApprovedSessions = appendUnique(m.ApprovedSessions, e.SessionID)
 	m.Revision++
@@ -152,6 +163,21 @@ func Approve(m Manifest, code string) (Manifest, Enrollment, error) {
 		return m, e, err
 	}
 	return m, e, writeEnrollment(m, e)
+}
+
+func syncEnrollment(m Manifest, e Enrollment) error {
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		return fmt.Errorf("open Agent Harness database for enrollment sync: %w", err)
+	}
+	if err := db.EnrollSessionForProject(e.SessionID, m.ProjectID); err != nil {
+		_ = db.Close()
+		return fmt.Errorf("sync approved enrollment to Agent Harness database: %w", err)
+	}
+	if err := db.Close(); err != nil {
+		return fmt.Errorf("close Agent Harness database after enrollment sync: %w", err)
+	}
+	return nil
 }
 
 func PreflightReport(m Manifest) Preflight {

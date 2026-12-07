@@ -4,6 +4,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
+
+	"agent-harness/internal/observe"
+	"agent-harness/internal/store"
 )
 
 func TestSetupSelfEnrollApproveAndPreflight(t *testing.T) {
@@ -32,9 +36,24 @@ func TestSetupSelfEnrollApproveAndPreflight(t *testing.T) {
 	if err != nil || approved.Status != "APPROVED" || m.CoordinatorSession != "native-session" {
 		t.Fatalf("approval failed: %+v %v %+v", m, approved, err)
 	}
+	if _, _, err := Approve(m, e.Code); err != nil {
+		t.Fatalf("approved enrollment replay was not idempotent: %v", err)
+	}
 	p := PreflightReport(m)
 	if p.Ready || len(p.Checks) < 5 {
 		t.Fatalf("preflight should remain blocked on native/scheduler evidence: %+v", p)
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	event, err := observe.Normalize("instance", m.ProjectID, "native-session", "UserPromptSubmit", "codex", []byte(`{"turn_id":"t1"}`), time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.RecordObservation(event); err != nil {
+		t.Fatalf("approved enrollment was not synced to hook store: %v", err)
 	}
 }
 
