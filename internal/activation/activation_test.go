@@ -80,10 +80,23 @@ func TestActivationRequiresConfirmationAndReadyPreflight(t *testing.T) {
 
 func TestPreflightBecomesReadyOnlyWithRecordedEvidence(t *testing.T) {
 	base := t.TempDir()
-	m := Manifest{ProjectID: "project", ProjectRoot: base, StateRoot: base, ArtifactRoot: base, DispatchMode: "MANUAL", CoordinatorSession: "session", ApprovedSessions: []string{"session"}, NativeDelivery: "PASS", Scheduler: "PASS"}
+	m := Manifest{ProjectID: "project", ProjectRoot: base, StateRoot: base, ArtifactRoot: base, DispatchMode: "MANUAL", CoordinatorSession: "session", ApprovedSessions: []string{"session"}, RollbackOwner: "operator;procedure=pause", NativeDelivery: "PASS", Scheduler: "PASS"}
 	p := PreflightReport(m)
 	if !p.Ready {
 		t.Fatalf("recorded evidence should make preflight ready: %+v", p)
+	}
+}
+
+func TestPreflightRequiresRollbackAuthority(t *testing.T) {
+	m := Manifest{ProjectRoot: t.TempDir(), StateRoot: t.TempDir(), ArtifactRoot: t.TempDir(), CoordinatorSession: "session", ApprovedSessions: []string{"session"}, NativeDelivery: "PASS", Scheduler: "PASS"}
+	p := PreflightReport(m)
+	if p.Ready {
+		t.Fatal("preflight passed without rollback authority")
+	}
+	m.RollbackOwner = "operator via authenticated chat;procedure=pause and restore separately"
+	p = PreflightReport(m)
+	if !p.Ready {
+		t.Fatalf("preflight did not pass with rollback authority: %#v", p)
 	}
 }
 

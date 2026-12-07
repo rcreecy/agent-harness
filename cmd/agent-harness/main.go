@@ -210,13 +210,15 @@ func runEnroll() {
 
 func runActivate() {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|canary|dispatch|pause ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|canary|dispatch|pause ...")
 		os.Exit(2)
 	}
 	subcommand := os.Args[2]
 	f := flag.NewFlagSet("activate "+subcommand, flag.ExitOnError)
 	root := f.String("project-root", "", "registered project root")
 	code := f.String("code", "", "pending enrollment approval code")
+	owner := f.String("owner", "", "rollback owner")
+	procedure := f.String("procedure", "", "rollback procedure")
 	evidence := f.String("evidence", "", "operator-observed native canary evidence reference")
 	codexPath := f.String("codex-path", "", "absolute Codex executable path for task canary")
 	confirm := f.Bool("confirm", false, "explicit operator confirmation")
@@ -236,6 +238,13 @@ func runActivate() {
 			os.Exit(1)
 		}
 		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "approve", "manifest": updated, "enrollment": enrollment}))
+	case "rollback-authority":
+		updated, err := activation.SetRollbackAuthority(m, *owner, *procedure)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "rollback_authority", "manifest": updated}))
 	case "evidence":
 		updated, err := activation.RecordEvidence(m)
 		if err != nil {

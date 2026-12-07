@@ -180,5 +180,6 @@ At each meaningful boundary update rather than append repetitive status:
 - Assigned project ID `a39c4eb2-ba26-4336-ad49-5c2e9c2a1047`; state root is `C:\Users\ryanc\AppData\Local\AgentHarness\instances\winbin-mcp`; artifact root is `C:\Users\ryanc\AppData\Local\AgentHarness\artifacts\winbin-mcp`.
 - Bootstrapped project-local `.codex/config.toml`. Dispatch remains `MANUAL`, autostart is `false`, and approved session list is empty. No scheduler job, global configuration, task, or agent was changed.
 - Remaining handoff gate: a fresh native session must provide its session ID for explicit self-enrollment, followed by operator approval and native readback. Rollback owner/procedure must also be recorded before production-like activation.
+- Recorded rollback authority as `operator via authenticated chat` with a pause/preserve/separate-validated-restore procedure. The winbin-mcp handoff manifest remains `MANUAL`, with no approved sessions, dispatch, or autostart.
 
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.

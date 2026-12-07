@@ -180,6 +180,16 @@ func Load(projectRoot string) (Manifest, error) {
 	return m, nil
 }
 
+func SetRollbackAuthority(m Manifest, owner, procedure string) (Manifest, error) {
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(procedure) == "" {
+		return m, errors.New("rollback owner and procedure are required")
+	}
+	m.RollbackOwner = strings.TrimSpace(owner) + ";procedure=" + strings.TrimSpace(procedure)
+	m.Revision++
+	m.UpdatedAt = now()
+	return m, writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m)
+}
+
 func SelfEnroll(m Manifest, sessionID, role string) (Enrollment, error) {
 	if strings.TrimSpace(sessionID) == "" {
 		return Enrollment{}, errors.New("observed native session is required")
@@ -251,6 +261,11 @@ func PreflightReport(m Manifest) Preflight {
 	} else {
 		checks = append(checks, PreflightCheck{"enrollment", "PASS", "coordinator is explicitly approved"})
 	}
+	if rollbackAuthorityValid(m.RollbackOwner) {
+		checks = append(checks, PreflightCheck{"rollback_authority", "PASS", "rollback owner and procedure are recorded"})
+	} else {
+		checks = append(checks, PreflightCheck{"rollback_authority", "FAIL", "rollback owner and procedure are required"})
+	}
 	nativeStatus, nativeDetail := "UNKNOWN", "native runtime delivery/readback must be observed by the operator"
 	if m.NativeDelivery == "PASS" {
 		nativeStatus, nativeDetail = "PASS", "observed enrolled project/session hook and MCP evidence"
@@ -318,6 +333,9 @@ func Activate(m Manifest, mode string, confirm bool) (Manifest, error) {
 	if !confirm {
 		return m, errors.New("explicit confirmation is required")
 	}
+	if !rollbackAuthorityValid(m.RollbackOwner) {
+		return m, errors.New("activation blocked: rollback authority is not recorded")
+	}
 	p := PreflightReport(m)
 	if !p.Ready {
 		return m, errors.New("activation blocked: preflight is not ready")
@@ -333,6 +351,11 @@ func Activate(m Manifest, mode string, confirm bool) (Manifest, error) {
 	m.Revision++
 	m.UpdatedAt = now()
 	return m, writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m)
+}
+
+func rollbackAuthorityValid(value string) bool {
+	parts := strings.SplitN(value, ";procedure=", 2)
+	return len(parts) == 2 && strings.TrimSpace(parts[0]) != "" && strings.TrimSpace(parts[1]) != ""
 }
 
 func StartCanary(m Manifest, confirm bool) (Manifest, scheduler.Result, error) {

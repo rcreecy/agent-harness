@@ -39,6 +39,15 @@ For a side-effect-free manual reconciliation view, run:
 
 This reports task states, runtime generation, pending or unknown outbox effects, and orphan artifacts. It never dispatches, retries, cancels, or changes state.
 
+Record rollback authority before production-like activation:
+
+```powershell
+.\bin\agent-harness.exe activate rollback-authority `
+  --project-root $projectRoot `
+  --owner 'operator via authenticated chat' `
+  --procedure 'operator requests activate pause in chat; preserve state and unknown effects; restore only to a separate validated backup root after explicit review'
+```
+
 The executable is `.inagent-harness.exe`. Keep runtime databases outside source control.
 
 ## Runtime state
