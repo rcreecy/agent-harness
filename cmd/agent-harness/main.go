@@ -364,9 +364,26 @@ func runRestore() {
 }
 
 func runSession(s *store.Store) {
-	if len(os.Args) < 3 || os.Args[2] != "enroll" {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness session enroll --session <id> --project <id> [--role coordinator|implementation|reviewer|watchdog|acquisition|security]")
+	if len(os.Args) < 3 || (os.Args[2] != "enroll" && os.Args[2] != "retire") {
+		fmt.Fprintln(os.Stderr, "usage: agent-harness session enroll|retire ...")
 		os.Exit(2)
+	}
+	if os.Args[2] == "retire" {
+		f := flag.NewFlagSet("session retire", flag.ExitOnError)
+		sessionID := f.String("session", "", "native session id")
+		projectID := f.String("project", "", "explicit project id")
+		confirm := f.Bool("confirm", false, "explicit operator confirmation")
+		_ = f.Parse(os.Args[3:])
+		if strings.TrimSpace(*sessionID) == "" || strings.TrimSpace(*projectID) == "" || !*confirm {
+			fmt.Fprintln(os.Stderr, "--session, --project and --confirm are required")
+			os.Exit(2)
+		}
+		if err := s.RetireSession(*projectID, *sessionID); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "session_retire", "session_id": *sessionID, "project_id": *projectID, "status": "RETIRED"}))
+		return
 	}
 	f := flag.NewFlagSet("session enroll", flag.ExitOnError)
 	sessionID := f.String("session", "", "native session id")
