@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"agent-harness/internal/core"
 	"agent-harness/internal/nativequeue"
 	"agent-harness/internal/observe"
 	"agent-harness/internal/store"
@@ -335,6 +336,53 @@ func TestReconcileRecordsSubmittedUnknownWithoutRetry(t *testing.T) {
 	}
 	if called != 1 {
 		t.Fatalf("assigned task was blindly retried: %d calls", called)
+	}
+}
+
+func TestReconcileRoutesRoleTaskToEnrolledWorker(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	m, err := Setup(t.TempDir(), "dogfood")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.CoordinatorSession = "coordinator"
+	m.DispatchMode = "ACTIVE"
+	m.RollbackOwner = "operator;procedure=pause"
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnrollSessionForProjectRole("coordinator", m.ProjectID, core.RoleCoordinator); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnrollSessionForProjectRole("implementation", m.ProjectID, core.RoleImplementation); err != nil {
+		t.Fatal(err)
+	}
+	_, task, err := db.AdmitProjectTaskForRole(m.ProjectID, "worker implementation", "IMPLEMENTATION", core.RoleImplementation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var thread string
+	queue := func(_ context.Context, _ string, target, message string) (nativequeue.Result, error) {
+		thread = target
+		if !strings.Contains(message, task.ID) {
+			t.Fatal("directive omitted task")
+		}
+		return nativequeue.Result{QueuedID: "worker-queued"}, nil
+	}
+	result, err := reconcileWithQueue(m, "codex.exe", 1, true, queue)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if thread != "implementation" {
+		t.Fatalf("worker task routed to %q", thread)
+	}
+	results := result["results"].([]map[string]any)
+	if results[0]["session_id"] != "implementation" {
+		t.Fatalf("worker session missing: %#v", results[0])
 	}
 }
 

@@ -758,6 +758,21 @@ func (s *Store) SessionRole(projectID, sessionID string) (string, error) {
 	return role, nil
 }
 
+func (s *Store) EnrolledSessionForRole(projectID, role string) (string, error) {
+	role, err := core.NormalizeRole(role)
+	if err != nil {
+		return "", err
+	}
+	var sessionID string
+	if err := s.db.QueryRow(`SELECT id FROM sessions WHERE project_id=? AND status='ENROLLED' AND role=? ORDER BY created_at,id LIMIT 1`, projectID, role).Scan(&sessionID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", fmt.Errorf("no enrolled session for role %q", role)
+		}
+		return "", err
+	}
+	return sessionID, nil
+}
+
 func (s *Store) CreateCanary(projectID, sessionID string) (core.Mission, core.Task, core.Assignment, error) {
 	if projectID == "" || sessionID == "" {
 		return core.Mission{}, core.Task{}, core.Assignment{}, errors.New("project and session are required")
@@ -840,7 +855,15 @@ func (s *Store) ReadyTasksForSession(projectID, sessionID string, limit int) ([]
 	if strings.TrimSpace(projectID) == "" || limit < 1 || limit > 10 {
 		return nil, errors.New("invalid project or limit")
 	}
-	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.state='READY' AND t.required_role=? ORDER BY t.created_at,t.id LIMIT ?`, projectID, role, limit)
+	query := `SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.state='READY'`
+	args := []any{projectID}
+	if role != core.RoleCoordinator {
+		query += ` AND t.required_role=?`
+		args = append(args, role)
+	}
+	query += ` ORDER BY t.created_at,t.id LIMIT ?`
+	args = append(args, limit)
+	rows, err := s.db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}

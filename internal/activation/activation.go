@@ -624,11 +624,19 @@ func reconcileWithQueue(m Manifest, codexPath string, limit int, confirm bool, q
 	}
 	results := []map[string]any{}
 	for _, task := range tasks {
+		targetSession := m.CoordinatorSession
+		if task.RequiredRole != "" && task.RequiredRole != core.RoleCoordinator {
+			targetSession, err = db.EnrolledSessionForRole(m.ProjectID, task.RequiredRole)
+			if err != nil {
+				results = append(results, map[string]any{"task_id": task.ID, "required_role": task.RequiredRole, "state": "SKIPPED", "error": err.Error()})
+				continue
+			}
+		}
 		requestID := "reconcile/" + fmt.Sprint(m.Revision) + "/" + task.ID + "/" + fmt.Sprint(task.Version)
 		var result map[string]any
 		stopAfter := false
 		if err := db.WithDispatchLock(func() error {
-			assignment, outboxID, objective, claimErr := db.ClaimAndQueueTaskDirective(task.ID, m.CoordinatorSession, m.ProjectID, task.Version, requestID)
+			assignment, outboxID, objective, claimErr := db.ClaimAndQueueTaskDirective(task.ID, targetSession, m.ProjectID, task.Version, requestID)
 			if claimErr != nil {
 				result = map[string]any{"task_id": task.ID, "state": "SKIPPED", "error": claimErr.Error()}
 				return nil
@@ -639,7 +647,7 @@ func reconcileWithQueue(m Manifest, codexPath string, limit int, confirm bool, q
 			}
 			directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;task=%s;assignment=%s;generation=%d;objective=%s;next=perform the bounded assigned work and report through Agent Harness MCP;do not dispatch additional work", m.ProjectID, task.ID, assignment.ID, assignment.Generation, safeObjective)
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			queueResult, queueErr := queue(ctx, codexPath, m.CoordinatorSession, directive)
+			queueResult, queueErr := queue(ctx, codexPath, targetSession, directive)
 			cancel()
 			if queueErr != nil {
 				if stateErr := db.SetOutboxState(outboxID, "UNKNOWN"); stateErr != nil {
@@ -652,7 +660,7 @@ func reconcileWithQueue(m Manifest, codexPath string, limit int, confirm bool, q
 			if err := db.SetOutboxState(outboxID, "SUBMITTED_UNKNOWN"); err != nil {
 				return fmt.Errorf("queue succeeded but outbox state is unresolved: %w", err)
 			}
-			result = map[string]any{"task_id": task.ID, "assignment_id": assignment.ID, "outbox_id": outboxID, "queued_message_id": queueResult.QueuedID, "state": "SUBMITTED_UNKNOWN"}
+			result = map[string]any{"task_id": task.ID, "assignment_id": assignment.ID, "outbox_id": outboxID, "queued_message_id": queueResult.QueuedID, "session_id": targetSession, "required_role": task.RequiredRole, "state": "SUBMITTED_UNKNOWN"}
 			return nil
 		}); err != nil {
 			return nil, err
