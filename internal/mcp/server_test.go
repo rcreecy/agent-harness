@@ -169,6 +169,23 @@ func TestServeRoleFencesClaimAndReconcile(t *testing.T) {
 	}
 }
 
+func TestServeAllowsProvisionalSessionRegistration(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	request := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"session_register","arguments":{"project_id":"lab","session_id":"fresh-worker","role":"implementation"}}}` + "\n"
+	var out strings.Builder
+	if err := (&Server{Store: s, Project: "lab"}).Serve(strings.NewReader(request), &out); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "PROVISIONAL") || !strings.Contains(out.String(), "trusted") || !strings.Contains(out.String(), "false") {
+		t.Fatalf("provisional registration missing: %s", out.String())
+	}
+	role, err := s.SessionRole("lab", "fresh-worker")
+	if err != nil || role != core.RoleImplementation {
+		t.Fatalf("registration not persisted: %q %v", role, err)
+	}
+}
+
 func TestServeTaskClaimRejectsTaskOutsideConfiguredProject(t *testing.T) {
 	s := newTestStore(t)
 	defer s.Close()

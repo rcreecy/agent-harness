@@ -96,15 +96,16 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		}, nil
 	case "tools/list":
 		return map[string]interface{}{"tools": []interface{}{
+			map[string]interface{}{"name": "session_register", "description": "Register this cooperative session provisionally for a project and role; this is not authentication or production approval.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "role": "string"}, "project_id", "session_id", "role")},
 			map[string]interface{}{"name": "reconcile_get", "description": "List bounded READY work for the explicitly enrolled session role.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "limit": "string"}, "project_id", "session_id", "limit")},
-			map[string]interface{}{"name": "task_claim", "description": "Claim one READY task for an explicitly enrolled session with version fencing.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "session_id": "string", "expected_version": "string", "request_id": "string"}, "project_id", "task_id", "session_id", "expected_version", "request_id")},
+			map[string]interface{}{"name": "task_claim", "description": "Claim one READY task for an explicitly registered session with version and role fencing.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "session_id": "string", "expected_version": "string", "request_id": "string"}, "project_id", "task_id", "session_id", "expected_version", "request_id")},
 			map[string]interface{}{"name": "status_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "task_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
-			map[string]interface{}{"name": "observation_get", "description": "Read the latest metadata-only hook observation for an enrolled session and project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string"}, "project_id", "session_id")},
+			map[string]interface{}{"name": "observation_get", "description": "Read the latest metadata-only hook observation for a registered session and project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string"}, "project_id", "session_id")},
 			map[string]interface{}{"name": "knowledge_query", "description": "Read proposed, provenance-bearing knowledge within the explicitly scoped project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "terms": "string"}, "project_id", "terms")},
-			map[string]interface{}{"name": "task_checkpoint", "description": "Record a bounded checkpoint for an explicitly enrolled assignment.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "payload": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "payload")},
-			map[string]interface{}{"name": "evidence_submit", "description": "Submit bounded evidence for an explicitly enrolled assignment.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "kind": "string", "assurance": "string", "outcome": "string", "digest": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "kind", "assurance", "outcome", "digest")},
-			map[string]interface{}{"name": "acceptance_evaluate", "description": "Commit acceptance for an explicitly fenced assignment and observed evidence.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "evidence_id": "string", "commit": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "evidence_id", "commit")},
+			map[string]interface{}{"name": "task_checkpoint", "description": "Record a bounded checkpoint for a registered assignment.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "payload": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "payload")},
+			map[string]interface{}{"name": "evidence_submit", "description": "Submit bounded evidence for a registered assignment.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "kind": "string", "assurance": "string", "outcome": "string", "digest": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "kind", "assurance", "outcome", "digest")},
+			map[string]interface{}{"name": "acceptance_evaluate", "description": "Commit acceptance for a registered assignment and observed evidence.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "evidence_id": "string", "commit": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "evidence_id", "commit")},
 		}}, nil
 	case "tools/call":
 		var envelope map[string]json.RawMessage
@@ -132,7 +133,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			Name      string
 			Arguments map[string]interface{}
 		}{Name: name, Arguments: arguments}
-		if p.Name != "reconcile_get" && p.Name != "task_claim" && p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" && p.Name != "acceptance_evaluate" {
+		if p.Name != "session_register" && p.Name != "reconcile_get" && p.Name != "task_claim" && p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" && p.Name != "acceptance_evaluate" {
 			return nil, errors.New("tool is not available")
 		}
 		if err := validateArguments(p.Name, p.Arguments); err != nil {
@@ -141,6 +142,18 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		project, _ := p.Arguments["project_id"].(string)
 		taskID, _ := p.Arguments["task_id"].(string)
 		sessionID, _ := p.Arguments["session_id"].(string)
+		if p.Name == "session_register" {
+			if project != s.Project {
+				return nil, errors.New("project_id must match the configured project")
+			}
+			role, _ := p.Arguments["role"].(string)
+			status, storedRole, err := s.Store.RegisterProvisionalSession(sessionID, project, role)
+			if err != nil {
+				return nil, err
+			}
+			b, _ := json.Marshal(map[string]interface{}{"project_id": project, "session_id": sessionID, "role": storedRole, "status": status, "trusted": status == core.SessionEnrolled})
+			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": string(b)}}, "isError": false}, nil
+		}
 		if p.Name == "reconcile_get" {
 			if project != s.Project {
 				return nil, errors.New("project_id must match the configured project")
@@ -270,7 +283,12 @@ func validateArguments(tool string, args map[string]interface{}) error {
 	}
 	required := map[string]bool{"project_id": true}
 	allowed := map[string]bool{"project_id": true}
-	if tool == "reconcile_get" {
+	if tool == "session_register" {
+		for _, key := range []string{"session_id", "role"} {
+			required[key] = true
+			allowed[key] = true
+		}
+	} else if tool == "reconcile_get" {
 		for _, key := range []string{"session_id", "limit"} {
 			required[key] = true
 			allowed[key] = true

@@ -746,10 +746,72 @@ func (s *Store) EnrollSessionForProjectRole(id, projectID, role string) error {
 	return err
 }
 
+// RegisterProvisionalSession records a cooperative, task-scoped worker claim.
+// It never downgrades an explicitly enrolled session and is not authentication.
+func (s *Store) RegisterProvisionalSession(id, projectID, role string) (string, string, error) {
+	if strings.TrimSpace(id) == "" || strings.TrimSpace(projectID) == "" {
+		return "", "", errors.New("session and project are required")
+	}
+	role, err := core.NormalizeRole(role)
+	if err != nil {
+		return "", "", err
+	}
+	if role == core.RoleCoordinator {
+		return "", "", errors.New("provisional registration cannot claim coordinator role")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", "", err
+	}
+	defer tx.Rollback()
+	var status string
+	var storedRole string
+	var enrolledProject sql.NullString
+	if err := tx.QueryRow(`SELECT status,project_id,role FROM sessions WHERE id=?`, id).Scan(&status, &enrolledProject, &storedRole); err == nil {
+		if enrolledProject.Valid && enrolledProject.String != projectID {
+			return "", "", errors.New("session is already bound to another project")
+		}
+		if status == core.SessionEnrolled {
+			return status, storedRole, nil
+		}
+		if status == core.SessionRetired {
+			return "", "", errors.New("session is retired")
+		}
+		if _, err := tx.Exec(`UPDATE sessions SET project_id=?,status=?,role=? WHERE id=?`, projectID, core.SessionProvisional, role, id); err != nil {
+			return "", "", err
+		}
+	} else if errors.Is(err, sql.ErrNoRows) {
+		if _, err := tx.Exec(`INSERT INTO sessions(id,project_id,status,role,created_at) VALUES(?,?,?, ?,?)`, id, projectID, core.SessionProvisional, role, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return "", "", err
+		}
+	} else {
+		return "", "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", "", err
+	}
+	return core.SessionProvisional, role, nil
+}
+
+func (s *Store) RetireSession(projectID, sessionID string) error {
+	result, err := s.db.Exec(`UPDATE sessions SET status=? WHERE id=? AND project_id=?`, core.SessionRetired, sessionID, projectID)
+	if err != nil {
+		return err
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if count != 1 {
+		return errors.New("session is not enrolled for project")
+	}
+	return nil
+}
+
 func (s *Store) SessionRole(projectID, sessionID string) (string, error) {
 	var status, role string
 	var enrolledProject sql.NullString
-	if err := s.db.QueryRow(`SELECT status,project_id,role FROM sessions WHERE id=?`, sessionID).Scan(&status, &enrolledProject, &role); err != nil || status != "ENROLLED" || !enrolledProject.Valid || enrolledProject.String != projectID {
+	if err := s.db.QueryRow(`SELECT status,project_id,role FROM sessions WHERE id=?`, sessionID).Scan(&status, &enrolledProject, &role); err != nil || (status != core.SessionEnrolled && status != core.SessionProvisional) || !enrolledProject.Valid || enrolledProject.String != projectID {
 		return "", errors.New("session is not enrolled for project")
 	}
 	if role == "" {
@@ -764,7 +826,7 @@ func (s *Store) EnrolledSessionForRole(projectID, role string) (string, error) {
 		return "", err
 	}
 	var sessionID string
-	if err := s.db.QueryRow(`SELECT id FROM sessions WHERE project_id=? AND status='ENROLLED' AND role=? ORDER BY created_at,id LIMIT 1`, projectID, role).Scan(&sessionID); err != nil {
+	if err := s.db.QueryRow(`SELECT id FROM sessions WHERE project_id=? AND status IN ('ENROLLED','PROVISIONAL') AND role=? ORDER BY CASE status WHEN 'ENROLLED' THEN 0 ELSE 1 END,created_at,id LIMIT 1`, projectID, role).Scan(&sessionID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", fmt.Errorf("no enrolled session for role %q", role)
 		}
@@ -961,7 +1023,7 @@ func (s *Store) RecordObservation(event observe.Event) (string, bool, error) {
 	defer tx.Rollback()
 	if event.SessionID != "" {
 		var status string
-		if err = tx.QueryRow(`SELECT status FROM sessions WHERE id=?`, event.SessionID).Scan(&status); err != nil || status != "ENROLLED" {
+		if err = tx.QueryRow(`SELECT status FROM sessions WHERE id=?`, event.SessionID).Scan(&status); err != nil || (status != core.SessionEnrolled && status != core.SessionProvisional) {
 			return "", false, errors.New("observation session is not enrolled")
 		}
 	}
@@ -971,7 +1033,7 @@ func (s *Store) RecordObservation(event observe.Event) (string, bool, error) {
 			return "", false, errors.New("project-scoped observation requires enrolled session")
 		}
 		var project sql.NullString
-		if err = tx.QueryRow(`SELECT project_id FROM sessions WHERE id=? AND status='ENROLLED'`, event.SessionID).Scan(&project); err != nil || !project.Valid || project.String != event.ProjectID {
+		if err = tx.QueryRow(`SELECT project_id FROM sessions WHERE id=? AND status IN ('ENROLLED','PROVISIONAL')`, event.SessionID).Scan(&project); err != nil || !project.Valid || project.String != event.ProjectID {
 			return "", false, errors.New("session is not enrolled for project")
 		}
 	}
@@ -998,7 +1060,7 @@ func (s *Store) LatestObservation(sessionID, projectID string) (map[string]any, 
 		return nil, errors.New("session and project are required")
 	}
 	var enrolledProject, status string
-	if err := s.db.QueryRow(`SELECT project_id,status FROM sessions WHERE id=?`, sessionID).Scan(&enrolledProject, &status); err != nil || status != "ENROLLED" || enrolledProject != projectID {
+	if err := s.db.QueryRow(`SELECT project_id,status FROM sessions WHERE id=?`, sessionID).Scan(&enrolledProject, &status); err != nil || (status != core.SessionEnrolled && status != core.SessionProvisional) || enrolledProject != projectID {
 		return nil, errors.New("session is not enrolled for project")
 	}
 	rows, err := s.db.Query(`SELECT id,event_name,payload,created_at FROM observations ORDER BY created_at DESC LIMIT 50`)
@@ -1193,7 +1255,7 @@ func (s *Store) ClaimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 	}
 	var sessionState, sessionRole string
 	var sessionProject sql.NullString
-	if err = tx.QueryRow(`SELECT status,project_id,role FROM sessions WHERE id=?`, sessionID).Scan(&sessionState, &sessionProject, &sessionRole); err != nil || sessionState != "ENROLLED" || !sessionProject.Valid || sessionProject.String != projectID {
+	if err = tx.QueryRow(`SELECT status,project_id,role FROM sessions WHERE id=?`, sessionID).Scan(&sessionState, &sessionProject, &sessionRole); err != nil || (sessionState != core.SessionEnrolled && sessionState != core.SessionProvisional) || !sessionProject.Valid || sessionProject.String != projectID {
 		return core.Assignment{}, "", "", errors.New("session is not enrolled for task project")
 	}
 	if sessionRole != requiredRole {
@@ -1258,7 +1320,7 @@ func (s *Store) claim(taskID, sessionID string, expectedVersion int, requestID, 
 	if err = tx.QueryRow(`SELECT status,project_id,role FROM sessions WHERE id=?`, sessionID).Scan(&sessionState, &sessionProject, &sessionRole); err != nil {
 		return core.Assignment{}, errors.New("session is not enrolled")
 	}
-	if sessionState != "ENROLLED" {
+	if sessionState != core.SessionEnrolled && sessionState != core.SessionProvisional {
 		return core.Assignment{}, errors.New("session is unavailable")
 	}
 	var taskProject string

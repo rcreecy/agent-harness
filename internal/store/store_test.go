@@ -597,6 +597,37 @@ func TestRoleMigrationDefaultsLegacyRecordsToCoordinator(t *testing.T) {
 	}
 }
 
+func TestProvisionalSessionCanRouteButDoesNotDowngradeEnrollment(t *testing.T) {
+	s, err := Open(t.TempDir() + "\\provisional.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if _, _, err := s.RegisterProvisionalSession("fresh-worker", "project", "worker"); err != nil {
+		t.Fatal(err)
+	}
+	role, err := s.SessionRole("project", "fresh-worker")
+	if err != nil || role != core.RoleImplementation {
+		t.Fatalf("provisional role=%q err=%v", role, err)
+	}
+	if got, err := s.EnrolledSessionForRole("project", core.RoleImplementation); err != nil || got != "fresh-worker" {
+		t.Fatalf("provisional route=%q err=%v", got, err)
+	}
+	if err := s.EnrollSessionForProjectRole("fresh-worker", "project", core.RoleImplementation); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.RegisterProvisionalSession("fresh-worker", "project", core.RoleReviewer); err != nil {
+		t.Fatal(err)
+	}
+	role, err = s.SessionRole("project", "fresh-worker")
+	if err != nil || role != core.RoleImplementation {
+		t.Fatalf("enrolled role was downgraded: %q %v", role, err)
+	}
+	if _, _, err := s.RegisterProvisionalSession("fresh-coordinator", "project", core.RoleCoordinator); err == nil {
+		t.Fatal("provisional coordinator registration was accepted")
+	}
+}
+
 func TestCommittedClaimSurvivesRestartBeforeNativeReceipt(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
 	s, err := Open(path)

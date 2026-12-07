@@ -98,7 +98,7 @@ The hook command requires its database to resolve under `AGENT_HARNESS_STATE_ROO
 
 ### Role-aware worker loop
 
-Tasks and enrolled sessions are role-fenced. The supported roles mirror the historical project stack: `coordinator`, `implementation`, `reviewer`, `watchdog`, `acquisition`, and `security`. Enrollment is still an explicit operator-approved action; a coordinator cannot enroll or authorize another session through MCP.
+Tasks and sessions are role-fenced. The supported roles mirror the historical project stack: `coordinator`, `implementation`, `reviewer`, `watchdog`, `acquisition`, and `security`. Explicit enrollment remains supported for trusted expansion, while fresh workers may self-register provisionally through MCP. Provisional registration is cooperative metadata, not authentication or production approval.
 
 Enroll each observed native session with its approved role, then admit work for the same role:
 
@@ -107,7 +107,16 @@ Enroll each observed native session with its approved role, then admit work for 
 .\bin\agent-harness.exe task admit --project $projectId --objective 'Implement one bounded roadmap slice' --gate IMPLEMENTATION --role implementation --confirm
 ```
 
-`reconcile_get` returns only READY tasks matching the enrolled session role, and `task_claim` derives the role from the durable enrollment record. A mismatched role is rejected at the storage boundary. This establishes distinct ownership and review lanes; native delivery to non-coordinator sessions remains a separate, explicitly observed capability gate.
+A fresh worker session for a bounded task can register itself from the project-local MCP session:
+
+```text
+Call `session_register` with:
+{"project_id":"<PROJECT_ID>","session_id":"<NATIVE_SESSION_ID>","role":"implementation"}
+```
+
+The coordinator may route bounded work to provisional workers; trusted production enrollment still requires the operator CLI approval flow. Retire or discard the worker session after its task is accepted.
+
+`reconcile_get` returns all READY roles to the coordinator and only matching READY work to a worker session. `task_claim` derives the role from the durable registration record. A mismatched role is rejected at the storage boundary. This establishes distinct ownership and review lanes; native delivery to non-coordinator sessions remains a separate, explicitly observed capability gate.
 
 ## Guarded activation workflow
 

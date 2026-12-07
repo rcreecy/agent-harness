@@ -236,8 +236,14 @@ At each meaningful boundary update rather than append repetitive status:
 
 - Added durable role metadata to sessions and tasks with migration-safe defaults for existing records.
 - Supported roles mirror the historical project stack: `coordinator`, `implementation`, `reviewer`, `watchdog`, `acquisition`, and `security`. Legacy `worker` enrollment normalizes to `implementation`.
-- Reconciliation filters worker views by role, lets the coordinator evaluate all READY roles, and routes each admitted task to the first explicitly enrolled session matching its required role. Storage-level claim and atomic directive paths reject role mismatches. Coordinator approval remains explicit and worker sessions cannot self-authorize.
+- Reconciliation filters worker views by role, lets the coordinator evaluate all READY roles, and routes each admitted task to the first registered session matching its required role, preferring explicitly enrolled sessions over provisional ones. Storage-level claim and atomic directive paths reject role mismatches. Coordinator approval remains explicit and worker sessions cannot self-authorize.
 - Repaired reviewer findings for legacy `worker` normalization, canonical role persistence, and serialized schema-column migration. Evidence: role mismatch/routing MCP and activation tests, enrollment persistence test, legacy-schema migration fixture, full Go tests, vet, build, and diff check. Independent review PASS with no P0/P1 findings.
 - Status: role ownership and local role-targeted dispatch semantics are implemented; native delivery evidence for non-coordinator sessions, productive acceptance, crash/restart behavior, mobile supervision, and endurance remain separate production gates. No live winbin-mcp task or configuration was changed.
+
+## 2026-12-07 checkpoint — provisional ephemeral worker registration
+
+- Added MCP `session_register` for fresh cooperative worker sessions. It creates `PROVISIONAL` role metadata with `trusted=false`; it cannot downgrade an explicitly enrolled session, cross project boundaries, or grant production approval.
+- Provisional sessions participate in bounded role routing, task claims, and metadata-only observation. Existing explicit operator enrollment remains supported for trusted long-lived agents.
+- Evidence: provisional registration and role persistence fixtures, full Go test suite repeated three times, vet/build/diff checks, and no live project mutation. This does not create Codex sessions; the host/coordinator still supplies fresh native session creation.
 
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.

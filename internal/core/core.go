@@ -20,6 +20,12 @@ const (
 )
 
 const (
+	SessionProvisional = "PROVISIONAL"
+	SessionEnrolled    = "ENROLLED"
+	SessionRetired     = "RETIRED"
+)
+
+const (
 	RoleCoordinator    = "coordinator"
 	RoleImplementation = "implementation"
 	RoleReviewer       = "reviewer"
