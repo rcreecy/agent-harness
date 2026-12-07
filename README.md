@@ -181,7 +181,7 @@ Run the bounded local dogfood automation:
 .\scripts\verify-dogfood.ps1 -CodexPath 'C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\app\resources\codex.exe'
 ```
 
-The script creates a unique disposable project, runs build/test/vet, bootstraps and enrolls it, verifies metadata-only hook correlation, creates a synthetic task, checks scheduler health, runs preflight, pauses the instance, and writes an evidence report. It does not claim native runtime readback, production handoff, autostart, or live-agent approval.
+The script creates a unique disposable child under `lab`, rejects reparse-point escapes, runs build/test/vet, bootstraps and synthetically self-approves a fixture enrollment, verifies metadata-only hook correlation, creates a synthetic task, checks the fixed reviewed scheduler script against its approved SHA-256 with a bounded probe, runs preflight, pauses the instance, and writes an evidence report. It records `PARTIAL` until native runtime readback, production handoff, autostart, and live-agent approval are observed. Failures fence the disposable instance and retain a blocked report.
 
 The standard local gate is:
 

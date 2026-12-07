@@ -141,4 +141,11 @@ At each meaningful boundary update rather than append repetitive status:
 - Verification run `c88b3fd18c52480e99a00a72ea07e9fe` passed all local/disposable gates. Report: `lab/automated-dogfood-c88b3fd18c52480e99a00a72ea07e9fe/agent-harness-verification.json`.
 - The verifier deliberately reports native runtime readback, production handoff authority, autostart/reboot validation, and live-agent scope approval as pending. It does not touch winbin-mcp, register live schedules, modify global Codex configuration, or claim production readiness.
 
+## 2026-12-07 checkpoint — verifier review remediation
+
+- Independent review of the verifier found and the implementation repaired: unrestricted project-root creation, ambiguous synthetic approval semantics, unbounded/unidentified scheduler probing, missing failure fencing, misleading pass disposition, and missing persisted report path.
+- The verifier now restricts targets to new children of a non-reparse `lab` root, records synthetic fixture self-approval explicitly, enforces an immutable approved SHA-256 and receive-time 128-line/64 KiB bound on the fixed scheduler health probe, pauses and writes a blocked report on post-bootstrap failure, persists its report path, and reports `LOCAL_AUTOMATION_PARTIAL_NATIVE_AND_PRODUCTION_GATES_PENDING` when native/production gates remain unknown.
+- Re-run from `C:\Windows` passed: scheduler health `ok=true`, report path round-tripped, synthetic enrollment mode was explicit, and preflight remained correctly `ready=false` because native delivery/readback was not observed by the local fixture.
+- Final independent review pass: no P0/P1 findings remain in the verifier; the scheduler producer enforces the output limits while consuming data, with timeout and cleanup.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.
