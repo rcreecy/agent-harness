@@ -174,4 +174,11 @@ At each meaningful boundary update rather than append repetitive status:
 - Independent review initially found cross-project leakage, unbounded orphan output, and read-only database creation; remediation now rejects zero/mixed/nonmatching project identities, caps orphan output at 100 items/1 MiB with truncation metadata, and uses an existing-database read-only open path. Final review found no P0/P1 blockers.
 - Read-only reconciliation against the existing dogfood database correctly refused with `reconcile requires an isolated project database`, demonstrating the new safety fence; no database or project state was changed.
 
+## 2026-12-07 checkpoint — winbin-mcp handoff scaffold
+
+- With explicit operator authorization and the prior stack stood down, created a dedicated production-like Agent Harness manifest for `C:\dev\winbin-mcp`.
+- Assigned project ID `a39c4eb2-ba26-4336-ad49-5c2e9c2a1047`; state root is `C:\Users\ryanc\AppData\Local\AgentHarness\instances\winbin-mcp`; artifact root is `C:\Users\ryanc\AppData\Local\AgentHarness\artifacts\winbin-mcp`.
+- Bootstrapped project-local `.codex/config.toml`. Dispatch remains `MANUAL`, autostart is `false`, and approved session list is empty. No scheduler job, global configuration, task, or agent was changed.
+- Remaining handoff gate: a fresh native session must provide its session ID for explicit self-enrollment, followed by operator approval and native readback. Rollback owner/procedure must also be recorded before production-like activation.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.
