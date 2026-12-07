@@ -104,29 +104,31 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			map[string]interface{}{"name": "evidence_submit", "description": "Submit bounded evidence for an explicitly enrolled assignment.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "kind": "string", "assurance": "string", "outcome": "string", "digest": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "kind", "assurance", "outcome", "digest")},
 		}}, nil
 	case "tools/call":
-		var p struct {
-			Name      string                 `json:"name"`
-			Tool      string                 `json:"tool"`
-			ToolName  string                 `json:"tool_name"`
-			Arguments map[string]interface{} `json:"arguments"`
+		var envelope map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &envelope); err != nil {
+			return nil, errors.New("tool call parameters must be an object")
 		}
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&p); err != nil {
+		name := firstString(envelope, "name", "tool", "tool_name", "toolName")
+		if slash := strings.LastIndexByte(name, '/'); slash >= 0 {
+			name = name[slash+1:]
+		}
+		if name == "" {
 			return nil, errors.New("tool name is required")
 		}
-		if p.Name == "" {
-			p.Name = p.Tool
+		var arguments map[string]interface{}
+		argsRaw := envelope["arguments"]
+		if len(argsRaw) == 0 {
+			argsRaw = envelope["input"]
 		}
-		if p.Name == "" {
-			p.Name = p.ToolName
+		if len(argsRaw) > 0 && string(argsRaw) != "null" {
+			if err := json.Unmarshal(argsRaw, &arguments); err != nil {
+				return nil, errors.New("tool arguments must be an object")
+			}
 		}
-		if slash := strings.LastIndexByte(p.Name, '/'); slash >= 0 {
-			p.Name = p.Name[slash+1:]
-		}
-		if p.Name == "" {
-			return nil, errors.New("tool name is required")
-		}
+		p := struct {
+			Name      string
+			Arguments map[string]interface{}
+		}{Name: name, Arguments: arguments}
 		if p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" {
 			return nil, errors.New("tool is not available")
 		}
@@ -199,6 +201,16 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 	default:
 		return nil, errors.New("method not found")
 	}
+}
+
+func firstString(fields map[string]json.RawMessage, keys ...string) string {
+	for _, key := range keys {
+		var value string
+		if raw, ok := fields[key]; ok && json.Unmarshal(raw, &value) == nil {
+			return value
+		}
+	}
+	return ""
 }
 
 func validateArguments(tool string, args map[string]interface{}) error {
