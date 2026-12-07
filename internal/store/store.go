@@ -483,6 +483,28 @@ func (s *Store) QueueTaskDirective(a core.Assignment, projectID string) (string,
 	return id, nil
 }
 
+func (s *Store) CheckpointForSession(a core.Assignment, payload string) (string, error) {
+	var session string
+	if err := s.db.QueryRow(`SELECT session_id FROM assignments WHERE id=? AND task_id=? AND generation=?`, a.ID, a.TaskID, a.Generation).Scan(&session); err != nil {
+		return "", err
+	}
+	if session != a.SessionID {
+		return "", errors.New("assignment session binding mismatch")
+	}
+	return s.Checkpoint(a, payload)
+}
+
+func (s *Store) SubmitEvidenceForSession(a core.Assignment, kind, assurance, outcome, digest string) (string, error) {
+	var session string
+	if err := s.db.QueryRow(`SELECT session_id FROM assignments WHERE id=? AND task_id=? AND generation=?`, a.ID, a.TaskID, a.Generation).Scan(&session); err != nil {
+		return "", err
+	}
+	if session != a.SessionID {
+		return "", errors.New("assignment session binding mismatch")
+	}
+	return s.SubmitEvidenceResult(a, kind, assurance, outcome, digest)
+}
+
 func (s *Store) SetOutboxState(id, state string) error {
 	if id == "" || (state != "SUBMITTED_UNKNOWN" && state != "DELIVERED_UNKNOWN" && state != "UNKNOWN") {
 		return errors.New("invalid outbox state")

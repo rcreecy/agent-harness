@@ -80,6 +80,27 @@ func TestServeRejectsUnknownToolArgument(t *testing.T) {
 	}
 }
 
+func TestServeCheckpointAndEvidenceUseAssignmentFence(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	if err := s.EnrollSessionForProject("native-session", "lab"); err != nil {
+		t.Fatal(err)
+	}
+	_, task, assignment, err := s.CreateCanary("lab", "native-session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_checkpoint","arguments":{"project_id":"lab","task_id":"` + task.ID + `","assignment_id":"` + assignment.ID + `","generation":"1","session_id":"native-session","payload":"{\"progress\":\"complete\"}"}}}` + "\n" +
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"evidence_submit","arguments":{"project_id":"lab","task_id":"` + task.ID + `","assignment_id":"` + assignment.ID + `","generation":"1","session_id":"native-session","kind":"CANARY","assurance":"OBSERVED","outcome":"PASS","digest":"sha256:canary"}}}` + "\n"
+	var out strings.Builder
+	if err := (&Server{Store: s, Project: "lab"}).Serve(strings.NewReader(input), &out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(out.String(), `"isError":false`) != 2 || !strings.Contains(out.String(), "checkpoint_id") || !strings.Contains(out.String(), "evidence_id") {
+		t.Fatalf("checkpoint/evidence mutation failed: %s", out.String())
+	}
+}
+
 func TestServeRejectsTrailingDataAndInvalidID(t *testing.T) {
 	s := newTestStore(t)
 	defer s.Close()

@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"strconv"
 	"strings"
 
+	"agent-harness/internal/core"
 	"agent-harness/internal/store"
 )
 
@@ -98,6 +100,8 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			map[string]interface{}{"name": "task_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "observation_get", "description": "Read the latest metadata-only hook observation for an enrolled session and project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string"}, "project_id", "session_id")},
 			map[string]interface{}{"name": "knowledge_query", "description": "Read proposed, provenance-bearing knowledge within the explicitly scoped project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "terms": "string"}, "project_id", "terms")},
+			map[string]interface{}{"name": "task_checkpoint", "description": "Record a bounded checkpoint for an explicitly enrolled assignment.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "payload": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "payload")},
+			map[string]interface{}{"name": "evidence_submit", "description": "Submit bounded evidence for an explicitly enrolled assignment.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "kind": "string", "assurance": "string", "outcome": "string", "digest": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "kind", "assurance", "outcome", "digest")},
 		}}, nil
 	case "tools/call":
 		var p struct {
@@ -109,7 +113,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		if err := decoder.Decode(&p); err != nil || p.Name == "" {
 			return nil, errors.New("tool name is required")
 		}
-		if p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" {
+		if p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" {
 			return nil, errors.New("tool is not available")
 		}
 		if err := validateArguments(p.Name, p.Arguments); err != nil {
@@ -118,6 +122,34 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		project, _ := p.Arguments["project_id"].(string)
 		taskID, _ := p.Arguments["task_id"].(string)
 		sessionID, _ := p.Arguments["session_id"].(string)
+		if p.Name == "task_checkpoint" || p.Name == "evidence_submit" {
+			if project != s.Project {
+				return nil, errors.New("project_id must match the configured project")
+			}
+			assignmentID, _ := p.Arguments["assignment_id"].(string)
+			generationText, _ := p.Arguments["generation"].(string)
+			generation, err := strconv.Atoi(generationText)
+			if err != nil || generation < 1 {
+				return nil, errors.New("generation must be a positive integer")
+			}
+			if p.Name == "task_checkpoint" {
+				payload, _ := p.Arguments["payload"].(string)
+				id, err := s.Store.CheckpointForSession(core.Assignment{TaskID: taskID, ID: assignmentID, Generation: generation, SessionID: sessionID}, payload)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(map[string]string{"checkpoint_id": id, "task_id": taskID, "assignment_id": assignmentID, "generation": generationText})}}, "isError": false}, nil
+			}
+			kind, _ := p.Arguments["kind"].(string)
+			assurance, _ := p.Arguments["assurance"].(string)
+			outcome, _ := p.Arguments["outcome"].(string)
+			digest, _ := p.Arguments["digest"].(string)
+			id, err := s.Store.SubmitEvidenceForSession(core.Assignment{TaskID: taskID, ID: assignmentID, Generation: generation, SessionID: sessionID}, kind, assurance, outcome, digest)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(map[string]string{"evidence_id": id, "task_id": taskID, "assignment_id": assignmentID, "generation": generationText})}}, "isError": false}, nil
+		}
 		if p.Name == "knowledge_query" {
 			if strings.TrimSpace(project) == "" || project != s.Project {
 				return nil, errors.New("project_id must match the configured project")
@@ -161,7 +193,17 @@ func validateArguments(tool string, args map[string]interface{}) error {
 	}
 	required := map[string]bool{"project_id": true}
 	allowed := map[string]bool{"project_id": true}
-	if tool == "observation_get" {
+	if tool == "task_checkpoint" {
+		for _, key := range []string{"task_id", "assignment_id", "generation", "session_id", "payload"} {
+			required[key] = true
+			allowed[key] = true
+		}
+	} else if tool == "evidence_submit" {
+		for _, key := range []string{"task_id", "assignment_id", "generation", "session_id", "kind", "assurance", "outcome", "digest"} {
+			required[key] = true
+			allowed[key] = true
+		}
+	} else if tool == "observation_get" {
 		required["session_id"] = true
 		allowed["session_id"] = true
 	} else if tool == "knowledge_query" {

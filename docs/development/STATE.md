@@ -124,4 +124,10 @@ At each meaningful boundary update rather than append repetitive status:
 - Queue success records `SUBMITTED_UNKNOWN`; only an exact operator-observed native marker and matching queued-message ID may transition the outbox to `DELIVERED_UNKNOWN` and mark the task canary verified. Dispatch remains fenced until that verification.
 - Local gates: `go test ./... -count=1`, `go vet ./...`, trimmed Windows build, and `git diff --check` PASS. No task canary was dispatched during implementation testing; the next action is an operator-run dogfood canary.
 
+## 2026-12-07 checkpoint — scoped task acknowledgment surface
+
+- Added strict stdio MCP `task_checkpoint` and `evidence_submit` mutations with project, enrolled-session, assignment, generation, and bounded field validation. Store helpers fence checkpoint/evidence writes to the assignment session.
+- Evidence: MCP checkpoint/evidence integration test, full Go tests, vet, trimmed Windows build, and diff check pass. The surface remains cooperative and does not authenticate a caller beyond the enrolled-session contract; no live project was changed.
+- Next: use the task canary session to submit a checkpoint/evidence result through these tools, then implement bounded general reconciliation. Automatic production dispatch and autostart remain disabled.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.

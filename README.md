@@ -111,6 +111,8 @@ The read-only MCP surface includes:
 - `observation_get` — latest metadata-only hook observation for an enrolled session;
 - `knowledge_query` — provenance-bearing proposed knowledge.
 
+The bounded assignment mutation surface also includes `task_checkpoint` and `evidence_submit`. These require explicit project, session, assignment, generation, and bounded payload/evidence fields. They are cooperative same-user controls; native approvals remain authoritative.
+
 MCP requests are bounded and strictly validated. Mutating finding and knowledge operations remain operator CLI paths until a stronger caller/session mutation contract is available.
 
 ## Findings and knowledge
