@@ -135,4 +135,10 @@ At each meaningful boundary update rather than append repetitive status:
 - Added idempotent `bootstrap --project-root <path> --profile <profile>`. It derives roots, initializes the project database, and writes a matching project-local `.codex/config.toml` for the built Agent Harness MCP executable; it refuses to overwrite a differing config and does not edit global Codex settings.
 - Bootstrap tests pass for creation, repeat execution, and conflict refusal. Full Go tests, vet, and trimmed Windows build pass. Native session self-registration still requires the runtime-provided session binding; production/live-agent handoff and autostart remain explicit gates.
 
+## 2026-12-07 checkpoint — automated disposable dogfood verification
+
+- Added `scripts/verify-dogfood.ps1`, a bounded operator-run verifier that creates a unique disposable project, runs tests/vet/build, bootstraps and enrolls a synthetic session, records a metadata-only hook, creates a synthetic accepted task, checks the reviewed scheduler health surface, runs preflight, pauses the instance, and writes `agent-harness-verification.json`.
+- Verification run `c88b3fd18c52480e99a00a72ea07e9fe` passed all local/disposable gates. Report: `lab/automated-dogfood-c88b3fd18c52480e99a00a72ea07e9fe/agent-harness-verification.json`.
+- The verifier deliberately reports native runtime readback, production handoff authority, autostart/reboot validation, and live-agent scope approval as pending. It does not touch winbin-mcp, register live schedules, modify global Codex configuration, or claim production readiness.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.

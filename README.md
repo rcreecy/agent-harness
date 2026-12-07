@@ -175,6 +175,14 @@ The existing standalone scheduler at `C:\tools\agent-scheduler` is a temporal tr
 
 ## Validation
 
+Run the bounded local dogfood automation:
+
+```powershell
+.\scripts\verify-dogfood.ps1 -CodexPath 'C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\app\resources\codex.exe'
+```
+
+The script creates a unique disposable project, runs build/test/vet, bootstraps and enrolls it, verifies metadata-only hook correlation, creates a synthetic task, checks scheduler health, runs preflight, pauses the instance, and writes an evidence report. It does not claim native runtime readback, production handoff, autostart, or live-agent approval.
+
 The standard local gate is:
 
 ```powershell
