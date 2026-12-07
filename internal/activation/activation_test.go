@@ -424,6 +424,31 @@ func TestReconcileDiscoversSelfRegisteredCoordinator(t *testing.T) {
 	}
 }
 
+func TestPreflightAcceptsSelfRegisteredCoordinator(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	m, err := Setup(t.TempDir(), "dogfood")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.RegisterProvisionalSession("self-coordinator", m.ProjectID, core.RoleCoordinator); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.RollbackOwner = "operator;procedure=pause"
+	m.NativeDelivery = "PASS"
+	m.Scheduler = "PASS"
+	report := PreflightReport(m)
+	if report.Ready || len(report.Checks) < 4 || report.Checks[3].Status != "UNKNOWN" {
+		t.Fatalf("self-registered coordinator incorrectly passed production preflight: %#v", report)
+	}
+}
+
 func TestReconcileRecordsUnknownOnQueueFailure(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "project")

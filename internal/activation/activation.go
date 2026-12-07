@@ -302,10 +302,13 @@ func PreflightReport(m Manifest) Preflight {
 	checks = append(checks, pathCheck("project_root", m.ProjectRoot, true))
 	checks = append(checks, pathCheck("state_root", m.StateRoot, true))
 	checks = append(checks, pathCheck("artifact_root", m.ArtifactRoot, true))
-	if m.CoordinatorSession == "" || len(m.ApprovedSessions) == 0 {
-		checks = append(checks, PreflightCheck{"enrollment", "FAIL", "no approved coordinator session"})
-	} else {
+	_, coordinatorErr := discoverCoordinatorSession(m)
+	if coordinatorErr != nil {
+		checks = append(checks, PreflightCheck{"enrollment", "FAIL", "no registered coordinator session"})
+	} else if m.CoordinatorSession != "" && len(m.ApprovedSessions) > 0 {
 		checks = append(checks, PreflightCheck{"enrollment", "PASS", "coordinator is explicitly approved"})
+	} else {
+		checks = append(checks, PreflightCheck{"enrollment", "UNKNOWN", "coordinator is provisionally registered; explicit approval is required for production activation"})
 	}
 	if rollbackAuthorityValid(m.RollbackOwner) {
 		checks = append(checks, PreflightCheck{"rollback_authority", "PASS", "rollback owner and procedure are recorded"})
@@ -331,10 +334,28 @@ func PreflightReport(m Manifest) Preflight {
 	return Preflight{ProjectID: m.ProjectID, Mode: m.DispatchMode, Checks: checks, Ready: ready}
 }
 
-func RecordEvidence(m Manifest) (Manifest, error) {
-	if m.CoordinatorSession == "" {
-		return m, errors.New("approved coordinator session is required")
+func discoverCoordinatorSession(m Manifest) (string, error) {
+	if strings.TrimSpace(m.CoordinatorSession) != "" {
+		return m.CoordinatorSession, nil
 	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		return "", err
+	}
+	session, err := db.EnrolledSessionForRole(m.ProjectID, core.RoleCoordinator)
+	_ = db.Close()
+	return session, err
+}
+
+func RecordEvidence(m Manifest) (Manifest, error) {
+	if m.CoordinatorSession == "" || len(m.ApprovedSessions) == 0 {
+		return m, errors.New("explicitly approved coordinator session is required for production evidence")
+	}
+	coordinatorSession, err := discoverCoordinatorSession(m)
+	if err != nil {
+		return m, errors.New("registered coordinator session is required")
+	}
+	m.CoordinatorSession = coordinatorSession
 	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
 	if err != nil {
 		return m, err
@@ -449,9 +470,14 @@ func StartCanary(m Manifest, confirm bool) (Manifest, scheduler.Result, error) {
 	if m.NativeDelivery != "PASS" || m.Scheduler != "PASS" {
 		return m, scheduler.Result{}, errors.New("canary blocked: capability evidence is incomplete")
 	}
-	if m.CoordinatorSession == "" {
+	if m.CoordinatorSession == "" || len(m.ApprovedSessions) == 0 {
+		return m, scheduler.Result{}, errors.New("canary blocked: explicitly approved coordinator session is required")
+	}
+	coordinatorSession, err := discoverCoordinatorSession(m)
+	if err != nil {
 		return m, scheduler.Result{}, errors.New("canary blocked: coordinator session is missing")
 	}
+	m.CoordinatorSession = coordinatorSession
 	if m.CanaryScheduleID != "" && !m.CanaryVerified {
 		return m, scheduler.Result{}, errors.New("canary already pending; verify or reconcile the existing registration")
 	}
@@ -517,6 +543,11 @@ func StartTaskCanary(m Manifest, codexPath string, confirm bool) (Manifest, nati
 	if m.TaskCanaryOutboxID != "" && !m.TaskCanaryVerified {
 		return m, nativequeue.Result{}, errors.New("task canary already pending; verify or reconcile the existing delivery")
 	}
+	coordinatorSession, err := discoverCoordinatorSession(m)
+	if err != nil {
+		return m, nativequeue.Result{}, errors.New("task canary blocked: coordinator session is missing")
+	}
+	m.CoordinatorSession = coordinatorSession
 	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
 	if err != nil {
 		return m, nativequeue.Result{}, err
