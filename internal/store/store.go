@@ -1051,8 +1051,12 @@ func (s *Store) SetOutboxSubmittedUnknown(id, queuedMessageID string) error {
 	}
 	directive["queued_message_id"] = queuedMessageID
 	updated := Marshal(directive)
-	if _, err := tx.Exec(`UPDATE outbox SET state='SUBMITTED_UNKNOWN',payload=? WHERE id=? AND state='PENDING'`, updated, id); err != nil {
+	result, err := tx.Exec(`UPDATE outbox SET state='SUBMITTED_UNKNOWN',payload=? WHERE id=? AND state='PENDING'`, updated, id)
+	if err != nil {
 		return err
+	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
+		return errors.New("outbox item was not pending")
 	}
 	return tx.Commit()
 }
@@ -1061,47 +1065,83 @@ func (s *Store) SetOutboxSubmittedUnknown(id, queuedMessageID string) error {
 // submitted task directive. It requires the assignment, project, target
 // session, outbox payload and queued message to agree; it does not authenticate
 // the same-user caller or authorize task execution.
-func (s *Store) AcknowledgeDirectiveDelivery(projectID, taskID, assignmentID string, generation int, sessionID, outboxID, queuedMessageID, receiptDigest string) error {
-	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(taskID) == "" || strings.TrimSpace(assignmentID) == "" || generation < 1 || strings.TrimSpace(sessionID) == "" || strings.TrimSpace(outboxID) == "" || strings.TrimSpace(queuedMessageID) == "" || strings.TrimSpace(receiptDigest) == "" {
-		return errors.New("project, task, assignment, generation, session, outbox, queued message and receipt digest are required")
+func (s *Store) AcknowledgeDirectiveDelivery(projectID, taskID, assignmentID string, generation int, sessionID, outboxID, queuedMessageID, receiptDigest, requestID string) (map[string]string, error) {
+	for name, value := range map[string]string{"project": projectID, "task": taskID, "assignment": assignmentID, "session": sessionID, "outbox": outboxID, "queued message": queuedMessageID, "request": requestID} {
+		if err := validateBoundedIdentifier(name, value); err != nil {
+			return nil, err
+		}
 	}
-	if len(queuedMessageID) > 256 || strings.IndexFunc(queuedMessageID, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
-		return errors.New("queued message ID is invalid")
+	if generation < 1 {
+		return nil, errors.New("generation must be positive")
 	}
 	if len(receiptDigest) > 256 || !strings.HasPrefix(receiptDigest, "sha256:") || strings.IndexFunc(receiptDigest, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
-		return errors.New("receipt digest must be a bounded sha256 reference")
+		return nil, errors.New("receipt digest must be a bounded sha256 reference")
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
+	payloadHash := hashDeliveryReceipt(projectID, taskID, assignmentID, generation, sessionID, outboxID, queuedMessageID, receiptDigest)
+	scope := "task_delivery_ack/" + sessionID
+	var storedHash, storedResponse string
+	if err := tx.QueryRow(`SELECT payload_hash,response FROM idempotency WHERE scope=? AND request_id=?`, scope, requestID).Scan(&storedHash, &storedResponse); err == nil {
+		if storedHash != payloadHash {
+			return nil, errors.New("idempotency key reused with different payload")
+		}
+		var replay map[string]string
+		if json.Unmarshal([]byte(storedResponse), &replay) != nil {
+			return nil, errors.New("invalid stored delivery acknowledgment")
+		}
+		return replay, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
 	var taskProject, assignmentSession, assignmentState string
 	if err := tx.QueryRow(`SELECT m.project_id,a.session_id,a.state FROM assignments a JOIN tasks t ON t.id=a.task_id JOIN missions m ON m.id=t.mission_id WHERE a.id=? AND a.task_id=? AND a.generation=?`, assignmentID, taskID, generation).Scan(&taskProject, &assignmentSession, &assignmentState); err != nil {
-		return errors.New("assignment not found")
+		return nil, errors.New("assignment not found")
 	}
 	if taskProject != projectID || assignmentSession != sessionID || (assignmentState != "CLAIMED" && assignmentState != "ACTIVE") {
-		return errors.New("assignment delivery binding mismatch")
+		return nil, errors.New("assignment delivery binding mismatch")
 	}
 	var payload, state string
 	if err := tx.QueryRow(`SELECT payload,state FROM outbox WHERE id=? AND kind='TASK_DIRECTIVE'`, outboxID).Scan(&payload, &state); err != nil {
-		return errors.New("task directive outbox item not found")
+		return nil, errors.New("task directive outbox item not found")
 	}
 	if state != "SUBMITTED_UNKNOWN" {
-		return errors.New("task directive is not awaiting delivery acknowledgment")
+		return nil, errors.New("task directive is not awaiting delivery acknowledgment")
 	}
 	var directive map[string]any
 	if err := json.Unmarshal([]byte(payload), &directive); err != nil || directive["project_id"] != projectID || directive["task_id"] != taskID || directive["assignment_id"] != assignmentID || intValue(directive["generation"]) != generation || directive["session_id"] != sessionID || directive["queued_message_id"] != queuedMessageID {
-		return errors.New("task directive binding mismatch")
+		return nil, errors.New("task directive binding mismatch")
 	}
+	result := map[string]string{"project_id": projectID, "task_id": taskID, "assignment_id": assignmentID, "generation": fmt.Sprint(generation), "session_id": sessionID, "outbox_id": outboxID, "queued_message_id": queuedMessageID, "state": "DELIVERED"}
 	receipt := Marshal(map[string]any{"project_id": projectID, "task_id": taskID, "assignment_id": assignmentID, "generation": generation, "session_id": sessionID, "outbox_id": outboxID, "queued_message_id": queuedMessageID, "receipt_digest": receiptDigest})
-	if _, err := tx.Exec(`UPDATE outbox SET state='DELIVERED',payload=? WHERE id=? AND state='SUBMITTED_UNKNOWN'`, receipt, outboxID); err != nil {
-		return err
+	updated, err := tx.Exec(`UPDATE outbox SET state='DELIVERED' WHERE id=? AND state='SUBMITTED_UNKNOWN'`, outboxID)
+	if err != nil {
+		return nil, err
+	}
+	if count, err := updated.RowsAffected(); err != nil || count != 1 {
+		return nil, errors.New("task directive delivery state changed")
 	}
 	if _, err := tx.Exec(`INSERT INTO events(id,kind,task_id,assignment_id,generation,payload,created_at) VALUES(?,?,?,?,?,?,?)`, core.NewID(), "DIRECTIVE_DELIVERY_OBSERVED", taskID, assignmentID, generation, receipt, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-		return err
+		return nil, err
 	}
-	return tx.Commit()
+	response, _ := json.Marshal(result)
+	if _, err := tx.Exec(`INSERT INTO idempotency(scope,request_id,payload_hash,response,created_at) VALUES(?,?,?,?,?)`, scope, requestID, payloadHash, string(response), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func validateBoundedIdentifier(name, value string) error {
+	if strings.TrimSpace(value) == "" || len(value) > 256 || strings.IndexFunc(value, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return fmt.Errorf("%s identifier is invalid", name)
+	}
+	return nil
 }
 
 // RecoverStaleAssignment is an explicit operator recovery. It never assumes
@@ -1694,6 +1734,11 @@ func recordEffect(tx *sql.Tx, kind, taskID, assignmentID string, generation int,
 
 func hashPayload(taskID, sessionID string, expectedVersion int) string {
 	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%d", taskID, sessionID, expectedVersion)))
+	return hex.EncodeToString(sum[:])
+}
+
+func hashDeliveryReceipt(projectID, taskID, assignmentID string, generation int, sessionID, outboxID, queuedMessageID, receiptDigest string) string {
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%s|%s|%s|%d|%s|%s|%s|%s", projectID, taskID, assignmentID, generation, sessionID, outboxID, queuedMessageID, receiptDigest)))
 	return hex.EncodeToString(sum[:])
 }
 

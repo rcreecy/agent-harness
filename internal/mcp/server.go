@@ -99,7 +99,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			map[string]interface{}{"name": "session_register", "description": "Register this cooperative session provisionally for a project and role; this is not authentication or production approval.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "role": "string"}, "project_id", "session_id", "role")},
 			map[string]interface{}{"name": "reconcile_get", "description": "List bounded READY work for the registered session role.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "limit": "string"}, "project_id", "session_id", "limit")},
 			map[string]interface{}{"name": "task_claim", "description": "Claim one READY task for an explicitly registered session with version and role fencing.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "session_id": "string", "expected_version": "string", "request_id": "string"}, "project_id", "task_id", "session_id", "expected_version", "request_id")},
-			map[string]interface{}{"name": "task_delivery_ack", "description": "Record a bounded observed native receipt for a submitted task directive; this is cooperative same-user evidence, not authentication.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "queued_message_id": "string", "receipt_digest": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id", "queued_message_id", "receipt_digest")},
+			map[string]interface{}{"name": "task_delivery_ack", "description": "Record a bounded observed native receipt for a submitted task directive; this is cooperative same-user evidence, not authentication.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "queued_message_id": "string", "receipt_digest": "string", "request_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id", "queued_message_id", "receipt_digest", "request_id")},
 			map[string]interface{}{"name": "status_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "task_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "observation_get", "description": "Read the latest metadata-only hook observation for a registered session and project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string"}, "project_id", "session_id")},
@@ -205,10 +205,12 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			outboxID, _ := p.Arguments["outbox_id"].(string)
 			queuedMessageID, _ := p.Arguments["queued_message_id"].(string)
 			receiptDigest, _ := p.Arguments["receipt_digest"].(string)
-			if err := s.Store.AcknowledgeDirectiveDelivery(project, taskID, assignmentID, generation, sessionID, outboxID, queuedMessageID, receiptDigest); err != nil {
+			requestID, _ := p.Arguments["request_id"].(string)
+			result, err := s.Store.AcknowledgeDirectiveDelivery(project, taskID, assignmentID, generation, sessionID, outboxID, queuedMessageID, receiptDigest, requestID)
+			if err != nil {
 				return nil, err
 			}
-			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(map[string]string{"project_id": project, "task_id": taskID, "assignment_id": assignmentID, "generation": generationText, "outbox_id": outboxID, "queued_message_id": queuedMessageID, "state": "DELIVERED"})}}, "isError": false}, nil
+			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(result)}}, "isError": false}, nil
 		}
 		if p.Name == "task_checkpoint" || p.Name == "evidence_submit" || p.Name == "acceptance_evaluate" {
 			if project != s.Project {
@@ -318,7 +320,7 @@ func validateArguments(tool string, args map[string]interface{}) error {
 			allowed[key] = true
 		}
 	} else if tool == "task_delivery_ack" {
-		for _, key := range []string{"task_id", "assignment_id", "generation", "session_id", "outbox_id", "queued_message_id", "receipt_digest"} {
+		for _, key := range []string{"task_id", "assignment_id", "generation", "session_id", "outbox_id", "queued_message_id", "receipt_digest", "request_id"} {
 			required[key] = true
 			allowed[key] = true
 		}

@@ -265,4 +265,10 @@ At each meaningful boundary update rather than append repetitive status:
 - Added positive and negative store fixtures plus MCP integration coverage. Invalid or duplicate receipts leave the outbox unchanged; definitive `UNKNOWN` effects remain unrecoverable without explicit operator reconciliation.
 - Validation: `go test ./... -count=1`, `go vet ./...`, trimmed Windows build, and `git diff --check` all pass. No winbin-mcp state or configuration was touched. Native productive delivery remains unobserved.
 
+## 2026-12-07 checkpoint — receipt replay and binding remediation
+
+- Remediated review findings in `task_delivery_ack`: the coordinator persists the verified queued-message ID, receipt acknowledgment uses request-id idempotency with conflict rejection and replay, conditional state updates require one affected row, and the original directive payload is preserved while the receipt is stored in the event/idempotency records.
+- Added bounded control-character/size checks for receipt identifiers and MCP request coverage for the replay path.
+- Validation: full Go tests, vet, Windows build, and diff check pass. Race testing remains unsupported on this host because CGO is disabled. No winbin-mcp state or configuration was touched.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.

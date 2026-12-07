@@ -798,11 +798,16 @@ func TestDirectiveDeliveryAcknowledgmentFencesAndPersistsReceipt(t *testing.T) {
 	if err := s.SetOutboxSubmittedUnknown(outboxID, "queued-1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.AcknowledgeDirectiveDelivery("project", task.ID, a.ID, a.Generation, "acquisition", outboxID, "queued-1", "sha256:receipt"); err != nil {
+	first, err := s.AcknowledgeDirectiveDelivery("project", task.ID, a.ID, a.Generation, "acquisition", outboxID, "queued-1", "sha256:receipt", "receipt-1")
+	if err != nil || first["state"] != "DELIVERED" {
 		t.Fatal(err)
 	}
-	if err := s.AcknowledgeDirectiveDelivery("project", task.ID, a.ID, a.Generation, "acquisition", outboxID, "queued-1", "sha256:receipt"); err == nil {
-		t.Fatal("duplicate delivery acknowledgment was accepted")
+	replay, err := s.AcknowledgeDirectiveDelivery("project", task.ID, a.ID, a.Generation, "acquisition", outboxID, "queued-1", "sha256:receipt", "receipt-1")
+	if err != nil || replay["outbox_id"] != outboxID {
+		t.Fatalf("identical delivery acknowledgment did not replay: %#v %v", replay, err)
+	}
+	if _, err := s.AcknowledgeDirectiveDelivery("project", task.ID, a.ID, a.Generation, "acquisition", outboxID, "queued-1", "sha256:other", "receipt-1"); err == nil {
+		t.Fatal("conflicting delivery acknowledgment replay was accepted")
 	}
 	var state string
 	if err := s.db.QueryRow(`SELECT state FROM outbox WHERE id=?`, outboxID).Scan(&state); err != nil || state != "DELIVERED" {
@@ -830,7 +835,7 @@ func TestDirectiveDeliveryAcknowledgmentRejectsMismatchedReceipt(t *testing.T) {
 	if err := s.SetOutboxSubmittedUnknown(outboxID, "queued-1"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.AcknowledgeDirectiveDelivery("project", task.ID, a.ID, a.Generation, "other-session", outboxID, "queued-1", "sha256:receipt"); err == nil {
+	if _, err := s.AcknowledgeDirectiveDelivery("project", task.ID, a.ID, a.Generation, "other-session", outboxID, "queued-1", "sha256:receipt", "receipt-mismatch"); err == nil {
 		t.Fatal("mismatched session receipt was accepted")
 	}
 	var state string

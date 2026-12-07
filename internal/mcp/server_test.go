@@ -137,7 +137,7 @@ func TestServeTaskDeliveryAcknowledgment(t *testing.T) {
 	if err := s.SetOutboxSubmittedUnknown(outboxID, "queued-1"); err != nil {
 		t.Fatal(err)
 	}
-	request := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_delivery_ack","arguments":{"project_id":"lab","task_id":"` + task.ID + `","assignment_id":"` + a.ID + `","generation":"1","session_id":"acquisition","outbox_id":"` + outboxID + `","queued_message_id":"queued-1","receipt_digest":"sha256:receipt"}}}` + "\n"
+	request := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_delivery_ack","arguments":{"project_id":"lab","task_id":"` + task.ID + `","assignment_id":"` + a.ID + `","generation":"1","session_id":"acquisition","outbox_id":"` + outboxID + `","queued_message_id":"queued-1","receipt_digest":"sha256:receipt","request_id":"receipt-1"}}}` + "\n"
 	var out strings.Builder
 	if err := (&Server{Store: s, Project: "lab"}).Serve(strings.NewReader(request), &out); err != nil {
 		t.Fatal(err)
