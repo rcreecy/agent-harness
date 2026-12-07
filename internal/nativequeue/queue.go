@@ -1,13 +1,36 @@
 package nativequeue
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"os/exec"
 	"regexp"
 	"strings"
+	"time"
 )
+
+const maxCommandOutput = 64 << 10
+
+type cappedBuffer struct {
+	bytes.Buffer
+	overflow bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if b.Len() < maxCommandOutput {
+		remaining := maxCommandOutput - b.Len()
+		if len(p) > remaining {
+			_, _ = b.Buffer.Write(p[:remaining])
+			b.overflow = true
+			return len(p), nil
+		}
+		return b.Buffer.Write(p)
+	}
+	b.overflow = true
+	return len(p), nil
+}
 
 type Runner func(context.Context, string, []string) ([]byte, error)
 
@@ -20,7 +43,15 @@ var queuedPattern = regexp.MustCompile(`Queued message ([^ ]+) for thread ([^ .]
 
 func Queue(ctx context.Context, codexPath, thread, message string) (Result, error) {
 	return queueWithRunner(ctx, codexPath, thread, message, func(ctx context.Context, path string, args []string) ([]byte, error) {
-		return exec.CommandContext(ctx, path, args...).CombinedOutput()
+		cmd := exec.CommandContext(ctx, path, args...)
+		var output cappedBuffer
+		cmd.Stdout = &output
+		cmd.Stderr = &output
+		err := cmd.Run()
+		if output.overflow {
+			return output.Bytes(), errors.New("native queue output exceeded bound")
+		}
+		return output.Bytes(), err
 	})
 }
 
@@ -29,6 +60,11 @@ func QueueWithRunner(ctx context.Context, codexPath, thread, message string, run
 }
 
 func queueWithRunner(ctx context.Context, codexPath, thread, message string, runner Runner) (Result, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
 	if strings.TrimSpace(codexPath) == "" || strings.TrimSpace(thread) == "" || strings.TrimSpace(message) == "" {
 		return Result{}, errors.New("codex path, thread and message are required")
 	}

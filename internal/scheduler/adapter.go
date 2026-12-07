@@ -1,6 +1,7 @@
 package scheduler
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,6 +10,27 @@ import (
 	"strings"
 	"time"
 )
+
+const maxCommandOutput = 128 << 10
+
+type cappedBuffer struct {
+	bytes.Buffer
+	overflow bool
+}
+
+func (b *cappedBuffer) Write(p []byte) (int, error) {
+	if b.Len() < maxCommandOutput {
+		remaining := maxCommandOutput - b.Len()
+		if len(p) > remaining {
+			_, _ = b.Buffer.Write(p[:remaining])
+			b.overflow = true
+			return len(p), nil
+		}
+		return b.Buffer.Write(p)
+	}
+	b.overflow = true
+	return len(p), nil
+}
 
 type TriggerSpec struct {
 	Instance   string
@@ -90,10 +112,23 @@ func (a Adapter) Cancel(ctx context.Context, registrationID string, expectedRevi
 }
 
 func (a Adapter) invoke(ctx context.Context, args []string) (Result, error) {
+	if _, ok := ctx.Deadline(); !ok {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
+		defer cancel()
+	}
 	runner := a.run
 	if runner == nil {
 		runner = func(ctx context.Context, args []string) ([]byte, error) {
-			return exec.CommandContext(ctx, "powershell.exe", args...).CombinedOutput()
+			cmd := exec.CommandContext(ctx, "powershell.exe", args...)
+			var output cappedBuffer
+			cmd.Stdout = &output
+			cmd.Stderr = &output
+			err := cmd.Run()
+			if output.overflow {
+				return output.Bytes(), errors.New("scheduler output exceeded bound")
+			}
+			return output.Bytes(), err
 		}
 	}
 	data, err := runner(ctx, args)

@@ -226,4 +226,10 @@ At each meaningful boundary update rather than append repetitive status:
 - Added a close/reopen fixture at the claim-before-native-receipt boundary. The assignment and pending directive remain durable, the read-only reconciliation report surfaces the pending external effect, and replay cannot create a duplicate assignment.
 - Evidence: restart fixture, full Go tests, vet, trimmed Windows build, diff check, and independent focused review pass. Process-crash injection during native send remains an empirical/native boundary not simulated by this fixture.
 
+## 2026-12-07 checkpoint — autonomous-loop hardening review
+
+- Closed the final source-level blockers found by broad independent review: reconciliation now holds the dispatch mutex across claim, native send, and outbox update; native queue, scheduler adapter, and scheduler health subprocesses have bounded output and fallback deadlines; degraded native observations cannot establish readiness; and task-canary outbox/close failures are propagated.
+- Evidence: full Go tests, vet, trimmed Windows build, diff check, and final independent review pass with no P0/P1 findings.
+- Production-loop status: code-level loop safety is substantially complete, but the specification still requires empirical gates before claiming full unattended autonomy: process termination during native send, actual scheduler wake/cancel/restart behavior, productive native task completion and acceptance, target mobile supervision, and bounded endurance. Autostart remains disabled by explicit scope.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.

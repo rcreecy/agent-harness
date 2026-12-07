@@ -553,6 +553,12 @@ func (s *Store) PauseDispatch() error {
 	return s.SetDispatchModeWithManifest("PAUSED", nil)
 }
 
+// WithDispatchLock serializes a bounded external delivery with pause and
+// activation transitions. Callers must keep the callback finite.
+func (s *Store) WithDispatchLock(fn func() error) error {
+	return withDispatchProjectionLock(s.path, fn)
+}
+
 // SetDispatchModeWithManifest serializes a dispatch transition across
 // processes and protects the manifest projection through commit. The callback
 // returns a restoration function for commit/write failure recovery.

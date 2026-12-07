@@ -1,6 +1,7 @@
 package activation
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
@@ -21,6 +22,26 @@ import (
 
 const manifestVersion = 1
 const approvedSchedulerScript = `C:\tools\agent-scheduler\agent-scheduler.ps1`
+const maxHealthOutput = 64 << 10
+
+type boundedOutput struct {
+	bytes.Buffer
+	overflow bool
+}
+
+func (b *boundedOutput) Write(p []byte) (int, error) {
+	if b.Len() < maxHealthOutput {
+		remaining := maxHealthOutput - b.Len()
+		if len(p) > remaining {
+			_, _ = b.Buffer.Write(p[:remaining])
+			b.overflow = true
+			return len(p), nil
+		}
+		return b.Buffer.Write(p)
+	}
+	b.overflow = true
+	return len(p), nil
+}
 
 type Manifest struct {
 	SchemaVersion      int      `json:"schema_version"`
@@ -318,12 +339,20 @@ func RecordEvidence(m Manifest) (Manifest, error) {
 	if err != nil {
 		return m, fmt.Errorf("native observation evidence unavailable: %w", err)
 	}
-	if observation["event_name"] == nil || observation["coverage"] == nil {
+	if !validNativeObservationEvidence(observation) {
 		return m, errors.New("native observation evidence is incomplete")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	data, err := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", approvedSchedulerScript, "health").CombinedOutput()
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", approvedSchedulerScript, "health")
+	var output boundedOutput
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	err = cmd.Run()
+	data := output.Bytes()
+	if output.overflow {
+		return m, errors.New("scheduler health output exceeded bound")
+	}
 	if err != nil {
 		return m, fmt.Errorf("scheduler health probe failed: %w", err)
 	}
@@ -344,6 +373,16 @@ func RecordEvidence(m Manifest) (Manifest, error) {
 	m.Revision++
 	m.UpdatedAt = now()
 	return m, writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m)
+}
+
+func validNativeObservationEvidence(observation map[string]any) bool {
+	eventName, _ := observation["event_name"].(string)
+	coverage, _ := observation["coverage"].(string)
+	unsupported, _ := observation["unsupported"].(bool)
+	if eventName != "UserPromptSubmit" && eventName != "SessionStart" {
+		return false
+	}
+	return coverage != "" && !unsupported && coverage != "rejected_payload" && coverage != "metadata_truncated"
 }
 
 func Activate(m Manifest, mode string, confirm bool) (Manifest, error) {
@@ -414,7 +453,9 @@ func StartCanary(m Manifest, confirm bool) (Manifest, scheduler.Result, error) {
 	instance := filepath.Base(m.ProjectRoot)
 	nowUTC := time.Now().UTC()
 	spec := scheduler.TriggerSpec{Instance: instance, Project: m.ProjectID, Mission: "activation-canary", TriggerID: "activation-canary-" + fmt.Sprint(m.Revision+1), Generation: 1, Thread: m.CoordinatorSession, Earliest: nowUTC.Add(10 * time.Second), Expires: nowUTC.Add(5 * time.Minute)}
-	result, err := scheduler.NewVerifiedAdapter(m.CoordinatorSession).EnsureWake(context.Background(), spec)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	result, err := scheduler.NewVerifiedAdapter(m.CoordinatorSession).EnsureWake(ctx, spec)
 	if err != nil {
 		return m, result, err
 	}
@@ -442,7 +483,9 @@ func VerifyCanary(m Manifest, evidence string, confirm bool) (Manifest, schedule
 	if !validCanaryEvidence(m, evidence) {
 		return m, scheduler.Result{}, errors.New("canary evidence must include the exact coordinator session, success marker, and schedule ID")
 	}
-	result, err := scheduler.NewVerifiedAdapter(m.CoordinatorSession).InspectWake(context.Background(), m.CanaryScheduleID)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	result, err := scheduler.NewVerifiedAdapter(m.CoordinatorSession).InspectWake(ctx, m.CanaryScheduleID)
 	if err != nil {
 		return m, result, err
 	}
@@ -484,10 +527,18 @@ func StartTaskCanary(m Manifest, codexPath string, confirm bool) (Manifest, nati
 		return m, nativequeue.Result{}, err
 	}
 	directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;mission=%s;task=%s;assignment=%s;generation=%d;objective=read-only task canary;next=perform one bounded read-only reconciliation and reply AGENT_HARNESS_TASK_CANARY_OK;do not modify files or dispatch work", m.ProjectID, mission.MissionID, task.ID, assignment.ID, assignment.Generation)
-	queueResult, queueErr := nativequeue.Queue(context.Background(), codexPath, m.CoordinatorSession, directive)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	queueResult, queueErr := nativequeue.Queue(ctx, codexPath, m.CoordinatorSession, directive)
+	cancel()
 	if queueErr != nil {
-		_ = db.SetOutboxState(outboxID, "UNKNOWN")
-		_ = db.Close()
+		stateErr := db.SetOutboxState(outboxID, "UNKNOWN")
+		closeErr := db.Close()
+		if stateErr != nil {
+			return m, queueResult, fmt.Errorf("task canary queue failed and outbox state is unresolved: %w", stateErr)
+		}
+		if closeErr != nil {
+			return m, queueResult, closeErr
+		}
 		return m, queueResult, queueErr
 	}
 	if err := db.SetOutboxState(outboxID, "SUBMITTED_UNKNOWN"); err != nil {
@@ -569,30 +620,42 @@ func reconcileWithQueue(m Manifest, codexPath string, limit int, confirm bool, q
 	results := []map[string]any{}
 	for _, task := range tasks {
 		requestID := "reconcile/" + fmt.Sprint(m.Revision) + "/" + task.ID + "/" + fmt.Sprint(task.Version)
-		assignment, outboxID, objective, err := db.ClaimAndQueueTaskDirective(task.ID, m.CoordinatorSession, m.ProjectID, task.Version, requestID)
-		if err != nil {
-			results = append(results, map[string]any{"task_id": task.ID, "state": "SKIPPED", "error": err.Error()})
-			continue
-		}
-		safeObjective := strings.NewReplacer(";", " ", "\r", " ", "\n", " ").Replace(strings.TrimSpace(objective))
-		if len(safeObjective) > 500 {
-			safeObjective = safeObjective[:500]
-		}
-		directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;task=%s;assignment=%s;generation=%d;objective=%s;next=perform the bounded assigned work and report through Agent Harness MCP;do not dispatch additional work", m.ProjectID, task.ID, assignment.ID, assignment.Generation, safeObjective)
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		queueResult, queueErr := queue(ctx, codexPath, m.CoordinatorSession, directive)
-		cancel()
-		if queueErr != nil {
-			if stateErr := db.SetOutboxState(outboxID, "UNKNOWN"); stateErr != nil {
-				return nil, fmt.Errorf("queue outcome and outbox state are unresolved: %w", stateErr)
+		var result map[string]any
+		stopAfter := false
+		if err := db.WithDispatchLock(func() error {
+			assignment, outboxID, objective, claimErr := db.ClaimAndQueueTaskDirective(task.ID, m.CoordinatorSession, m.ProjectID, task.Version, requestID)
+			if claimErr != nil {
+				result = map[string]any{"task_id": task.ID, "state": "SKIPPED", "error": claimErr.Error()}
+				return nil
 			}
-			results = append(results, map[string]any{"task_id": task.ID, "assignment_id": assignment.ID, "outbox_id": outboxID, "state": "UNKNOWN", "error": queueErr.Error()})
+			safeObjective := strings.NewReplacer(";", " ", "\r", " ", "\n", " ").Replace(strings.TrimSpace(objective))
+			if len(safeObjective) > 500 {
+				safeObjective = safeObjective[:500]
+			}
+			directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;task=%s;assignment=%s;generation=%d;objective=%s;next=perform the bounded assigned work and report through Agent Harness MCP;do not dispatch additional work", m.ProjectID, task.ID, assignment.ID, assignment.Generation, safeObjective)
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			queueResult, queueErr := queue(ctx, codexPath, m.CoordinatorSession, directive)
+			cancel()
+			if queueErr != nil {
+				if stateErr := db.SetOutboxState(outboxID, "UNKNOWN"); stateErr != nil {
+					return fmt.Errorf("queue outcome and outbox state are unresolved: %w", stateErr)
+				}
+				result = map[string]any{"task_id": task.ID, "assignment_id": assignment.ID, "outbox_id": outboxID, "state": "UNKNOWN", "error": queueErr.Error()}
+				stopAfter = true
+				return nil
+			}
+			if err := db.SetOutboxState(outboxID, "SUBMITTED_UNKNOWN"); err != nil {
+				return fmt.Errorf("queue succeeded but outbox state is unresolved: %w", err)
+			}
+			result = map[string]any{"task_id": task.ID, "assignment_id": assignment.ID, "outbox_id": outboxID, "queued_message_id": queueResult.QueuedID, "state": "SUBMITTED_UNKNOWN"}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		results = append(results, result)
+		if stopAfter {
 			break
 		}
-		if err := db.SetOutboxState(outboxID, "SUBMITTED_UNKNOWN"); err != nil {
-			return nil, fmt.Errorf("queue succeeded but outbox state is unresolved: %w", err)
-		}
-		results = append(results, map[string]any{"task_id": task.ID, "assignment_id": assignment.ID, "outbox_id": outboxID, "queued_message_id": queueResult.QueuedID, "state": "SUBMITTED_UNKNOWN"})
 	}
 	return map[string]any{"project_id": m.ProjectID, "mode": m.DispatchMode, "limit": limit, "considered": len(tasks), "results": results}, nil
 }
