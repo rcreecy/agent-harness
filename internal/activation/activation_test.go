@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -360,6 +361,63 @@ func TestReconcileRecordsUnknownOnQueueFailure(t *testing.T) {
 	ready, err := db.ReadyTasks(m.ProjectID, 10)
 	if err != nil || len(ready) != 1 {
 		t.Fatalf("later ready task was not left for a separate pass: %d %v", len(ready), err)
+	}
+}
+
+func TestOverlappingReconcileClaimsAndQueuesOnce(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "project")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := os.Getenv("LOCALAPPDATA")
+	defer os.Setenv("LOCALAPPDATA", old)
+	_ = os.Setenv("LOCALAPPDATA", filepath.Join(base, "localappdata"))
+	m, err := Setup(root, "dogfood")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnrollSessionForProject("session", m.ProjectID); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	_, _, err = db.AdmitProjectTask(m.ProjectID, "one concurrent task", "IMPLEMENTATION")
+	if err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.CoordinatorSession = "session"
+	m.DispatchMode = "ACTIVE"
+	m.RollbackOwner = "operator;procedure=pause"
+	var calls int
+	var callsMu sync.Mutex
+	queue := func(_ context.Context, _, _, _ string) (nativequeue.Result, error) {
+		callsMu.Lock()
+		calls++
+		callsMu.Unlock()
+		time.Sleep(25 * time.Millisecond)
+		return nativequeue.Result{QueuedID: "queued-once"}, nil
+	}
+	results := make(chan error, 2)
+	go func() { _, callErr := reconcileWithQueue(m, "codex.exe", 1, true, queue); results <- callErr }()
+	go func() { _, callErr := reconcileWithQueue(m, "codex.exe", 1, true, queue); results <- callErr }()
+	if err := <-results; err != nil {
+		t.Fatal(err)
+	}
+	if err := <-results; err != nil {
+		t.Fatal(err)
+	}
+	callsMu.Lock()
+	defer callsMu.Unlock()
+	if calls != 1 {
+		t.Fatalf("overlapping reconcile delivered more than once: %d", calls)
 	}
 }
 

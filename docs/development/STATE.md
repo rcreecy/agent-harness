@@ -216,4 +216,9 @@ At each meaningful boundary update rather than append repetitive status:
 - Evidence: two-task success/failure fixtures, no-retry assertion, later-task preservation, full Go tests, vet, trimmed Windows build, and diff check pass. Independent focused review found no P0/P1 findings.
 - This closes the bounded pass failure-fencing slice. Full autonomous production-loop acceptance still requires crash/restart injection around claim/send/receipt, overlapping wake coalescence, native productive-task completion/acceptance, actual mobile supervision for the target workflow, and bounded endurance.
 
+## 2026-12-07 checkpoint — overlapping reconcile coalescence
+
+- Added a concurrent two-pass fixture for the same READY task. The transactional claim fence produces exactly one native queue invocation; the competing pass cannot claim or deliver the task a second time.
+- Evidence: overlap fixture, full Go tests, vet, trimmed Windows build, diff check, and independent focused review pass. This closes the duplicate/overlapping reconciliation gate for the implemented path; crash injection around process termination remains separate.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.
