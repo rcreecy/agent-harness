@@ -534,6 +534,47 @@ func TestClaimAndQueueTaskDirectiveIsAtomicAndIdempotencyFenced(t *testing.T) {
 	}
 }
 
+func TestCommittedClaimSurvivesRestartBeforeNativeReceipt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnrollSessionForProject("session", "project"); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	mission := core.Mission{ProjectID: "project", MissionID: core.NewID(), Objective: "restart", Authority: "fixture", PolicyVersion: 1}
+	task := core.Task{ID: core.NewID(), MissionID: mission.MissionID, Objective: "restart before receipt", RequiredGate: "G-TEST", Version: 1}
+	if err := s.Admit(mission, task); err != nil {
+		s.Close()
+		t.Fatal(err)
+	}
+	if _, outboxID, _, err := s.ClaimAndQueueTaskDirective(task.ID, "session", "project", 1, "restart-reconcile"); err != nil || outboxID == "" {
+		s.Close()
+		t.Fatalf("claim did not commit: %s %v", outboxID, err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	status, err := s.StatusForProject(task.ID, "project")
+	if err != nil || status["state"] != core.Assigned {
+		t.Fatalf("assignment was lost after restart: %#v %v", status, err)
+	}
+	report, err := s.ReconcileReport("project", "")
+	if err != nil || report["pending_outbox"].(int) < 1 {
+		t.Fatalf("pending external effect was not surfaced after restart: %#v %v", report, err)
+	}
+	if _, _, _, err := s.ClaimAndQueueTaskDirective(task.ID, "session", "project", 1, "restart-reconcile"); err == nil {
+		t.Fatal("restart replay was allowed to create a duplicate assignment")
+	}
+}
+
 func TestAcceptForSessionFencesAndTransitionsTask(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "db"))
 	if err != nil {
