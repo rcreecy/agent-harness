@@ -624,7 +624,6 @@ CREATE TABLE IF NOT EXISTS missions (id TEXT PRIMARY KEY, project_id TEXT NOT NU
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, project_id TEXT, status TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'coordinator', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id), objective TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0, required_gate TEXT NOT NULL, required_role TEXT NOT NULL DEFAULT 'coordinator', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS assignments (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), session_id TEXT NOT NULL, generation INTEGER NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(task_id, generation));
-CREATE UNIQUE INDEX IF NOT EXISTS one_live_assignment ON assignments(task_id) WHERE state IN ('CLAIMED','ACTIVE','HANDOFF','QUARANTINED');
 CREATE TABLE IF NOT EXISTS checkpoints (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evidence (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, kind TEXT NOT NULL, assurance TEXT NOT NULL, outcome TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS findings (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT, source_revision TEXT NOT NULL, invariant TEXT NOT NULL, impact TEXT NOT NULL, confidence TEXT NOT NULL, status TEXT NOT NULL, disposition TEXT, evidence TEXT, version INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -651,6 +650,9 @@ CREATE TABLE IF NOT EXISTS idempotency (scope TEXT NOT NULL, request_id TEXT NOT
 			_, _ = s.db.Exec(`ROLLBACK`)
 		}
 	}()
+	if _, err := s.db.Exec(`DROP INDEX IF EXISTS one_live_assignment; CREATE UNIQUE INDEX one_live_assignment ON assignments(task_id) WHERE state IN ('CLAIMED','ACTIVE','HANDOFF');`); err != nil {
+		return err
+	}
 	for _, column := range []struct{ table, name, definition string }{
 		{"sessions", "role", "TEXT NOT NULL DEFAULT 'coordinator'"},
 		{"tasks", "required_role", "TEXT NOT NULL DEFAULT 'coordinator'"},
@@ -1018,6 +1020,91 @@ func (s *Store) SetOutboxState(id, state string) error {
 		return errors.New("outbox item was not pending")
 	}
 	return nil
+}
+
+// RecoverStaleAssignment is an explicit operator recovery. It never assumes
+// the external writer stopped: the caller must provide a bounded reason and
+// confirm that the old writer is no longer active before requeueing.
+func (s *Store) RecoverStaleAssignment(projectID, taskID string, generation int, reason string) (map[string]any, error) {
+	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(taskID) == "" || generation < 1 || strings.TrimSpace(reason) == "" {
+		return nil, errors.New("project, task, generation and recovery reason are required")
+	}
+	if len(reason) > 1000 || strings.IndexFunc(reason, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return nil, errors.New("recovery reason must be at most 1000 characters without control characters")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var state, objective, taskProject string
+	var version, currentGeneration int
+	if err := tx.QueryRow(`SELECT t.state,t.version,t.generation,t.objective,m.project_id FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=?`, taskID).Scan(&state, &version, &currentGeneration, &objective, &taskProject); err != nil {
+		return nil, err
+	}
+	if taskProject != projectID {
+		return nil, errors.New("task is not in project")
+	}
+	if state != core.Assigned || currentGeneration != generation {
+		return nil, errors.New("task is not at the requested assigned generation")
+	}
+	var assignmentID, assignmentState, sessionID string
+	if err := tx.QueryRow(`SELECT id,state,session_id FROM assignments WHERE task_id=? AND generation=?`, taskID, generation).Scan(&assignmentID, &assignmentState, &sessionID); err != nil {
+		return nil, err
+	}
+	if assignmentState != "CLAIMED" && assignmentState != "ACTIVE" {
+		return nil, errors.New("assignment is not recoverable")
+	}
+	if _, err := tx.Exec(`UPDATE assignments SET state='QUARANTINED' WHERE id=? AND generation=? AND state IN ('CLAIMED','ACTIVE')`, assignmentID, generation); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(`SELECT id,payload,state FROM outbox WHERE kind='TASK_DIRECTIVE' AND state IN ('PENDING','SUBMITTED_UNKNOWN','DELIVERED_UNKNOWN')`)
+	if err != nil {
+		return nil, err
+	}
+	unknownOutbox := 0
+	for rows.Next() {
+		var id, payload, outboxState string
+		if err := rows.Scan(&id, &payload, &outboxState); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		var directive map[string]any
+		if json.Unmarshal([]byte(payload), &directive) == nil {
+			if directive["task_id"] == taskID && intValue(directive["generation"]) == generation && directive["assignment_id"] == assignmentID {
+				if _, err := tx.Exec(`UPDATE outbox SET state='UNKNOWN' WHERE id=? AND state=?`, id, outboxState); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				unknownOutbox++
+			}
+		}
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE tasks SET state='READY',version=version+1 WHERE id=? AND state='ASSIGNED' AND generation=?`, taskID, generation); err != nil {
+		return nil, err
+	}
+	payload := Marshal(map[string]any{"project_id": projectID, "task_id": taskID, "assignment_id": assignmentID, "generation": generation, "session_id": sessionID, "reason": reason, "objective": objective})
+	if _, err := tx.Exec(`INSERT INTO events(id,kind,task_id,assignment_id,generation,payload,created_at) VALUES(?,?,?,?,?,?,?)`, core.NewID(), "TASK_REQUEUED", taskID, assignmentID, generation, payload, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return map[string]any{"project_id": projectID, "task_id": taskID, "assignment_id": assignmentID, "generation": generation, "previous_state": state, "state": core.Ready, "version": version + 1, "assignment_state": "QUARANTINED", "unknown_outbox": unknownOutbox, "reason": reason}, nil
+}
+
+func intValue(value any) int {
+	switch v := value.(type) {
+	case float64:
+		return int(v)
+	case int:
+		return v
+	default:
+		return 0
+	}
 }
 
 func (s *Store) RecordObservation(event observe.Event) (string, bool, error) {

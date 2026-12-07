@@ -247,4 +247,10 @@ At each meaningful boundary update rather than append repetitive status:
 - A provisional coordinator may operate the coordination loop, but preflight reports `UNKNOWN` and production evidence/canary/activation still require explicit trusted enrollment; this preserves the one-time production approval boundary.
 - Evidence: provisional registration and role persistence fixtures, full Go test suite repeated three times, vet/build/diff checks, and no live project mutation. This does not create Codex sessions; the host/coordinator still supplies fresh native session creation.
 
+## 2026-12-07 checkpoint — explicit stale-assignment recovery
+
+- Added operator-only `task recover` for a confirmed-stopped stale assignment. The operation quarantines the prior assignment, marks matching pending/submitted directive effects `UNKNOWN`, records `TASK_REQUEUED`, and returns the task to `READY` with an incremented task version; assignment generations are never reused.
+- Corrected the live-assignment index migration so `QUARANTINED` assignments no longer prevent an explicitly authorized next-generation claim.
+- Evidence: disposable recovery fixture, full Go tests repeated three times, vet, diff check, and no live winbin-mcp database mutation. The operator must still verify that the old external writer is stopped before invoking recovery.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.

@@ -49,6 +49,14 @@ For a bounded active-dispatch pass, admit one task and reconcile it through the 
   --role implementation `
   --confirm
 
+# Explicit operator recovery after confirming the old external writer stopped
+.\bin\agent-harness.exe task recover `
+  --project $projectId `
+  --task <TASK_ID> `
+  --generation <STALE_GENERATION> `
+  --reason 'operator confirmed the stale worker is stopped' `
+  --confirm
+
 .\bin\agent-harness.exe activate reconcile `
   --project-root $projectRoot `
   --codex-path 'C:\Program Files\WindowsApps\OpenAI.Codex_26.1123.13983.0_x64__2p2nqsd0c76g0\app\resources\codex.exe' `
@@ -57,6 +65,8 @@ For a bounded active-dispatch pass, admit one task and reconcile it through the 
 ```
 
 The pass atomically claims a READY task and creates its directive outbox entry, then queues one bounded native directive. Queue success remains `SUBMITTED_UNKNOWN` until native evidence is observed; queue failure becomes `UNKNOWN` and is not retried automatically.
+
+`task recover` is the only supported stale-assignment repair path. It quarantines the old assignment, marks matching directive effects `UNKNOWN`, records an audit event, and returns the task to `READY` with an incremented task version. It does not reclaim an unknown writer automatically.
 
 Record rollback authority before production-like activation:
 

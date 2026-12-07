@@ -139,9 +139,31 @@ func main() {
 }
 
 func runTask(s *store.Store) {
-	if len(os.Args) < 3 || os.Args[2] != "admit" {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness task admit --project <id> --objective <text> --gate <id> [--role coordinator|implementation|reviewer|watchdog|acquisition|security] --confirm")
+	if len(os.Args) < 3 || (os.Args[2] != "admit" && os.Args[2] != "recover") {
+		fmt.Fprintln(os.Stderr, "usage: agent-harness task admit|recover ...")
 		os.Exit(2)
+	}
+	if os.Args[2] == "recover" {
+		f := flag.NewFlagSet("task recover", flag.ExitOnError)
+		project := f.String("project", "", "project id")
+		task := f.String("task", "", "task id")
+		generation := f.Int("generation", 0, "stale assignment generation")
+		reason := f.String("reason", "", "bounded operator recovery reason")
+		confirm := f.Bool("confirm", false, "confirm the external writer is stopped and requeue is authorized")
+		_ = f.Parse(os.Args[3:])
+		if !*confirm {
+			fmt.Fprintln(os.Stderr, "--confirm is required after verifying the external writer is stopped")
+			os.Exit(1)
+		}
+		result, err := s.RecoverStaleAssignment(*project, *task, *generation, *reason)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		result["ok"] = true
+		result["operation"] = "task_recover"
+		fmt.Println(store.Marshal(result))
+		return
 	}
 	f := flag.NewFlagSet("task admit", flag.ExitOnError)
 	project := f.String("project", "", "project id")
