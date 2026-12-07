@@ -1,6 +1,6 @@
-# Reuse existing standalone scheduler — no Symphony
+# Reuse existing standalone scheduler
 
-The user reports that a simple scheduler was already built by a separate Codex agent on CMDCNTR for generic thread wake-ups, primarily to close the watchdog's liveness gap. Its exact name/path, source, interface, process owner, persistence, test results and deployed behavior are not available in this specification. Treat the existence as user-reported and the implementation as unverified. **Do not write another scheduler, integrate Symphony, modify the existing live scheduler, or assume any command below describes it.**
+The user reports that a simple scheduler was already built by a separate Codex agent on CMDCNTR for generic thread wake-ups, primarily to close the watchdog's liveness gap. Its exact name/path, source, interface, process owner, persistence, test results and deployed behavior are not available in this specification. Treat the existence as user-reported and the implementation as unverified. **Do not write another scheduler, modify the existing live scheduler, or assume any command below describes it.**
 
 ## Discovery and review gate (M0)
 

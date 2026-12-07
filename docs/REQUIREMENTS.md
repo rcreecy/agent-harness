@@ -17,7 +17,7 @@ Normative terms MUST/MUST NOT are requirements; SHOULD is a default requiring a 
 | AH-009 | Store bounded observations and evidence artifacts with provenance, revision binding, classification and integrity verification. Distinguish claims, observed results, independent checks, and fixtures. Never accept based solely on agent assertion. |
 | AH-010 | Evaluate deterministic acceptance gates against current evidence, revision, policy and unresolved findings. Human/semantic predicates remain explicitly reviewed, not inferred from text. Accept-and-stop once sufficient; blocked/escalated dispositions remain distinct. |
 | AH-011 | Track delivery intent, attempts, confirmation and unknown outcomes durably. Support messaging existing enrolled native Codex sessions via verified supported mechanisms; never infer execution from a command exit status. |
-| AH-012 | Review and reuse the existing standalone scheduler on CMDCNTR as the sole temporal trigger component where supported. Do not integrate Symphony, develop a competing scheduler, or disturb live scheduler jobs. Unsupported reuse falls back to explicit manual reconcile, with automatic dispatch status disabled. |
+| AH-012 | Review and reuse the existing standalone scheduler on CMDCNTR as the sole temporal trigger component where supported. Do not develop a competing scheduler or disturb live scheduler jobs. Unsupported reuse falls back to explicit manual reconcile, with automatic dispatch status disabled. |
 | AH-013 | Reconcile on material events, startup, explicit requests and approved scheduler triggers. Dispatch at most the authorized capacity. If no eligible work exists, distinguish satisfied, waiting, blocked, paused, escalated and unknown. Do not manufacture work or wake a session merely to keep it active. |
 | AH-014 | Maintain stable findings across review, remediation, verification and closure. Preserve severity/confidence and evidence; nonblocking improvements cannot become de facto completion gates. |
 | AH-015 | Support exact-revision engineering verification and local/read-only external CI observations where authorized. Distinguish role convention from authenticated independent reviewer identity. Invalidate stale approvals. No automatic remote merge/push in v1. |
@@ -29,7 +29,7 @@ Normative terms MUST/MUST NOT are requirements; SHOULD is a default requiring a 
 
 ## Explicitly out of scope
 
-- Symphony runtime, adapter, migration, fork or scheduling integration. Its public design may be read as reference only. No other third-party orchestrator integration.
+- Third-party orchestrator runtime, adapter, migration, fork or scheduling integration. No external orchestrator dependency.
 - Reimplementing the Codex inference loop, custom model endpoint, context compaction, provider credentials, OAuth, transcript internals or usage-limit workarounds.
 - New general scheduler, background process farm, native app, PWA, custom web frontend, external relay, automatic account provisioning, or internet-exposed listener.
 - Distributed state, multi-host consensus, external message broker, vector database, graph database, speculative provider abstraction, custom scripting language, automated remote publishing/merging.

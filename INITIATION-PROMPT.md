@@ -8,7 +8,7 @@ The human uses native Codex Desktop and ChatGPT iOS Remote as the engineering in
 
 ## Explicit architectural constraint
 
-**Do not integrate Symphony in any form.** Do not install, fork, depend on or adapt it. Its design may be studied as a reference only. The human previously dispatched a separate agent to build a generic standalone scheduler on CMDCNTR. Discover and review that existing component and reuse its supported temporal wake-up interface where verified. Its actual path, API and behavior are not supplied; do not invent them. Agent Harness must be the sole task admission/dispatch authority; the scheduler supplies bounded temporal reconciliation triggers only. Do not develop another scheduler or alter existing jobs. If safe reuse cannot be established, implement manual/material-event reconciliation and report automatic wake-up as blocked.
+The human previously dispatched a separate agent to build a generic standalone scheduler on CMDCNTR. Discover and review that existing component and reuse its supported temporal wake-up interface where verified. Its actual path, API and behavior are not supplied; do not invent them. Agent Harness must be the sole task admission/dispatch authority; the scheduler supplies bounded temporal reconciliation triggers only. Do not develop another scheduler or alter existing jobs. If safe reuse cannot be established, implement manual/material-event reconciliation and report automatic wake-up as blocked.
 
 ## Authority and starting point
 
@@ -26,7 +26,7 @@ M1: Implement the smallest complete durable-core vertical slice. Use the specifi
 
 M2: Implement scoped local CLI/stdio MCP and native hook observation only against verified interfaces. Capture bounded provenance-aware evidence, context capsules and recovery checkpoints. Use disposable enrolled sessions, not live project agents. Preserve native permissions and never claim complete hook coverage. Do not read or store full transcripts by default.
 
-M3: Implement bounded reconciliation and verified native Codex messaging. Persist intent before side effects; a successful queue command is not proof of delivery. Retain unknown outcomes and do not blindly retry or reclaim a live writer. Reuse the reviewed existing scheduler through a thin adapter only where safe and supported; test trigger, duplicate, cancel, expiry, restart and observation in isolated namespace. Otherwise leave automation disabled and continue manual-mode work. No second scheduler, Symphony, replacement worker farm or alternate interface.
+M3: Implement bounded reconciliation and verified native Codex messaging. Persist intent before side effects; a successful queue command is not proof of delivery. Retain unknown outcomes and do not blindly retry or reclaim a live writer. Reuse the reviewed existing scheduler through a thin adapter only where safe and supported; test trigger, duplicate, cancel, expiry, restart and observation in isolated namespace. Otherwise leave automation disabled and continue manual-mode work. No second scheduler, replacement worker farm or alternate interface.
 
 M4: Implement exact-revision verification, finding lifecycle, bounded knowledge retrieval and role handoff. Verify practical native mobile supervision; actual iPhone test is an operator gate if unavailable. Read-only remote CI evidence only when authorized. No automatic push, merge or publish.
 

@@ -6,7 +6,7 @@
 
 | Earlier assumption / potential flaw | Evidence or reasoning | Revised decision |
 |---|---|---|
-| Symphony should own scheduling | User expressly rejects integration and has an existing generic scheduler. Prior project had repeated all-idle failure because no verified wake mechanism existed. | No Symphony runtime/adapter/dependency. Existing scheduler temporal-only after source audit; one dispatch owner. |
+| A third-party orchestrator should own scheduling | User has an existing generic scheduler. Prior project had repeated all-idle failure because no verified wake mechanism existed. | Existing scheduler is temporal-only after source audit; Agent Harness remains the dispatch owner. |
 | Existing scheduler is usable and its API known | User reports it was built; prior request described desired wake-up capability, but no source/path/completion report was accessible. | Explicit discovery and isolated review gate; conceptual adapter only. No invented commands, no replacement scheduler; manual mode if unavailable. |
 | Companion could attach to Desktop app-server | Public app-server is client protocol; supports thread resume but does not prove cross-process attachment to current Desktop-owned live session. | Native CLI queue preferred; actual loaded/unloaded tests. App-server reference only, no new daemon or worker farm. |
 | Queue exit proves agent woke | CLI docs state resume failure may warn while exiting successfully. | Durable intent, submitted-unconfirmed, actual observation and ack separate; uncertain outcomes quarantined. |
@@ -22,7 +22,7 @@
 | Windows service is straightforward | Windows services run Session 0; Desktop interaction/user credential scope not guaranteed. | Foreground interactive-user process first, explicit validated autostart later; no admin/service installation. |
 | Named pipe default is secure | Microsoft docs default DACL grants broader access; remote clients and generic write rights require care. | Explicit DACL and local scope, review endpoint ownership; no same-user adversary claim. |
 | Model/token budget can be enforced exactly | Native telemetry optional and incomplete; subscription limits not identical to tokens. | Finite directive/continuation/operation budgets, usage null if unknown; no paid fallback. |
-| General tools and broad model access are desirable | AO/Symphony/Augani findings show privileged tool/API surface and ambient environment risk. | Small scoped tools, no arbitrary shell/API, restricted credentials, no automatic merge. |
+| General tools and broad model access are desirable | Prior orchestrator research showed privileged tool/API surface and ambient environment risk. | Small scoped tools, no arbitrary shell/API, restricted credentials, no automatic merge. |
 | More agents, tools, dashboards imply maturity | Current workflow can become over-governed, deadlocked or overengineered. | Minimal vertical slice; explicit sufficiency, role profile, no PWA/multi-provider/distributed infrastructure. |
 
 ## 2. winbin-mcp workflow analysis
@@ -46,12 +46,12 @@ Main design improvement: make these processes transactional machine-readable rec
 
 ## 3. Reference project synthesis
 
-The previously recommended very-high-fit projects were OrchestratorInc Agent Orchestrator, OpenAI Symphony and Augani Agent Orchestrator. Norma/ARTEX is the primary harness inspiration; Paseo is a useful secondary reference for daemon/adapter design. Source review of the first three in the earlier conversation was targeted, not exhaustive. No code copying or runtime dependency on any of these projects. Other shortlist projects were not exhaustively re-audited because no unique required capability depended on them.
+The previously recommended very-high-fit projects included several external orchestrator designs. Norma/ARTEX is the primary harness inspiration; Paseo is a useful secondary reference for daemon/adapter design. Source review was targeted, not exhaustive. No code copying or runtime dependency on any external orchestrator. Other shortlist projects were not exhaustively re-audited because no unique required capability depended on them.
 
 | Reference | Well-founded pattern | Adaptation and limits |
 |---|---|---|
 | Norma / public ARTEX derivative (N1, N2) | Session, event iterator, explicit terminal reason, tool/result pairing incl. denial, read-only vs mutating scheduling, durable recorder distinct from compacted working state, bounded settlement | Agent Harness owns durable lifecycle/evidence and small tool contracts, not inference or raw transcript. No custom compaction, no copying leaked/proprietary upstream. Track missing tool result explicitly; only companion operations are serialized/enforced. |
-| Symphony (S1–S4), **reference only** | Task-tracker reconciliation, concurrency, isolated workspace, retries, explicit workflow and failure modes; workspace canonicalization | Borrow deterministic eligibility, safe retry and ownership model. No integration whatsoever. Avoid broad provider-native GitHub mutation tool, ambient inheritance and unauthenticated dashboard. Existing scheduler reused. |
+| Historical orchestrator research (S1–S4), **reference only** | Task-tracker reconciliation, concurrency, isolated workspace, retries, explicit workflow and failure modes; workspace canonicalization | Borrow deterministic eligibility, safe retry and ownership model. Avoid broad provider-native mutation tools, ambient inheritance and unauthenticated dashboards. Existing scheduler reused. |
 | Augani (A1–A4) | Bounded task contracts, detached job state, checkpoints, review gates, loopback/token/Host/Origin controls | Use state/contract discipline; do not inherit POSIX-only runner, caller-supplied independent review or periodic scope checks as prevention. Windows native, actual provenance and final validation; no HTTP. |
 | OrchestratorInc (O1–O5) | Port/adapters, broad test and race coverage, explicit remote trust ADRs, access scopes | Narrow adapter interfaces and failure-injection tests; avoid cloud-linked credentials, remote terminal/control and externally callable automation hooks. No need for huge application surface. |
 | Paseo (P1, P2) | Transport-neutral tool catalog, daemon-owned state, distinction between schedules creating agents and heartbeats waking existing agent | Separate tool semantics from MCP transport; existing-thread wake only and strict expiry. No separate mobile client/relay, no provider farm. |
@@ -90,10 +90,7 @@ Shared patterns: separate execution context from durable state, structured obser
 
 - N1 — [Public ARTEX derivative Norma README](https://github.com/sglogger/ARTEX/blob/main/norma/README.md): documented SDK architecture and tests; original upstream provenance not independently established.
 - N2 — [Norma harness package v0.4.4](https://pkg.go.dev/github.com/c2tsh4rk/Norma@v0.4.4/harness): loop, recorder and settlement API, derivative package; no code reuse or assumption of canonical upstream.
-- S1 — [Symphony spec](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/SPEC.md)
-- S2 — [Symphony workflow](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/WORKFLOW.md)
-- S3 — [Symphony GitHub agent tool](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/github/agent_tool.ex) and [client](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/github/client.ex)
-- S4 — [Symphony workspace](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir/workspace.ex), [router](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/elixir/lib/symphony_elixir_web/router.ex), [CI](https://github.com/openai/symphony/blob/be10a1b79df723d6d7612b5651c8522704dafb2e/.github/workflows/make-all.yml)
+- S1–S4 — historical external orchestrator research retained only as non-authoritative design background; no implementation dependency or runtime integration.
 - A1 — [Augani runner](https://github.com/Augani/agent-orchestrator/blob/8d9b897c49500e8e1b54ec8028352544db95618d/plugins/agent-orchestrator/scripts/cli_agent_job.py), notably worker execution/monitoring and review functions
 - A2 — [Augani runner tests](https://github.com/Augani/agent-orchestrator/blob/8d9b897c49500e8e1b54ec8028352544db95618d/plugins/agent-orchestrator/tests/test_cli_agent_job.py)
 - A3 — [Augani dashboard](https://github.com/Augani/agent-orchestrator/blob/8d9b897c49500e8e1b54ec8028352544db95618d/plugins/agent-orchestrator/scripts/dashboard_server.py), [tests](https://github.com/Augani/agent-orchestrator/blob/8d9b897c49500e8e1b54ec8028352544db95618d/plugins/agent-orchestrator/tests/test_dashboard_server.py)

@@ -24,7 +24,7 @@
       existing standalone scheduler (temporal trigger only)
 ```
 
-No Symphony or replacement mobile UI. Native Remote is the control surface. Agent Harness supplies lifecycle primitives exposed via native tools and concise reports. Optional source-control/CI reads use explicitly authorized tools; no new external write interface.
+No replacement mobile UI. Native Remote is the control surface. Agent Harness supplies lifecycle primitives exposed via native tools and concise reports. Optional source-control/CI reads use explicitly authorized tools; no new external write interface.
 
 ### One authority for each concern
 

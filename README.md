@@ -8,7 +8,7 @@ The current implementation is suitable for local and disposable lab use. Guarded
 
 Agent Harness is a cooperative governance layer, not a sandbox or authentication perimeter. Native Codex and operating-system approvals remain authoritative. Hooks are advisory observation, not enforcement. Do not use caller-supplied IDs, thread claims, or model messages as proof of independent authority.
 
-The harness does not integrate with Symphony, does not replace the standalone scheduler, and must not be connected to active `winbin-mcp` agents without separate authorization.
+The harness does not replace the standalone scheduler and must not be connected to active `winbin-mcp` agents without separate authorization.
 
 ## Requirements
 

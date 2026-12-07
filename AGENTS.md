@@ -23,7 +23,7 @@ Implement the smallest complete vertical slice that meets mandatory acceptance. 
 
 ## Non-negotiable constraints
 
-- No Symphony integration or dependency, custom inference proxy, API key fallback, subscription-token extraction, custom mobile client or Codex private-state modifications.
+- No alternate orchestrator integration or dependency, custom inference proxy, API key fallback, subscription-token extraction, custom mobile client or Codex private-state modifications.
 - Do not stop, message, inspect private transcripts of, change global config affecting, or modify the live winbin-mcp agent stack. Read only public repository material for pattern research; local scheduler discovery is read-only until an isolated test namespace is explicitly safe. Do not read unrelated secrets or user data.
 - No paid services, chargeable usage beyond the existing authorized subscription, automatic top-ups, admin privileges, OS service installation, global hook/plugin changes, network listeners, or credentials changes without separately authorized action.
 - Native Codex/OS approval and sandbox constraints remain authoritative. Agent Harness hooks are partial observability and advisory controls, not an enforcement perimeter. Do not use hooks to auto-approve privileged requests.

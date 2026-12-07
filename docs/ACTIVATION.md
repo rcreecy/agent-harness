@@ -245,7 +245,7 @@ An independent reviewer must inspect the command/state transitions and run the l
 
 - No automatic takeover of `winbin-mcp`.
 - No inference of authority from a thread ID, repository path, or same-user process.
-- No subscription-token extraction, custom inference proxy, Symphony integration, replacement scheduler, global hook installation, or network listener.
+- No subscription-token extraction, custom inference proxy, replacement scheduler, global hook installation, or network listener.
 - No automatic enrollment of arbitrary sessions.
 - No claim of unattended production readiness without the required endurance, rollback, and host evidence.
 
