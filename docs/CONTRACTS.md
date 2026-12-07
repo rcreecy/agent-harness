@@ -50,6 +50,7 @@ Use protocol-compatible names such as `mission_get` (not arbitrary punctuation) 
 | `task_get` | Read | task ID -> gates, ownership, checkpoint, blockers |
 | `status_get` | Read | project ID -> compact status and confidence |
 | `task_claim` | Mutate | task + expected version + observed session binding -> assignment/generation, or conflict |
+| `task_delivery_ack` | Mutate | project/task/assignment/generation/session + outbox/queued-message IDs + bounded receipt digest -> `DELIVERED`, only from `SUBMITTED_UNKNOWN` |
 | `task_checkpoint` | Mutate | assignment/generation + snapshot/evidence/remaining gates/next action -> checkpoint ID |
 | `task_handoff` | Mutate | assignment/generation + revision + checkpoint -> transition to verifying, release cooperative writer ownership |
 | `evidence_submit` | Mutate | typed claim/observation metadata, bounded artifact reference -> evidence ID, assurance class; cannot self-assign independent class |

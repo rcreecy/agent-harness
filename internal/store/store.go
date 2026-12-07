@@ -1026,6 +1026,84 @@ func (s *Store) SetOutboxState(id, state string) error {
 	return nil
 }
 
+// SetOutboxSubmittedUnknown persists the verified native queue ID alongside
+// the directive before marking delivery uncertain. A later receipt must match
+// this exact ID; an arbitrary caller-supplied queue ID is not sufficient.
+func (s *Store) SetOutboxSubmittedUnknown(id, queuedMessageID string) error {
+	if strings.TrimSpace(id) == "" || strings.TrimSpace(queuedMessageID) == "" || len(queuedMessageID) > 256 || strings.IndexFunc(queuedMessageID, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return errors.New("outbox and queued message ID are required and bounded")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var payload, state string
+	if err := tx.QueryRow(`SELECT payload,state FROM outbox WHERE id=?`, id).Scan(&payload, &state); err != nil {
+		return err
+	}
+	if state != "PENDING" {
+		return errors.New("outbox item was not pending")
+	}
+	var directive map[string]any
+	if err := json.Unmarshal([]byte(payload), &directive); err != nil {
+		return errors.New("outbox directive payload is invalid")
+	}
+	directive["queued_message_id"] = queuedMessageID
+	updated := Marshal(directive)
+	if _, err := tx.Exec(`UPDATE outbox SET state='SUBMITTED_UNKNOWN',payload=? WHERE id=? AND state='PENDING'`, updated, id); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// AcknowledgeDirectiveDelivery records a cooperative native receipt for one
+// submitted task directive. It requires the assignment, project, target
+// session, outbox payload and queued message to agree; it does not authenticate
+// the same-user caller or authorize task execution.
+func (s *Store) AcknowledgeDirectiveDelivery(projectID, taskID, assignmentID string, generation int, sessionID, outboxID, queuedMessageID, receiptDigest string) error {
+	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(taskID) == "" || strings.TrimSpace(assignmentID) == "" || generation < 1 || strings.TrimSpace(sessionID) == "" || strings.TrimSpace(outboxID) == "" || strings.TrimSpace(queuedMessageID) == "" || strings.TrimSpace(receiptDigest) == "" {
+		return errors.New("project, task, assignment, generation, session, outbox, queued message and receipt digest are required")
+	}
+	if len(queuedMessageID) > 256 || strings.IndexFunc(queuedMessageID, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return errors.New("queued message ID is invalid")
+	}
+	if len(receiptDigest) > 256 || !strings.HasPrefix(receiptDigest, "sha256:") || strings.IndexFunc(receiptDigest, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return errors.New("receipt digest must be a bounded sha256 reference")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var taskProject, assignmentSession, assignmentState string
+	if err := tx.QueryRow(`SELECT m.project_id,a.session_id,a.state FROM assignments a JOIN tasks t ON t.id=a.task_id JOIN missions m ON m.id=t.mission_id WHERE a.id=? AND a.task_id=? AND a.generation=?`, assignmentID, taskID, generation).Scan(&taskProject, &assignmentSession, &assignmentState); err != nil {
+		return errors.New("assignment not found")
+	}
+	if taskProject != projectID || assignmentSession != sessionID || (assignmentState != "CLAIMED" && assignmentState != "ACTIVE") {
+		return errors.New("assignment delivery binding mismatch")
+	}
+	var payload, state string
+	if err := tx.QueryRow(`SELECT payload,state FROM outbox WHERE id=? AND kind='TASK_DIRECTIVE'`, outboxID).Scan(&payload, &state); err != nil {
+		return errors.New("task directive outbox item not found")
+	}
+	if state != "SUBMITTED_UNKNOWN" {
+		return errors.New("task directive is not awaiting delivery acknowledgment")
+	}
+	var directive map[string]any
+	if err := json.Unmarshal([]byte(payload), &directive); err != nil || directive["project_id"] != projectID || directive["task_id"] != taskID || directive["assignment_id"] != assignmentID || intValue(directive["generation"]) != generation || directive["session_id"] != sessionID || directive["queued_message_id"] != queuedMessageID {
+		return errors.New("task directive binding mismatch")
+	}
+	receipt := Marshal(map[string]any{"project_id": projectID, "task_id": taskID, "assignment_id": assignmentID, "generation": generation, "session_id": sessionID, "outbox_id": outboxID, "queued_message_id": queuedMessageID, "receipt_digest": receiptDigest})
+	if _, err := tx.Exec(`UPDATE outbox SET state='DELIVERED',payload=? WHERE id=? AND state='SUBMITTED_UNKNOWN'`, receipt, outboxID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO events(id,kind,task_id,assignment_id,generation,payload,created_at) VALUES(?,?,?,?,?,?,?)`, core.NewID(), "DIRECTIVE_DELIVERY_OBSERVED", taskID, assignmentID, generation, receipt, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // RecoverStaleAssignment is an explicit operator recovery. It never assumes
 // the external writer stopped: the caller must provide a bounded reason and
 // confirm that the old writer is no longer active before requeueing.

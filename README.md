@@ -191,6 +191,8 @@ The read-only MCP surface includes:
 
 The bounded assignment mutation surface also includes `task_checkpoint` and `evidence_submit`. These require explicit project, session, assignment, generation, and bounded payload/evidence fields. They are cooperative same-user controls; native approvals remain authoritative.
 
+`task_delivery_ack` records an observed native receipt only when the project, task, assignment, generation, target session, outbox ID, queued message ID, and bounded `sha256:` receipt digest all match. It advances only `SUBMITTED_UNKNOWN` to `DELIVERED`; a definitive `UNKNOWN` delivery remains quarantined and cannot be retroactively acknowledged.
+
 MCP requests are bounded and strictly validated. Mutating finding and knowledge operations remain operator CLI paths until a stronger caller/session mutation contract is available.
 
 ## Findings and knowledge

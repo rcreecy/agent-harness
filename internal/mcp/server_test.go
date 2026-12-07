@@ -120,6 +120,33 @@ func TestServeCheckpointAndEvidenceUseAssignmentFence(t *testing.T) {
 	}
 }
 
+func TestServeTaskDeliveryAcknowledgment(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	if err := s.EnrollSessionForProject("acquisition", "lab"); err != nil {
+		t.Fatal(err)
+	}
+	_, task, err := s.AdmitProjectTask("lab", "bounded delivery", "IMPLEMENTATION")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, outboxID, _, err := s.ClaimAndQueueTaskDirective(task.ID, "acquisition", "lab", 1, "mcp-delivery")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetOutboxSubmittedUnknown(outboxID, "queued-1"); err != nil {
+		t.Fatal(err)
+	}
+	request := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_delivery_ack","arguments":{"project_id":"lab","task_id":"` + task.ID + `","assignment_id":"` + a.ID + `","generation":"1","session_id":"acquisition","outbox_id":"` + outboxID + `","queued_message_id":"queued-1","receipt_digest":"sha256:receipt"}}}` + "\n"
+	var out strings.Builder
+	if err := (&Server{Store: s, Project: "lab"}).Serve(strings.NewReader(request), &out); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), `"isError":true`) || !strings.Contains(out.String(), `DELIVERED`) {
+		t.Fatalf("delivery acknowledgment failed: %s", out.String())
+	}
+}
+
 func TestServeReconcileGetAndTaskClaimAreScoped(t *testing.T) {
 	s := newTestStore(t)
 	defer s.Close()

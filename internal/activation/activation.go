@@ -577,7 +577,7 @@ func StartTaskCanary(m Manifest, codexPath string, confirm bool) (Manifest, nati
 		}
 		return m, queueResult, queueErr
 	}
-	if err := db.SetOutboxState(outboxID, "SUBMITTED_UNKNOWN"); err != nil {
+	if err := db.SetOutboxSubmittedUnknown(outboxID, queueResult.QueuedID); err != nil {
 		_ = db.Close()
 		return m, queueResult, err
 	}
@@ -695,7 +695,7 @@ func reconcileWithQueue(m Manifest, codexPath string, limit int, confirm bool, q
 				stopAfter = true
 				return nil
 			}
-			if err := db.SetOutboxState(outboxID, "SUBMITTED_UNKNOWN"); err != nil {
+			if err := db.SetOutboxSubmittedUnknown(outboxID, queueResult.QueuedID); err != nil {
 				return fmt.Errorf("queue succeeded but outbox state is unresolved: %w", err)
 			}
 			result = map[string]any{"task_id": task.ID, "assignment_id": assignment.ID, "outbox_id": outboxID, "queued_message_id": queueResult.QueuedID, "session_id": targetSession, "required_role": task.RequiredRole, "state": "SUBMITTED_UNKNOWN"}

@@ -259,4 +259,10 @@ At each meaningful boundary update rather than append repetitive status:
 - Added fixtures covering both retired stale workers and an older still-recorded provisional worker, preventing stale provisional registrations from capturing newly admitted work.
 - Validation is pending the local Go toolchain; source diff checks are available. No winbin-mcp database, task, scheduler, or configuration was touched.
 
+## 2026-12-07 checkpoint — bounded directive delivery receipt
+
+- Added MCP `task_delivery_ack` and a storage transaction that verifies project, assignment, generation, target session, directive payload, outbox ID, queued message ID, and bounded `sha256:` receipt digest before advancing `SUBMITTED_UNKNOWN` to `DELIVERED`.
+- Added positive and negative store fixtures plus MCP integration coverage. Invalid or duplicate receipts leave the outbox unchanged; definitive `UNKNOWN` effects remain unrecoverable without explicit operator reconciliation.
+- Validation: `go test ./... -count=1`, `go vet ./...`, trimmed Windows build, and `git diff --check` all pass. No winbin-mcp state or configuration was touched. Native productive delivery remains unobserved.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.

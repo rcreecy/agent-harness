@@ -427,7 +427,7 @@ func TestOutboxSubmissionCanBeReconciledAsDeliveredUnknown(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetOutboxState(outboxID, "SUBMITTED_UNKNOWN"); err != nil {
+	if err := s.SetOutboxSubmittedUnknown(outboxID, "queued-1"); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.SetOutboxState(outboxID, "DELIVERED_UNKNOWN"); err != nil {
@@ -452,7 +452,7 @@ func TestReconcileReportIsReadOnlyAndBounded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.SetOutboxState(outboxID, "SUBMITTED_UNKNOWN"); err != nil {
+	if err := s.SetOutboxSubmittedUnknown(outboxID, "queued-1"); err != nil {
 		t.Fatal(err)
 	}
 	report, err := s.ReconcileReport("project", filepath.Join(t.TempDir(), "artifacts"))
@@ -775,6 +775,67 @@ func TestCommittedClaimSurvivesRestartBeforeNativeReceipt(t *testing.T) {
 	}
 	if _, _, _, err := s.ClaimAndQueueTaskDirective(task.ID, "session", "project", 1, "restart-reconcile"); err == nil {
 		t.Fatal("restart replay was allowed to create a duplicate assignment")
+	}
+}
+
+func TestDirectiveDeliveryAcknowledgmentFencesAndPersistsReceipt(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "delivery.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.EnrollSessionForProjectRole("acquisition", "project", core.RoleAcquisition); err != nil {
+		t.Fatal(err)
+	}
+	_, task, err := s.AdmitProjectTaskForRole("project", "bounded acquisition", "ACQUISITION", core.RoleAcquisition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, outboxID, _, err := s.ClaimAndQueueTaskDirective(task.ID, "acquisition", "project", 1, "delivery-ack")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetOutboxSubmittedUnknown(outboxID, "queued-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AcknowledgeDirectiveDelivery("project", task.ID, a.ID, a.Generation, "acquisition", outboxID, "queued-1", "sha256:receipt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AcknowledgeDirectiveDelivery("project", task.ID, a.ID, a.Generation, "acquisition", outboxID, "queued-1", "sha256:receipt"); err == nil {
+		t.Fatal("duplicate delivery acknowledgment was accepted")
+	}
+	var state string
+	if err := s.db.QueryRow(`SELECT state FROM outbox WHERE id=?`, outboxID).Scan(&state); err != nil || state != "DELIVERED" {
+		t.Fatalf("receipt did not persist delivered state: %q %v", state, err)
+	}
+}
+
+func TestDirectiveDeliveryAcknowledgmentRejectsMismatchedReceipt(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "delivery-mismatch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.EnrollSessionForProject("session", "project"); err != nil {
+		t.Fatal(err)
+	}
+	_, task, err := s.AdmitProjectTask("project", "bounded task", "IMPLEMENTATION")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, outboxID, _, err := s.ClaimAndQueueTaskDirective(task.ID, "session", "project", 1, "delivery-mismatch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetOutboxSubmittedUnknown(outboxID, "queued-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.AcknowledgeDirectiveDelivery("project", task.ID, a.ID, a.Generation, "other-session", outboxID, "queued-1", "sha256:receipt"); err == nil {
+		t.Fatal("mismatched session receipt was accepted")
+	}
+	var state string
+	if err := s.db.QueryRow(`SELECT state FROM outbox WHERE id=?`, outboxID).Scan(&state); err != nil || state != "SUBMITTED_UNKNOWN" {
+		t.Fatalf("mismatched receipt changed outbox: %q %v", state, err)
 	}
 }
 
