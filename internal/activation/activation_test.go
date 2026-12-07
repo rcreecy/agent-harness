@@ -87,6 +87,16 @@ func TestPreflightBecomesReadyOnlyWithRecordedEvidence(t *testing.T) {
 	}
 }
 
+func TestCanaryEvidenceRequiresExactBinding(t *testing.T) {
+	m := Manifest{CoordinatorSession: "session", CanaryScheduleID: "schedule"}
+	if validCanaryEvidence(m, "native-session:;marker=AGENT_HARNESS_CANARY_OK;schedule:schedule") {
+		t.Fatal("empty native session was accepted")
+	}
+	if !validCanaryEvidence(m, "native-session:session;marker=AGENT_HARNESS_CANARY_OK;schedule:schedule") {
+		t.Fatal("valid canary evidence was rejected")
+	}
+}
+
 func TestSetupRejectsConflictingExistingRegistration(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "one", "project")

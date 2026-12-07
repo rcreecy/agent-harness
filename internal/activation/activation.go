@@ -273,7 +273,7 @@ func Activate(m Manifest, mode string, confirm bool) (Manifest, error) {
 	if mode == "canary" {
 		return m, errors.New("activation blocked: actual native canary result is not recorded")
 	} else {
-		if !m.CanaryVerified {
+		if !m.CanaryVerified || !validCanaryEvidence(m, m.CanaryEvidence) {
 			return m, errors.New("activation blocked: canary verification is required before dispatch")
 		}
 		m.DispatchMode = "ACTIVE"
@@ -324,6 +324,9 @@ func VerifyCanary(m Manifest, evidence string, confirm bool) (Manifest, schedule
 	if strings.TrimSpace(evidence) == "" {
 		return m, scheduler.Result{}, errors.New("observed native canary evidence reference is required")
 	}
+	if !validCanaryEvidence(m, evidence) {
+		return m, scheduler.Result{}, errors.New("canary evidence must include the exact coordinator session, success marker, and schedule ID")
+	}
 	result, err := scheduler.NewVerifiedAdapter(m.CoordinatorSession).InspectWake(context.Background(), m.CanaryScheduleID)
 	if err != nil {
 		return m, result, err
@@ -339,6 +342,20 @@ func VerifyCanary(m Manifest, evidence string, confirm bool) (Manifest, schedule
 		return m, result, err
 	}
 	return m, result, nil
+}
+
+func validCanaryEvidence(m Manifest, evidence string) bool {
+	fields := map[string]string{}
+	for _, part := range strings.Split(evidence, ";") {
+		key, value, ok := strings.Cut(part, ":")
+		if !ok {
+			key, value, ok = strings.Cut(part, "=")
+		}
+		if ok {
+			fields[strings.TrimSpace(key)] = strings.TrimSpace(value)
+		}
+	}
+	return fields["native-session"] == m.CoordinatorSession && fields["marker"] == "AGENT_HARNESS_CANARY_OK" && fields["schedule"] == m.CanaryScheduleID
 }
 
 func Pause(m Manifest) (Manifest, error) {
