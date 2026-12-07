@@ -100,6 +100,131 @@ func TestPreflightRequiresRollbackAuthority(t *testing.T) {
 	}
 }
 
+func TestPauseFencesStoreClaims(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "project")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := os.Getenv("LOCALAPPDATA")
+	defer os.Setenv("LOCALAPPDATA", old)
+	if err := os.Setenv("LOCALAPPDATA", filepath.Join(base, "localappdata")); err != nil {
+		t.Fatal(err)
+	}
+	m, err := Setup(root, "dogfood")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnrollSessionForProject("session", m.ProjectID); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	_, task, err := db.AdmitProjectTask(m.ProjectID, "pause fencing", "IMPLEMENTATION")
+	if err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	paused, err := Pause(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err = store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ClaimIdempotentForProject(task.ID, m.ProjectID, "session", 1, "paused-claim"); err == nil {
+		t.Fatal("claim succeeded while dispatch was paused")
+	}
+	report, err := db.ReconcileReport(m.ProjectID, m.ArtifactRoot)
+	if err != nil || report["dispatch_mode"] != "PAUSED" {
+		t.Fatalf("pause was not durable: %#v %v", report, err)
+	}
+	pausedRevision := paused.Revision
+	paused, err = Pause(paused)
+	if err != nil || paused.Revision != pausedRevision {
+		t.Fatalf("repeated pause was not idempotent: %+v %v", paused, err)
+	}
+}
+
+func TestLoadRecoversPausedRuntimeOverStaleManifest(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "project")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := os.Getenv("LOCALAPPDATA")
+	defer os.Setenv("LOCALAPPDATA", old)
+	if err := os.Setenv("LOCALAPPDATA", filepath.Join(base, "localappdata")); err != nil {
+		t.Fatal(err)
+	}
+	m, err := Setup(root, "dogfood")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PauseDispatch(); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := Load(root)
+	if err != nil || loaded.DispatchMode != "PAUSED" {
+		t.Fatalf("paused runtime was not recovered: %+v %v", loaded, err)
+	}
+}
+
+func TestActivateCannotOverridePausedRuntime(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "project")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	old := os.Getenv("LOCALAPPDATA")
+	defer os.Setenv("LOCALAPPDATA", old)
+	if err := os.Setenv("LOCALAPPDATA", filepath.Join(base, "localappdata")); err != nil {
+		t.Fatal(err)
+	}
+	m, err := Setup(root, "dogfood")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.PauseDispatch(); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	m.CoordinatorSession = "session"
+	m.ApprovedSessions = []string{"session"}
+	m.RollbackOwner = "operator;procedure=pause"
+	m.NativeDelivery = "PASS"
+	m.Scheduler = "PASS"
+	m.CanaryVerified = true
+	m.CanaryScheduleID = "schedule"
+	m.CanaryEvidence = "native-session:session;marker=AGENT_HARNESS_CANARY_OK;schedule:schedule"
+	if _, err := Activate(m, "dispatch", true); err == nil {
+		t.Fatal("activation over paused runtime succeeded")
+	}
+}
+
 func TestCanaryEvidenceRequiresExactBinding(t *testing.T) {
 	m := Manifest{CoordinatorSession: "session", CanaryScheduleID: "schedule"}
 	if validCanaryEvidence(m, "native-session:;marker=AGENT_HARNESS_CANARY_OK;schedule:schedule") {

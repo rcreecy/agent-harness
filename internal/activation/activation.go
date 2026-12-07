@@ -177,6 +177,26 @@ func Load(projectRoot string) (Manifest, error) {
 	if !samePath(m.ProjectRoot, root) {
 		return Manifest{}, errors.New("manifest project root does not match requested root")
 	}
+	dbPath := filepath.Join(m.StateRoot, "agent-harness.db")
+	if _, statErr := os.Stat(dbPath); statErr == nil {
+		db, openErr := store.Open(dbPath)
+		if openErr != nil {
+			return Manifest{}, openErr
+		}
+		mode, modeErr := db.RuntimeDispatchMode()
+		closeErr := db.Close()
+		if modeErr != nil {
+			return Manifest{}, modeErr
+		}
+		if closeErr != nil {
+			return Manifest{}, closeErr
+		}
+		if mode == "PAUSED" {
+			m.DispatchMode = "PAUSED"
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return Manifest{}, statErr
+	}
 	return m, nil
 }
 
@@ -342,15 +362,35 @@ func Activate(m Manifest, mode string, confirm bool) (Manifest, error) {
 	}
 	if mode == "canary" {
 		return m, errors.New("activation blocked: actual native canary result is not recorded")
-	} else {
-		if !m.CanaryVerified || !validCanaryEvidence(m, m.CanaryEvidence) {
-			return m, errors.New("activation blocked: canary verification is required before dispatch")
-		}
-		m.DispatchMode = "ACTIVE"
 	}
-	m.Revision++
-	m.UpdatedAt = now()
-	return m, writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m)
+	if !m.CanaryVerified || !validCanaryEvidence(m, m.CanaryEvidence) {
+		return m, errors.New("activation blocked: canary verification is required before dispatch")
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		return m, err
+	}
+	manifestPath := filepath.Join(m.StateRoot, "manifest.json")
+	previousManifest, readErr := os.ReadFile(manifestPath)
+	if readErr != nil {
+		_ = db.Close()
+		return m, readErr
+	}
+	transitionErr := db.SetDispatchModeWithManifest("ACTIVE", func() (func() error, error) {
+		m.DispatchMode = "ACTIVE"
+		m.Revision++
+		m.UpdatedAt = now()
+		err := writeManifest(manifestPath, m)
+		return func() error { return os.WriteFile(manifestPath, previousManifest, 0600) }, err
+	})
+	closeErr := db.Close()
+	if transitionErr != nil {
+		return m, transitionErr
+	}
+	if closeErr != nil {
+		return m, closeErr
+	}
+	return m, nil
 }
 
 func rollbackAuthorityValid(value string) bool {
@@ -582,10 +622,33 @@ func validCanaryEvidence(m Manifest, evidence string) bool {
 }
 
 func Pause(m Manifest) (Manifest, error) {
-	m.DispatchMode = "PAUSED"
-	m.Revision++
-	m.UpdatedAt = now()
-	return m, writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m)
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		return m, err
+	}
+	manifestPath := filepath.Join(m.StateRoot, "manifest.json")
+	previousManifest, readErr := os.ReadFile(manifestPath)
+	if readErr != nil {
+		_ = db.Close()
+		return m, readErr
+	}
+	transitionErr := db.SetDispatchModeWithManifest("PAUSED", func() (func() error, error) {
+		if m.DispatchMode != "PAUSED" {
+			m.DispatchMode = "PAUSED"
+			m.Revision++
+			m.UpdatedAt = now()
+		}
+		err := writeManifest(manifestPath, m)
+		return func() error { return os.WriteFile(manifestPath, previousManifest, 0600) }, err
+	})
+	closeErr := db.Close()
+	if transitionErr != nil {
+		return m, transitionErr
+	}
+	if closeErr != nil {
+		return m, closeErr
+	}
+	return m, nil
 }
 
 func pathCheck(name, path string, required bool) PreflightCheck {

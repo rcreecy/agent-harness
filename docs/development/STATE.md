@@ -202,4 +202,12 @@ At each meaningful boundary update rather than append repetitive status:
 - CLI transition completed for project `a39c4eb2-ba26-4336-ad49-5c2e9c2a1047`; manifest mode is `ACTIVE`, revision `10`, native delivery `PASS`, scheduler `PASS`, canary verified, task canary verified, and preflight `ready=true`.
 - Autostart remains `false`. No additional productive task was dispatched during activation; the only task delivery was the bounded read-only canary recorded above.
 
+## 2026-12-07 checkpoint — autonomy-loop safety fencing
+
+- Added the bounded MCP reconciliation surface: enrolled coordinators can list READY work and claim one task with project, session, version, and idempotency fencing. The storage transaction rechecks the persisted task project, so a caller cannot claim work across the configured project boundary.
+- Added active manual reconciliation that atomically claims READY work, records a task-directive outbox item, and uses the reviewed standalone scheduler/native queue path. Queue success remains `SUBMITTED_UNKNOWN`; queue failure remains `UNKNOWN`; no blind retry or scheduler replacement was added.
+- Corrected pause semantics: `activate pause` now durably pauses the project database, increments the runtime generation, converts pending outbox effects to `UNKNOWN`, and blocks subsequent MCP claims. Pause is idempotent.
+- Evidence: `go test ./... -count=1`, `go vet ./...`, trimmed Windows builds, project-fence regression, pause-fence regression, stale-manifest recovery, and paused-runtime activation refusal pass. Final independent source review reported no P0/P1 findings for the complete transition path, including canonical Windows mutex identity and propagated restoration failures.
+- Status: implementation is advancing toward the autonomous loop, but full production autonomy is not yet claimed. Remaining mandatory evidence includes crash/unknown-delivery recovery, duplicate/overlapping reconciliation, native productive-task acceptance through the MCP surface, actual mobile supervision for the target workflow, and bounded endurance. Autostart remains disabled.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.

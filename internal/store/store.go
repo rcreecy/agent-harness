@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -18,7 +19,24 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-type Store struct{ db *sql.DB }
+type Store struct {
+	db   *sql.DB
+	path string
+}
+
+func canonicalStorePath(path string) string {
+	abs, err := filepath.Abs(path)
+	if err == nil {
+		abs = filepath.Clean(abs)
+		if resolved, resolveErr := filepath.EvalSymlinks(abs); resolveErr == nil {
+			abs = filepath.Clean(resolved)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(abs)
+	}
+	return abs
+}
 
 const MaxArtifactBytes = 16 << 20
 const MaxArtifactCopyBytes = 64 << 20
@@ -29,7 +47,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1)
-	s := &Store{db: db}
+	s := &Store{db: db, path: canonicalStorePath(path)}
 	if err := s.migrate(); err != nil {
 		db.Close()
 		return nil, err
@@ -50,7 +68,7 @@ func OpenReadOnly(path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	s := &Store{db: db}
+	s := &Store{db: db, path: canonicalStorePath(path)}
 	if err := db.Ping(); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -193,6 +211,12 @@ func (s *Store) ReconcileReport(projectID, artifactRoot string) (map[string]any,
 		"orphan_artifacts_truncated": orphanTruncated,
 		"action":                     action,
 	}, nil
+}
+
+func (s *Store) RuntimeDispatchMode() (string, error) {
+	var mode string
+	err := s.db.QueryRow(`SELECT value FROM runtime_state WHERE key='dispatch_mode'`).Scan(&mode)
+	return mode, err
 }
 
 func (s *Store) findOrphanArtifactsBounded(root string, maxItems, maxBytes int) ([]string, int64, bool, error) {
@@ -521,6 +545,71 @@ func ensureDispatchEnabled(tx *sql.Tx) error {
 		return errors.New("dispatch is paused pending restore reconciliation")
 	}
 	return nil
+}
+
+// PauseDispatch fences new claims and preserves any not-yet-submitted
+// directives as unknown external effects for explicit reconciliation.
+func (s *Store) PauseDispatch() error {
+	return s.SetDispatchModeWithManifest("PAUSED", nil)
+}
+
+// SetDispatchModeWithManifest serializes a dispatch transition across
+// processes and protects the manifest projection through commit. The callback
+// returns a restoration function for commit/write failure recovery.
+func (s *Store) SetDispatchModeWithManifest(mode string, writeManifest func() (func() error, error)) error {
+	if mode != "PAUSED" && mode != "ACTIVE" {
+		return errors.New("invalid dispatch mode")
+	}
+	return withDispatchProjectionLock(s.path, func() error {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec(`UPDATE runtime_state SET value=value WHERE key='dispatch_mode'`); err != nil {
+			return err
+		}
+		var current string
+		if err := tx.QueryRow(`SELECT value FROM runtime_state WHERE key='dispatch_mode'`).Scan(&current); err != nil {
+			return err
+		}
+		if mode == "ACTIVE" && current != "ENABLED" {
+			return errors.New("activation blocked: runtime dispatch is not enabled")
+		}
+		if mode == "PAUSED" && current != "PAUSED" {
+			if _, err := tx.Exec(`UPDATE runtime_state SET value='PAUSED' WHERE key='dispatch_mode'`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE runtime_state SET value=CAST(value AS INTEGER)+1 WHERE key='generation'`); err != nil {
+				return err
+			}
+			if _, err := tx.Exec(`UPDATE outbox SET state='UNKNOWN' WHERE state='PENDING'`); err != nil {
+				return err
+			}
+		}
+		var restore func() error
+		if writeManifest != nil {
+			var writeErr error
+			restore, writeErr = writeManifest()
+			if writeErr != nil {
+				if restore != nil {
+					if restoreErr := restore(); restoreErr != nil {
+						return fmt.Errorf("manifest write failed: %w; restoration failed: %v", writeErr, restoreErr)
+					}
+				}
+				return writeErr
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			if restore != nil {
+				if restoreErr := restore(); restoreErr != nil {
+					return fmt.Errorf("dispatch commit failed: %w; manifest restoration failed: %v", err, restoreErr)
+				}
+			}
+			return err
+		}
+		return nil
+	})
 }
 
 func (s *Store) migrate() error {
