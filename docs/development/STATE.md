@@ -160,4 +160,10 @@ At each meaningful boundary update rather than append repetitive status:
 - Explicitly enabled dispatch for disposable project `5b40e4ac-03b8-4fb3-8296-4879cccd44ba`; manifest revision `12`, mode `ACTIVE`, autostart `false`, canary and task-canary verification retained.
 - This is not production enrollment or live-agent takeover. winbin-mcp, global configuration, autostart, and live scheduler jobs remain untouched.
 
+## 2026-12-07 checkpoint — production-like validation rehearsal
+
+- Extended the verifier with an explicit `-Profile` selector and run-specific temporary executable so validation does not overwrite a harness binary held by an MCP process.
+- Production-like rehearsal passed local build/test/vet, bootstrap, synthetic enrollment, metadata hook, accepted synthetic task, scheduler health, and pause fencing. Report: `lab/automated-production-like-78531fa71a264b388dc0a91387baaed6/agent-harness-verification.json`.
+- Disposition remains `LOCAL_AUTOMATION_PARTIAL_NATIVE_AND_PRODUCTION_GATES_PENDING`; no real production enrollment, live dispatch, autostart, or winbin-mcp change occurred.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.

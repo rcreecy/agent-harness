@@ -2,12 +2,13 @@
 param(
     [string]$ProjectRoot = '',
     [string]$GoPath = '',
-    [string]$CodexPath = ''
+    [string]$CodexPath = '',
+    [ValidateSet('disposable', 'dogfood', 'production-like')]
+    [string]$Profile = 'dogfood'
 )
 
 $ErrorActionPreference = 'Stop'
 $harnessRoot = Split-Path -Parent $PSScriptRoot
-$exe = Join-Path $harnessRoot 'bin\agent-harness.exe'
 $labRoot = [IO.Path]::GetFullPath((Join-Path $harnessRoot 'lab'))
 $approvedSchedulerSha256 = '847C855E6AA5D2A7F94C389C1D4B1943B1F20EE8C8D3A4542216B4FFDC353DC1'
 $goCommand = if ([string]::IsNullOrWhiteSpace($GoPath)) { Get-Command go.exe -ErrorAction SilentlyContinue } else { $null }
@@ -25,8 +26,9 @@ if ([string]::IsNullOrWhiteSpace($GoPath) -or -not (Test-Path -LiteralPath $GoPa
     throw 'Go executable was not found. Pass -GoPath <path> or put go.exe on PATH.'
 }
 $runId = [guid]::NewGuid().ToString('N')
+$exe = Join-Path $env:TEMP "agent-harness-verification-$runId.exe"
 if ([string]::IsNullOrWhiteSpace($ProjectRoot)) {
-    $ProjectRoot = Join-Path $harnessRoot "lab\automated-dogfood-$runId"
+    $ProjectRoot = Join-Path $harnessRoot "lab\automated-$Profile-$runId"
 }
 $projectFullPath = [IO.Path]::GetFullPath($ProjectRoot)
 if (Test-Path -LiteralPath $labRoot) {
@@ -105,16 +107,17 @@ Push-Location $harnessRoot
 try {
     $results.gates.tests = Invoke-Checked $GoPath @('test', './...', '-count=1')
     $results.gates.vet = Invoke-Checked $GoPath @('vet', './...')
-    $results.gates.build = Invoke-Checked $GoPath @('build', '-trimpath', '-o', '.\bin\agent-harness.exe', '.\cmd\agent-harness')
+    $results.gates.build = Invoke-Checked $GoPath @('build', '-trimpath', '-o', $exe, '.\cmd\agent-harness')
 }
 finally {
     Pop-Location
 }
 
-$bootstrap = Invoke-Json $exe @('bootstrap', '--project-root', $ProjectRoot, '--profile', 'dogfood')
+$bootstrap = Invoke-Json $exe @('bootstrap', '--project-root', $ProjectRoot, '--profile', $Profile)
 $manifest = $bootstrap.result.manifest
 $projectId = [string]$manifest.project_id
 $stateRoot = [string]$manifest.state_root
+$results.profile = $Profile
 $results.gates.bootstrap = $bootstrap
 
 $sessionId = "automation-session-$runId"
