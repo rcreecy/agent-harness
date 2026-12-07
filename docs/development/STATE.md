@@ -253,4 +253,10 @@ At each meaningful boundary update rather than append repetitive status:
 - Corrected the live-assignment index migration so `QUARANTINED` assignments no longer prevent an explicitly authorized next-generation claim.
 - Evidence: disposable recovery fixture, full Go tests repeated three times, vet, diff check, and no live winbin-mcp database mutation. The operator must still verify that the old external writer is stopped before invoking recovery.
 
+## 2026-12-07 checkpoint — fresh provisional role routing
+
+- Corrected role routing so explicitly enrolled sessions remain preferred, while the newest provisional session wins among same-role provisional workers. Retired sessions remain excluded.
+- Added fixtures covering both retired stale workers and an older still-recorded provisional worker, preventing stale provisional registrations from capturing newly admitted work.
+- Validation is pending the local Go toolchain; source diff checks are available. No winbin-mcp database, task, scheduler, or configuration was touched.
+
 Do not mark a requirement verified solely because the specification exists or a test fixture passes. Use `VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN` for capabilities. Record actual milestones as accepted, partial, blocked or pending with evidence. A user's new constraint or explicit authority change supersedes prior design assumptions; preserve the history.

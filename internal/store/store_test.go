@@ -631,6 +631,72 @@ func TestProvisionalSessionCanRouteButDoesNotDowngradeEnrollment(t *testing.T) {
 	}
 }
 
+func TestRoleRoutingPrefersNewestProvisionalWorker(t *testing.T) {
+	s, err := Open(t.TempDir() + "\\provisional-routing.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if _, _, err := s.RegisterProvisionalSession("stale-acquisition", "project", core.RoleAcquisition); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.RegisterProvisionalSession("fresh-acquisition", "project", core.RoleAcquisition); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE sessions SET created_at=? WHERE id=?`, "2000-01-01T00:00:00Z", "stale-acquisition"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RetireSession("project", "stale-acquisition"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.EnrolledSessionForRole("project", core.RoleAcquisition)
+	if err != nil || got != "fresh-acquisition" {
+		t.Fatalf("routing did not select fresh provisional worker: got=%q err=%v", got, err)
+	}
+}
+
+func TestRoleRoutingSelectsNewestWhenOlderProvisionalRemains(t *testing.T) {
+	s, err := Open(t.TempDir() + "\\provisional-routing-live.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if _, _, err := s.RegisterProvisionalSession("older-acquisition", "project", core.RoleAcquisition); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.RegisterProvisionalSession("newer-acquisition", "project", core.RoleAcquisition); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE sessions SET created_at=? WHERE id=?`, "2000-01-01T00:00:00Z", "older-acquisition"); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.EnrolledSessionForRole("project", core.RoleAcquisition)
+	if err != nil || got != "newer-acquisition" {
+		t.Fatalf("routing selected stale provisional worker: got=%q err=%v", got, err)
+	}
+}
+
+func TestRoleRoutingPrefersEnrolledOverProvisional(t *testing.T) {
+	s, err := Open(t.TempDir() + "\\enrolled-routing.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	if err := s.EnrollSessionForProjectRole("enrolled-acquisition", "project", core.RoleAcquisition); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.RegisterProvisionalSession("fresh-acquisition", "project", core.RoleAcquisition); err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.EnrolledSessionForRole("project", core.RoleAcquisition)
+	if err != nil || got != "enrolled-acquisition" {
+		t.Fatalf("routing did not preserve enrolled precedence: got=%q err=%v", got, err)
+	}
+}
+
 func TestRecoverStaleAssignmentQuarantinesAndRequeues(t *testing.T) {
 	s, err := Open(t.TempDir() + "\\recovery.db")
 	if err != nil {

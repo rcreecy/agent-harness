@@ -124,7 +124,7 @@ Call `session_register` with:
 {"project_id":"<PROJECT_ID>","session_id":"<NATIVE_SESSION_ID>","role":"implementation"}
 ```
 
-The coordinator may route bounded work to provisional workers, and a single coordinator may self-register provisionally. Trusted production enrollment still requires the operator CLI approval flow. Retire or discard ephemeral worker sessions after their tasks are accepted.
+The coordinator may route bounded work to provisional workers, and a single coordinator may self-register provisionally. Trusted production enrollment still requires the operator CLI approval flow. Retire or discard ephemeral worker sessions after their tasks are accepted. When several provisional sessions share a role, routing selects the newest registration, while explicitly enrolled sessions remain preferred; retired sessions are never eligible.
 
 `reconcile_get` returns all READY roles to the coordinator and only matching READY work to a worker session. `task_claim` derives the role from the durable registration record. A mismatched role is rejected at the storage boundary. This establishes distinct ownership and review lanes; native delivery to non-coordinator sessions remains a separate, explicitly observed capability gate.
 

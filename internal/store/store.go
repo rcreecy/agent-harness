@@ -834,7 +834,11 @@ func (s *Store) EnrolledSessionForRole(projectID, role string) (string, error) {
 		return "", err
 	}
 	var sessionID string
-	if err := s.db.QueryRow(`SELECT id FROM sessions WHERE project_id=? AND status IN ('ENROLLED','PROVISIONAL') AND role=? ORDER BY CASE status WHEN 'ENROLLED' THEN 0 ELSE 1 END,created_at,id LIMIT 1`, projectID, role).Scan(&sessionID); err != nil {
+	// Explicitly enrolled sessions are the stable route. Among cooperative
+	// provisional workers, prefer the newest registration so a fresh worker
+	// can replace a stale session without requiring direct database edits.
+	// Retired sessions are excluded by the status predicate.
+	if err := s.db.QueryRow(`SELECT id FROM sessions WHERE project_id=? AND status IN ('ENROLLED','PROVISIONAL') AND role=? ORDER BY CASE status WHEN 'ENROLLED' THEN 0 ELSE 1 END, CASE WHEN status='ENROLLED' THEN created_at END ASC, CASE WHEN status='PROVISIONAL' THEN created_at END DESC, id DESC LIMIT 1`, projectID, role).Scan(&sessionID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", fmt.Errorf("no enrolled session for role %q", role)
 		}
