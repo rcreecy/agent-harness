@@ -137,6 +137,48 @@ func TestContinueMissionNeverCompletesUnknownTaskState(t *testing.T) {
 	}
 }
 
+func TestReconcileUnknownOutboxPreservesUncertainty(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	m := core.Mission{ProjectID: "project", MissionID: core.NewID(), Objective: "mission", Authority: "fixture", PolicyVersion: 1}
+	task := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: "task", RequiredGate: "G", Version: 1}
+	if err := s.Admit(m, task); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnrollSessionForProject("session", m.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	a, outboxID, _, err := s.ClaimAndQueueTaskDirective(task.ID, "session", m.ProjectID, 1, "unknown-reconcile")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetOutboxState(outboxID, "UNKNOWN"); err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.ReconcileUnknownOutbox(m.ProjectID, outboxID, "reconcile-unknown-1", "operator confirmed writer stopped; effect remains unproven")
+	if err != nil || result["state"] != "RECONCILED_UNKNOWN" {
+		t.Fatalf("unexpected reconciliation: %#v %v", result, err)
+	}
+	var state string
+	if err := s.db.QueryRow(`SELECT state FROM outbox WHERE id=?`, outboxID).Scan(&state); err != nil || state != "RECONCILED_UNKNOWN" {
+		t.Fatalf("unexpected outbox state: %q %v", state, err)
+	}
+	if a.State == "" {
+		t.Fatal("assignment fixture was not created")
+	}
+	replay, err := s.ReconcileUnknownOutbox(m.ProjectID, outboxID, "reconcile-unknown-1", "operator confirmed writer stopped; effect remains unproven")
+	if err != nil || replay["state"] != "RECONCILED_UNKNOWN" {
+		t.Fatalf("reconciliation replay failed: %#v %v", replay, err)
+	}
+	report, err := s.ReconcileReport(m.ProjectID, "")
+	if err != nil || report["unknown_outbox"].(int) != 0 {
+		t.Fatalf("reconciled unknown remained blocking: %#v %v", report, err)
+	}
+}
+
 func storeJSON(value map[string]any) string { return Marshal(value) }
 
 func TestStatusIncludesProjectHookObservationSummary(t *testing.T) {

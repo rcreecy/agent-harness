@@ -177,14 +177,21 @@ func (s *Store) ReconcileReport(projectID, artifactRoot string) (map[string]any,
 	if err := s.db.QueryRow(`SELECT value FROM runtime_state WHERE key='generation'`).Scan(&generation); err != nil {
 		return nil, err
 	}
-	var pending, unknown int
+	var pending, unknown, reconciledUnknown int
 	if err := s.db.QueryRow(`SELECT count(*) FROM outbox WHERE state='PENDING'`).Scan(&pending); err != nil {
 		return nil, err
 	}
 	if err := s.db.QueryRow(`SELECT count(*) FROM outbox WHERE state='UNKNOWN'`).Scan(&unknown); err != nil {
 		return nil, err
 	}
+	if err := s.db.QueryRow(`SELECT count(*) FROM outbox WHERE state='RECONCILED_UNKNOWN'`).Scan(&reconciledUnknown); err != nil {
+		return nil, err
+	}
 	unknownItems, err := s.UnknownOutbox()
+	if err != nil {
+		return nil, err
+	}
+	reconciledUnknownItems, err := s.ReconciledUnknownOutbox()
 	if err != nil {
 		return nil, err
 	}
@@ -197,19 +204,21 @@ func (s *Store) ReconcileReport(projectID, artifactRoot string) (map[string]any,
 		action = "MANUAL_RECONCILE_REQUIRED"
 	}
 	return map[string]any{
-		"project_id":                 projectID,
-		"read_only":                  true,
-		"dispatch_mode":              mode,
-		"generation":                 generation,
-		"task_count":                 projectTasks,
-		"task_states":                counts,
-		"pending_outbox":             pending,
-		"unknown_outbox":             unknown,
-		"unknown_outbox_items":       unknownItems,
-		"orphan_artifacts":           orphans,
-		"orphan_artifact_bytes":      orphanBytes,
-		"orphan_artifacts_truncated": orphanTruncated,
-		"action":                     action,
+		"project_id":                      projectID,
+		"read_only":                       true,
+		"dispatch_mode":                   mode,
+		"generation":                      generation,
+		"task_count":                      projectTasks,
+		"task_states":                     counts,
+		"pending_outbox":                  pending,
+		"unknown_outbox":                  unknown,
+		"unknown_outbox_items":            unknownItems,
+		"reconciled_unknown_outbox":       reconciledUnknown,
+		"reconciled_unknown_outbox_items": reconciledUnknownItems,
+		"orphan_artifacts":                orphans,
+		"orphan_artifact_bytes":           orphanBytes,
+		"orphan_artifacts_truncated":      orphanTruncated,
+		"action":                          action,
 	}, nil
 }
 
@@ -286,6 +295,23 @@ func (s *Store) UnknownOutbox() ([]map[string]any, error) {
 			return nil, err
 		}
 		items = append(items, map[string]any{"outbox_id": id, "kind": kind, "created_at": createdAt, "disposition": "UNKNOWN_REQUIRES_RECONCILIATION"})
+	}
+	return items, rows.Err()
+}
+
+func (s *Store) ReconciledUnknownOutbox() ([]map[string]any, error) {
+	rows, err := s.db.Query(`SELECT id,kind,created_at FROM outbox WHERE state='RECONCILED_UNKNOWN' ORDER BY created_at LIMIT 50`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []map[string]any{}
+	for rows.Next() {
+		var id, kind, createdAt string
+		if err := rows.Scan(&id, &kind, &createdAt); err != nil {
+			return nil, err
+		}
+		items = append(items, map[string]any{"outbox_id": id, "kind": kind, "created_at": createdAt, "disposition": "RECONCILED_UNKNOWN_UNPROVEN"})
 	}
 	return items, rows.Err()
 }
@@ -1270,6 +1296,93 @@ func (s *Store) SetOutboxState(id, state string) error {
 	return nil
 }
 
+// ReconcileUnknownOutbox records an explicit operator disposition for an
+// UNKNOWN external effect. It never retries, marks delivery, or requeues work.
+func (s *Store) ReconcileUnknownOutbox(projectID, outboxID, requestID, reason string) (map[string]any, error) {
+	if err := validateBoundedIdentifier("project", projectID); err != nil {
+		return nil, err
+	}
+	if err := validateBoundedIdentifier("outbox", outboxID); err != nil {
+		return nil, err
+	}
+	if err := validateBoundedIdentifier("request", requestID); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(reason) == "" || len(reason) > 512 || strings.IndexFunc(reason, func(r rune) bool { return r < 0x20 || r == 0x7f }) >= 0 {
+		return nil, errors.New("bounded reconciliation reason is required")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	scope := "outbox_reconcile/" + outboxID
+	payloadHash := hashOutboxReconciliation(projectID, outboxID, reason)
+	var storedHash, storedResponse string
+	if err := tx.QueryRow(`SELECT payload_hash,response FROM idempotency WHERE scope=? AND request_id=?`, scope, requestID).Scan(&storedHash, &storedResponse); err == nil {
+		if storedHash != payloadHash {
+			return nil, errors.New("idempotency key reused with different payload")
+		}
+		var replay map[string]any
+		if json.Unmarshal([]byte(storedResponse), &replay) != nil {
+			return nil, errors.New("invalid stored reconciliation response")
+		}
+		return replay, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	var kind, payload, state string
+	if err := tx.QueryRow(`SELECT kind,payload,state FROM outbox WHERE id=?`, outboxID).Scan(&kind, &payload, &state); err != nil {
+		return nil, err
+	}
+	if state != "UNKNOWN" {
+		return nil, errors.New("outbox item is not UNKNOWN")
+	}
+	var fields map[string]any
+	if kind != "TASK_DIRECTIVE" || json.Unmarshal([]byte(payload), &fields) != nil {
+		return nil, errors.New("unsupported or malformed UNKNOWN outbox payload")
+	}
+	taskID, _ := fields["task_id"].(string)
+	assignmentID, _ := fields["assignment_id"].(string)
+	sessionID, _ := fields["session_id"].(string)
+	generationFloat, ok := fields["generation"].(float64)
+	if taskID == "" || assignmentID == "" || sessionID == "" || !ok || generationFloat < 1 {
+		return nil, errors.New("UNKNOWN directive payload lacks authoritative assignment binding")
+	}
+	generation := int(generationFloat)
+	var authoritativeProject string
+	if err := tx.QueryRow(`SELECT m.project_id FROM assignments a JOIN tasks t ON t.id=a.task_id JOIN missions m ON m.id=t.mission_id WHERE a.id=? AND a.task_id=? AND a.generation=? AND a.session_id=?`, assignmentID, taskID, generation, sessionID).Scan(&authoritativeProject); err != nil {
+		return nil, errors.New("UNKNOWN outbox assignment binding not found")
+	}
+	if authoritativeProject != projectID {
+		return nil, errors.New("outbox item is not in project")
+	}
+	result, err := tx.Exec(`UPDATE outbox SET state='RECONCILED_UNKNOWN' WHERE id=? AND state='UNKNOWN'`, outboxID)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := result.RowsAffected()
+	if err != nil || rows != 1 {
+		return nil, errors.New("outbox item changed during reconciliation")
+	}
+	resultMap := map[string]any{"project_id": projectID, "outbox_id": outboxID, "kind": kind, "task_id": taskID, "assignment_id": assignmentID, "generation": generation, "session_id": sessionID, "previous_state": "UNKNOWN", "state": "RECONCILED_UNKNOWN", "reason": reason, "request_id": requestID, "actor": "operator"}
+	eventPayload := Marshal(resultMap)
+	if _, err := tx.Exec(`INSERT INTO events(id,kind,task_id,assignment_id,generation,payload,created_at) VALUES(?,?,?,?,?,?,?)`, core.NewID(), "OUTBOX_RECONCILED_UNKNOWN", taskID, assignmentID, generation, eventPayload, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return nil, err
+	}
+	response, err := json.Marshal(resultMap)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`INSERT INTO idempotency(scope,request_id,payload_hash,response,created_at) VALUES(?,?,?,?,?)`, scope, requestID, payloadHash, string(response), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return resultMap, nil
+}
+
 // SetOutboxSubmittedUnknown persists the verified native queue ID alongside
 // the directive before marking delivery uncertain. A later receipt must match
 // this exact ID; an arbitrary caller-supplied queue ID is not sufficient.
@@ -1983,6 +2096,11 @@ func hashPayload(taskID, sessionID string, expectedVersion int) string {
 
 func hashMissionContinuation(projectID, missionID string) string {
 	sum := sha256.Sum256([]byte(projectID + "|" + missionID))
+	return hex.EncodeToString(sum[:])
+}
+
+func hashOutboxReconciliation(projectID, outboxID, reason string) string {
+	sum := sha256.Sum256([]byte(projectID + "|" + outboxID + "|" + reason))
 	return hex.EncodeToString(sum[:])
 }
 

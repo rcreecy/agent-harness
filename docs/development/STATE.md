@@ -295,6 +295,11 @@ Do not mark a requirement verified solely because the specification exists or a 
 - Current production queue remains unresolved: task `dd6ae269-9d42-4e3e-b2f7-fade603d2ed6` is READY/version 1/generation 0 with required role `implementation`, but no non-retired implementation session is registered. B1 remains VERIFYING with UNKNOWN acquisition evidence and must not be retried blindly.
 - The operator reports mobile supervision through the Codex desktop app's remote workflow as the intended path; this is recorded as operator-reported workflow evidence, not independently observed iPhone evidence. Productive acceptance and bounded endurance remain pending.
 
+## 2026-12-08 checkpoint — explicit UNKNOWN outbox disposition
+
+- Added operator-only `outbox reconcile`, which transitions one project-bound `UNKNOWN` effect to `RECONCILED_UNKNOWN` with a bounded reason and audit event. It does not retry, assert delivery/no-effect, requeue work, or alter assignment/task state.
+- This closes the missing supported disposition for quarantined historical effects. B1 generation 7 remains `VERIFYING` with `OBSERVED/UNKNOWN` evidence and must be handled separately; the READY canary remains undispatched.
+
 ## 2026-12-08 checkpoint — bounded mission wake loop
 
 - Added `activate mission-loop-start` and `activate mission-loop-stop`. The loop uses the reviewed standalone scheduler's recurring interval, targets only the approved coordinator, records one mission ID, requires ACTIVE mode/native and scheduler evidence/rollback authority, and enforces a 1-minute-to-24-hour interval with a maximum 7-day lease. Registration failure compensates by canceling the scheduler task; pause cancels an active loop; terminal expiry/cancellation clears loop metadata; unknown/submitted delivery remains cancel-required.

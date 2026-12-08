@@ -33,6 +33,7 @@ Transport supplies its observed caller/session binding separately from payload; 
 | `session_register` | Cooperative provisional session/role registration; never authenticates identity or grants production trust |
 | `agent-harness reconcile --project <id> --trigger <id>` | Bounded idempotent pass; no new grant; manual or verified scheduler-triggered |
 | `agent-harness task recover ... --confirm` | Explicit operator recovery of a confirmed-stopped stale assignment; quarantine, mark external effects unknown, and requeue at a new task version |
+| `agent-harness outbox reconcile ... --confirm` | Explicit operator disposition for an UNKNOWN effect; records `RECONCILED_UNKNOWN` without retrying, marking delivery, or requeueing |
 | `agent-harness hook <event>` | Read documented hook input from stdin, bounded parse, validate and emit event; return native documented response shape; no arbitrary command execution |
 | `agent-harness mcp --project <id>` | stdio MCP server with local IPC client; scoped to explicit project, no TCP |
 | `agent-harness backup/restore ...` | Explicit local operator workflow, verify backup and dry-run restore; destructive restore requires authorization |

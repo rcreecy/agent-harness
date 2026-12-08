@@ -27,7 +27,7 @@ func main() {
 		_ = os.MkdirAll(filepath.Dir(dbPath), 0700)
 	}
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|bootstrap|setup|enroll|activate|demo|status|task|reconcile|hook|mcp")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|bootstrap|setup|enroll|activate|demo|status|task|reconcile|outbox|hook|mcp")
 		os.Exit(2)
 	}
 	if os.Args[1] == "doctor" {
@@ -116,6 +116,8 @@ func main() {
 		fmt.Println(store.Marshal(v))
 	case "task":
 		runTask(s)
+	case "outbox":
+		runOutbox(s)
 	case "reconcile":
 		f := flag.NewFlagSet("reconcile", flag.ExitOnError)
 		project := f.String("project", "", "project id")
@@ -136,6 +138,32 @@ func main() {
 		fmt.Fprintln(os.Stderr, "unsupported command")
 		os.Exit(2)
 	}
+}
+
+func runOutbox(s *store.Store) {
+	if len(os.Args) < 3 || os.Args[2] != "reconcile" {
+		fmt.Fprintln(os.Stderr, "usage: agent-harness outbox reconcile --project <id> --outbox <id> --request-id <id> --reason <text> --confirm")
+		os.Exit(2)
+	}
+	f := flag.NewFlagSet("outbox reconcile", flag.ExitOnError)
+	project := f.String("project", "", "project id")
+	outbox := f.String("outbox", "", "UNKNOWN outbox id")
+	request := f.String("request-id", "", "idempotent reconciliation request id")
+	reason := f.String("reason", "", "operator reconciliation disposition")
+	confirm := f.Bool("confirm", false, "explicit operator confirmation")
+	_ = f.Parse(os.Args[3:])
+	if !*confirm {
+		fmt.Fprintln(os.Stderr, "--confirm is required")
+		os.Exit(1)
+	}
+	result, err := s.ReconcileUnknownOutbox(*project, *outbox, *request, *reason)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	result["ok"] = true
+	result["operation"] = "outbox_reconcile"
+	fmt.Println(store.Marshal(result))
 }
 
 func runTask(s *store.Store) {
