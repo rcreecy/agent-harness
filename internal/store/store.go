@@ -24,6 +24,15 @@ type Store struct {
 	path string
 }
 
+// WriterIdentity is observed by the local MCP runtime, not supplied by the
+// caller. It is a durable correlation aid for operator reconciliation; it is
+// not authentication and it never authorizes automatic takeover.
+type WriterIdentity struct {
+	RuntimeID        string
+	ProcessID        int
+	ProcessStartedAt string
+}
+
 func canonicalStorePath(path string) string {
 	abs, err := filepath.Abs(path)
 	if err == nil {
@@ -650,6 +659,7 @@ CREATE TABLE IF NOT EXISTS missions (id TEXT PRIMARY KEY, project_id TEXT NOT NU
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, project_id TEXT, status TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'coordinator', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id), objective TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0, required_gate TEXT NOT NULL, required_role TEXT NOT NULL DEFAULT 'coordinator', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS assignments (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), session_id TEXT NOT NULL, generation INTEGER NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(task_id, generation));
+CREATE TABLE IF NOT EXISTS assignment_writers (assignment_id TEXT PRIMARY KEY REFERENCES assignments(id), task_id TEXT NOT NULL, generation INTEGER NOT NULL, session_id TEXT NOT NULL, runtime_id TEXT NOT NULL, process_id INTEGER NOT NULL, process_started_at TEXT NOT NULL, state TEXT NOT NULL, last_seen_at TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS checkpoints (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evidence (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, kind TEXT NOT NULL, assurance TEXT NOT NULL, outcome TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS findings (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT, source_revision TEXT NOT NULL, invariant TEXT NOT NULL, impact TEXT NOT NULL, confidence TEXT NOT NULL, status TEXT NOT NULL, disposition TEXT, evidence TEXT, version INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
@@ -1519,6 +1529,9 @@ func (s *Store) RecoverStaleAssignment(projectID, taskID string, generation int,
 	var state, objective, taskProject string
 	var version, currentGeneration int
 	if err := tx.QueryRow(`SELECT t.state,t.version,t.generation,t.objective,m.project_id FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=?`, taskID).Scan(&state, &version, &currentGeneration, &objective, &taskProject); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errors.New("task is not found for recovery")
+		}
 		return nil, err
 	}
 	if taskProject != projectID {
@@ -1529,6 +1542,9 @@ func (s *Store) RecoverStaleAssignment(projectID, taskID string, generation int,
 	}
 	var assignmentID, assignmentState, sessionID string
 	if err := tx.QueryRow(`SELECT id,state,session_id FROM assignments WHERE task_id=? AND generation=?`, taskID, generation).Scan(&assignmentID, &assignmentState, &sessionID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errors.New("assignment is not found for requested generation")
+		}
 		return nil, err
 	}
 	if assignmentState != "CLAIMED" && assignmentState != "ACTIVE" {
@@ -1793,17 +1809,24 @@ func (s *Store) QueryKnowledge(projectID, terms string, limit int) ([]map[string
 }
 
 func (s *Store) Claim(taskID, sessionID string, expectedVersion int) (core.Assignment, error) {
-	return s.claim(taskID, sessionID, expectedVersion, core.NewID(), "")
+	return s.claim(taskID, sessionID, expectedVersion, core.NewID(), "", nil)
 }
 
 func (s *Store) ClaimIdempotent(taskID, sessionID string, expectedVersion int, requestID string) (core.Assignment, error) {
-	return s.claim(taskID, sessionID, expectedVersion, requestID, "")
+	return s.claim(taskID, sessionID, expectedVersion, requestID, "", nil)
 }
 
 // ClaimIdempotentForProject adds a configured-project fence at the storage
 // boundary. Callers serving a project-scoped surface must use this variant.
 func (s *Store) ClaimIdempotentForProject(taskID, projectID, sessionID string, expectedVersion int, requestID string) (core.Assignment, error) {
-	return s.claim(taskID, sessionID, expectedVersion, requestID, projectID)
+	return s.claim(taskID, sessionID, expectedVersion, requestID, projectID, nil)
+}
+
+// ClaimIdempotentForProjectWithWriter records the local MCP runtime that
+// created the assignment in the same transaction as the claim. The identity
+// is later used only for readback and explicit operator reconciliation.
+func (s *Store) ClaimIdempotentForProjectWithWriter(taskID, projectID, sessionID string, expectedVersion int, requestID string, writer WriterIdentity) (core.Assignment, error) {
+	return s.claim(taskID, sessionID, expectedVersion, requestID, projectID, &writer)
 }
 
 // ClaimAndQueueTaskDirective atomically claims one ready task and creates its
@@ -1873,7 +1896,7 @@ func (s *Store) ClaimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 	return a, outboxID, objective, nil
 }
 
-func (s *Store) claim(taskID, sessionID string, expectedVersion int, requestID, configuredProject string) (core.Assignment, error) {
+func (s *Store) claim(taskID, sessionID string, expectedVersion int, requestID, configuredProject string, writer *WriterIdentity) (core.Assignment, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return core.Assignment{}, err
@@ -1940,11 +1963,125 @@ func (s *Store) claim(taskID, sessionID string, expectedVersion int, requestID, 
 	if err = recordEffect(tx, "TASK_CLAIMED", taskID, a.ID, generation, `{"state":"ASSIGNED"}`, now); err != nil {
 		return core.Assignment{}, err
 	}
+	if writer != nil {
+		if err := insertAssignmentWriter(tx, a, *writer, now); err != nil {
+			return core.Assignment{}, err
+		}
+	}
 	response, _ := json.Marshal(a)
 	if _, err = tx.Exec(`INSERT INTO idempotency(scope,request_id,payload_hash,response,created_at) VALUES(?,?,?,?,?)`, sessionID, requestID, payloadHash, string(response), now); err != nil {
 		return core.Assignment{}, err
 	}
 	return a, tx.Commit()
+}
+
+func validateWriterIdentity(writer WriterIdentity) error {
+	if err := validateBoundedIdentifier("runtime", writer.RuntimeID); err != nil {
+		return err
+	}
+	if writer.ProcessID < 1 {
+		return errors.New("writer process id must be positive")
+	}
+	if err := validateBoundedIdentifier("process start", writer.ProcessStartedAt); err != nil {
+		return err
+	}
+	return nil
+}
+
+func insertAssignmentWriter(tx *sql.Tx, a core.Assignment, writer WriterIdentity, now string) error {
+	if err := validateWriterIdentity(writer); err != nil {
+		return err
+	}
+	_, err := tx.Exec(`INSERT INTO assignment_writers(assignment_id,task_id,generation,session_id,runtime_id,process_id,process_started_at,state,last_seen_at,created_at) VALUES(?,?,?,?,?,?,?,?,?,?)`, a.ID, a.TaskID, a.Generation, a.SessionID, writer.RuntimeID, writer.ProcessID, writer.ProcessStartedAt, a.State, now, now)
+	return err
+}
+
+// TouchAssignmentWriter records a heartbeat from the exact MCP runtime that
+// claimed the assignment. A heartbeat is evidence that this runtime was
+// alive at a time; it is never evidence that a different writer is stopped.
+func (s *Store) TouchAssignmentWriter(projectID, taskID, assignmentID string, generation int, sessionID string, writer WriterIdentity) (map[string]any, error) {
+	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(taskID) == "" || strings.TrimSpace(assignmentID) == "" || strings.TrimSpace(sessionID) == "" || generation < 1 {
+		return nil, errors.New("project, task, assignment, generation and session are required")
+	}
+	if err := validateWriterIdentity(writer); err != nil {
+		return nil, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	var taskProject, assignmentSession, assignmentState string
+	if err := tx.QueryRow(`SELECT m.project_id,a.session_id,a.state FROM assignments a JOIN tasks t ON t.id=a.task_id JOIN missions m ON m.id=t.mission_id WHERE a.id=? AND a.task_id=? AND a.generation=?`, assignmentID, taskID, generation).Scan(&taskProject, &assignmentSession, &assignmentState); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errors.New("assignment is not found for task generation")
+		}
+		return nil, err
+	}
+	if taskProject != projectID || assignmentSession != sessionID {
+		return nil, errors.New("writer heartbeat binding mismatch")
+	}
+	if assignmentState != "CLAIMED" && assignmentState != "ACTIVE" {
+		return nil, fmt.Errorf("assignment writer is not active: %s", assignmentState)
+	}
+	var stored WriterIdentity
+	var writerState, lastSeen string
+	if err := tx.QueryRow(`SELECT runtime_id,process_id,process_started_at,state,last_seen_at FROM assignment_writers WHERE assignment_id=? AND task_id=? AND generation=? AND session_id=?`, assignmentID, taskID, generation, sessionID).Scan(&stored.RuntimeID, &stored.ProcessID, &stored.ProcessStartedAt, &writerState, &lastSeen); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errors.New("writer identity is not registered for assignment")
+		}
+		return nil, err
+	}
+	if stored != writer {
+		return nil, errors.New("writer identity mismatch")
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := tx.Exec(`UPDATE assignment_writers SET state=?,last_seen_at=? WHERE assignment_id=? AND task_id=? AND generation=? AND session_id=?`, assignmentState, now, assignmentID, taskID, generation, sessionID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return map[string]any{"project_id": projectID, "task_id": taskID, "assignment_id": assignmentID, "generation": generation, "session_id": sessionID, "runtime_id": writer.RuntimeID, "process_id": writer.ProcessID, "process_started_at": writer.ProcessStartedAt, "assignment_state": assignmentState, "writer_state": assignmentState, "previous_writer_state": writerState, "previous_last_seen_at": lastSeen, "last_seen_at": now, "liveness": "OBSERVED_RUNTIME"}, nil
+}
+
+// AssignmentWriterStatus is read-only and deliberately reports UNVERIFIED
+// process liveness. The caller must still inspect the exact process before
+// authorizing recovery; a missing or old heartbeat never authorizes takeover.
+func (s *Store) AssignmentWriterStatus(projectID, taskID string, generation int) (map[string]any, error) {
+	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(taskID) == "" || generation < 1 {
+		return nil, errors.New("project, task and generation are required")
+	}
+	var taskProject, assignmentID, assignmentState, sessionID string
+	if err := s.db.QueryRow(`SELECT m.project_id,a.id,a.state,a.session_id FROM assignments a JOIN tasks t ON t.id=a.task_id JOIN missions m ON m.id=t.mission_id WHERE a.task_id=? AND a.generation=?`, taskID, generation).Scan(&taskProject, &assignmentID, &assignmentState, &sessionID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, errors.New("assignment is not found for task generation")
+		}
+		return nil, err
+	}
+	if taskProject != projectID {
+		return nil, errors.New("task is not in project")
+	}
+	result := map[string]any{"project_id": projectID, "task_id": taskID, "assignment_id": assignmentID, "generation": generation, "session_id": sessionID, "assignment_state": assignmentState, "writer_registered": false, "liveness": "UNKNOWN", "recovery_authorized": false, "reason": "no durable writer identity or stopped-writer proof"}
+	var runtimeID, processStartedAt, writerState, lastSeen, createdAt string
+	var processID int
+	err := s.db.QueryRow(`SELECT runtime_id,process_id,process_started_at,state,last_seen_at,created_at FROM assignment_writers WHERE assignment_id=? AND task_id=? AND generation=? AND session_id=?`, assignmentID, taskID, generation, sessionID).Scan(&runtimeID, &processID, &processStartedAt, &writerState, &lastSeen, &createdAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return result, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	result["writer_registered"] = true
+	result["runtime_id"] = runtimeID
+	result["process_id"] = processID
+	result["process_started_at"] = processStartedAt
+	result["writer_state"] = writerState
+	result["last_seen_at"] = lastSeen
+	result["writer_created_at"] = createdAt
+	result["liveness"] = "UNVERIFIED_PROCESS"
+	result["reason"] = "runtime identity is recorded; operator must verify the exact process before recovery"
+	return result, nil
 }
 
 func (s *Store) Checkpoint(a core.Assignment, payload string) (string, error) {
@@ -1973,6 +2110,9 @@ func (s *Store) Checkpoint(a core.Assignment, payload string) (string, error) {
 		return "", err
 	}
 	if _, err = tx.Exec(`UPDATE assignments SET state='HANDOFF' WHERE id=? AND generation=?`, a.ID, a.Generation); err != nil {
+		return "", err
+	}
+	if _, err = tx.Exec(`UPDATE assignment_writers SET state='HANDOFF',last_seen_at=? WHERE assignment_id=? AND task_id=? AND generation=?`, now, a.ID, a.TaskID, a.Generation); err != nil {
 		return "", err
 	}
 	if _, err = tx.Exec(`UPDATE tasks SET state='VERIFYING',version=version+1 WHERE id=? AND generation=?`, a.TaskID, a.Generation); err != nil {
@@ -2073,6 +2213,9 @@ func (s *Store) Accept(a core.Assignment, evidenceID string) error {
 		return errors.New("acceptance state changed concurrently")
 	}
 	if _, err = tx.Exec(`UPDATE assignments SET state='RELEASED' WHERE id=? AND generation=? AND state='HANDOFF'`, a.ID, a.Generation); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`UPDATE assignment_writers SET state='RELEASED',last_seen_at=? WHERE assignment_id=? AND task_id=? AND generation=?`, now, a.ID, a.TaskID, a.Generation); err != nil {
 		return err
 	}
 	if err = recordEffect(tx, "TASK_ACCEPTED", a.TaskID, a.ID, a.Generation, `{"state":"ACCEPTED"}`, now); err != nil {

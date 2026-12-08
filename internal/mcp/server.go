@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"os"
 	"strconv"
 	"strings"
+	"time"
 
 	"agent-harness/internal/core"
 	"agent-harness/internal/store"
@@ -16,8 +18,22 @@ import (
 const MaxMessageBytes = 256 * 1024
 
 type Server struct {
-	Store   *store.Store
-	Project string
+	Store            *store.Store
+	Project          string
+	RuntimeID        string
+	ProcessID        int
+	ProcessStartedAt string
+}
+
+func (s *Server) writerIdentity() *store.WriterIdentity {
+	if strings.TrimSpace(s.RuntimeID) == "" || s.ProcessID < 1 || strings.TrimSpace(s.ProcessStartedAt) == "" {
+		return nil
+	}
+	return &store.WriterIdentity{RuntimeID: s.RuntimeID, ProcessID: s.ProcessID, ProcessStartedAt: s.ProcessStartedAt}
+}
+
+func DefaultWriterIdentityForProcess() store.WriterIdentity {
+	return store.WriterIdentity{RuntimeID: core.NewID(), ProcessID: os.Getpid(), ProcessStartedAt: time.Now().UTC().Format(time.RFC3339Nano)}
 }
 
 type request struct {
@@ -100,6 +116,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			map[string]interface{}{"name": "session_register", "description": "Register this cooperative session provisionally for a project and role; this is not authentication or production approval.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "role": "string"}, "project_id", "session_id", "role")},
 			map[string]interface{}{"name": "reconcile_get", "description": "List bounded READY work for the registered session role.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "limit": "string"}, "project_id", "session_id", "limit")},
 			map[string]interface{}{"name": "task_claim", "description": "Claim one READY task for an explicitly registered session with version and role fencing.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "session_id": "string", "expected_version": "string", "request_id": "string"}, "project_id", "task_id", "session_id", "expected_version", "request_id")},
+			map[string]interface{}{"name": "task_writer_heartbeat", "description": "Record a bounded heartbeat for the exact local MCP runtime that claimed an assignment; this never authorizes takeover.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id")},
 			map[string]interface{}{"name": "task_delivery_ack", "description": "Record a bounded observed native receipt for a submitted task directive; this is cooperative same-user evidence, not authentication.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "queued_message_id": "string", "receipt_digest": "string", "request_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id", "queued_message_id", "receipt_digest", "request_id")},
 			map[string]interface{}{"name": "status_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "task_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
@@ -135,7 +152,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			Name      string
 			Arguments map[string]interface{}
 		}{Name: name, Arguments: arguments}
-		if p.Name != "mission_continue" && p.Name != "session_register" && p.Name != "reconcile_get" && p.Name != "task_claim" && p.Name != "task_delivery_ack" && p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" && p.Name != "acceptance_evaluate" {
+		if p.Name != "mission_continue" && p.Name != "session_register" && p.Name != "reconcile_get" && p.Name != "task_claim" && p.Name != "task_writer_heartbeat" && p.Name != "task_delivery_ack" && p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" && p.Name != "acceptance_evaluate" {
 			return nil, errors.New("tool is not available")
 		}
 		if err := validateArguments(p.Name, p.Arguments); err != nil {
@@ -201,12 +218,38 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 				return nil, errors.New("expected_version must be a positive integer")
 			}
 			requestID, _ := p.Arguments["request_id"].(string)
-			assignment, err := s.Store.ClaimIdempotentForProject(taskID, project, sessionID, expected, requestID)
+			writer := s.writerIdentity()
+			var assignment core.Assignment
+			if writer == nil {
+				assignment, err = s.Store.ClaimIdempotentForProject(taskID, project, sessionID, expected, requestID)
+			} else {
+				assignment, err = s.Store.ClaimIdempotentForProjectWithWriter(taskID, project, sessionID, expected, requestID, *writer)
+			}
 			if err != nil {
 				return nil, err
 			}
 			b, _ := json.Marshal(map[string]interface{}{"project_id": project, "task_id": taskID, "assignment_id": assignment.ID, "session_id": sessionID, "generation": assignment.Generation, "state": assignment.State})
 			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": string(b)}}, "isError": false}, nil
+		}
+		if p.Name == "task_writer_heartbeat" {
+			if project != s.Project {
+				return nil, errors.New("project_id must match the configured project")
+			}
+			assignmentID, _ := p.Arguments["assignment_id"].(string)
+			generationText, _ := p.Arguments["generation"].(string)
+			generation, err := strconv.Atoi(generationText)
+			if err != nil || generation < 1 {
+				return nil, errors.New("generation must be a positive integer")
+			}
+			writer := s.writerIdentity()
+			if writer == nil {
+				return nil, errors.New("MCP runtime writer identity is unavailable")
+			}
+			result, err := s.Store.TouchAssignmentWriter(project, taskID, assignmentID, generation, sessionID, *writer)
+			if err != nil {
+				return nil, err
+			}
+			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(result)}}, "isError": false}, nil
 		}
 		if p.Name == "task_delivery_ack" {
 			if project != s.Project {
@@ -337,6 +380,11 @@ func validateArguments(tool string, args map[string]interface{}) error {
 		}
 	} else if tool == "task_claim" {
 		for _, key := range []string{"task_id", "session_id", "expected_version", "request_id"} {
+			required[key] = true
+			allowed[key] = true
+		}
+	} else if tool == "task_writer_heartbeat" {
+		for _, key := range []string{"task_id", "assignment_id", "generation", "session_id"} {
 			required[key] = true
 			allowed[key] = true
 		}

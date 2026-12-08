@@ -167,9 +167,29 @@ func runOutbox(s *store.Store) {
 }
 
 func runTask(s *store.Store) {
-	if len(os.Args) < 3 || (os.Args[2] != "admit" && os.Args[2] != "recover") {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness task admit|recover ...")
+	if len(os.Args) < 3 || (os.Args[2] != "admit" && os.Args[2] != "recover" && os.Args[2] != "writer-status") {
+		fmt.Fprintln(os.Stderr, "usage: agent-harness task admit|recover|writer-status ...")
 		os.Exit(2)
+	}
+	if os.Args[2] == "writer-status" {
+		f := flag.NewFlagSet("task writer-status", flag.ExitOnError)
+		project := f.String("project", "", "project id")
+		task := f.String("task", "", "task id")
+		generation := f.Int("generation", 0, "assignment generation")
+		_ = f.Parse(os.Args[3:])
+		if *project == "" || *task == "" || *generation < 1 {
+			fmt.Fprintln(os.Stderr, "--project, --task and --generation are required")
+			os.Exit(2)
+		}
+		result, err := s.AssignmentWriterStatus(*project, *task, *generation)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		result["ok"] = true
+		result["operation"] = "task_writer_status"
+		fmt.Println(store.Marshal(result))
+		return
 	}
 	if os.Args[2] == "recover" {
 		f := flag.NewFlagSet("task recover", flag.ExitOnError)
@@ -580,7 +600,8 @@ func runMCP(dbPath string) {
 		os.Exit(1)
 	}
 	defer s.Close()
-	if err := (&mcp.Server{Store: s, Project: *project}).Serve(os.Stdin, os.Stdout); err != nil {
+	writer := mcp.DefaultWriterIdentityForProcess()
+	if err := (&mcp.Server{Store: s, Project: *project, RuntimeID: writer.RuntimeID, ProcessID: writer.ProcessID, ProcessStartedAt: writer.ProcessStartedAt}).Serve(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

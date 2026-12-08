@@ -209,6 +209,54 @@ func TestServeReconcileGetAndTaskClaimAreScoped(t *testing.T) {
 	}
 }
 
+func TestServeTaskClaimRecordsAndHeartbeatsRuntimeWriter(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	if err := s.EnrollSessionForProjectRole("native-session", "lab", core.RoleImplementation); err != nil {
+		t.Fatal(err)
+	}
+	_, task, err := s.AdmitProjectTaskForRole("lab", "writer heartbeat", "IMPLEMENTATION", core.RoleImplementation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"task_claim","arguments":{"project_id":"lab","task_id":"` + task.ID + `","session_id":"native-session","expected_version":"1","request_id":"writer-claim"}}}` + "\n"
+	request += `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_writer_heartbeat","arguments":{"project_id":"lab","task_id":"` + task.ID + `","assignment_id":"` + "REPLACE" + `","generation":"1","session_id":"native-session"}}}` + "\n"
+	// The first response supplies the assignment ID; issue the heartbeat as a
+	// second bounded MCP exchange against the same runtime identity.
+	var claimOut strings.Builder
+	server := &Server{Store: s, Project: "lab", RuntimeID: "runtime-test", ProcessID: 4321, ProcessStartedAt: "2026-12-08T00:00:00Z"}
+	if err := server.Serve(strings.NewReader(request[:strings.Index(request, `{"jsonrpc":"2.0","id":2`)]), &claimOut); err != nil {
+		t.Fatal(err)
+	}
+	var envelope struct {
+		Result struct {
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"result"`
+	}
+	if err := json.Unmarshal([]byte(strings.TrimSpace(claimOut.String())), &envelope); err != nil {
+		t.Fatal(err)
+	}
+	if len(envelope.Result.Content) != 1 {
+		t.Fatalf("claim response missing content: %s", claimOut.String())
+	}
+	var claim struct {
+		AssignmentID string `json:"assignment_id"`
+	}
+	if err := json.Unmarshal([]byte(envelope.Result.Content[0].Text), &claim); err != nil || claim.AssignmentID == "" {
+		t.Fatalf("claim response missing assignment: %s %v", envelope.Result.Content[0].Text, err)
+	}
+	heartbeat := `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"task_writer_heartbeat","arguments":{"project_id":"lab","task_id":"` + task.ID + `","assignment_id":"` + claim.AssignmentID + `","generation":"1","session_id":"native-session"}}}` + "\n"
+	var heartbeatOut strings.Builder
+	if err := server.Serve(strings.NewReader(heartbeat), &heartbeatOut); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(heartbeatOut.String(), `"isError":true`) || !strings.Contains(heartbeatOut.String(), `OBSERVED_RUNTIME`) {
+		t.Fatalf("runtime heartbeat failed: %s", heartbeatOut.String())
+	}
+}
+
 func TestServeRoleFencesClaimAndReconcile(t *testing.T) {
 	s := newTestStore(t)
 	defer s.Close()

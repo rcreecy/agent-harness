@@ -855,6 +855,60 @@ func TestRecoverStaleAssignmentQuarantinesAndRequeues(t *testing.T) {
 	}
 }
 
+func TestAssignmentWriterIdentityAndHeartbeatAreBounded(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "writer.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.EnrollSessionForProjectRole("worker", "project", core.RoleAcquisition); err != nil {
+		t.Fatal(err)
+	}
+	_, task, err := s.AdmitProjectTaskForRole("project", "writer identity", "ACQUISITION", core.RoleAcquisition)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writer := WriterIdentity{RuntimeID: "runtime-1", ProcessID: 1234, ProcessStartedAt: "2026-12-08T00:00:00Z"}
+	a, err := s.ClaimIdempotentForProjectWithWriter(task.ID, "project", "worker", 1, "writer-claim", writer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := s.AssignmentWriterStatus("project", task.ID, a.Generation)
+	if err != nil || status["writer_registered"] != true || status["process_id"] != 1234 || status["liveness"] != "UNVERIFIED_PROCESS" {
+		t.Fatalf("unexpected writer status: %#v %v", status, err)
+	}
+	if _, err := s.TouchAssignmentWriter("project", task.ID, a.ID, a.Generation, "worker", WriterIdentity{RuntimeID: "wrong", ProcessID: 1234, ProcessStartedAt: writer.ProcessStartedAt}); err == nil {
+		t.Fatal("mismatched writer heartbeat was accepted")
+	}
+	heartbeat, err := s.TouchAssignmentWriter("project", task.ID, a.ID, a.Generation, "worker", writer)
+	if err != nil || heartbeat["liveness"] != "OBSERVED_RUNTIME" {
+		t.Fatalf("valid heartbeat failed: %#v %v", heartbeat, err)
+	}
+}
+
+func TestAssignmentWriterStatusSurfacesMissingIdentityWithoutAuthorizingRecovery(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "writer-missing.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.EnrollSessionForProject("worker", "project"); err != nil {
+		t.Fatal(err)
+	}
+	_, task, err := s.AdmitProjectTask("project", "legacy writer", "IMPLEMENTATION")
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.Claim(task.ID, "worker", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, err := s.AssignmentWriterStatus("project", task.ID, a.Generation)
+	if err != nil || status["writer_registered"] != false || status["liveness"] != "UNKNOWN" || status["recovery_authorized"] != false {
+		t.Fatalf("missing writer identity was not fail-closed: %#v %v", status, err)
+	}
+}
+
 func TestCommittedClaimSurvivesRestartBeforeNativeReceipt(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "db")
 	s, err := Open(path)

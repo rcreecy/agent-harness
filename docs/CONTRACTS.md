@@ -33,6 +33,7 @@ Transport supplies its observed caller/session binding separately from payload; 
 | `session_register` | Cooperative provisional session/role registration; never authenticates identity or grants production trust |
 | `agent-harness reconcile --project <id> --trigger <id>` | Bounded idempotent pass; no new grant; manual or verified scheduler-triggered |
 | `agent-harness task recover ... --confirm` | Explicit operator recovery of a confirmed-stopped stale assignment; quarantine, mark external effects unknown, and requeue at a new task version |
+| `agent-harness task writer-status ...` | Read-only assignment writer identity/process correlation; missing or stale identity remains UNKNOWN and never authorizes recovery |
 | `agent-harness outbox reconcile ... --confirm` | Explicit operator disposition for an UNKNOWN effect; records `RECONCILED_UNKNOWN` without retrying, marking delivery, or requeueing |
 | `agent-harness hook <event>` | Read documented hook input from stdin, bounded parse, validate and emit event; return native documented response shape; no arbitrary command execution |
 | `agent-harness mcp --project <id>` | stdio MCP server with local IPC client; scoped to explicit project, no TCP |
@@ -52,6 +53,7 @@ Use protocol-compatible names such as `mission_get` (not arbitrary punctuation) 
 | `status_get` | Read | project ID -> compact status and confidence |
 | `task_claim` | Mutate | task + expected version + observed session binding -> assignment/generation, or conflict |
 | `task_delivery_ack` | Mutate | project/task/assignment/generation/session + outbox/queued-message IDs + bounded receipt digest + request ID -> `DELIVERED`, only from `SUBMITTED_UNKNOWN`; identical retries replay |
+| `task_writer_heartbeat` | Mutate | assignment/generation/session + local MCP runtime identity -> bounded last-seen writer record; never grants takeover or proves another writer stopped |
 | `task_checkpoint` | Mutate | assignment/generation + snapshot/evidence/remaining gates/next action -> checkpoint ID |
 | `task_handoff` | Mutate | assignment/generation + revision + checkpoint -> transition to verifying, release cooperative writer ownership |
 | `evidence_submit` | Mutate | typed claim/observation metadata, bounded artifact reference -> evidence ID, assurance class; cannot self-assign independent class |
