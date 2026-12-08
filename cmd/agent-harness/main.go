@@ -258,7 +258,7 @@ func runEnroll() {
 
 func runActivate() {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|canary|dispatch|pause ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|mission-loop-start|mission-loop-stop|canary|dispatch|pause ...")
 		os.Exit(2)
 	}
 	subcommand := os.Args[2]
@@ -271,6 +271,8 @@ func runActivate() {
 	codexPath := f.String("codex-path", "", "absolute Codex executable path for task canary")
 	missionID := f.String("mission", "", "mission id for mission-continue")
 	requestID := f.String("request-id", "", "idempotent continuation request id")
+	everyMinutes := f.Int("every-minutes", 0, "bounded recurring mission wake interval")
+	durationHours := f.Int("duration-hours", 0, "bounded mission wake lease duration")
 	limit := f.Int("limit", 1, "maximum tasks to reconcile (1-10)")
 	confirm := f.Bool("confirm", false, "explicit operator confirmation")
 	_ = f.Parse(os.Args[3:])
@@ -346,6 +348,24 @@ func runActivate() {
 			os.Exit(1)
 		}
 		fmt.Println(store.Marshal(result))
+	case "mission-loop-start":
+		if *missionID == "" || *everyMinutes < 1 || *durationHours < 1 {
+			fmt.Fprintln(os.Stderr, "--mission, --every-minutes and --duration-hours are required")
+			os.Exit(2)
+		}
+		updated, result, err := activation.StartMissionLoop(m, *missionID, *everyMinutes, *durationHours, *confirm)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "mission_loop_start", "manifest": updated, "schedule": result}))
+	case "mission-loop-stop":
+		updated, result, err := activation.StopMissionLoop(m, *confirm)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "mission_loop_stop", "manifest": updated, "schedule": result}))
 	case "task-canary-verify":
 		updated, err := activation.VerifyTaskCanary(m, *evidence, *confirm)
 		if err != nil {
@@ -368,7 +388,7 @@ func runActivate() {
 		}
 		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "pause", "manifest": updated}))
 	default:
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|canary|dispatch|pause ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|mission-loop-start|mission-loop-stop|canary|dispatch|pause ...")
 		os.Exit(2)
 	}
 }

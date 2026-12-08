@@ -45,30 +45,35 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 }
 
 type Manifest struct {
-	SchemaVersion      int      `json:"schema_version"`
-	ProjectID          string   `json:"project_id"`
-	ProjectRoot        string   `json:"project_root"`
-	Profile            string   `json:"profile"`
-	StateRoot          string   `json:"state_root"`
-	ArtifactRoot       string   `json:"artifact_root"`
-	CoordinatorSession string   `json:"coordinator_session,omitempty"`
-	ApprovedSessions   []string `json:"approved_sessions"`
-	RollbackOwner      string   `json:"rollback_owner,omitempty"`
-	DispatchMode       string   `json:"dispatch_mode"`
-	Autostart          bool     `json:"autostart"`
-	NativeDelivery     string   `json:"native_delivery,omitempty"`
-	Scheduler          string   `json:"scheduler,omitempty"`
-	CanaryVerified     bool     `json:"canary_verified"`
-	CanaryScheduleID   string   `json:"canary_schedule_id,omitempty"`
-	CanaryEvidence     string   `json:"canary_evidence,omitempty"`
-	TaskCanaryTaskID   string   `json:"task_canary_task_id,omitempty"`
-	TaskCanaryAssignID string   `json:"task_canary_assignment_id,omitempty"`
-	TaskCanaryOutboxID string   `json:"task_canary_outbox_id,omitempty"`
-	TaskCanaryQueueID  string   `json:"task_canary_queue_id,omitempty"`
-	TaskCanaryVerified bool     `json:"task_canary_verified"`
-	PolicyVersion      int      `json:"policy_version"`
-	Revision           int      `json:"revision"`
-	UpdatedAt          string   `json:"updated_at"`
+	SchemaVersion        int      `json:"schema_version"`
+	ProjectID            string   `json:"project_id"`
+	ProjectRoot          string   `json:"project_root"`
+	Profile              string   `json:"profile"`
+	StateRoot            string   `json:"state_root"`
+	ArtifactRoot         string   `json:"artifact_root"`
+	CoordinatorSession   string   `json:"coordinator_session,omitempty"`
+	ApprovedSessions     []string `json:"approved_sessions"`
+	RollbackOwner        string   `json:"rollback_owner,omitempty"`
+	DispatchMode         string   `json:"dispatch_mode"`
+	Autostart            bool     `json:"autostart"`
+	NativeDelivery       string   `json:"native_delivery,omitempty"`
+	Scheduler            string   `json:"scheduler,omitempty"`
+	CanaryVerified       bool     `json:"canary_verified"`
+	CanaryScheduleID     string   `json:"canary_schedule_id,omitempty"`
+	CanaryEvidence       string   `json:"canary_evidence,omitempty"`
+	TaskCanaryTaskID     string   `json:"task_canary_task_id,omitempty"`
+	TaskCanaryAssignID   string   `json:"task_canary_assignment_id,omitempty"`
+	TaskCanaryOutboxID   string   `json:"task_canary_outbox_id,omitempty"`
+	TaskCanaryQueueID    string   `json:"task_canary_queue_id,omitempty"`
+	TaskCanaryVerified   bool     `json:"task_canary_verified"`
+	LoopScheduleID       string   `json:"loop_schedule_id,omitempty"`
+	LoopScheduleRevision int      `json:"loop_schedule_revision,omitempty"`
+	LoopMissionID        string   `json:"loop_mission_id,omitempty"`
+	LoopEveryMinutes     int      `json:"loop_every_minutes,omitempty"`
+	LoopExpiresAt        string   `json:"loop_expires_at,omitempty"`
+	PolicyVersion        int      `json:"policy_version"`
+	Revision             int      `json:"revision"`
+	UpdatedAt            string   `json:"updated_at"`
 }
 
 type Enrollment struct {
@@ -501,6 +506,96 @@ func StartCanary(m Manifest, confirm bool) (Manifest, scheduler.Result, error) {
 	return m, result, nil
 }
 
+func StartMissionLoop(m Manifest, missionID string, everyMinutes, durationHours int, confirm bool) (Manifest, scheduler.Result, error) {
+	if !confirm {
+		return m, scheduler.Result{}, errors.New("explicit confirmation is required")
+	}
+	if m.DispatchMode != "ACTIVE" || !m.CanaryVerified || m.NativeDelivery != "PASS" || m.Scheduler != "PASS" {
+		return m, scheduler.Result{}, errors.New("mission loop requires ACTIVE dispatch and verified native/scheduler evidence")
+	}
+	if !rollbackAuthorityValid(m.RollbackOwner) {
+		return m, scheduler.Result{}, errors.New("mission loop requires rollback authority")
+	}
+	if strings.TrimSpace(missionID) == "" || everyMinutes < 1 || everyMinutes > 1440 || durationHours < 1 || durationHours > 168 {
+		return m, scheduler.Result{}, errors.New("mission, interval and bounded duration are invalid")
+	}
+	if m.CoordinatorSession == "" || len(m.ApprovedSessions) == 0 {
+		return m, scheduler.Result{}, errors.New("mission loop requires an approved coordinator session")
+	}
+	if m.LoopScheduleID != "" {
+		return m, scheduler.Result{}, errors.New("mission loop is already registered; stop it before replacing it")
+	}
+	coordinatorSession, err := discoverCoordinatorSession(m)
+	if err != nil {
+		return m, scheduler.Result{}, errors.New("mission loop coordinator is missing")
+	}
+	nowUTC := time.Now().UTC()
+	spec := scheduler.TriggerSpec{Instance: filepath.Base(m.ProjectRoot), Project: m.ProjectID, Mission: missionID, TriggerID: "mission-loop-" + missionID, Generation: m.Revision + 1, Thread: coordinatorSession, Earliest: nowUTC.Add(10 * time.Second), Expires: nowUTC.Add(time.Duration(durationHours) * time.Hour), EveryMinutes: everyMinutes}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	result, err := scheduler.NewVerifiedAdapter(coordinatorSession).EnsureWake(ctx, spec)
+	if err != nil {
+		return m, result, err
+	}
+	m.LoopScheduleID = result.ID
+	m.LoopScheduleRevision = result.Revision
+	m.LoopMissionID = missionID
+	m.LoopEveryMinutes = everyMinutes
+	m.LoopExpiresAt = spec.Expires.Format(time.RFC3339Nano)
+	m.Revision++
+	m.UpdatedAt = now()
+	if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m); err != nil {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cleanupCancel()
+		if _, cleanupErr := scheduler.NewVerifiedAdapter(coordinatorSession).Cancel(cleanupCtx, result.ID, result.Revision); cleanupErr != nil {
+			return m, result, fmt.Errorf("manifest persistence failed and loop cancellation is unresolved: %w; cleanup: %v", err, cleanupErr)
+		}
+		return m, result, fmt.Errorf("manifest persistence failed; recurring loop was canceled: %w", err)
+	}
+	return m, result, nil
+}
+
+func StopMissionLoop(m Manifest, confirm bool) (Manifest, scheduler.Result, error) {
+	if !confirm {
+		return m, scheduler.Result{}, errors.New("explicit confirmation is required")
+	}
+	if m.LoopScheduleID == "" || m.LoopScheduleRevision < 1 {
+		return m, scheduler.Result{}, errors.New("mission loop is not registered")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	adapter := scheduler.NewVerifiedAdapter(m.CoordinatorSession)
+	result, err := adapter.InspectWake(ctx, m.LoopScheduleID)
+	if err != nil {
+		return m, result, err
+	}
+	if result.Revision != m.LoopScheduleRevision {
+		return m, result, errors.New("stale mission loop scheduler revision")
+	}
+	if result.Status != "completed_unknown" && result.Status != "canceled" && result.Status != "failed" && result.Status != "expired" {
+		result, err = adapter.Cancel(ctx, m.LoopScheduleID, m.LoopScheduleRevision)
+		if err != nil {
+			return m, result, err
+		}
+	}
+	m = clearMissionLoop(m)
+	m.Revision++
+	m.UpdatedAt = now()
+	if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m); err != nil {
+		return m, result, err
+	}
+	return m, result, nil
+}
+
+func clearMissionLoop(m Manifest) Manifest {
+	m.LoopScheduleID = ""
+	m.LoopScheduleRevision = 0
+	m.LoopMissionID = ""
+	m.LoopEveryMinutes = 0
+	m.LoopExpiresAt = ""
+	return m
+}
+
 func VerifyCanary(m Manifest, evidence string, confirm bool) (Manifest, scheduler.Result, error) {
 	if !confirm {
 		return m, scheduler.Result{}, errors.New("explicit confirmation is required")
@@ -816,6 +911,13 @@ func validCanaryEvidence(m Manifest, evidence string) bool {
 }
 
 func Pause(m Manifest) (Manifest, error) {
+	if m.LoopScheduleID != "" {
+		updated, _, err := StopMissionLoop(m, true)
+		if err != nil {
+			return m, fmt.Errorf("pause blocked: mission loop cancellation failed: %w", err)
+		}
+		m = updated
+	}
 	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
 	if err != nil {
 		return m, err

@@ -33,14 +33,15 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 }
 
 type TriggerSpec struct {
-	Instance   string
-	Project    string
-	Mission    string
-	TriggerID  string
-	Generation int
-	Thread     string
-	Earliest   time.Time
-	Expires    time.Time
+	Instance     string
+	Project      string
+	Mission      string
+	TriggerID    string
+	Generation   int
+	Thread       string
+	Earliest     time.Time
+	Expires      time.Time
+	EveryMinutes int
 }
 
 type Result struct {
@@ -79,7 +80,7 @@ func (a Adapter) EnsureWake(ctx context.Context, spec TriggerSpec) (Result, erro
 	if spec.Thread != a.coordinator {
 		return Result{}, errors.New("trigger target is not the enrolled coordinator")
 	}
-	args := []string{"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", approvedScriptPath, "schedule", "-Thread", spec.Thread, "-At", spec.Earliest.UTC().Format(time.RFC3339Nano), "-Expires", spec.Expires.UTC().Format(time.RFC3339Nano), "-DedupeKey", dedupe(spec), "-Message", directive(spec)}
+	args := []string{"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", approvedScriptPath, "schedule", "-Thread", spec.Thread, "-At", spec.Earliest.UTC().Format(time.RFC3339Nano), "-Expires", spec.Expires.UTC().Format(time.RFC3339Nano), "-EveryMinutes", fmt.Sprint(spec.EveryMinutes), "-DedupeKey", dedupe(spec), "-Message", directive(spec)}
 	return a.invoke(ctx, args)
 }
 
@@ -159,7 +160,7 @@ func validate(s TriggerSpec) error {
 			return fmt.Errorf("invalid %s", name)
 		}
 	}
-	if s.Generation < 1 || s.Earliest.IsZero() || s.Expires.IsZero() || !s.Expires.After(s.Earliest) {
+	if s.Generation < 1 || s.Earliest.IsZero() || s.Expires.IsZero() || !s.Expires.After(s.Earliest) || s.EveryMinutes < 0 || s.EveryMinutes > 1440 {
 		return errors.New("invalid generation or trigger window")
 	}
 	if s.Expires.Sub(s.Earliest) > 7*24*time.Hour {
@@ -183,5 +184,9 @@ func dedupe(s TriggerSpec) string {
 	return "agent-harness/" + s.Instance + "/" + s.TriggerID + "/" + fmt.Sprint(s.Generation)
 }
 func directive(s TriggerSpec) string {
-	return "AGENT-HARNESS v1;kind=RECONCILE_WAKE;instance=" + s.Instance + ";project=" + s.Project + ";mission=" + s.Mission + ";trigger=" + s.TriggerID + ";generation=" + fmt.Sprint(s.Generation) + ";next=reconcile current authoritative state once; do not dispatch from this message"
+	next := "reconcile current authoritative state once"
+	if s.EveryMinutes > 0 {
+		next = "run one bounded mission continuation for this mission; do not dispatch from this wake message"
+	}
+	return "AGENT-HARNESS v1;kind=RECONCILE_WAKE;instance=" + s.Instance + ";project=" + s.Project + ";mission=" + s.Mission + ";trigger=" + s.TriggerID + ";generation=" + fmt.Sprint(s.Generation) + ";next=" + next + ";do not dispatch from this message"
 }
