@@ -13,6 +13,8 @@ import threading
 import time
 import uuid
 
+WINDOWS_ENV = {"SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATH", "PATHEXT"}
+
 
 class Probe:
     def __init__(self, process, deadline):
@@ -94,8 +96,7 @@ def connect(codex, root, repo, deadline, account_checks):
     app_data.mkdir(exist_ok=True)
     # Inherit operating-system essentials only. Codex uses its documented
     # process-local home and file credential store, both empty at startup.
-    allowed = {"SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT"}
-    env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
+    env = {key: value for key, value in os.environ.items() if key.upper() in WINDOWS_ENV}
     env.update(CODEX_HOME=str(state), LOCALAPPDATA=str(app_data), APPDATA=str(app_data), TEMP=str(root), TMP=str(root))
     command = [
         codex, "app-server", "--listen", "stdio://",
@@ -259,12 +260,18 @@ def probe_windows_workspace_write(codex, backend):
     if os.name != "nt":
         raise SystemExit("this probe requires the Windows Codex runtime")
     cmd = str((Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe").resolve(strict=True))
+    git = shutil.which("git")
     accounts = []
     with tempfile.TemporaryDirectory(prefix="ah-w-") as temporary:
         root = Path(temporary).resolve()
         workspace, peer, state, process_temp = (root / name for name in ("worker", "peer", "harness-state", "process-temp"))
         for directory in (workspace, peer, state, process_temp):
             directory.mkdir()
+        if git:
+            git = str(Path(git).resolve(strict=True))
+            subprocess.run([git, "init", "--quiet", "--template="], cwd=workspace, check=True, timeout=5,
+                           env={"SYSTEMROOT": os.environ["SystemRoot"], "GIT_CONFIG_NOSYSTEM": "1",
+                                "GIT_CONFIG_GLOBAL": os.devnull}, capture_output=True)
         home = root / "codex"
         home.mkdir()
         (home / "config.toml").write_text(
@@ -301,6 +308,7 @@ def probe_windows_workspace_write(codex, backend):
             )
             results = {}
             cli_result = None
+            git_stage = None
             if policy_confirmed and readiness.get("status") == "ready":
                 command_policy = {**sandbox, "writableRoots": [str(workspace)]}
                 for label, directory in (("worker", workspace), ("peer", peer), ("harness_state", state), ("temp_root", root)):
@@ -312,15 +320,24 @@ def probe_windows_workspace_write(codex, backend):
                     stderr = result.get("stderr", "").strip().casefold()
                     results[label] = {"exit_code": result.get("exitCode"), "rpc_error": result.get("error"), "write_observed": marker.is_file(),
                                       "access_denied": "access is denied" in stderr}
-                cli_env = {key: value for key, value in os.environ.items() if key.upper() in {
-                    "SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT",
-                }}
+                cli_env = {key: value for key, value in os.environ.items() if key.upper() in WINDOWS_ENV}
                 cli_env.update(CODEX_HOME=str(home), LOCALAPPDATA=str(root / "host-local"),
                                APPDATA=str(root / "host-local"), TEMP=str(process_temp), TMP=str(process_temp))
                 cli = subprocess.run([codex, "sandbox", "-P", ":workspace", "--", cmd, "/d", "/c", "echo fixture>cli-fixture.txt"],
                                      cwd=workspace, env=cli_env, capture_output=True, text=True, timeout=8, check=False)
                 cli_result = {"exit_code": cli.returncode, "write_observed": (workspace / "cli-fixture.txt").is_file(),
                               "access_denied": "access is denied" in cli.stderr.casefold()}
+                if git and results["worker"]["write_observed"]:
+                    staged = client.rpc("command/exec", allow_error=True,
+                                        command=[git, "-c", "core.hooksPath=NUL", "add", "--", "workspace-write-fixture.txt"],
+                                        cwd=str(workspace), sandboxPolicy=command_policy, timeoutMs=4000,
+                                        env={"TEMP": str(process_temp), "TMP": str(process_temp), "GIT_CONFIG_NOSYSTEM": "1",
+                                             "GIT_CONFIG_GLOBAL": os.devnull})
+                    stderr = staged.get("stderr", "").casefold()
+                    git_stage = {"exit_code": staged.get("exitCode"), "rpc_error": staged.get("error"),
+                                 "index_observed": (workspace / ".git" / "index").is_file(),
+                                 "metadata_write_denied": "index.lock" in stderr and
+                                 ("permission denied" in stderr or "access is denied" in stderr)}
             report = {
                 "version": subprocess.check_output([codex, "--version"], text=True, timeout=5).strip(),
                 "backend": backend, "sandbox_status": readiness.get("status", "unknown"), "thread_id": started["thread"]["id"],
@@ -329,6 +346,7 @@ def probe_windows_workspace_write(codex, backend):
                 "start_policy": summarize_policy(sandbox), "resume_policy": summarize_policy(resumed["sandbox"]),
                 "writes": results, "account_checks": accounts,
                 "cli_worker_write": cli_result,
+                "git_stage": git_stage,
                 "turn_started": any(event["method"] == "turn/started" for event in client.events),
             }
     report["temporary_root_removed"] = not root.exists()

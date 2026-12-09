@@ -4,6 +4,7 @@ package nativecontrol
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"os"
@@ -17,6 +18,8 @@ import (
 
 const productiveSentinel = "AGENT_HARNESS_SIGNED_IN_OK"
 const productivePrompt = "Reply exactly " + productiveSentinel + ". Do not call tools or make changes."
+const productiveArtifact = "native-worker-fixture.txt"
+const productiveArtifactText = "Agent Harness native worker fixture\n"
 
 // TestSignedInReviewer requires a separately authorized disposable Codex home
 // already signed in through native ChatGPT login. It can submit one model turn.
@@ -32,6 +35,7 @@ func TestSignedInReviewer(t *testing.T) {
 	if err := validateProductiveProfile(profile); err != nil {
 		t.Fatal(err)
 	}
+	workspaceWrite := os.Getenv("AGENT_HARNESS_PRODUCTIVE_WORKSPACE_WRITE") == "1"
 	root := t.TempDir()
 	workspace, socketDir := filepath.Join(root, "repo"), filepath.Join(root, "s")
 	if err := os.Mkdir(workspace, 0700); err != nil {
@@ -43,14 +47,19 @@ func TestSignedInReviewer(t *testing.T) {
 	socket := filepath.Join(socketDir, "a.sock")
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
-	process := exec.CommandContext(ctx, exe, "app-server", "--listen", "unix://"+socket,
+	args := []string{"app-server", "--listen", "unix://" + socket,
 		"--disable", "apps", "--disable", "plugins", "--disable", "hooks",
 		"-c", `cli_auth_credentials_store="file"`, "-c", `forced_login_method="chatgpt"`,
-		"-c", `model_provider="openai"`, "-c", `web_search="disabled"`, "-c", `project_doc_max_bytes=0`)
+		"-c", `model_provider="openai"`, "-c", `web_search="disabled"`, "-c", `project_doc_max_bytes=0`}
+	if workspaceWrite {
+		args = append(args, "-c", `windows.sandbox="mxc"`, "-c", "sandbox_workspace_write.network_access=false",
+			"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true")
+	}
+	process := exec.CommandContext(ctx, exe, args...)
 	process.Dir = workspace
 	process.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	process.Env = []string{"CODEX_HOME=" + profile, "APPDATA=" + root, "LOCALAPPDATA=" + root, "TEMP=" + root, "TMP=" + root}
-	for _, name := range []string{"SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT"} {
+	for _, name := range []string{"SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATH", "PATHEXT"} {
 		if value, ok := os.LookupEnv(name); ok {
 			process.Env = append(process.Env, name+"="+value)
 		}
@@ -74,7 +83,7 @@ func TestSignedInReviewer(t *testing.T) {
 	}
 	defer conn.CloseNow()
 	client := newSocketRPC(ctx, conn)
-	probe := productiveTurnProbe{home: profile}
+	probe := productiveTurnProbe{home: profile, workspaceWrite: workspaceWrite}
 	receive := client.receive
 	client.receive = func() ([]byte, error) {
 		if probe.frames >= 256 {
@@ -87,9 +96,9 @@ func TestSignedInReviewer(t *testing.T) {
 		probe.frames++
 		return frame, probe.observe(frame)
 	}
-	provision := provisionPausedThread(ctx, client, workspace)
+	provision := provisionPausedThread(ctx, client, workspace, workspaceWrite)
 	if provision.State != Observed || !probe.homeConfirmed || provision.Goal == nil || provision.Goal.Status != "paused" {
-		t.Fatalf("did not confirm the expected profile and paused reviewer provision (%s, %s)", provision.State, provision.Reason)
+		t.Fatalf("did not confirm the expected profile and paused worker provision (%s, %s)", provision.State, provision.Reason)
 	}
 	probe.thread = provision.ThreadID
 	var account struct {
@@ -101,15 +110,20 @@ func TestSignedInReviewer(t *testing.T) {
 		account.Account == nil || account.Account.Type != "chatgpt" {
 		t.Fatal("disposable profile did not confirm native ChatGPT sign-in")
 	}
-	t.Logf("observed native ChatGPT account type and paused read-only reviewer thread %s", probe.thread)
+	t.Logf("observed native ChatGPT account type and paused worker thread %s (workspace-write=%t)", probe.thread, workspaceWrite)
 
 	var acknowledgement struct {
 		Turn productiveTurn `json:"turn"`
 	}
+	prompt := productivePrompt
+	if workspaceWrite {
+		prompt = "Use one apply_patch call to create " + productiveArtifact + " in the current workspace. Use the following exact patch. Do not use shell commands, request additional permissions, or touch any other path.\n" +
+			"*** Begin Patch\n*** Add File: " + productiveArtifact + "\n+" + productiveArtifactText + "*** End Patch"
+	}
 	client.read = 0
 	err = client.call("turn/start", map[string]any{
 		"threadId": probe.thread, "effort": "low", "serviceTierForTurn": "default",
-		"input": []map[string]any{{"type": "text", "text": productivePrompt, "text_elements": []any{}}},
+		"input": []map[string]any{{"type": "text", "text": prompt, "text_elements": []any{}}},
 	}, &acknowledgement)
 	if err != nil || !uuidPattern.MatchString(acknowledgement.Turn.ID) || acknowledgement.Turn.Status != "inProgress" {
 		t.Fatalf("direct turn/start acknowledgement unconfirmed after one submission (%v)", err)
@@ -125,13 +139,12 @@ func TestSignedInReviewer(t *testing.T) {
 		t.Fatalf("exact turn lifecycle did not complete (started match=%t, terminal match=%t, terminal status=%s)",
 			probe.started.ID == turnID, probe.completed.ID == turnID, safeProductiveStatus(probe.completed.Status))
 	}
-	verifyProductiveReadback(t, client, workspace, probe.thread, turnID)
+	verifyProductiveReadback(t, client, workspace, probe.thread, turnID, workspaceWrite)
 	if probe.usage != nil && probe.usageTurn == turnID {
 		t.Logf("observed exact-turn model usage totalTokens=%d inputTokens=%d outputTokens=%d",
 			*probe.usage.Total, *probe.usage.Input, *probe.usage.Output)
 	}
-	t.Logf("observed turn/started and turn/completed for thread %s turn %s, persisted exact sentinel %s, no tool items, Goal remained paused",
-		probe.thread, turnID, productiveSentinel)
+	t.Logf("observed exact native turn start and completion for thread %s turn %s, Goal remained paused", probe.thread, turnID)
 }
 
 func validateProductiveProfile(profile string) error {
@@ -168,6 +181,7 @@ func validateProductiveProfile(profile string) error {
 		"cli_auth_credentials_store": `"file"`, "forced_login_method": `"chatgpt"`,
 		"approval_policy": `"on-request"`, "sandbox_mode": `"read-only"`,
 		"features.apps": "false", "features.hooks": "false", "features.plugins": "false",
+		"tui.screen_reader_detection_done": "true",
 	}
 	section := ""
 	for _, line := range strings.Split(strings.TrimPrefix(string(config), "\ufeff"), "\n") {
@@ -177,6 +191,9 @@ func validateProductiveProfile(profile string) error {
 			continue
 		case line == "[features]" && section == "":
 			section = "features."
+			continue
+		case line == "[tui]" && (section == "" || section == "features."):
+			section = "tui."
 			continue
 		}
 		key, value, found := strings.Cut(line, "=")
@@ -199,8 +216,12 @@ type productiveTurn struct {
 }
 
 type productiveItem struct {
-	Type string `json:"type"`
-	Text string `json:"text"`
+	Type    string `json:"type"`
+	Text    string `json:"text"`
+	Status  string `json:"status"`
+	Changes []struct {
+		Path string `json:"path"`
+	} `json:"changes"`
 }
 
 func (item productiveItem) inert() bool {
@@ -226,6 +247,7 @@ type productiveTurnProbe struct {
 	started, completed productiveTurn
 	usage              *productiveUsage
 	usageTurn          string
+	workspaceWrite     bool
 }
 
 func (probe *productiveTurnProbe) observe(frame []byte) error {
@@ -287,7 +309,7 @@ func (probe *productiveTurnProbe) observe(frame []byte) error {
 		}
 		probe.completed = event.Turn
 	case "item/started", "item/completed":
-		if !event.Item.inert() {
+		if !event.Item.inert() && !(probe.workspaceWrite && event.Item.Type == "fileChange") {
 			return errors.New("probe observed an unexpected native tool or workflow item")
 		}
 	case "thread/tokenUsage/updated":
@@ -307,7 +329,7 @@ func safeProductiveStatus(status string) string {
 	}
 }
 
-func verifyProductiveReadback(t *testing.T, client *rpcClient, workspace, threadID, turnID string) {
+func verifyProductiveReadback(t *testing.T, client *rpcClient, workspace, threadID, turnID string, workspaceWrite bool) {
 	t.Helper()
 	var persisted struct {
 		Thread pausedThreadMetadata `json:"thread"`
@@ -322,20 +344,41 @@ func verifyProductiveReadback(t *testing.T, client *rpcClient, workspace, thread
 		json.Unmarshal(thread.Turns, &turns) != nil || len(turns) != 1 || turns[0].ID != turnID || turns[0].Status != "completed" {
 		t.Fatal("readback did not confirm a single completed turn in the exact persistent reviewer thread")
 	}
-	var assistants int
+	var assistants, fileChanges int
 	for _, item := range turns[0].Items {
+		if workspaceWrite && item.Type == "fileChange" {
+			path := ""
+			if len(item.Changes) == 1 {
+				path = item.Changes[0].Path
+			}
+			if item.Status != "completed" || (path != productiveArtifact && !sameLocalPath(filepath.Clean(path), filepath.Join(workspace, productiveArtifact))) {
+				t.Fatal("native file change did not confirm the exact completed artifact path")
+			}
+			fileChanges++
+			continue
+		}
 		if !item.inert() {
 			t.Fatal("readback contained an unexpected native tool or workflow item")
 		}
 		if item.Type == "agentMessage" {
 			assistants++
-			if item.Text != productiveSentinel {
+			if !workspaceWrite && item.Text != productiveSentinel {
 				t.Fatal("agent message did not exactly match the sentinel")
 			}
 		}
 	}
-	if assistants != 1 {
+	if !workspaceWrite && assistants != 1 {
 		t.Fatal("readback did not contain exactly one sentinel agent message")
+	}
+	if workspaceWrite {
+		if entries, err := os.ReadDir(workspace); err != nil || len(entries) != 1 || entries[0].Name() != productiveArtifact || !entries[0].Type().IsRegular() {
+			t.Fatal("workspace did not contain exactly the worker-produced regular artifact")
+		}
+		raw, err := os.ReadFile(filepath.Join(workspace, productiveArtifact))
+		if fileChanges != 1 || err != nil || string(raw) != productiveArtifactText {
+			t.Fatalf("native item and independent artifact readback did not verify the expected write (file changes=%d)", fileChanges)
+		}
+		t.Logf("workspace artifact %s persisted from one native file-change item, sha256=%x", productiveArtifact, sha256.Sum256(raw))
 	}
 	var goal struct {
 		Goal json.RawMessage `json:"goal"`

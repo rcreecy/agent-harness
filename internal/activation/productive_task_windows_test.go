@@ -133,7 +133,7 @@ func productiveTaskAnonymous(preflight string) bool {
 
 func productiveTaskOSEnv() []string {
 	env := []string{}
-	for _, name := range []string{"SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT"} {
+	for _, name := range []string{"SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATH", "PATHEXT"} {
 		if value, ok := os.LookupEnv(name); ok {
 			env = append(env, name+"="+value)
 		}

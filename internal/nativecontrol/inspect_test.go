@@ -190,7 +190,7 @@ func newIsolatedAppServer(t *testing.T, ctx context.Context, root, listen string
 		"-c", `cli_auth_credentials_store="file"`, "-c", `openai_base_url="http://127.0.0.1:0/v1"`)
 	cmd.Dir = root
 	cmd.Env = []string{"CODEX_HOME=" + home, "APPDATA=" + root, "LOCALAPPDATA=" + root, "TEMP=" + root, "TMP=" + root}
-	for _, name := range []string{"SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT"} {
+	for _, name := range []string{"SYSTEMROOT", "SYSTEMDRIVE", "WINDIR", "COMSPEC", "PATH", "PATHEXT"} {
 		if value, ok := os.LookupEnv(name); ok {
 			cmd.Env = append(cmd.Env, name+"="+value)
 		}

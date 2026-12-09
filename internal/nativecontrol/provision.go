@@ -54,7 +54,7 @@ func ProvisionPaused(ctx context.Context, socketPath, workspace string) (Provisi
 		return ProvisionResult{State: Unknown, Reason: "control_socket_upgrade_unavailable"}, nil
 	}
 	defer conn.CloseNow()
-	return provisionPausedThread(ctx, newSocketRPC(ctx, conn), workspace), nil
+	return provisionPausedThread(ctx, newSocketRPC(ctx, conn), workspace, false), nil
 }
 
 type pausedThreadMetadata struct {
@@ -77,9 +77,17 @@ func (t pausedThreadMetadata) isIdlePersistentThread() bool {
 		len(t.Status.ActiveFlags) == 0 && (t.Turns == nil || bytes.Equal(bytes.TrimSpace(t.Turns), []byte("[]")))
 }
 
-func provisionPausedThread(ctx context.Context, client *rpcClient, workspace string) ProvisionResult {
+func provisionPausedThread(ctx context.Context, client *rpcClient, workspace string, writable bool) ProvisionResult {
 	if _, err := client.initialize(); err != nil {
 		return ProvisionResult{State: Unknown, Reason: "initialization_unavailable"}
+	}
+	if writable {
+		var readiness struct {
+			Status string `json:"status"`
+		}
+		if err := client.call("windowsSandbox/readiness", struct{}{}, &readiness); err != nil || readiness.Status != "ready" {
+			return ProvisionResult{State: Unknown, Reason: "workspace_write_sandbox_unconfirmed"}
+		}
 	}
 	if ctx.Err() != nil {
 		return ProvisionResult{State: Unknown, Reason: "provisioning_cancelled_before_thread_start"}
@@ -89,16 +97,25 @@ func provisionPausedThread(ctx context.Context, client *rpcClient, workspace str
 		ApprovalPolicy    string `json:"approvalPolicy"`
 		ApprovalsReviewer string `json:"approvalsReviewer"`
 		Sandbox           struct {
-			Type          string `json:"type"`
-			NetworkAccess bool   `json:"networkAccess"`
+			Type                string   `json:"type"`
+			NetworkAccess       *bool    `json:"networkAccess"`
+			WritableRoots       []string `json:"writableRoots"`
+			ExcludeTmpdirEnvVar bool     `json:"excludeTmpdirEnvVar"`
+			ExcludeSlashTmp     bool     `json:"excludeSlashTmp"`
 		} `json:"sandbox"`
 		Thread pausedThreadMetadata `json:"thread"`
 	}
 	result := ProvisionResult{State: Unknown, Attempted: true}
-	if err := client.call("thread/start", map[string]any{
+	params := map[string]any{
 		"cwd": workspace, "sandbox": "read-only", "approvalPolicy": "on-request",
 		"approvalsReviewer": "user", "ephemeral": false,
-	}, &started); err != nil {
+	}
+	expectedSandbox := "readOnly"
+	if writable {
+		expectedSandbox = "workspaceWrite"
+		params["sandbox"] = "workspace-write"
+	}
+	if err := client.call("thread/start", params, &started); err != nil {
 		result.Reason = "thread_start_unconfirmed"
 		return result
 	}
@@ -113,9 +130,23 @@ func provisionPausedThread(ctx context.Context, client *rpcClient, workspace str
 	}
 	result.ThreadID = started.Thread.ID
 	if !started.Thread.isIdlePersistentThread() || started.ApprovalPolicy != "on-request" ||
-		started.ApprovalsReviewer != "user" || started.Sandbox.Type != "readOnly" || started.Sandbox.NetworkAccess {
+		started.ApprovalsReviewer != "user" || started.Sandbox.Type != expectedSandbox ||
+		(started.Sandbox.NetworkAccess != nil && *started.Sandbox.NetworkAccess) {
 		result.State, result.Reason = Mismatch, "thread_start_policy_or_state_mismatch"
 		return result
+	}
+	if writable {
+		if started.Sandbox.NetworkAccess == nil || !started.Sandbox.ExcludeTmpdirEnvVar ||
+			!started.Sandbox.ExcludeSlashTmp || started.Sandbox.WritableRoots == nil {
+			result.State, result.Reason = Mismatch, "workspace_write_policy_mismatch"
+			return result
+		}
+		for _, root := range started.Sandbox.WritableRoots {
+			if !cleanLocalPath(root) || !sameLocalPath(filepath.Clean(root), workspace) {
+				result.State, result.Reason = Mismatch, "workspace_write_policy_mismatch"
+				return result
+			}
+		}
 	}
 
 	var goalReply struct {

@@ -38,4 +38,4 @@ Normative terms MUST/MUST NOT are requirements; SHOULD is a default requiring a 
 
 ## Required capability distinction
 
-Core is implementable without native hooks or scheduling; runtime integration is gated. If a capability probe fails, do not silently substitute an unsupported mechanism or represent the capability as passed. The product can remain usable in manual/observe-only mode. Full autonomous acceptance requires verified native messaging, temporal triggers, recovery and actual mobile operation.
+Core is implementable without native hooks or scheduling; runtime integration is gated. If a capability probe fails, do not silently substitute an unsupported mechanism or represent the capability as passed. The product can remain usable in manual/observe-only mode. Full autonomous acceptance requires verified native messaging, temporal triggers, recovery, and connected Codex Desktop operation. Actual mobile observations provide supplemental coverage under AH-018.
