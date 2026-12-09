@@ -1,0 +1,275 @@
+package store
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"slices"
+	"time"
+	"unicode/utf8"
+
+	"agent-harness/internal/core"
+)
+
+const coordinatorGrantKey = "coordinator_grant/"
+
+// CoordinatorGrant records operator delegation for the configured local
+// control process. It is a policy record and carries no authentication secret.
+type CoordinatorGrant struct {
+	ProjectID      string `json:"project_id"`
+	MissionID      string `json:"mission_id,omitempty"`
+	SessionID      string `json:"session_id,omitempty"`
+	Version        int    `json:"version"`
+	MaxConcurrency int    `json:"max_concurrency,omitempty"`
+	Active         bool   `json:"active"`
+}
+
+// CoordinatorGrant returns the persisted grant. A project without a grant has
+// an inactive grant at version zero.
+func (s *Store) CoordinatorGrant(projectID string) (CoordinatorGrant, error) {
+	if err := validateCoordinatorIdentifier("project", projectID); err != nil {
+		return CoordinatorGrant{}, err
+	}
+	return readCoordinatorGrant(s.db, projectID)
+}
+
+func readCoordinatorGrant(db interface {
+	QueryRow(string, ...any) *sql.Row
+}, projectID string) (CoordinatorGrant, error) {
+	var raw sql.NullString
+	err := db.QueryRow(`SELECT CASE WHEN length(CAST(value AS BLOB))<=8192 THEN value END
+		FROM runtime_state WHERE key=?`, coordinatorGrantKey+projectID).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CoordinatorGrant{ProjectID: projectID}, nil
+	}
+	if err != nil {
+		return CoordinatorGrant{}, err
+	}
+	var grant CoordinatorGrant
+	if !raw.Valid || json.Unmarshal([]byte(raw.String), &grant) != nil || Marshal(grant) != raw.String ||
+		grant.ProjectID != projectID || grant.Version < 1 || grant.MaxConcurrency < 1 || grant.MaxConcurrency > instanceConcurrencyLimit ||
+		validateCoordinatorIdentifier("mission", grant.MissionID) != nil || validateCoordinatorIdentifier("session", grant.SessionID) != nil {
+		return CoordinatorGrant{}, errors.New("stored coordinator grant is invalid")
+	}
+	return grant, nil
+}
+
+// IssueCoordinatorGrant replaces any previous grant for the project with a
+// new generation. The operator supplies the expected current version.
+func (s *Store) IssueCoordinatorGrant(projectID, missionID, sessionID string, expectedVersion, maxConcurrency int) (CoordinatorGrant, error) {
+	for _, field := range []struct{ name, value string }{{"project", projectID}, {"mission", missionID}, {"session", sessionID}} {
+		if err := validateCoordinatorIdentifier(field.name, field.value); err != nil {
+			return CoordinatorGrant{}, err
+		}
+	}
+	if expectedVersion < 0 || maxConcurrency < 1 || maxConcurrency > instanceConcurrencyLimit {
+		return CoordinatorGrant{}, errors.New("coordinator grant requires a nonnegative expected version and a concurrency ceiling from 1 through 4")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return CoordinatorGrant{}, err
+	}
+	defer tx.Rollback()
+	current, err := readCoordinatorGrant(tx, projectID)
+	if err != nil {
+		return CoordinatorGrant{}, err
+	}
+	if current.Version != expectedVersion {
+		return CoordinatorGrant{}, core.ErrStaleVersion
+	}
+	if current.Version == math.MaxInt {
+		return CoordinatorGrant{}, errors.New("coordinator grant version is exhausted")
+	}
+	grant := CoordinatorGrant{ProjectID: projectID, MissionID: missionID, SessionID: sessionID, Version: current.Version + 1, MaxConcurrency: maxConcurrency, Active: true}
+	if _, err := coordinatorMission(tx, grant); err != nil {
+		return CoordinatorGrant{}, err
+	}
+	if err := commitCoordinatorGrant(tx, grant, "COORDINATOR_GRANT_ISSUED"); err != nil {
+		return CoordinatorGrant{}, err
+	}
+	return grant, nil
+}
+
+// RevokeCoordinatorGrant fences already launched control processes. It remains
+// available when the grant's session or mission has become ineligible.
+func (s *Store) RevokeCoordinatorGrant(projectID string, expectedVersion int) (CoordinatorGrant, error) {
+	if err := validateCoordinatorIdentifier("project", projectID); err != nil {
+		return CoordinatorGrant{}, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return CoordinatorGrant{}, err
+	}
+	defer tx.Rollback()
+	grant, err := readCoordinatorGrant(tx, projectID)
+	if err != nil {
+		return CoordinatorGrant{}, err
+	}
+	if grant.Version != expectedVersion {
+		return CoordinatorGrant{}, core.ErrStaleVersion
+	}
+	if !grant.Active {
+		return grant, nil
+	}
+	if grant.Version == math.MaxInt {
+		return CoordinatorGrant{}, errors.New("coordinator grant version is exhausted")
+	}
+	grant.Active = false
+	grant.Version++
+	if err := commitCoordinatorGrant(tx, grant, "COORDINATOR_GRANT_REVOKED"); err != nil {
+		return CoordinatorGrant{}, err
+	}
+	return grant, nil
+}
+
+func commitCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind string) error {
+	if _, err := tx.Exec(`INSERT INTO runtime_state(key,value) VALUES(?,?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, coordinatorGrantKey+grant.ProjectID, Marshal(grant)); err != nil {
+		return err
+	}
+	if err := insertMissionEvent(tx, grant.MissionID, kind, map[string]any{
+		"project_id": grant.ProjectID, "session_id": grant.SessionID, "grant_version": grant.Version, "max_concurrency": grant.MaxConcurrency,
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ValidateCoordinatorGrant checks a launch-time grant. Every control mutation
+// must independently recheck it in its write transaction.
+func (s *Store) ValidateCoordinatorGrant(grant CoordinatorGrant) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	_, err = requireCoordinatorGrant(tx, grant)
+	return err
+}
+
+func requireCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant) (core.Mission, error) {
+	if err := validateCoordinatorIdentifier("project", grant.ProjectID); err != nil {
+		return core.Mission{}, err
+	}
+	current, err := readCoordinatorGrant(tx, grant.ProjectID)
+	if err != nil {
+		return core.Mission{}, err
+	}
+	if current.Version != grant.Version {
+		return core.Mission{}, core.ErrStaleVersion
+	}
+	if !current.Active || current != grant {
+		return core.Mission{}, errors.New("active coordinator grant does not match the configured binding")
+	}
+	return coordinatorMission(tx, current)
+}
+
+func coordinatorMission(tx *sql.Tx, grant CoordinatorGrant) (core.Mission, error) {
+	m := core.Mission{ProjectID: grant.ProjectID, MissionID: grant.MissionID}
+	var objective, authority sql.NullString
+	err := tx.QueryRow(`SELECT CASE WHEN length(CAST(m.objective AS BLOB))<=16384 THEN m.objective END,
+		CASE WHEN length(CAST(m.authority AS BLOB))<=8192 THEN m.authority END, m.policy_version
+		FROM missions m JOIN sessions s ON s.project_id=m.project_id
+		WHERE m.project_id=? AND m.id=? AND s.id=? AND s.status='ENROLLED' AND s.role='coordinator'
+		AND m.status IN ('ACTIVE','BLOCKED')`, grant.ProjectID, grant.MissionID, grant.SessionID).
+		Scan(&objective, &authority, &m.PolicyVersion)
+	if errors.Is(err, sql.ErrNoRows) {
+		return core.Mission{}, errors.New("coordinator grant requires an enrolled coordinator and an open mission in the project")
+	}
+	if err != nil {
+		return core.Mission{}, err
+	}
+	if !objective.Valid || !authority.Valid {
+		return core.Mission{}, errors.New("coordinator grant requires bounded mission metadata")
+	}
+	m.Objective, m.Authority = objective.String, authority.String
+	return m, nil
+}
+
+// CoordinatorAdmitTask admits one task to the grant's mission and records the
+// original response for replay. It grants neither assignment ownership nor a
+// native dispatch operation.
+func (s *Store) CoordinatorAdmitTask(grant CoordinatorGrant, requestID, objective, requiredGate, role string, dependencies []string) (core.Task, error) {
+	if err := validateCoordinatorIdentifier("request", requestID); err != nil {
+		return core.Task{}, err
+	}
+	if err := validateCoordinatorIdentifier("required gate", requiredGate); err != nil {
+		return core.Task{}, err
+	}
+	role, err := core.NormalizeRole(role)
+	if err != nil || role == core.RoleCoordinator {
+		return core.Task{}, errors.New("coordinator task requires a supported worker role")
+	}
+	if !utf8.ValidString(objective) || len(dependencies) > 32 {
+		return core.Task{}, errors.New("coordinator task requires a valid UTF-8 objective and at most 32 prerequisites")
+	}
+	ordered := append([]string(nil), dependencies...)
+	for _, prerequisite := range ordered {
+		if err := validateCoordinatorIdentifier("prerequisite", prerequisite); err != nil {
+			return core.Task{}, err
+		}
+	}
+	slices.Sort(ordered)
+	task := core.Task{ID: core.NewID(), MissionID: grant.MissionID, Objective: objective, Version: 1, RequiredGate: requiredGate, RequiredRole: role, Dependencies: ordered}
+	if err := core.ValidateTask(task); err != nil {
+		return core.Task{}, err
+	}
+	payload := Marshal(map[string]any{"objective": objective, "required_gate": requiredGate, "role": role, "prerequisites": ordered})
+	digest := sha256.Sum256([]byte(payload))
+	payloadHash := hex.EncodeToString(digest[:])
+	tx, err := s.db.Begin()
+	if err != nil {
+		return core.Task{}, err
+	}
+	defer tx.Rollback()
+	mission, err := requireCoordinatorGrant(tx, grant)
+	if err != nil {
+		return core.Task{}, err
+	}
+	// The mission survives coordinator replacement. Authorization above uses
+	// the current grant; the replay identity remains stable across generations.
+	scope := "coordinator_task_admit/" + Marshal([]string{mission.ProjectID, mission.MissionID})
+	var storedHash, response sql.NullString
+	err = tx.QueryRow(`SELECT CASE WHEN length(CAST(payload_hash AS BLOB))=64 THEN payload_hash END,
+		CASE WHEN length(CAST(response AS BLOB))<=65536 THEN response END
+		FROM idempotency WHERE scope=? AND request_id=?`, scope, requestID).
+		Scan(&storedHash, &response)
+	if err == nil {
+		if !storedHash.Valid || !response.Valid {
+			return core.Task{}, errors.New("invalid stored coordinator admission response")
+		}
+		if storedHash.String != payloadHash {
+			return core.Task{}, errors.New("idempotency key reused with different payload")
+		}
+		var replay core.Task
+		if json.Unmarshal([]byte(response.String), &replay) != nil || replay.ID == "" || replay.MissionID != mission.MissionID {
+			return core.Task{}, errors.New("invalid stored coordinator admission response")
+		}
+		return replay, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return core.Task{}, err
+	}
+	if err := admitTask(tx, mission, &task); err != nil {
+		return core.Task{}, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if _, err := tx.Exec(`INSERT INTO idempotency(scope,request_id,payload_hash,response,created_at) VALUES(?,?,?,?,?)`,
+		scope, requestID, payloadHash, Marshal(task), now); err != nil {
+		return core.Task{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return core.Task{}, err
+	}
+	return task, nil
+}
+
+func validateCoordinatorIdentifier(name, value string) error {
+	if !utf8.ValidString(value) {
+		return fmt.Errorf("%s identifier is invalid", name)
+	}
+	return validateBoundedIdentifier(name, value)
+}

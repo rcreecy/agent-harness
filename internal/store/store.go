@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -51,7 +52,7 @@ const MaxArtifactBytes = 16 << 20
 const MaxArtifactCopyBytes = 64 << 20
 
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=foreign_keys(1)&_pragma=busy_timeout(2000)&_pragma=synchronous(FULL)")
+	db, err := openDatabase(path, "_pragma=foreign_keys(1)&_pragma=busy_timeout(2000)&_pragma=synchronous(FULL)")
 	if err != nil {
 		return nil, err
 	}
@@ -73,7 +74,7 @@ func OpenReadOnly(path string) (*Store, error) {
 	if _, err := os.Stat(path); err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro&_pragma=query_only(1)")
+	db, err := openDatabase(path, "mode=ro&_pragma=query_only(1)")
 	if err != nil {
 		return nil, err
 	}
@@ -85,6 +86,22 @@ func OpenReadOnly(path string) (*Store, error) {
 	return s, nil
 }
 func (s *Store) Close() error { return s.db.Close() }
+
+func openDatabase(path, options string) (*sql.DB, error) {
+	if path == "" {
+		return nil, errors.New("database path is required")
+	}
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	uriPath := filepath.ToSlash(absolute)
+	if !strings.HasPrefix(uriPath, "/") {
+		uriPath = "/" + uriPath
+	}
+	uri := url.URL{Scheme: "file", Path: uriPath, RawQuery: options}
+	return sql.Open("sqlite", uri.String())
+}
 
 func (s *Store) RegisterArtifact(projectID, taskID, root, relativePath string) (map[string]any, error) {
 	if projectID == "" || root == "" || relativePath == "" {
@@ -398,7 +415,7 @@ func RestoreWithArtifacts(source, destination, artifactRoot string) error {
 	if err := validateNewDatabasePath(destination); err != nil {
 		return err
 	}
-	db, err := sql.Open("sqlite", "file:"+source+"?mode=ro")
+	db, err := openDatabase(source, "mode=ro")
 	if err != nil {
 		return err
 	}
@@ -451,7 +468,7 @@ func validateNewDatabasePath(path string) error {
 }
 
 func verifyDatabaseIntegrity(path string) error {
-	db, err := sql.Open("sqlite", "file:"+path+"?mode=ro")
+	db, err := openDatabase(path, "mode=ro")
 	if err != nil {
 		return err
 	}
@@ -467,7 +484,7 @@ func verifyDatabaseIntegrity(path string) error {
 }
 
 func markRestoredPaused(path string) error {
-	db, err := sql.Open("sqlite", "file:"+path+"?_pragma=busy_timeout(2000)&_pragma=synchronous(FULL)")
+	db, err := openDatabase(path, "_pragma=busy_timeout(2000)&_pragma=synchronous(FULL)")
 	if err != nil {
 		return err
 	}
@@ -519,7 +536,7 @@ func fileExists(path string) bool {
 }
 
 func verifyArtifactManifests(dbPath, artifactRoot string) error {
-	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro")
+	db, err := openDatabase(dbPath, "mode=ro")
 	if err != nil {
 		return err
 	}

@@ -23,11 +23,8 @@ func main() {
 	if dbPath == "" {
 		dbPath = filepath.Join(os.TempDir(), "agent-harness", "lab.db")
 	}
-	if len(os.Args) < 2 || os.Args[1] != "reconcile" {
-		_ = os.MkdirAll(filepath.Dir(dbPath), 0700)
-	}
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|bootstrap|setup|enroll|activate|demo|status|task|policy|reconcile|outbox|hook|mcp")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|bootstrap|setup|enroll|activate|demo|status|task|policy|coordinator|reconcile|outbox|hook|mcp")
 		os.Exit(2)
 	}
 	if os.Args[1] == "doctor" {
@@ -41,6 +38,13 @@ func main() {
 	}
 	if os.Args[1] == "mcp" {
 		runMCP(dbPath)
+		return
+	}
+	if os.Args[1] == "coordinator" {
+		if err := runCoordinator(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
 		return
 	}
 	if os.Args[1] == "setup" {
@@ -67,6 +71,7 @@ func main() {
 		runReconcileReadOnly(dbPath)
 		return
 	}
+	_ = os.MkdirAll(filepath.Dir(dbPath), 0700)
 	s, err := store.Open(dbPath)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -628,10 +633,36 @@ func runMCP(dbPath string) {
 	f := flag.NewFlagSet("mcp", flag.ExitOnError)
 	project := f.String("project", "", "explicit project scope")
 	db := f.String("db", dbPath, "local database path")
+	coordinatorRoot := f.String("coordinator-root", "", "approved project root for delegated coordinator MCP")
+	grantVersion := f.Int("grant-version", 0, "delegated coordinator grant version")
 	_ = f.Parse(os.Args[2:])
+	if *coordinatorRoot != "" || *grantVersion != 0 {
+		explicitScope := false
+		f.Visit(func(arg *flag.Flag) {
+			explicitScope = explicitScope || arg.Name == "db" || arg.Name == "project"
+		})
+		if explicitScope {
+			fmt.Fprintln(os.Stderr, "coordinator MCP derives its project and database from the approved manifest")
+			os.Exit(2)
+		}
+		server, err := openCoordinatorMCP(*coordinatorRoot, *grantVersion)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		defer server.Store.Close()
+		if err := server.Serve(os.Stdin, os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if strings.TrimSpace(*project) == "" {
 		fmt.Fprintln(os.Stderr, "--project required")
 		os.Exit(2)
+	}
+	if *db == dbPath {
+		_ = os.MkdirAll(filepath.Dir(dbPath), 0700)
 	}
 	s, err := store.Open(*db)
 	if err != nil {

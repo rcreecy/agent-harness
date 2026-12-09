@@ -1,0 +1,160 @@
+package activation
+
+import (
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+)
+
+// CoordinatorBinding derives the database from its installed directory. A
+// manifest can describe an enrollment but cannot redirect this connection.
+type CoordinatorBinding struct {
+	Manifest Manifest
+	Database string
+}
+
+func BindCoordinator(projectRoot string) (CoordinatorBinding, error) {
+	root, err := canonicalRoot(projectRoot)
+	if err != nil {
+		return CoordinatorBinding{}, err
+	}
+	if err := requireDirectCoordinatorPath(root); err != nil {
+		return CoordinatorBinding{}, err
+	}
+	base := os.Getenv("LOCALAPPDATA")
+	if base == "" {
+		base = os.TempDir()
+	}
+	state, err := filepath.Abs(filepath.Join(base, "AgentHarness", "instances", filepath.Base(root)))
+	if err != nil {
+		return CoordinatorBinding{}, err
+	}
+	if err := requireDirectCoordinatorPath(state); err != nil {
+		return CoordinatorBinding{}, err
+	}
+	if containsPath(root, state) || containsPath(state, root) {
+		return CoordinatorBinding{}, errors.New("coordinator state and project directories must be separate")
+	}
+	manifestPath := filepath.Join(state, "manifest.json")
+	if err := requireDirectCoordinatorPath(manifestPath); err != nil {
+		return CoordinatorBinding{}, err
+	}
+	info, err := os.Stat(manifestPath)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 {
+		return CoordinatorBinding{}, errors.New("invalid coordinator manifest file")
+	}
+	m, err := readManifest(manifestPath)
+	if err != nil {
+		return CoordinatorBinding{}, err
+	}
+	if !samePath(m.ProjectRoot, root) || !samePath(m.StateRoot, state) {
+		return CoordinatorBinding{}, errors.New("manifest does not match the coordinator project and state directories")
+	}
+	database := filepath.Join(state, "agent-harness.db")
+	if err := requireDirectCoordinatorPath(database); err != nil {
+		return CoordinatorBinding{}, err
+	}
+	info, err = os.Stat(database)
+	if err != nil || !info.Mode().IsRegular() {
+		return CoordinatorBinding{}, errors.New("coordinator database must be a regular file")
+	}
+	return CoordinatorBinding{Manifest: m, Database: database}, nil
+}
+
+func (b CoordinatorBinding) ApprovedSession() (string, error) {
+	session := b.Manifest.CoordinatorSession
+	if session == "" || !slices.Contains(b.Manifest.ApprovedSessions, session) {
+		return "", errors.New("coordinator control requires an explicitly approved enrollment")
+	}
+	return session, nil
+}
+
+func (b CoordinatorBinding) Workspace(version int) string {
+	return filepath.Join(filepath.Dir(b.Database), fmt.Sprintf("coordinator-%d", version))
+}
+
+func (b CoordinatorBinding) CheckWorkspace(version int) error {
+	expected := b.Workspace(version)
+	if err := requireDirectCoordinatorPath(expected); err != nil {
+		return err
+	}
+	current, err := os.Getwd()
+	if err != nil {
+		return err
+	}
+	if !samePath(expected, current) {
+		return errors.New("coordinator MCP must start in the delegated workspace")
+	}
+	return nil
+}
+
+func (b CoordinatorBinding) PrepareWorkspace(version int) (string, error) {
+	if version < 1 {
+		return "", errors.New("invalid coordinator grant version")
+	}
+	workspace := b.Workspace(version)
+	configDir := filepath.Join(workspace, ".codex")
+	for _, dir := range []string{workspace, configDir} {
+		if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return "", err
+		}
+		if err := requireDirectCoordinatorPath(dir); err != nil {
+			return "", err
+		}
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	config := fmt.Sprintf("[mcp_servers.agent_harness_control]\ncommand = %q\nargs = [\"mcp\", \"--coordinator-root\", %q, \"--grant-version\", \"%d\"]\ncwd = %q\n",
+		executable, b.Manifest.ProjectRoot, version, workspace)
+	path := filepath.Join(configDir, "config.toml")
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
+		if err := requireDirectCoordinatorPath(path); err != nil {
+			return "", err
+		}
+		current, err := os.Open(path)
+		if err != nil {
+			return "", err
+		}
+		defer current.Close()
+		data, err := io.ReadAll(io.LimitReader(current, int64(len(config)+1)))
+		if err != nil || string(data) != config {
+			return "", errors.New("coordinator MCP configuration exists and differs")
+		}
+		return workspace, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	_, writeErr := io.WriteString(file, config)
+	return workspace, errors.Join(writeErr, file.Close())
+}
+
+func requireDirectCoordinatorPath(path string) error {
+	if runtime.GOOS == "windows" {
+		volume := filepath.VolumeName(path)
+		if len(volume) != 2 || volume[1] != ':' || strings.Contains(path[len(volume):], ":") {
+			return errors.New("coordinator path must be on a local drive")
+		}
+	}
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
+	if !samePath(path, resolved) {
+		return errors.New("coordinator path resolves outside its declared location")
+	}
+	return nil
+}
+
+func containsPath(root, other string) bool {
+	relative, err := filepath.Rel(root, other)
+	return err == nil && filepath.IsLocal(relative)
+}

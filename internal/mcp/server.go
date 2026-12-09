@@ -20,6 +20,7 @@ const MaxMessageBytes = 256 * 1024
 type Server struct {
 	Store            *store.Store
 	Project          string
+	Coordinator      *store.CoordinatorGrant
 	RuntimeID        string
 	ProcessID        int
 	ProcessStartedAt string
@@ -111,7 +112,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			"serverInfo":      map[string]string{"name": "agent-harness", "version": "0.1.0"},
 		}, nil
 	case "tools/list":
-		return map[string]interface{}{"tools": []interface{}{
+		available := []interface{}{
 			map[string]interface{}{"name": "project_status", "description": "Read a bounded recovery snapshot of the project configured for this MCP process. No project, task or session ID is required.", "inputSchema": objectSchemaRequired(map[string]string{})},
 			map[string]interface{}{"name": "mission_continue", "description": "Evaluate one durable mission continuation decision for an enrolled coordinator; it never retries unknown delivery or creates work.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "mission_id": "string", "request_id": "string", "session_id": "string"}, "project_id", "mission_id", "request_id", "session_id")},
 			map[string]interface{}{"name": "session_register", "description": "Register this cooperative session provisionally for a project and role; this is not authentication or production approval.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "role": "string"}, "project_id", "session_id", "role")},
@@ -126,7 +127,20 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			map[string]interface{}{"name": "task_checkpoint", "description": "Record a bounded checkpoint for a registered assignment.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "payload": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "payload")},
 			map[string]interface{}{"name": "evidence_submit", "description": "Submit bounded evidence for a registered assignment.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "kind": "string", "assurance": "string", "outcome": "string", "digest": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "kind", "assurance", "outcome", "digest")},
 			map[string]interface{}{"name": "acceptance_evaluate", "description": "Commit acceptance for a registered assignment and observed evidence.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "evidence_id": "string", "commit": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "evidence_id", "commit")},
-		}}, nil
+		}
+		if s.Coordinator != nil {
+			readTools := available[:0]
+			for _, tool := range available {
+				if coordinatorReadTool(tool.(map[string]interface{})["name"].(string)) {
+					readTools = append(readTools, tool)
+				}
+			}
+			available = readTools
+			if s.Coordinator.ProjectID == s.Project {
+				available = append(available, s.coordinatorTools()...)
+			}
+		}
+		return map[string]interface{}{"tools": available}, nil
 	case "tools/call":
 		var envelope map[string]json.RawMessage
 		if err := json.Unmarshal(raw, &envelope); err != nil {
@@ -153,6 +167,13 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			Name      string
 			Arguments map[string]interface{}
 		}{Name: name, Arguments: arguments}
+		switch p.Name {
+		case "coordinator_context", "coordinator_task_admit", "coordinator_set_concurrency":
+			return s.callCoordinatorTool(p.Name, argsRaw)
+		}
+		if s.Coordinator != nil && !coordinatorReadTool(p.Name) {
+			return nil, errors.New("shared worker tools are unavailable on a delegated coordinator connection")
+		}
 		if p.Name == "project_status" {
 			if len(p.Arguments) != 0 {
 				return nil, errors.New("project_status takes no arguments")

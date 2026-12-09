@@ -32,6 +32,7 @@ Transport supplies its observed caller/session binding separately from payload; 
 | `agent-harness task admit --project <id> --objective <text> --gate <id> --confirm` | Admit a standalone task or use `--mission <id>` to append to an existing open mission. Repeat `--depends-on <task-id>` for existing tasks in that mission. The task remains PENDING until all prerequisites are accepted. |
 | `agent-harness policy get --project <id>` | Read configured concurrency and policy version. |
 | `agent-harness policy set-concurrency --project <id> --expected-version <version> --limit <1-4> --confirm` | Change the limit for future assignment claims. A lower limit preserves existing owners. |
+| `agent-harness coordinator status|enable|revoke --project-root <path>` | Inspect, issue, or revoke explicit delegation. Enable takes one existing mission, a concurrency ceiling, the current grant version, and confirmation. Revoke takes the current grant version and confirmation. |
 | `agent-harness session enroll ...` | Explicit operator enrollment of observed native session and allowed role; reconcile actual runtime identity before use |
 | `session_register` | Cooperative provisional session/role registration; never authenticates identity or grants production trust |
 | `agent-harness reconcile --project <id> --trigger <id>` | Bounded idempotent pass; no new grant; manual or verified scheduler-triggered |
@@ -52,6 +53,9 @@ Use protocol-compatible names such as `mission_get` (not arbitrary punctuation) 
 | Tool | Effect | Input and output semantics |
 |---|---|---|
 | `project_status` | Read | No arguments. Uses the MCP instance's configured project. Returns bounded mission, task, live assignment, registration and recent task event summaries, plus task counts and local dispatch mode. Each list reports row/byte truncation and records flag omitted oversized fields. Registration and assignment fields describe stored state. Shared MCP omits native session and assignment IDs. |
+| `coordinator_context` | Read, delegated connection | No arguments. Returns the configured project and mission, grant version, ceiling and current availability. |
+| `coordinator_task_admit` | Mutate, delegated connection | Bounded objective, required gate, role, request ID and optional same-mission prerequisites. Validates the current grant. Identical replay returns the original task under a current grant for that mission. |
+| `coordinator_set_concurrency` | Mutate, delegated connection | Expected policy version and limit within the current grant ceiling. Applies to future assignments. |
 | `mission_get` | Read | project/mission ID -> versioned contract, constraints, concise state |
 | `task_get` | Read | task ID -> gates, ownership, checkpoint, blockers |
 | `status_get` | Read | project ID -> compact status and confidence |

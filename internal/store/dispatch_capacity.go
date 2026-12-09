@@ -71,14 +71,41 @@ func (s *Store) SetProjectConcurrency(projectID string, expectedVersion, limit i
 	if err := validateBoundedIdentifier("project", projectID); err != nil {
 		return nil, err
 	}
-	if expectedVersion < 1 || limit < 1 || limit > instanceConcurrencyLimit {
-		return nil, errors.New("concurrency requires a positive expected version and a limit from 1 through 4")
-	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
+	result, err := setProjectConcurrency(tx, projectID, expectedVersion, limit)
+	if err != nil {
+		return nil, err
+	}
+	return result, tx.Commit()
+}
+
+func (s *Store) CoordinatorSetConcurrency(grant CoordinatorGrant, expectedVersion, limit int) (map[string]int, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if _, err := requireCoordinatorGrant(tx, grant); err != nil {
+		return nil, err
+	}
+	if limit > grant.MaxConcurrency {
+		return nil, errors.New("concurrency exceeds the coordinator grant")
+	}
+	result, err := setProjectConcurrency(tx, grant.ProjectID, expectedVersion, limit)
+	if err != nil {
+		return nil, err
+	}
+	return result, tx.Commit()
+}
+
+func setProjectConcurrency(tx *sql.Tx, projectID string, expectedVersion, limit int) (map[string]int, error) {
+	if expectedVersion < 1 || limit < 1 || limit > instanceConcurrencyLimit {
+		return nil, errors.New("concurrency requires a positive expected version and a limit from 1 through 4")
+	}
 	policy, err := readProjectConcurrency(tx, projectID)
 	if err != nil {
 		return nil, err
@@ -101,9 +128,6 @@ func (s *Store) SetProjectConcurrency(projectID string, expectedVersion, limit i
 	payload := Marshal(map[string]any{"project_id": projectID, "limit": policy.Limit, "version": policy.Version})
 	if _, err := tx.Exec(`INSERT INTO events(id,kind,payload,created_at) VALUES(?,'PROJECT_CONCURRENCY_CHANGED',?,?)`,
 		core.NewID(), payload, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return policy.values(), nil

@@ -1,0 +1,73 @@
+package mcp
+
+import (
+	"encoding/json"
+	"strings"
+	"testing"
+
+	"agent-harness/internal/store"
+)
+
+func TestCoordinatorToolsRequireLiveGrantOnDedicatedConnection(t *testing.T) {
+	db := newTestStore(t)
+	defer db.Close()
+	mission, _, err := db.AdmitProjectTask("lab", "initial task", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnrollSessionForProject("coordinator-native-binding", "lab"); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorGrant("lab", mission.MissionID, "coordinator-native-binding", 0, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := &Server{Store: db, Project: "lab"}
+	coordinator := &Server{Store: db, Project: "lab", Coordinator: &grant}
+	admission := json.RawMessage(`{"name":"coordinator_task_admit","arguments":{"request_id":"new-task","objective":"coordinated task","required_gate":"TEST","role":"implementation"}}`)
+	workerTools, err := worker.dispatch("tools/list", nil)
+	if err != nil || strings.Contains(store.Marshal(workerTools), "coordinator_task_admit") {
+		t.Fatal("worker connection exposed privileged tools")
+	}
+	if _, err := worker.dispatch("tools/call", admission); err == nil {
+		t.Fatal("worker connection admitted a privileged task")
+	}
+	coordinatorTools, err := coordinator.dispatch("tools/list", nil)
+	if err != nil || !strings.Contains(store.Marshal(coordinatorTools), "coordinator_task_admit") ||
+		strings.Contains(store.Marshal(coordinatorTools), `"name":"mission_continue"`) {
+		t.Fatal("authorized connection did not discover delegated tools")
+	}
+	legacy := json.RawMessage(`{"name":"mission_continue","arguments":{"project_id":"lab","mission_id":"` + mission.MissionID + `","session_id":"coordinator-native-binding","request_id":"outside-grant"}}`)
+	if _, err := coordinator.dispatch("tools/call", legacy); err == nil {
+		t.Fatal("delegated connection fell through to a cooperative mutation")
+	}
+	context, err := coordinator.dispatch("tools/call", json.RawMessage(`{"name":"coordinator_context","arguments":{}}`))
+	if err != nil || strings.Contains(store.Marshal(context), "coordinator-native-binding") {
+		t.Fatalf("unexpected coordinator context: %v, %v", context, err)
+	}
+	for _, limit := range []string{"4", "3"} {
+		req := json.RawMessage(`{"name":"coordinator_set_concurrency","arguments":{"expected_version":1,"limit":` + limit + `}}`)
+		_, err := coordinator.dispatch("tools/call", req)
+		if (limit == "4") != (err != nil) {
+			t.Fatalf("unexpected policy outcome for limit %s: %v", limit, err)
+		}
+	}
+	first, err := coordinator.dispatch("tools/call", admission)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, err := coordinator.dispatch("tools/call", admission)
+	if err != nil || store.Marshal(first) != store.Marshal(replay) {
+		t.Fatalf("admission replay changed result: %v", err)
+	}
+	if _, err := db.RevokeCoordinatorGrant("lab", grant.Version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := coordinator.dispatch("tools/call", admission); err == nil {
+		t.Fatal("running MCP process accepted a revoked grant")
+	}
+	policy, err := db.ProjectConcurrency("lab")
+	if err != nil || policy["limit"] != 3 || policy["version"] != 2 {
+		t.Fatalf("unexpected persisted policy: %v, %v", policy, err)
+	}
+}
