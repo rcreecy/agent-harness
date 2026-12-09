@@ -48,6 +48,7 @@ Use protocol-compatible names such as `mission_get` (not arbitrary punctuation) 
 
 | Tool | Effect | Input and output semantics |
 |---|---|---|
+| `project_status` | Read | No arguments. Uses the MCP instance's configured project. Returns bounded mission, task, live assignment, registration and recent task event summaries, plus task counts and local dispatch mode. Each list reports row/byte truncation and records flag omitted oversized fields. Registration and assignment fields describe stored state. Shared MCP omits native session and assignment IDs. |
 | `mission_get` | Read | project/mission ID -> versioned contract, constraints, concise state |
 | `task_get` | Read | task ID -> gates, ownership, checkpoint, blockers |
 | `status_get` | Read | project ID -> compact status and confidence |

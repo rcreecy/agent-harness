@@ -112,6 +112,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		}, nil
 	case "tools/list":
 		return map[string]interface{}{"tools": []interface{}{
+			map[string]interface{}{"name": "project_status", "description": "Read a bounded recovery snapshot of the project configured for this MCP process. No project, task or session ID is required.", "inputSchema": objectSchemaRequired(map[string]string{})},
 			map[string]interface{}{"name": "mission_continue", "description": "Evaluate one durable mission continuation decision for an enrolled coordinator; it never retries unknown delivery or creates work.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "mission_id": "string", "request_id": "string", "session_id": "string"}, "project_id", "mission_id", "request_id", "session_id")},
 			map[string]interface{}{"name": "session_register", "description": "Register this cooperative session provisionally for a project and role; this is not authentication or production approval.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "role": "string"}, "project_id", "session_id", "role")},
 			map[string]interface{}{"name": "reconcile_get", "description": "List bounded READY work for the registered session role.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "limit": "string"}, "project_id", "session_id", "limit")},
@@ -152,6 +153,17 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			Name      string
 			Arguments map[string]interface{}
 		}{Name: name, Arguments: arguments}
+		if p.Name == "project_status" {
+			if len(p.Arguments) != 0 {
+				return nil, errors.New("project_status takes no arguments")
+			}
+			snapshot, err := s.Store.ProjectSnapshot(s.Project)
+			if err != nil {
+				return nil, err
+			}
+			snapshot.RedactSessionBindings()
+			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(snapshot)}}, "isError": false}, nil
+		}
 		if p.Name != "mission_continue" && p.Name != "session_register" && p.Name != "reconcile_get" && p.Name != "task_claim" && p.Name != "task_writer_heartbeat" && p.Name != "task_delivery_ack" && p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" && p.Name != "acceptance_evaluate" {
 			return nil, errors.New("tool is not available")
 		}
@@ -449,7 +461,11 @@ func objectSchemaRequired(properties map[string]string, required ...string) map[
 	for k, v := range properties {
 		props[k] = map[string]string{"type": v}
 	}
-	return map[string]interface{}{"type": "object", "properties": props, "required": required, "additionalProperties": false}
+	schema := map[string]interface{}{"type": "object", "properties": props, "additionalProperties": false}
+	if len(required) > 0 {
+		schema["required"] = required
+	}
+	return schema
 }
 
 func rawID(raw json.RawMessage) interface{} {

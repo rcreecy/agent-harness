@@ -1,0 +1,214 @@
+package store
+
+import (
+	"fmt"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"agent-harness/internal/core"
+)
+
+func TestProjectSnapshotRecoversScopedStateAfterRestart(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	mission, task, err := s.AdmitProjectTask("project", "visible objective", "GATE")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnrollSessionForProject("project-coordinator", "project"); err != nil {
+		t.Fatal(err)
+	}
+	assignment, err := s.Claim(task.ID, "project-coordinator", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Checkpoint(assignment, `{"private":"checkpoint sentinel"}`); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AdmitProjectTask("other-project", "other objective sentinel", "OTHER-GATE"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnrollSessionForProject("other session sentinel", "other-project"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE events SET payload='event payload sentinel', created_at=CASE kind
+		WHEN 'CHECKPOINT_HANDOFF' THEN '2026-12-09T00:00:00.11Z'
+		WHEN 'TASK_CLAIMED' THEN '2026-12-09T00:00:00.1Z'
+		ELSE '2026-12-09T00:00:00Z' END WHERE task_id=?`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.PauseDispatch(); err != nil {
+		t.Fatal(err)
+	}
+	before, err := s.ProjectSnapshot("project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if before.DispatchMode != "PAUSED" || !reflect.DeepEqual(before.TaskStates, map[string]int{core.Verifying: 1}) {
+		t.Fatalf("unexpected dispatch or task state: %+v", before)
+	}
+	if len(before.Missions.Items) != 1 || before.Missions.Items[0].ID != mission.MissionID ||
+		len(before.Tasks.Items) != 1 || before.Tasks.Items[0].ID != task.ID ||
+		len(before.Assignments.Items) != 1 || before.Assignments.Items[0].ID != assignment.ID ||
+		before.Assignments.Items[0].SessionID != "project-coordinator" ||
+		len(before.Sessions.Items) != 1 || before.Sessions.Items[0].ID != "project-coordinator" {
+		t.Fatalf("project recovery records are missing or unscoped: %+v", before)
+	}
+	if len(before.Events.Items) != 3 || before.Events.Items[0].Kind != "CHECKPOINT_HANDOFF" {
+		t.Fatalf("expected a recent scoped task timeline: %+v", before.Events)
+	}
+	encoded := Marshal(before)
+	for _, forbidden := range []string{"sentinel", "other-project", `"authority"`, `"payload"`} {
+		if strings.Contains(encoded, forbidden) {
+			t.Fatalf("snapshot included unrelated or private data: %q", forbidden)
+		}
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	readOnly, err := OpenReadOnly(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readOnly.Close()
+	after, err := readOnly.ProjectSnapshot("project")
+	if err != nil || !reflect.DeepEqual(before, after) {
+		t.Fatalf("read-only restart changed the recovery view: %+v, %v", after, err)
+	}
+}
+
+func TestProjectSnapshotBoundsRecentRecords(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	objective := strings.Repeat("文", projectSnapshotObjectiveChars+1)
+	for i := 0; i < projectSnapshotLimit+2; i++ {
+		missionID := fmt.Sprintf("mission-%02d", i)
+		mission := core.Mission{ProjectID: "project", MissionID: missionID, Objective: objective, Authority: "fixture", PolicyVersion: 1}
+		task := core.Task{ID: fmt.Sprintf("task-%02d", i), MissionID: missionID, Objective: objective, RequiredGate: "GATE", Version: 1}
+		if err := s.Admit(mission, task); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.EnrollSessionForProjectRole(fmt.Sprintf("worker-%02d", i), "project", core.RoleImplementation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, table := range []string{"missions", "tasks", "sessions", "events"} {
+		if _, err := s.db.Exec(`UPDATE ` + table + ` SET created_at='2026-12-09T00:00:00Z'`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view, err := s.ProjectSnapshot("project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertTruncatedPage := func(name string, size int, truncated bool) {
+		t.Helper()
+		if size != projectSnapshotLimit || !truncated {
+			t.Errorf("%s has %d records and truncated=%t", name, size, truncated)
+		}
+	}
+	assertTruncatedPage("missions", len(view.Missions.Items), view.Missions.Truncated)
+	assertTruncatedPage("tasks", len(view.Tasks.Items), view.Tasks.Truncated)
+	assertTruncatedPage("sessions", len(view.Sessions.Items), view.Sessions.Truncated)
+	assertTruncatedPage("events", len(view.Events.Items), view.Events.Truncated)
+	if t.Failed() {
+		return
+	}
+	if view.TaskStates[core.Ready] != projectSnapshotLimit+2 || view.Tasks.Items[0].ID != fmt.Sprintf("task-%02d", projectSnapshotLimit+1) ||
+		!view.Tasks.Items[0].ObjectiveTruncated || !view.Missions.Items[0].ObjectiveTruncated ||
+		view.Tasks.Items[0].Objective != strings.Repeat("文", projectSnapshotObjectiveChars) {
+		t.Fatalf("counts, deterministic ordering, or objective clipping failed: %+v", view.Tasks.Items[0])
+	}
+	if len(view.Assignments.Items) != 0 || view.Assignments.Items == nil || view.Assignments.Truncated {
+		t.Fatalf("expected a non-nil empty assignment page: %+v", view.Assignments)
+	}
+}
+
+func TestProjectSnapshotTruncatesPagesBySerializedSize(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for range projectSnapshotLimit {
+		if _, _, err := s.AdmitProjectTask("project", strings.Repeat("<", 500), strings.Repeat(">", 256)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view, err := s.ProjectSnapshot("project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.TaskStates[core.Ready] != projectSnapshotLimit || !view.Tasks.Truncated || !view.Missions.Truncated {
+		t.Fatalf("expected complete totals and truncated detail: %+v", view.TaskStates)
+	}
+	if len(view.Tasks.Items) == 0 || len(view.Missions.Items) == 0 || len(Marshal(view)) > projectSnapshotMaxBytes {
+		t.Fatal("snapshot lost all details or exceeded the byte limit")
+	}
+}
+
+func TestProjectSnapshotOmitsOversizedLegacyFields(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	legacyValue := strings.Repeat("界", projectSnapshotMaxBytes)
+	boundaryValue := strings.Repeat("x", projectSnapshotFieldBytes)
+	execFixture := func(query string, args ...any) {
+		t.Helper()
+		if _, err := s.db.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	execFixture(`INSERT INTO missions(id,project_id,objective,authority,policy_version,status,version,created_at)
+		VALUES(?,'project','mission objective','fixture',1,?,1,'2026-12-09T00:00:00Z')`, legacyValue, legacyValue)
+	execFixture(`INSERT INTO tasks(id,mission_id,objective,state,version,generation,required_gate,required_role,created_at)
+		VALUES(?,?,'task objective',?,1,1,?,?,'2026-12-09T00:00:00Z')`, legacyValue, legacyValue, legacyValue, legacyValue, legacyValue)
+	execFixture(`INSERT INTO tasks(id,mission_id,objective,state,version,generation,required_gate,created_at)
+		VALUES('normal-task',?,'task objective','READY',1,0,?,'2026-12-09T00:00:01Z')`, legacyValue, boundaryValue)
+	execFixture(`INSERT INTO sessions(id,project_id,status,role,created_at)
+		VALUES(?,'project',?,?,'2026-12-09T00:00:00Z')`, legacyValue, legacyValue, legacyValue)
+	execFixture(`INSERT INTO assignments(id,task_id,session_id,generation,state,created_at)
+		VALUES(?,?,?,1,'HANDOFF','2026-12-09T00:00:00Z')`, legacyValue, legacyValue, legacyValue)
+	execFixture(`INSERT INTO events(id,kind,task_id,assignment_id,generation,payload,created_at)
+		VALUES(?,?,?,?,1,'{}',?)`, legacyValue, legacyValue, legacyValue, legacyValue, legacyValue)
+	execFixture(`UPDATE runtime_state SET value=? WHERE key='dispatch_mode'`, legacyValue)
+
+	view, err := s.ProjectSnapshot("project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !view.DetailsOmitted || view.DispatchMode != "" || !reflect.DeepEqual(view.TaskStates, map[string]int{"READY": 1, "UNKNOWN": 1}) {
+		t.Fatalf("unbounded dispatch mode or task state: %+v", view.TaskStates)
+	}
+	if len(view.Missions.Items) != 1 || len(view.Tasks.Items) != 2 || len(view.Assignments.Items) != 1 || len(view.Sessions.Items) != 1 || len(view.Events.Items) != 1 {
+		t.Fatal("legacy metadata prevented otherwise readable records from appearing")
+	}
+	mission, task := view.Missions.Items[0], view.Tasks.Items[1]
+	if !mission.DetailsOmitted || mission.ID != "" || mission.Status != "" || mission.Objective != "mission objective" ||
+		!task.DetailsOmitted || task.ID != "" || task.MissionID != "" || task.State != "" || task.RequiredGate != "" || task.RequiredRole != "" {
+		t.Fatal("mission or task exposed a partial legacy value or lost usable details")
+	}
+	if normalTask := view.Tasks.Items[0]; normalTask.ID != "normal-task" || normalTask.RequiredGate != boundaryValue || !normalTask.DetailsOmitted {
+		t.Fatal("fields at the maximum size must remain readable alongside omitted links")
+	}
+	assignment, session, event := view.Assignments.Items[0], view.Sessions.Items[0], view.Events.Items[0]
+	if !assignment.DetailsOmitted || assignment.ID != "" || assignment.TaskID != "" || assignment.SessionID != "" || assignment.State != "HANDOFF" ||
+		!session.DetailsOmitted || session.ID != "" || session.Role != "" || session.Status != "" ||
+		!event.DetailsOmitted || event.ID != "" || event.TaskID != "" || event.AssignmentID != "" || event.Kind != "" || event.CreatedAt != "" {
+		t.Fatal("assignment, session, or event exposed a partial legacy value or lost usable details")
+	}
+	if encoded := Marshal(view); len(encoded) > 4096 || strings.Contains(encoded, "界") || strings.Contains(encoded, `"mission_id":`) {
+		t.Fatal("the response serialized oversized or omitted details")
+	}
+}

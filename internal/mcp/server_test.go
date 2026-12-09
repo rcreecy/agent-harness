@@ -423,6 +423,42 @@ func TestToolCallWithoutRequestIDDoesNotMutate(t *testing.T) {
 	}
 }
 
+func TestProjectStatusDiscoversConfiguredProjectWithoutIDs(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	if err := s.EnrollSessionForProject("sensitive-session-binding", "lab"); err != nil {
+		t.Fatal(err)
+	}
+	_, task, err := s.AdmitProjectTask("lab", "local objective", "IMPLEMENTATION")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignment, err := s.Claim(task.ID, "sensitive-session-binding", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.AdmitProjectTask("other", "foreign objective", "IMPLEMENTATION"); err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{Store: s, Project: "lab"}
+	requests := `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}
+{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"project_status","arguments":{}}}
+{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"project_status","arguments":{"project_id":"other"}}}
+`
+	var result strings.Builder
+	if err := server.Serve(strings.NewReader(requests), &result); err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(result.String()), "\n")
+	if len(lines) != 3 || !strings.Contains(lines[0], `"name":"project_status"`) ||
+		!strings.Contains(lines[1], "local objective") || strings.Contains(lines[1], "foreign objective") ||
+		!strings.Contains(lines[1], task.ID) || strings.Contains(lines[1], assignment.ID) ||
+		strings.Contains(lines[1], "sensitive-session-binding") ||
+		!strings.Contains(lines[2], "takes no arguments") {
+		t.Fatalf("unexpected project discovery result: %s", result.String())
+	}
+}
+
 func newTestStore(t *testing.T) *store.Store {
 	t.Helper()
 	s, err := store.Open(t.TempDir() + "\\mcp.db")

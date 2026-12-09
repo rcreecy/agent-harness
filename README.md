@@ -185,6 +185,7 @@ Run a project-scoped stdio MCP server:
 
 The read-only MCP surface includes:
 
+- `project_status` — bounded project recovery snapshot without task or session arguments;
 - `status_get` / `task_get` — project-scoped task state;
 - `observation_get` — latest metadata-only hook observation for an enrolled session;
 - `knowledge_query` — provenance-bearing proposed knowledge.
