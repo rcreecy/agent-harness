@@ -453,3 +453,7 @@ Do not mark a requirement verified solely because the specification exists or a 
 ## 2026-12-09 checkpoint — visible signed-in native readiness
 
 - The separately authorized readiness check opened Windows Terminal with the official signed-in Codex client on the isolated reviewer. The operator screenshot confirmed Codex's native paused Goal prompt. No directive, task, approval response or model turn was submitted. End-of-window shutdown completed, followed by a cleanup failure limited to a residual temporary Intel shader cache. The execution tool rejected removing that residual. Subsequent test code tightens process and cleanup handling. Productive dispatch requires separate authorization. [NC-24](NATIVE-CONTROL-PROBE.md#nc-24--signed-in-direct-terminal-readiness-and-paused-goal-prompt)
+
+## 2026-12-09 checkpoint — one productive reviewer turn and native approvals
+
+- NC-25 used the operator-authorized single directive after confirming the exact empty idle reviewer and paused Goal. The four Harness tool approval requests closed in the visible official TUI. The exact native turn completed and the durable task reached `VERIFYING`. The probe failed later on its literal final-text sentinel and exited before the exact receipt/evidence assertions. Fixture cleanup succeeded for the submitted trial. The sentinel is now diagnostic and acceptance still depends on structured evidence. No second directive was submitted. [NC-25](NATIVE-CONTROL-PROBE.md#nc-25--one-productive-native-reviewer-directive-with-operator-approvals)

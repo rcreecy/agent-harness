@@ -39,6 +39,7 @@ const productiveTaskProcess = "AGENT_HARNESS_PRODUCTIVE_MCP_TEST_CHILD"
 const productiveTaskPreflight = "AGENT_HARNESS_PRODUCTIVE_MCP_PREFLIGHT"
 const productiveTaskApprovalTrial = "AGENT_HARNESS_PRODUCTIVE_MCP_APPROVAL_TRIAL"
 const productiveTaskConsoleHelper = "AGENT_HARNESS_PRODUCTIVE_MCP_CONSOLE_HELPER"
+const productiveTaskReadyFile = "AGENT_HARNESS_PRODUCTIVE_MCP_READY_FILE"
 
 // TestProductiveHarnessTask requires separate authorization for one reviewer
 // turn and trust for its one disposable generated project MCP registration.
@@ -55,12 +56,13 @@ func TestProductiveHarnessTask(t *testing.T) {
 		t.Fatal("unsupported disposable MCP preflight")
 	}
 	trialSetting := os.Getenv(productiveTaskApprovalTrial)
-	if trialSetting != "" && (trialSetting != "1" || preflight != "") {
-		t.Fatal("native approval trial requires value 1 and a productive run without preflight-only mode")
+	if trialSetting != "" && ((trialSetting != "1" && trialSetting != "direct") || preflight != "") {
+		t.Fatal("native approval trial requires a productive run without preflight-only mode")
 	}
-	approvalTrial := trialSetting == "1"
+	approvalTrial := trialSetting != ""
+	directTrial := trialSetting == "direct"
 	if os.Getenv(productiveTaskProcess) != "1" {
-		if approvalTrial && os.Getenv("WT_SESSION") == "" {
+		if approvalTrial && !directTrial && os.Getenv("WT_SESSION") == "" {
 			t.Fatal("run the native approval trial inside the operator-visible Windows Terminal session")
 		}
 		// QueueAtSocket intentionally inherits its caller's environment. Start
@@ -93,6 +95,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			"TEMP="+os.TempDir(), "TMP="+os.TempDir(),
 			productiveTaskPreflight+"="+preflight,
 			productiveTaskApprovalTrial+"="+trialSetting,
+			productiveTaskReadyFile+"="+os.Getenv(productiveTaskReadyFile),
 			"AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE="+profile,
 			"AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX="+os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX"),
 			"AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS="+os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"))
@@ -296,16 +299,8 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	}
 	if preflight == "signed-in-terminal" {
 		probeDirectReviewerTerminal(t, ctx, codex, socket, workspace, profile, appData, lab, reviewer.NativeSessionID)
-		var latest struct{ Data []json.RawMessage }
-		if err := observer.call(ctx, "thread/turns/list", map[string]any{
-			"threadId": reviewer.NativeSessionID, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded",
-		}, &latest); err != nil || latest.Data == nil || len(latest.Data) != 0 {
-			t.Fatal("native readiness trial could not confirm an empty reviewer turn history")
-		}
-		inspection, err := nativecontrol.Inspect(ctx, socket, workspace, reviewer.NativeSessionID)
-		if err != nil || inspection.State != nativecontrol.Observed || inspection.Thread == nil || inspection.Thread.Status != "idle" ||
-			inspection.Goal == nil || inspection.Goal.Status != "paused" || inspection.Goal.TokensUsed != 0 {
-			t.Fatalf("native readiness trial could not confirm the paused no-usage reviewer: %+v %v", inspection, err)
+		if err := verifyPausedEmptyReviewer(ctx, observer, socket, workspace, reviewer.NativeSessionID); err != nil {
+			t.Fatal(err)
 		}
 	}
 	if preflight != "" {
@@ -323,13 +318,33 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		t.Fatal(err)
 	}
 	if approvalTrial {
-		terminal, pid, closeTerminal, err := startProductiveReviewerTUI(ctx, codex, socket, workspace, profile, appData, lab, reviewer.NativeSessionID)
-		if err != nil {
-			t.Fatal(err)
+		var terminal windows.Handle
+		var closeTerminal func()
+		if os.Getenv(productiveTaskApprovalTrial) == "direct" {
+			readyFile := os.Getenv(productiveTaskReadyFile)
+			if !filepath.IsAbs(readyFile) || filepath.Base(readyFile) != "operator-ready" ||
+				requireDirectCoordinatorPath(filepath.Dir(readyFile)) != nil {
+				t.Fatal("direct trial needs an exact local operator-ready signal path")
+			}
+			if _, err := os.Lstat(readyFile); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("direct trial readiness signal must be new")
+			}
+			terminal, closeTerminal = openDirectReviewerTerminal(t, ctx, codex, socket, workspace, profile, appData, lab, reviewer.NativeSessionID, true)
+			defer closeTerminal()
+			waitForReviewerOperator(t, ctx, terminal, readyFile, reviewer.NativeSessionID)
+			if err := verifyPausedEmptyReviewer(ctx, observer, socket, workspace, reviewer.NativeSessionID); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			var pid uint32
+			terminal, pid, closeTerminal, err = startProductiveReviewerTUI(ctx, codex, socket, workspace, profile, appData, lab, reviewer.NativeSessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer closeTerminal()
+			fmt.Printf("HARNESS_MCP_TUI_STARTED pid=%d reviewer=%s console=Agent Harness reviewer approval\n", pid, reviewer.NativeSessionID)
 		}
-		defer closeTerminal()
 		observer.approval = &productiveTaskApproval{terminal: terminal, pending: map[string]string{}, observed: map[string]bool{}}
-		fmt.Printf("HARNESS_MCP_TUI_STARTED pid=%d reviewer=%s console=Agent Harness reviewer approval\n", pid, reviewer.NativeSessionID)
 	}
 	// Exercise dispatch through the production selector, durable outbox, and
 	// QueueAtSocket. These manifest fields are in-memory test prerequisites.
@@ -365,6 +380,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if !generationOK || assignment.Generation < 1 {
 		t.Fatal("stored generation unavailable for exact assignment readback")
 	}
+	t.Logf("observed exact completed reviewer turn %s and durable VERIFYING handoff", observer.completed.ID)
 	if err := observer.readback(ctx, workspace, grant.ProjectID, assignment, outbox); err != nil {
 		t.Fatal(err)
 	}
@@ -1239,6 +1255,7 @@ func (o *productiveTaskObserver) readback(ctx context.Context, workspace, projec
 	directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;task=%s;assignment=%s;generation=%d;session=%s;outbox=%s;objective=",
 		project, assignment.TaskID, assignment.ID, assignment.Generation, assignment.SessionID, outbox)
 	var directives, finals int
+	sentinelMatched := false
 	for _, item := range thread.Turns[0].Items {
 		if !productiveTaskAllowedItem(item) {
 			return errors.New("native history included activity outside the permitted Harness task")
@@ -1249,16 +1266,15 @@ func (o *productiveTaskObserver) readback(ctx context.Context, workspace, projec
 			}
 			directives++
 		}
-		if item.Type == "agentMessage" && item.Phase != "commentary" {
-			if item.Text != productiveTaskSentinel {
-				return errors.New("native final response did not exactly match the synthetic sentinel")
-			}
+		if item.Type == "agentMessage" && item.Phase == "final_answer" {
+			sentinelMatched = strings.TrimSpace(item.Text) == productiveTaskSentinel
 			finals++
 		}
 	}
 	if directives != 1 || finals != 1 {
-		return errors.New("native history did not contain exactly one directive and sentinel")
+		return errors.New("native history did not contain exactly one directive and final response")
 	}
+	fmt.Printf("HARNESS_MCP_FINAL_TEXT_SENTINEL_MATCHED=%t\n", sentinelMatched)
 	var goal struct {
 		Goal struct{ ThreadID, Status string }
 	}

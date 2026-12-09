@@ -4,8 +4,8 @@ package activation
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -15,10 +15,87 @@ import (
 	"testing"
 	"time"
 
+	"agent-harness/internal/nativecontrol"
 	"golang.org/x/sys/windows"
 )
 
+func waitForReviewerOperator(t *testing.T, ctx context.Context, terminal windows.Handle, readyFile, reviewer string) {
+	t.Helper()
+	poll := time.NewTicker(125 * time.Millisecond)
+	defer poll.Stop()
+	deadline := time.NewTimer(120 * time.Second)
+	defer deadline.Stop()
+	for {
+		if state, err := windows.WaitForSingleObject(terminal, 0); err != nil || state != uint32(windows.WAIT_TIMEOUT) {
+			var exit uint32
+			_ = windows.GetExitCodeProcess(terminal, &exit)
+			t.Fatalf("native reviewer exited before operator readiness (code %d)", exit)
+		}
+		if data, err := os.ReadFile(readyFile); err == nil {
+			if string(data) != reviewer {
+				t.Fatal("operator readiness did not identify the exact reviewer")
+			}
+			return
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("cannot read operator readiness")
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("native trial expired before operator readiness")
+		case <-deadline.C:
+			t.Fatal("native trial timed out before operator readiness")
+		case <-poll.C:
+		}
+	}
+}
+
+func verifyPausedEmptyReviewer(ctx context.Context, observer *productiveTaskObserver, socket, workspace, reviewer string) error {
+	var latest struct{ Data []json.RawMessage }
+	if err := observer.call(ctx, "thread/turns/list", map[string]any{
+		"threadId": reviewer, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded",
+	}, &latest); err != nil || latest.Data == nil || len(latest.Data) != 0 {
+		return errors.New("native trial could not confirm an empty reviewer turn history")
+	}
+	inspection, err := nativecontrol.Inspect(ctx, socket, workspace, reviewer)
+	if err != nil || inspection.State != nativecontrol.Observed || inspection.Thread == nil || inspection.Thread.Status != "idle" ||
+		inspection.Goal == nil || inspection.Goal.Status != "paused" || inspection.Goal.TokensUsed != 0 {
+		return errors.New("native trial could not confirm the paused no-usage reviewer")
+	}
+	return nil
+}
+
 func probeDirectReviewerTerminal(t *testing.T, ctx context.Context, codex, socket, workspace, profile, appData, lab, reviewer string) {
+	t.Helper()
+	process, closeTerminal := openDirectReviewerTerminal(t, ctx, codex, socket, workspace, profile, appData, lab, reviewer, false)
+	defer closeTerminal()
+	exitPath := filepath.Join(lab, "terminal-exit")
+	window := time.NewTimer(47 * time.Second)
+	defer window.Stop()
+	poll := time.NewTicker(100 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		select {
+		case <-window.C:
+			t.Fatal("disposable terminal did not record its bounded exit")
+		case <-ctx.Done():
+			t.Fatal("native readiness observation expired")
+		case <-poll.C:
+			if raw, err := os.ReadFile(exitPath); err == nil && len(raw) < 16 {
+				code, err := strconv.Atoi(strings.TrimSpace(string(raw)))
+				if err != nil || (code != 0 && code != 124) {
+					t.Fatalf("the native client did not return a readiness exit: %d, %v", code, err)
+				}
+				if state, err := windows.WaitForSingleObject(process, 0); err != nil || state != windows.WAIT_OBJECT_0 {
+					t.Fatal("native process has no confirmed exit")
+				}
+				t.Logf("native readiness terminal recorded exit %d", code)
+				return
+			}
+		}
+	}
+}
+
+func openDirectReviewerTerminal(t *testing.T, ctx context.Context, codex, socket, workspace, profile, appData, lab, reviewer string, productive bool) (windows.Handle, func()) {
 	t.Helper()
 	terminal, err := exec.LookPath("wt.exe")
 	if err != nil {
@@ -26,13 +103,13 @@ func probeDirectReviewerTerminal(t *testing.T, ctx context.Context, codex, socke
 	}
 	powershell := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 	script := filepath.Join(lab, "open-reviewer.ps1")
-	arguments := append([]string{"--no-alt-screen"}, productiveReviewerTerminalArgs(codex, socket, workspace, reviewer, false)[1:]...)
-	argvJSON, err := json.Marshal(windows.ComposeCommandLine(arguments))
-	if err != nil {
-		t.Fatal(err)
+	limit := "43000"
+	message := "Opening the disposable reviewer for readiness only. Please do not send a message."
+	if productive {
+		limit = "175000"
+		message = "Choose Leave paused, then confirm readiness in the main chat. Please leave the reviewer input empty."
 	}
-	argv := base64.StdEncoding.EncodeToString(argvJSON)
-	const launch = `param([string]$Codex,[string]$Workspace,[string]$Profile,[string]$AppData,[string]$Lab,[string]$Argv)
+	const launch = `param([string]$Codex,[string]$Socket,[string]$Workspace,[string]$Profile,[string]$AppData,[string]$Lab,[string]$Reviewer,[int]$Limit,[string]$Message)
 $ErrorActionPreference = 'Stop'
 Get-ChildItem Env: | Where-Object { $_.Name -notin @('SystemRoot','WINDIR','COMSPEC','PATH','PATHEXT','WT_SESSION') } | ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) }
 $env:CODEX_HOME = $Profile
@@ -40,13 +117,12 @@ $env:LOCALAPPDATA = $AppData
 $env:APPDATA = $AppData
 $env:TEMP = $Lab
 $env:TMP = $Lab
-$env:USERPROFILE = $Profile
 Set-Location -LiteralPath $Workspace
-Write-Host 'Opening the disposable reviewer for readiness only. Please do not send a message.'
+Write-Host $Message
 $info = New-Object System.Diagnostics.ProcessStartInfo
 $info.FileName = $Codex
 $info.WorkingDirectory = $Workspace
-$info.Arguments = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Argv)) | ConvertFrom-Json
+$info.Arguments = '--remote "unix://' + $Socket + '" --no-alt-screen resume ' + $Reviewer
 $info.UseShellExecute = $false
 $info.CreateNoWindow = $false
 $native = [Diagnostics.Process]::Start($info)
@@ -54,7 +130,7 @@ if (!$native) { throw 'The official Codex client did not start' }
 try {
     [IO.File]::WriteAllText((Join-Path $Lab 'terminal-ready.tmp'), [string]$native.Id + ' ' + [string]$native.StartTime.ToUniversalTime().ToFileTimeUtc())
     [IO.File]::Move((Join-Path $Lab 'terminal-ready.tmp'), (Join-Path $Lab 'terminal-ready'))
-    if ($native.WaitForExit(43000)) { $exitCode = $native.ExitCode } else { $exitCode = 124 }
+    if ($native.WaitForExit($Limit)) { $exitCode = $native.ExitCode } else { $exitCode = 124 }
 } finally {
     if (!$native.HasExited) { $native.Kill() }
     if (!$native.WaitForExit(2000)) { throw 'The disposable Codex process did not exit' }
@@ -72,18 +148,16 @@ exit $exitCode
 	// Windows Terminal requires exact quoting for its child command line.
 	args := []string{terminal, "-w", "new", "new-tab", "--title", "Agent Harness native readiness",
 		"--suppressApplicationTitle", "-d", workspace, powershell, "-NoLogo", "-NoProfile", "-File", script,
-		codex, workspace, profile, appData, lab, argv}
+		codex, socket, workspace, profile, appData, lab, reviewer, limit, message}
 	cmd := exec.CommandContext(startCtx, args[0], args[1:]...)
 	if err := cmd.Run(); err != nil {
 		t.Fatal("could not open Windows Terminal for the native readiness trial")
 	}
 	readyPath := filepath.Join(lab, "terminal-ready")
-	exitPath := filepath.Join(lab, "terminal-exit")
 	ready := time.NewTimer(10 * time.Second)
 	defer ready.Stop()
 	poll := time.NewTicker(100 * time.Millisecond)
 	defer poll.Stop()
-	var process windows.Handle
 	for {
 		if data, err := os.ReadFile(readyPath); err == nil && len(data) < 80 {
 			fields := strings.Fields(string(data))
@@ -93,20 +167,26 @@ exit $exitCode
 				if pidErr != nil || timeErr != nil || pid == 0 {
 					t.Fatal("invalid disposable native process readback")
 				}
-				handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE, false, uint32(pid))
+				handle, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.SYNCHRONIZE|windows.PROCESS_TERMINATE, false, uint32(pid))
 				if err != nil {
 					t.Fatal("the visible native client exited before readiness could be confirmed")
 				}
-				defer windows.CloseHandle(handle)
 				var start, exit, kernel, user windows.Filetime
 				var image [4096]uint16
 				size := uint32(len(image))
 				if err := windows.GetProcessTimes(handle, &start, &exit, &kernel, &user); err != nil || uint64(start.HighDateTime)<<32|uint64(start.LowDateTime) != created ||
 					windows.QueryFullProcessImageName(handle, 0, &image[0], &size) != nil || !samePath(windows.UTF16ToString(image[:size]), codex) {
+					_ = windows.CloseHandle(handle)
 					t.Fatal("could not correlate the visible official native process")
 				}
-				process = handle
-				break
+				fmt.Printf("HARNESS_DIRECT_TERMINAL_STARTED reviewer=%s\n", reviewer)
+				return handle, func() {
+					defer windows.CloseHandle(handle)
+					if state, _ := windows.WaitForSingleObject(handle, 0); state == uint32(windows.WAIT_TIMEOUT) {
+						_ = windows.TerminateProcess(handle, 1)
+						_, _ = windows.WaitForSingleObject(handle, 2000)
+					}
+				}
 			}
 		}
 		select {
@@ -115,34 +195,6 @@ exit $exitCode
 		case <-ctx.Done():
 			t.Fatal("native readiness trial expired before terminal startup")
 		case <-poll.C:
-		}
-	}
-	// The unguessable disposable directory contains only the owned launcher.
-	// The native client receives no task, input or permission response here.
-	fmt.Printf("HARNESS_DIRECT_TERMINAL_STARTED reviewer=%s\n", reviewer)
-	window := time.NewTimer(47 * time.Second)
-	defer window.Stop()
-	for {
-		select {
-		case <-window.C:
-			t.Fatal("disposable terminal did not record its bounded exit")
-		case <-ctx.Done():
-			t.Fatal("native readiness observation expired")
-		case <-poll.C:
-			if raw, err := os.ReadFile(exitPath); err == nil && len(raw) < 16 {
-				code, err := strconv.Atoi(strings.TrimSpace(string(raw)))
-				if err != nil {
-					t.Fatal("the native client returned invalid exit metadata")
-				}
-				if code != 0 && code != 124 {
-					t.Fatalf("the native client exited with code %d during readiness", code)
-				}
-				if state, err := windows.WaitForSingleObject(process, 0); err != nil || state != windows.WAIT_OBJECT_0 {
-					t.Fatal("native process has no confirmed exit")
-				}
-				t.Logf("native readiness terminal recorded exit %d", code)
-				return
-			}
 		}
 	}
 }
