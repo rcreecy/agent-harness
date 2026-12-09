@@ -1,0 +1,97 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+
+	"agent-harness/internal/core"
+)
+
+func prerequisiteState(tx *sql.Tx, task core.Task) (string, error) {
+	state := core.Ready
+	seen := make(map[string]bool, len(task.Dependencies))
+	for _, id := range task.Dependencies {
+		if err := validateBoundedIdentifier("prerequisite", id); err != nil {
+			return "", err
+		}
+		if id == task.ID || seen[id] {
+			return "", errors.New("prerequisite is self-referential or duplicated")
+		}
+		seen[id] = true
+		var prerequisiteState string
+		err := tx.QueryRow(`SELECT state FROM tasks WHERE id=? AND mission_id=?`, id, task.MissionID).Scan(&prerequisiteState)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", errors.New("prerequisite must already be admitted in the same mission")
+		}
+		if err != nil {
+			return "", err
+		}
+		if prerequisiteState != core.Accepted {
+			state = core.Pending
+		}
+	}
+	return state, nil
+}
+
+func releaseReadyDependents(tx *sql.Tx, prerequisite, now string) error {
+	rows, err := tx.Query(`
+		UPDATE tasks AS t SET state='READY',version=version+1
+		WHERE t.state='PENDING'
+		  AND t.id IN (SELECT task_id FROM task_dependencies WHERE prerequisite_id=?)
+		  AND NOT EXISTS (
+		    SELECT 1 FROM task_dependencies d
+		    JOIN tasks p ON p.id=d.prerequisite_id
+		    WHERE d.task_id=t.id AND p.state<>'ACCEPTED'
+		  )
+		RETURNING id`, prerequisite)
+	if err != nil {
+		return err
+	}
+	var promoted []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return err
+		}
+		promoted = append(promoted, id)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	if err := rows.Close(); err != nil {
+		return err
+	}
+	for _, id := range promoted {
+		if _, err := tx.Exec(`INSERT INTO events(id,kind,task_id,generation,payload,created_at) VALUES(?,'TASK_PREREQUISITES_SATISFIED',?,0,?,?)`,
+			core.NewID(), id, `{"state":"READY"}`, now); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+type taskPrerequisite struct {
+	TaskID string `json:"task_id"`
+	State  string `json:"state"`
+}
+
+func (s *Store) taskPrerequisites(taskID string) ([]taskPrerequisite, error) {
+	rows, err := s.db.Query(`
+		SELECT p.id,p.state FROM task_dependencies d JOIN tasks p ON p.id=d.prerequisite_id
+		WHERE d.task_id=? ORDER BY p.id`, taskID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var prerequisites []taskPrerequisite
+	for rows.Next() {
+		var p taskPrerequisite
+		if err := rows.Scan(&p.TaskID, &p.State); err != nil {
+			return nil, err
+		}
+		prerequisites = append(prerequisites, p)
+	}
+	return prerequisites, rows.Err()
+}

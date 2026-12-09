@@ -2,6 +2,8 @@
 
 Test the smallest complete slice first. Every result records exact source revision (or dirty snapshot), command, runtime/host, inputs, actual output/exit, fixture vs empirical class, evidence reference and limitation. Never invent test counts or describe a static review as execution. CI does not use paid model calls, subscription credentials or live scheduler configuration. Tests are deterministic by default with fake clock/transport and inert process fixtures; actual native integration has a separate opt-in suite.
 
+The [control plane acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md) maps the additional operator capability domains and operational scenarios A–M to these gates.
+
 ## Requirement traceability
 
 | Requirement | Verification IDs | Minimum evidence |

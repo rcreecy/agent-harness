@@ -658,6 +658,8 @@ func (s *Store) migrate() error {
 CREATE TABLE IF NOT EXISTS missions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL, authority TEXT NOT NULL, policy_version INTEGER NOT NULL, status TEXT NOT NULL, version INTEGER NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, project_id TEXT, status TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'coordinator', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id), objective TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0, required_gate TEXT NOT NULL, required_role TEXT NOT NULL DEFAULT 'coordinator', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS task_dependencies (task_id TEXT NOT NULL REFERENCES tasks(id), prerequisite_id TEXT NOT NULL REFERENCES tasks(id), PRIMARY KEY(task_id,prerequisite_id), CHECK(task_id<>prerequisite_id));
+CREATE INDEX IF NOT EXISTS task_dependencies_prerequisite ON task_dependencies(prerequisite_id,task_id);
 CREATE TABLE IF NOT EXISTS assignments (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), session_id TEXT NOT NULL, generation INTEGER NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(task_id, generation));
 CREATE TABLE IF NOT EXISTS assignment_writers (assignment_id TEXT PRIMARY KEY REFERENCES assignments(id), task_id TEXT NOT NULL, generation INTEGER NOT NULL, session_id TEXT NOT NULL, runtime_id TEXT NOT NULL, process_id INTEGER NOT NULL, process_started_at TEXT NOT NULL, state TEXT NOT NULL, last_seen_at TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS checkpoints (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -711,8 +713,18 @@ CREATE TABLE IF NOT EXISTS idempotency (scope TEXT NOT NULL, request_id TEXT NOT
 }
 
 func (s *Store) Admit(m core.Mission, t core.Task) error {
-	if err := core.ValidateTask(t); err != nil {
+	return s.admit(m, &t)
+}
+
+func (s *Store) admit(m core.Mission, t *core.Task) error {
+	if err := core.ValidateTask(*t); err != nil {
 		return err
+	}
+	if t.MissionID != m.MissionID || strings.TrimSpace(m.ProjectID) == "" {
+		return errors.New("task must belong to the supplied mission and project")
+	}
+	if len(t.Dependencies) > 32 {
+		return errors.New("a task may have at most 32 prerequisites")
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -720,12 +732,15 @@ func (s *Store) Admit(m core.Mission, t core.Task) error {
 	}
 	defer tx.Rollback()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
-	var projectID, objective, authority string
+	var projectID, objective, authority, missionState string
 	var policyVersion int
-	missionErr := tx.QueryRow(`SELECT project_id,objective,authority,policy_version FROM missions WHERE id=?`, m.MissionID).Scan(&projectID, &objective, &authority, &policyVersion)
+	missionErr := tx.QueryRow(`SELECT project_id,objective,authority,policy_version,status FROM missions WHERE id=?`, m.MissionID).Scan(&projectID, &objective, &authority, &policyVersion, &missionState)
 	if missionErr == nil {
 		if projectID != m.ProjectID || objective != m.Objective || authority != m.Authority || policyVersion != m.PolicyVersion {
 			return errors.New("mission identity conflicts with existing immutable record")
+		}
+		if missionState == core.MissionCompleted {
+			return errors.New("completed mission cannot admit tasks")
 		}
 	} else if errors.Is(missionErr, sql.ErrNoRows) {
 		if _, err = tx.Exec(`INSERT INTO missions(id,project_id,objective,authority,policy_version,status,version,created_at) VALUES(?,?,?,?,?,'ACTIVE',1,?)`, m.MissionID, m.ProjectID, m.Objective, m.Authority, m.PolicyVersion, now); err != nil {
@@ -742,14 +757,30 @@ func (s *Store) Admit(m core.Mission, t core.Task) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(`INSERT INTO tasks(id,mission_id,objective,state,version,generation,required_gate,required_role,created_at) VALUES(?,?,?,'READY',1,0,?,?,?)`, t.ID, t.MissionID, t.Objective, t.RequiredGate, role, now)
+	// Prerequisites must already exist in this mission. Since admission never
+	// rewrites an admitted task's edges, a new edge cannot introduce a cycle.
+	state, err := prerequisiteState(tx, *t)
 	if err != nil {
 		return err
 	}
-	if err = recordEffect(tx, "TASK_ADMITTED", t.ID, "", 0, `{"state":"READY"}`, now); err != nil {
+	_, err = tx.Exec(`INSERT INTO tasks(id,mission_id,objective,state,version,generation,required_gate,required_role,created_at) VALUES(?,?,?,?,1,0,?,?,?)`, t.ID, t.MissionID, t.Objective, state, t.RequiredGate, role, now)
+	if err != nil {
 		return err
 	}
-	return tx.Commit()
+	for _, prerequisite := range t.Dependencies {
+		if _, err := tx.Exec(`INSERT INTO task_dependencies(task_id,prerequisite_id) VALUES(?,?)`, t.ID, prerequisite); err != nil {
+			return err
+		}
+	}
+	if err = recordEffect(tx, "TASK_ADMITTED", t.ID, "", 0, Marshal(map[string]any{"state": state, "dependencies": t.Dependencies}), now); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	t.State = state
+	t.RequiredRole = role
+	return nil
 }
 
 // ContinueMission evaluates one bounded continuation decision. It never
@@ -795,8 +826,8 @@ func (s *Store) ContinueMission(projectID, missionID, requestID string) (map[str
 		return nil, errors.New("mission is not in project")
 	}
 	result := map[string]any{"project_id": projectID, "mission_id": missionID, "mission_state": missionState, "mission_version": missionVersion, "action": "NO_ACTION", "reason": "mission is not active"}
-	if missionState == core.MissionActive {
-		var ready, accepted, active, blocked, unknown, total int
+	if missionState == core.MissionActive || missionState == core.MissionBlocked {
+		var ready, accepted, active, blocked, pending, unknown, total int
 		rows, err := tx.Query(`SELECT state,count(*) FROM tasks WHERE mission_id=? GROUP BY state`, missionID)
 		if err != nil {
 			return nil, err
@@ -818,26 +849,21 @@ func (s *Store) ContinueMission(projectID, missionID, requestID string) (map[str
 				active += count
 			case core.Blocked:
 				blocked += count
+			case core.Pending:
+				pending += count
 			default:
 				unknown += count
 			}
 		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
 		if err := rows.Close(); err != nil {
 			return nil, err
 		}
-		result["task_counts"] = map[string]int{"total": total, "ready": ready, "accepted": accepted, "active": active, "blocked": blocked, "unknown": unknown}
+		result["task_counts"] = map[string]int{"total": total, "ready": ready, "accepted": accepted, "active": active, "blocked": blocked, "pending": pending, "unknown": unknown}
 		switch {
-		case blocked > 0:
-			result["action"] = "BLOCK"
-			result["reason"] = "mission has blocked work"
-			if _, err := tx.Exec(`UPDATE missions SET status='BLOCKED',version=version+1 WHERE id=? AND status='ACTIVE'`, missionID); err != nil {
-				return nil, err
-			}
-			result["mission_state"] = core.MissionBlocked
-			result["mission_version"] = missionVersion + 1
-			if err := insertMissionEvent(tx, missionID, "MISSION_BLOCKED", result); err != nil {
-				return nil, err
-			}
 		case active > 0:
 			result["action"] = "WAIT"
 			result["reason"] = "task execution or verification is still in progress"
@@ -845,6 +871,14 @@ func (s *Store) ContinueMission(projectID, missionID, requestID string) (map[str
 			result["action"] = "WAIT"
 			result["reason"] = "mission contains an unclassified task state"
 		case ready > 0:
+			if missionState == core.MissionBlocked {
+				if _, err := tx.Exec(`UPDATE missions SET status='ACTIVE',version=version+1 WHERE id=? AND status='BLOCKED'`, missionID); err != nil {
+					return nil, err
+				}
+				missionVersion++
+				result["mission_state"] = core.MissionActive
+				result["mission_version"] = missionVersion
+			}
 			var taskID, objective, requiredGate, requiredRole string
 			var version int
 			if err := tx.QueryRow(`SELECT id,objective,version,required_gate,required_role FROM tasks WHERE mission_id=? AND state='READY' ORDER BY created_at,id LIMIT 1`, missionID).Scan(&taskID, &objective, &version, &requiredGate, &requiredRole); err != nil {
@@ -856,9 +890,15 @@ func (s *Store) ContinueMission(projectID, missionID, requestID string) (map[str
 			result["task_version"] = version
 			result["required_gate"] = requiredGate
 			result["required_role"] = requiredRole
-		case total == 0:
+		case blocked > 0 || total == 0:
 			result["action"] = "BLOCK"
-			result["reason"] = "mission has blocked work or no admitted tasks"
+			result["reason"] = "mission has blocked work and no ready tasks"
+			if total == 0 {
+				result["reason"] = "mission has no admitted tasks"
+			}
+			if missionState == core.MissionBlocked {
+				break
+			}
 			if _, err := tx.Exec(`UPDATE missions SET status='BLOCKED',version=version+1 WHERE id=? AND status='ACTIVE'`, missionID); err != nil {
 				return nil, err
 			}
@@ -867,10 +907,13 @@ func (s *Store) ContinueMission(projectID, missionID, requestID string) (map[str
 			if err := insertMissionEvent(tx, missionID, "MISSION_BLOCKED", result); err != nil {
 				return nil, err
 			}
+		case pending > 0:
+			result["action"] = "WAIT"
+			result["reason"] = "dependencies are awaiting acceptance"
 		default:
 			result["action"] = "COMPLETE"
 			result["reason"] = "all mission tasks are accepted"
-			if _, err := tx.Exec(`UPDATE missions SET status='COMPLETED',version=version+1 WHERE id=? AND status='ACTIVE'`, missionID); err != nil {
+			if _, err := tx.Exec(`UPDATE missions SET status='COMPLETED',version=version+1 WHERE id=? AND status=?`, missionID, missionState); err != nil {
 				return nil, err
 			}
 			result["mission_state"] = core.MissionCompleted
@@ -1247,15 +1290,30 @@ func (s *Store) AdmitProjectTask(projectID, objective, requiredGate string) (cor
 }
 
 func (s *Store) AdmitProjectTaskForRole(projectID, objective, requiredGate, role string) (core.Mission, core.Task, error) {
+	return s.AdmitTaskForMission(projectID, "", objective, requiredGate, role, nil)
+}
+
+func (s *Store) AdmitTaskForMission(projectID, missionID, objective, requiredGate, role string, dependencies []string) (core.Mission, core.Task, error) {
 	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(objective) == "" || strings.TrimSpace(requiredGate) == "" {
 		return core.Mission{}, core.Task{}, errors.New("project, objective and required gate are required")
 	}
-	m := core.Mission{ProjectID: projectID, MissionID: core.NewID(), Objective: objective, Authority: "operator", PolicyVersion: 1, MaxDispatches: 1}
+	m := core.Mission{ProjectID: projectID, MissionID: missionID}
+	if missionID == "" {
+		if len(dependencies) > 0 {
+			return core.Mission{}, core.Task{}, errors.New("prerequisites require an existing mission")
+		}
+		m = core.Mission{ProjectID: projectID, MissionID: core.NewID(), Objective: objective, Authority: "operator", PolicyVersion: 1, MaxDispatches: 1}
+	} else if err := s.db.QueryRow(`SELECT objective,authority,policy_version FROM missions WHERE id=? AND project_id=?`, missionID, projectID).Scan(&m.Objective, &m.Authority, &m.PolicyVersion); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return core.Mission{}, core.Task{}, errors.New("mission is not in project")
+		}
+		return core.Mission{}, core.Task{}, err
+	}
 	if err := core.ValidateRole(role); err != nil {
 		return core.Mission{}, core.Task{}, err
 	}
-	t := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: objective, State: core.Ready, Version: 1, RequiredGate: requiredGate, RequiredRole: role}
-	if err := s.Admit(m, t); err != nil {
+	t := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: objective, Version: 1, RequiredGate: requiredGate, RequiredRole: role, Dependencies: dependencies}
+	if err := s.admit(m, &t); err != nil {
 		return core.Mission{}, core.Task{}, err
 	}
 	return m, t, nil
@@ -2261,6 +2319,9 @@ func (s *Store) accept(projectID *string, a core.Assignment, evidenceID string) 
 	if err = recordEffect(tx, "TASK_ACCEPTED", a.TaskID, a.ID, a.Generation, `{"state":"ACCEPTED"}`, now); err != nil {
 		return err
 	}
+	if err := releaseReadyDependents(tx, a.TaskID, now); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -2300,6 +2361,13 @@ func (s *Store) Status(taskID string) (map[string]any, error) {
 		return nil, err
 	}
 	result := map[string]any{"task_id": taskID, "objective": objective, "state": state, "version": version, "generation": gen}
+	dependencies, err := s.taskPrerequisites(taskID)
+	if err != nil {
+		return nil, err
+	}
+	if len(dependencies) > 0 {
+		result["prerequisites"] = dependencies
+	}
 	if observation, err := s.latestProjectObservation(projectID); err == nil {
 		result["hook_observation"] = observation
 	}

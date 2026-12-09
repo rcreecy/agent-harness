@@ -215,16 +215,22 @@ func runTask(s *store.Store) {
 	}
 	f := flag.NewFlagSet("task admit", flag.ExitOnError)
 	project := f.String("project", "", "project id")
+	missionID := f.String("mission", "", "existing mission id")
 	objective := f.String("objective", "", "bounded task objective")
 	gate := f.String("gate", "", "required acceptance gate")
 	role := f.String("role", "coordinator", "required worker role")
 	confirm := f.Bool("confirm", false, "explicit operator confirmation")
+	var dependencies []string
+	f.Func("depends-on", "prerequisite task id in this mission, repeatable", func(taskID string) error {
+		dependencies = append(dependencies, taskID)
+		return nil
+	})
 	_ = f.Parse(os.Args[3:])
 	if !*confirm {
 		fmt.Fprintln(os.Stderr, "explicit confirmation is required")
 		os.Exit(1)
 	}
-	mission, task, err := s.AdmitProjectTaskForRole(*project, *objective, *gate, *role)
+	mission, task, err := s.AdmitTaskForMission(*project, *missionID, *objective, *gate, *role, dependencies)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
