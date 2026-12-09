@@ -1252,37 +1252,41 @@ func (s *Store) AdmitProjectTaskForRole(projectID, objective, requiredGate, role
 	return m, t, nil
 }
 
-func (s *Store) CheckpointForSession(a core.Assignment, payload string) (string, error) {
-	var session string
-	if err := s.db.QueryRow(`SELECT session_id FROM assignments WHERE id=? AND task_id=? AND generation=?`, a.ID, a.TaskID, a.Generation).Scan(&session); err != nil {
-		return "", err
-	}
-	if session != a.SessionID {
-		return "", errors.New("assignment session binding mismatch")
-	}
-	return s.Checkpoint(a, payload)
+func (s *Store) CheckpointForSession(projectID string, a core.Assignment, payload string) (string, error) {
+	return s.checkpoint(&projectID, a, payload)
 }
 
-func (s *Store) SubmitEvidenceForSession(a core.Assignment, kind, assurance, outcome, digest string) (string, error) {
-	var session string
-	if err := s.db.QueryRow(`SELECT session_id FROM assignments WHERE id=? AND task_id=? AND generation=?`, a.ID, a.TaskID, a.Generation).Scan(&session); err != nil {
-		return "", err
-	}
-	if session != a.SessionID {
-		return "", errors.New("assignment session binding mismatch")
-	}
-	return s.SubmitEvidenceResult(a, kind, assurance, outcome, digest)
+func (s *Store) SubmitEvidenceForSession(projectID string, a core.Assignment, kind, assurance, outcome, digest string) (string, error) {
+	return s.submitEvidence(&projectID, a, kind, assurance, outcome, digest)
 }
 
-func (s *Store) AcceptForSession(a core.Assignment, evidenceID string) error {
-	var session string
-	if err := s.db.QueryRow(`SELECT session_id FROM assignments WHERE id=? AND task_id=? AND generation=?`, a.ID, a.TaskID, a.Generation).Scan(&session); err != nil {
-		return err
+func (s *Store) AcceptForSession(projectID string, a core.Assignment, evidenceID string) error {
+	return s.accept(&projectID, a, evidenceID)
+}
+
+func (s *Store) AssignmentTaskState(projectID string, a core.Assignment) (string, error) {
+	return assignmentTaskState(s.db, projectID, a)
+}
+
+func assignmentTaskState(db interface {
+	QueryRow(string, ...any) *sql.Row
+}, projectID string, a core.Assignment) (string, error) {
+	if projectID == "" {
+		return "", errors.New("project is required")
 	}
-	if session != a.SessionID {
-		return errors.New("assignment session binding mismatch")
+	var state string
+	err := db.QueryRow(`
+		SELECT t.state FROM assignments a
+		JOIN tasks t ON t.id=a.task_id AND t.generation=a.generation
+		JOIN missions m ON m.id=t.mission_id
+		JOIN sessions s ON s.id=a.session_id AND s.project_id=m.project_id AND s.role=t.required_role
+		WHERE a.id=? AND a.task_id=? AND a.generation=? AND a.session_id=? AND m.project_id=?
+		  AND a.state IN ('CLAIMED','ACTIVE','HANDOFF') AND s.status IN ('ENROLLED','PROVISIONAL')`,
+		a.ID, a.TaskID, a.Generation, a.SessionID, projectID).Scan(&state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", errors.New("assignment does not match the configured project and active session binding")
 	}
-	return s.Accept(a, evidenceID)
+	return state, err
 }
 
 func (s *Store) SetOutboxState(id, state string) error {
@@ -2085,6 +2089,10 @@ func (s *Store) AssignmentWriterStatus(projectID, taskID string, generation int)
 }
 
 func (s *Store) Checkpoint(a core.Assignment, payload string) (string, error) {
+	return s.checkpoint(nil, a, payload)
+}
+
+func (s *Store) checkpoint(projectID *string, a core.Assignment, payload string) (string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return "", err
@@ -2092,6 +2100,11 @@ func (s *Store) Checkpoint(a core.Assignment, payload string) (string, error) {
 	defer tx.Rollback()
 	if err = ensureDispatchEnabled(tx); err != nil {
 		return "", err
+	}
+	if projectID != nil {
+		if _, err := assignmentTaskState(tx, *projectID, a); err != nil {
+			return "", err
+		}
 	}
 	var current int
 	var state string
@@ -2129,6 +2142,10 @@ func (s *Store) SubmitEvidence(a core.Assignment, kind, assurance, digest string
 }
 
 func (s *Store) SubmitEvidenceResult(a core.Assignment, kind, assurance, outcome, digest string) (string, error) {
+	return s.submitEvidence(nil, a, kind, assurance, outcome, digest)
+}
+
+func (s *Store) submitEvidence(projectID *string, a core.Assignment, kind, assurance, outcome, digest string) (string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return "", err
@@ -2136,6 +2153,11 @@ func (s *Store) SubmitEvidenceResult(a core.Assignment, kind, assurance, outcome
 	defer tx.Rollback()
 	if err = ensureDispatchEnabled(tx); err != nil {
 		return "", err
+	}
+	if projectID != nil {
+		if _, err := assignmentTaskState(tx, *projectID, a); err != nil {
+			return "", err
+		}
 	}
 	var gen int
 	if err = tx.QueryRow(`SELECT generation FROM assignments WHERE id=? AND task_id=?`, a.ID, a.TaskID).Scan(&gen); err != nil {
@@ -2162,6 +2184,10 @@ func (s *Store) SubmitEvidenceResult(a core.Assignment, kind, assurance, outcome
 }
 
 func (s *Store) Accept(a core.Assignment, evidenceID string) error {
+	return s.accept(nil, a, evidenceID)
+}
+
+func (s *Store) accept(projectID *string, a core.Assignment, evidenceID string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -2169,6 +2195,11 @@ func (s *Store) Accept(a core.Assignment, evidenceID string) error {
 	defer tx.Rollback()
 	if err = ensureDispatchEnabled(tx); err != nil {
 		return err
+	}
+	if projectID != nil {
+		if _, err := assignmentTaskState(tx, *projectID, a); err != nil {
+			return err
+		}
 	}
 	var state string
 	var gen int

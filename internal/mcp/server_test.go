@@ -339,6 +339,90 @@ func TestServeRejectsTrailingDataAndInvalidID(t *testing.T) {
 	}
 }
 
+func TestAssignmentMutationsRequireProjectAndLiveEnrollment(t *testing.T) {
+	for _, scenario := range []string{"foreign project", "retired session"} {
+		t.Run(scenario, func(t *testing.T) {
+			s := newTestStore(t)
+			defer s.Close()
+			project := "lab"
+			if scenario == "foreign project" {
+				project = "other"
+			}
+			if err := s.EnrollSessionForProject("worker", project); err != nil {
+				t.Fatal(err)
+			}
+			_, task, assignment, err := s.CreateCanary(project, "worker")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "retired session" {
+				if err := s.RetireSession(project, "worker"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			server := &Server{Store: s, Project: "lab"}
+			rejected := func(name string, fields map[string]string) {
+				t.Helper()
+				fields["project_id"] = "lab"
+				fields["task_id"] = task.ID
+				fields["assignment_id"] = assignment.ID
+				fields["generation"] = "1"
+				fields["session_id"] = "worker"
+				var output strings.Builder
+				params := store.Marshal(map[string]any{"name": name, "arguments": fields})
+				request := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":` + params + "}\n"
+				if err := server.Serve(strings.NewReader(request), &output); err != nil {
+					t.Fatal(err)
+				}
+				if !strings.Contains(output.String(), `"error":`) {
+					t.Errorf("%s accepted an unauthorized binding: %s", name, output.String())
+				}
+			}
+			rejected("task_checkpoint", map[string]string{"payload": "{}"})
+			if status, err := s.StatusForProject(task.ID, project); err != nil || status["state"] != core.Assigned {
+				t.Fatalf("rejected checkpoint changed task: %v, %v", status, err)
+			}
+			if _, err := s.Checkpoint(assignment, "{}"); err != nil {
+				t.Fatal(err)
+			}
+			rejected("evidence_submit", map[string]string{"kind": "CANARY", "assurance": "OBSERVED", "outcome": "PASS", "digest": "sha256:canary"})
+			evidence, err := s.SubmitEvidence(assignment, "CANARY", "OBSERVED", "sha256:canary")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, commit := range []string{"false", "true"} {
+				rejected("acceptance_evaluate", map[string]string{"evidence_id": evidence, "commit": commit})
+			}
+			if status, err := s.StatusForProject(task.ID, project); err != nil || status["state"] != core.Verifying {
+				t.Fatalf("rejected acceptance changed task: %v, %v", status, err)
+			}
+		})
+	}
+}
+
+func TestToolCallWithoutRequestIDDoesNotMutate(t *testing.T) {
+	s := newTestStore(t)
+	defer s.Close()
+	if err := s.EnrollSessionForProject("coordinator", "lab"); err != nil {
+		t.Fatal(err)
+	}
+	_, task, err := s.AdmitProjectTask("lab", "bounded task", "CANARY")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{Store: s, Project: "lab"}
+	for _, id := range []string{"", `"id":null,`} {
+		req := `{"jsonrpc":"2.0",` + id + `"method":"tools/call","params":{"name":"task_claim","arguments":{"project_id":"lab","task_id":"` + task.ID + `","session_id":"coordinator","expected_version":"1","request_id":"no-response"}}}`
+		var output strings.Builder
+		if err := server.Serve(strings.NewReader(req+"\n"), &output); err != nil {
+			t.Fatal(err)
+		}
+		if status, err := s.StatusForProject(task.ID, "lab"); err != nil || status["state"] != core.Ready {
+			t.Fatalf("invalid request ID changed task: %v, %v", status, err)
+		}
+	}
+}
+
 func newTestStore(t *testing.T) *store.Store {
 	t.Helper()
 	s, err := store.Open(t.TempDir() + "\\mcp.db")

@@ -85,10 +85,10 @@ func (s *Server) Serve(in io.Reader, out io.Writer) error {
 			}
 			continue
 		}
-		result, err := s.dispatch(req.Method, req.Params)
 		if strings.HasPrefix(req.Method, "notifications/") || len(req.ID) == 0 {
 			continue
 		}
+		result, err := s.dispatch(req.Method, req.Params)
 		resp := response{JSONRPC: "2.0", ID: rawID(req.ID)}
 		if err != nil {
 			resp.Error = rpcError(-32602, err.Error())
@@ -272,7 +272,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(result)}}, "isError": false}, nil
 		}
 		if p.Name == "task_checkpoint" || p.Name == "evidence_submit" || p.Name == "acceptance_evaluate" {
-			if project != s.Project {
+			if project == "" || project != s.Project {
 				return nil, errors.New("project_id must match the configured project")
 			}
 			assignmentID, _ := p.Arguments["assignment_id"].(string)
@@ -281,9 +281,10 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			if err != nil || generation < 1 {
 				return nil, errors.New("generation must be a positive integer")
 			}
+			assignment := core.Assignment{TaskID: taskID, ID: assignmentID, Generation: generation, SessionID: sessionID}
 			if p.Name == "task_checkpoint" {
 				payload, _ := p.Arguments["payload"].(string)
-				id, err := s.Store.CheckpointForSession(core.Assignment{TaskID: taskID, ID: assignmentID, Generation: generation, SessionID: sessionID}, payload)
+				id, err := s.Store.CheckpointForSession(project, assignment, payload)
 				if err != nil {
 					return nil, err
 				}
@@ -293,9 +294,13 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 				evidenceID, _ := p.Arguments["evidence_id"].(string)
 				commit, _ := p.Arguments["commit"].(string)
 				if commit != "true" {
-					return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(map[string]string{"task_id": taskID, "state": "VERIFYING", "disposition": "NOT_COMMITTED"})}}, "isError": false}, nil
+					state, err := s.Store.AssignmentTaskState(project, assignment)
+					if err != nil {
+						return nil, err
+					}
+					return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(map[string]string{"task_id": taskID, "state": state, "disposition": "NOT_COMMITTED"})}}, "isError": false}, nil
 				}
-				if err := s.Store.AcceptForSession(core.Assignment{TaskID: taskID, ID: assignmentID, Generation: generation, SessionID: sessionID}, evidenceID); err != nil {
+				if err := s.Store.AcceptForSession(project, assignment, evidenceID); err != nil {
 					return nil, err
 				}
 				return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(map[string]string{"task_id": taskID, "state": "ACCEPTED", "evidence_id": evidenceID})}}, "isError": false}, nil
@@ -304,7 +309,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			assurance, _ := p.Arguments["assurance"].(string)
 			outcome, _ := p.Arguments["outcome"].(string)
 			digest, _ := p.Arguments["digest"].(string)
-			id, err := s.Store.SubmitEvidenceForSession(core.Assignment{TaskID: taskID, ID: assignmentID, Generation: generation, SessionID: sessionID}, kind, assurance, outcome, digest)
+			id, err := s.Store.SubmitEvidenceForSession(project, assignment, kind, assurance, outcome, digest)
 			if err != nil {
 				return nil, err
 			}
@@ -456,7 +461,7 @@ func rawID(raw json.RawMessage) interface{} {
 }
 
 func validID(raw json.RawMessage) bool {
-	if len(raw) == 0 || string(raw) == "null" {
+	if len(raw) == 0 {
 		return true
 	}
 	var value interface{}

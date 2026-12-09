@@ -1,10 +1,10 @@
 # Escape and regression ledger
 
-No implementation or executed tests yet; no escaped defects are established. This is an empty baseline, not a claim that the future implementation is defect-free.
-
 Record an escape when a defect passes an earlier accepted gate, or a required gate is later shown to have been invalidly satisfied. Use a stable finding ID and preserve earlier receipts. Avoid duplicating ordinary unaccepted implementation findings in this ledger.
 
 | ID | First observed | Affected revision / accepted gate | Expected vs actual / impact | Root cause and evidence | Minimal corrective action / regression | Verification revision and result | Status |
 |---|---|---|---|---|---|---|---|
+| AH-ESC-001 | 2026-12-09 | `c580a62` / M2 scoped mutation, V-14 | A checkpoint called from a foreign project or a retired session advanced the task to VERIFYING. Evidence submission and acceptance omitted the same stored binding checks. | MCP matched the supplied project to server configuration, then passed an assignment without requiring its stored project and current enrollment. | Verify the active assignment, task generation, project and current session role in the write transaction. Check the same binding for read-only acceptance. `TestAssignmentMutationsRequireProjectAndLiveEnrollment`. | Reproduced at baseline. Focused MCP/store and full Go suites pass with the patch. Independent source review approved the bounded fix. | VERIFIED |
+| AH-ESC-002 | 2026-12-09 | `c580a62` / M2 request framing, V-14 | An ID-less MCP tool call advanced a READY task to ASSIGNED without a response. | Dispatch preceded notification classification. Explicit null passed ID validation. | Skip ID-less and notification requests before dispatch. Reject null IDs. `TestToolCallWithoutRequestIDDoesNotMutate`. | Reproduced at baseline. Focused MCP/store and full Go suites pass with the patch. Independent source review approved the bounded fix. | VERIFIED |
 
 Status: `OPEN`, `FIX_READY`, `VERIFIED`, `CLOSED`, `REJECTED`, `SUPERSEDED`. CI success or reported fix alone does not close an escape. Review exact revision and original failure; verify independently where required. A blocking escape requires safe remediation or explicit authorized disposition. Nonblocking improvement opportunities are not escapes simply because a preferable implementation exists. Track recurrence patterns and revise a gate only when evidence supports it.

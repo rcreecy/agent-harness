@@ -1029,14 +1029,14 @@ func TestAcceptForSessionFencesAndTransitionsTask(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CheckpointForSession(assignment, `{"progress":"complete"}`); err != nil {
+	if _, err := s.CheckpointForSession("project", assignment, `{"progress":"complete"}`); err != nil {
 		t.Fatal(err)
 	}
-	evidenceID, err := s.SubmitEvidenceForSession(assignment, "CANARY", "OBSERVED", "PASS", "sha256:canary")
+	evidenceID, err := s.SubmitEvidenceForSession("project", assignment, "CANARY", "OBSERVED", "PASS", "sha256:canary")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.AcceptForSession(assignment, evidenceID); err != nil {
+	if err := s.AcceptForSession("project", assignment, evidenceID); err != nil {
 		t.Fatal(err)
 	}
 	status, err := s.StatusForProject(task.ID, "project")
