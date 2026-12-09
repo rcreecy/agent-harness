@@ -6,6 +6,9 @@ import "database/sql"
 // separately from the ability to read its binding after mission completion.
 type CoordinatorMissionAvailability struct {
 	State                 string
+	Objective             string
+	Version               int
+	PolicyVersion         int
 	InitializationPending bool
 	MutationsAvailable    bool
 }
@@ -22,6 +25,9 @@ func (s *Store) CoordinatorMissionAvailability(grant CoordinatorGrant) (Coordina
 	}
 	return CoordinatorMissionAvailability{
 		State:                 mission.status,
+		Objective:             mission.Objective,
+		Version:               mission.version,
+		PolicyVersion:         mission.PolicyVersion,
 		InitializationPending: grant.InitializeMission && mission.status == missionPendingInitialization,
 		MutationsAvailable:    mission.isOpen(false),
 	}, nil

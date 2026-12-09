@@ -17,6 +17,7 @@ Probe = runpy.run_path(str(Path(__file__).with_name("probe-native-control.py")))
 DELEGATED = {
     "coordinator_context", "coordinator_task_admit", "coordinator_set_concurrency",
     "coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock",
+    "coordinator_workstreams", "coordinator_workstream_create",
 }
 READ_TOOLS = {"project_status", "status_get", "task_get", "knowledge_query"}
 
@@ -178,6 +179,7 @@ def run_probe(root, source, report, pending):
             snapshot = read_tool(client, coordinator_thread, "agent_harness_control", "project_status")
             worker_snapshot = read_tool(client, worker_thread, "agent_harness", "project_status")
             context = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_context")
+            report["workstream_readback"] = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_workstreams")
             report["scoped_readback"] = (
                 snapshot["project_id"] == worker_snapshot["project_id"] == context["project_id"] == manifest["project_id"]
                 and snapshot["task_states"].get("READY", 0) == (0 if pending else 1)
@@ -228,6 +230,7 @@ def main():
         or report["worker_delegated_negative"] != {"found": False}
         or report["coordinator_cooperative_negative"] != {"found": False}
         or not report["scoped_readback"]
+        or report["workstream_readback"] != {"items": [], "truncated": False}
         or (pending and not all(report[k] for k in ("catalog_stable_after_initialization", "native_readback_after_fixture_initialization")))
     ):
         raise SystemExit("native discovery did not match the expected coordinator/worker separation")

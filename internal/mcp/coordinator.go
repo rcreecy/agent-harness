@@ -24,6 +24,11 @@ func (s *Server) coordinatorTools() []interface{} {
 	if err != nil {
 		return available
 	}
+	available = append(available, map[string]interface{}{
+		"name":        "coordinator_workstreams",
+		"description": "List recent workstreams in the delegated mission with task counts derived from persisted state.",
+		"inputSchema": objectSchemaRequired(map[string]string{}),
+	})
 	if s.Coordinator.InitializeMission && (mission.InitializationPending || mission.MutationsAvailable) {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_initialize",
@@ -38,12 +43,17 @@ func (s *Server) coordinatorTools() []interface{} {
 		return available
 	}
 	admitSchema := objectSchemaRequired(map[string]string{
-		"request_id": "string", "objective": "string", "required_gate": "string", "role": "string",
+		"request_id": "string", "objective": "string", "required_gate": "string", "role": "string", "workstream_id": "string",
 	}, "request_id", "objective", "required_gate", "role")
 	admitSchema["properties"].(map[string]interface{})["prerequisites"] = map[string]interface{}{
 		"type": "array", "items": map[string]string{"type": "string"}, "maxItems": 32,
 	}
 	available = append(available,
+		map[string]interface{}{
+			"name":        "coordinator_workstream_create",
+			"description": "Create one named workstream in the delegated mission using a stable request ID. Attach tasks using the returned workstream ID.",
+			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "name": "string", "objective": "string"}, "request_id", "name", "objective"),
+		},
 		map[string]interface{}{
 			"name": "coordinator_task_admit", "description": "Admit a bounded task to the delegated mission. A ready task becomes eligible for existing dispatch policy. Requires a durable request ID.",
 			"inputSchema": admitSchema,
@@ -119,6 +129,9 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		}
 		if available {
 			context["mission_state"] = mission.State
+			context["mission_objective"] = mission.Objective
+			context["mission_version"] = mission.Version
+			context["mission_policy_version"] = mission.PolicyVersion
 			requests, err := s.Store.CoordinatorNativeWorkerRequests(grant)
 			if err != nil {
 				context["worker_requests_status"] = "UNKNOWN"
@@ -127,6 +140,30 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			}
 		}
 		result = context
+	case "coordinator_workstreams":
+		var args struct{}
+		if err := decoder.Decode(&args); err != nil {
+			return nil, errors.New("coordinator_workstreams takes no arguments")
+		}
+		workstreams, err := s.Store.CoordinatorWorkstreams(grant)
+		if err != nil {
+			return nil, err
+		}
+		result = workstreams
+	case "coordinator_workstream_create":
+		var args struct {
+			RequestID string `json:"request_id"`
+			Name      string `json:"name"`
+			Objective string `json:"objective"`
+		}
+		if err := decoder.Decode(&args); err != nil {
+			return nil, errors.New("invalid coordinator workstream arguments")
+		}
+		workstream, err := s.Store.CoordinatorCreateWorkstream(grant, args.RequestID, args.Name, args.Objective)
+		if err != nil {
+			return nil, err
+		}
+		result = workstream
 	case "coordinator_initialize":
 		var args struct {
 			RequestID string `json:"request_id"`
@@ -147,19 +184,24 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			RequiredGate  string   `json:"required_gate"`
 			Role          string   `json:"role"`
 			Prerequisites []string `json:"prerequisites"`
+			WorkstreamID  string   `json:"workstream_id"`
 		}
 		if err := decoder.Decode(&args); err != nil {
 			return nil, errors.New("invalid coordinator task arguments")
 		}
-		task, err := s.Store.CoordinatorAdmitTask(grant, args.RequestID, args.Objective, args.RequiredGate, args.Role, args.Prerequisites)
+		task, err := s.Store.CoordinatorAdmitTaskInWorkstream(grant, args.RequestID, args.Objective, args.RequiredGate, args.Role, args.Prerequisites, args.WorkstreamID)
 		if err != nil {
 			return nil, err
 		}
-		result = map[string]any{
+		response := map[string]any{
 			"task_id": task.ID, "mission_id": task.MissionID, "objective": task.Objective,
 			"required_gate": task.RequiredGate, "required_role": task.RequiredRole,
 			"prerequisites": task.Dependencies, "admitted_state": task.State, "admitted_version": task.Version,
 		}
+		if args.WorkstreamID != "" {
+			response["workstream_id"] = args.WorkstreamID
+		}
+		result = response
 	case "coordinator_set_concurrency":
 		var args struct {
 			ExpectedVersion int `json:"expected_version"`

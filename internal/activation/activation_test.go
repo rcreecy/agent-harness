@@ -13,6 +13,7 @@ import (
 	"agent-harness/internal/core"
 	"agent-harness/internal/nativequeue"
 	"agent-harness/internal/observe"
+	"agent-harness/internal/scheduler"
 	"agent-harness/internal/store"
 )
 
@@ -194,6 +195,79 @@ func TestPauseFencesStoreClaims(t *testing.T) {
 	paused, err = Pause(paused)
 	if err != nil || paused.Revision != pausedRevision {
 		t.Fatalf("repeated pause was not idempotent: %+v %v", paused, err)
+	}
+}
+
+func TestPauseKeepsFenceWhenWakeCancellationIsUnconfirmed(t *testing.T) {
+	base := t.TempDir()
+	root := filepath.Join(base, "project")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LOCALAPPDATA", filepath.Join(base, "local"))
+	m, err := Setup(root, "disposable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.DispatchMode, m.LoopScheduleID, m.LoopScheduleRevision = "ACTIVE", "unconfirmed-wake", 2
+	if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	cancelErr := errors.New("fixture scheduler unavailable")
+	paused, err := pauseWithLoopStop(m, func(current Manifest, confirmed bool) (Manifest, scheduler.Result, error) {
+		calls++
+		if !confirmed || current.DispatchMode != "PAUSED" || current.LoopScheduleID != m.LoopScheduleID {
+			t.Fatalf("wake cancellation did not receive the paused current binding: %+v", current)
+		}
+		db, err := store.OpenReadOnly(filepath.Join(m.StateRoot, "agent-harness.db"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if mode, err := db.RuntimeDispatchMode(); err != nil || mode != "PAUSED" {
+			t.Fatalf("database fence was not durable before external cancellation: %q %v", mode, err)
+		}
+		return current, scheduler.Result{}, cancelErr
+	})
+	if !errors.Is(err, cancelErr) || calls != 1 || paused.DispatchMode != "PAUSED" || paused.LoopScheduleID != m.LoopScheduleID {
+		t.Fatalf("pause lost its fence or unresolved wake: %+v, %v, calls=%d", paused, err, calls)
+	}
+	persisted, err := Load(root)
+	if err != nil || persisted.DispatchMode != paused.DispatchMode || persisted.LoopScheduleID != paused.LoopScheduleID {
+		t.Fatalf("reopened instance lost its paused wake binding: %+v, %v", persisted, err)
+	}
+}
+
+func TestWakeFinalizerPreservesNewerRegistration(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	old, err := Setup(root, "disposable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old.DispatchMode, old.LoopScheduleID, old.LoopScheduleRevision = "PAUSED", "old-wake", 4
+	old.LoopMissionID, old.CoordinatorSession = "mission", "fixture-coordinator"
+	current := old
+	current.DispatchMode, current.LoopScheduleID = "ACTIVE", "new-wake"
+	current.Revision += 3
+	path := filepath.Join(old.StateRoot, "manifest.json")
+	if err := writeManifest(path, current); err != nil {
+		t.Fatal(err)
+	}
+	observed, err := finalizeMissionLoopStop(old)
+	if err != nil || observed.DispatchMode != "ACTIVE" || observed.LoopScheduleID != "new-wake" || observed.Revision != current.Revision {
+		t.Fatalf("stale finalizer projected old state: %+v, %v", observed, err)
+	}
+	if stored, err := readManifest(path); err != nil || stored.LoopScheduleID != current.LoopScheduleID || stored.Revision != current.Revision {
+		t.Fatalf("stale finalizer changed the registration: %+v, %v", stored, err)
+	}
+	cleared, err := finalizeMissionLoopStop(current)
+	if err != nil || cleared.LoopScheduleID != "" || cleared.DispatchMode != "ACTIVE" || cleared.Revision != current.Revision+1 {
+		t.Fatalf("matching finalizer did not clear the exact wake: %+v, %v", cleared, err)
+	}
+	if replay, err := finalizeMissionLoopStop(current); err != nil || replay.Revision != cleared.Revision {
+		t.Fatalf("wake finalizer replay rewrote the manifest: %+v, %v", replay, err)
 	}
 }
 

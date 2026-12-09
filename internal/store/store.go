@@ -769,6 +769,10 @@ func (s *Store) migrate() error {
 CREATE TABLE IF NOT EXISTS missions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL, authority TEXT NOT NULL, policy_version INTEGER NOT NULL, status TEXT NOT NULL, version INTEGER NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, project_id TEXT, status TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'coordinator', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id), objective TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0, required_gate TEXT NOT NULL, required_role TEXT NOT NULL DEFAULT 'coordinator', created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS workstreams (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id), name TEXT NOT NULL, name_key TEXT NOT NULL, objective TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(mission_id,name_key), UNIQUE(id,mission_id));
+CREATE UNIQUE INDEX IF NOT EXISTS task_workstream_scope ON tasks(id,mission_id);
+CREATE TABLE IF NOT EXISTS task_workstreams (task_id TEXT PRIMARY KEY NOT NULL, mission_id TEXT NOT NULL, workstream_id TEXT NOT NULL, FOREIGN KEY(task_id,mission_id) REFERENCES tasks(id,mission_id), FOREIGN KEY(workstream_id,mission_id) REFERENCES workstreams(id,mission_id));
+CREATE INDEX IF NOT EXISTS task_workstreams_workstream ON task_workstreams(workstream_id,mission_id);
 CREATE TABLE IF NOT EXISTS task_dependencies (task_id TEXT NOT NULL REFERENCES tasks(id), prerequisite_id TEXT NOT NULL REFERENCES tasks(id), PRIMARY KEY(task_id,prerequisite_id), CHECK(task_id<>prerequisite_id));
 CREATE INDEX IF NOT EXISTS task_dependencies_prerequisite ON task_dependencies(prerequisite_id,task_id);
 CREATE TABLE IF NOT EXISTS task_blockers (task_id TEXT NOT NULL REFERENCES tasks(id), blocked_version INTEGER NOT NULL, previous_state TEXT NOT NULL, cause TEXT NOT NULL, detail TEXT NOT NULL, unblock_condition TEXT NOT NULL, opened_at TEXT NOT NULL, resolved_at TEXT, resolution TEXT, PRIMARY KEY(task_id,blocked_version));
@@ -2726,12 +2730,14 @@ func (s *Store) taskStatus(taskID, configuredProject string) (map[string]any, er
 	var state string
 	var version, gen, priority int
 	var objective, projectID, missionID, role string
-	var gate sql.NullString
+	var gate, workstreamID sql.NullString
 	err = tx.QueryRow(`SELECT t.state,t.version,t.generation,t.objective,m.project_id,m.id,t.required_role,t.priority,
-		CASE WHEN length(CAST(t.required_gate AS BLOB))<=256 THEN t.required_gate END
+		CASE WHEN length(CAST(t.required_gate AS BLOB))<=256 THEN t.required_gate END,
+		CASE WHEN length(CAST(tw.workstream_id AS BLOB))<=256 THEN tw.workstream_id END
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
+		LEFT JOIN task_workstreams tw ON tw.task_id=t.id AND tw.mission_id=m.id
 		WHERE t.id=? AND (?='' OR m.project_id=?)`, taskID, configuredProject, configuredProject).
-		Scan(&state, &version, &gen, &objective, &projectID, &missionID, &role, &priority, &gate)
+		Scan(&state, &version, &gen, &objective, &projectID, &missionID, &role, &priority, &gate, &workstreamID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errors.New("task is not in project")
 	}
@@ -2739,6 +2745,9 @@ func (s *Store) taskStatus(taskID, configuredProject string) (map[string]any, er
 		return nil, err
 	}
 	result := map[string]any{"task_id": taskID, "mission_id": missionID, "objective": objective, "state": state, "version": version, "generation": gen, "required_role": role, "priority": priority}
+	if workstreamID.Valid {
+		result["workstream_id"] = workstreamID.String
+	}
 	if gate.Valid {
 		result["required_gate"] = gate.String
 	} else {

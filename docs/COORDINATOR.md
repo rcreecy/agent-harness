@@ -41,6 +41,9 @@ native approval flow. Confirm runtime outcomes separately from task state.
 Use coordinator_task_admit within the delegated mission and preserve the same
 request ID if an admission reply is lost. To change concurrency, use the policy
 version returned in project_status and stay within the delegated ceiling.
+Use coordinator_workstreams to recover the mission's existing lanes. Create a
+workstream with its own objective and pass the returned workstream ID when
+admitting its tasks. Use project_status or task_get to recover membership.
 Use the current task version for priority, hold and release commands. Limit
 those changes to the granted mission. Check coordinator_context's availability
 and recent provisioning attempts before asking for another native reviewer.
@@ -55,6 +58,7 @@ requires intervention and what evidence would resolve the gap.
 - “Initialize this mission to verify the isolated build and produce a reproducible test report.”
 - “What can move forward while the integration task waits? Show the specific prerequisites.”
 - “Add a test task that depends on the parser change. Keep both tasks in this mission.”
+- “Create separate build, documentation, and recovery workstreams. Attach each new task to its workstream and show me the current task counts.”
 - “Raise the assignment cap to three for the next round. Preserve ownership of running work.”
 - “Prioritize the parser test. Hold the packaging task until the certificate fixture is available. Record that dependency in the hold.”
 - “Prepare a read-only reviewer for this mission. Show me the provisioning result and leave its Goal paused.” This requires the private runtime grant.

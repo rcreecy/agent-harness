@@ -173,7 +173,8 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		}{Name: name, Arguments: arguments}
 		switch p.Name {
 		case "coordinator_context", "coordinator_initialize", "coordinator_task_admit", "coordinator_set_concurrency",
-			"coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock", "coordinator_reconcile", "coordinator_provision_reviewer":
+			"coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock", "coordinator_reconcile", "coordinator_provision_reviewer",
+			"coordinator_workstreams", "coordinator_workstream_create":
 			return s.callCoordinatorTool(p.Name, argsRaw)
 		}
 		if s.Coordinator != nil && !coordinatorReadTool(p.Name) {

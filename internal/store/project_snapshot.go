@@ -49,6 +49,7 @@ type missionSnapshot struct {
 type taskSnapshot struct {
 	ID                 string `json:"task_id,omitempty"`
 	MissionID          string `json:"mission_id,omitempty"`
+	WorkstreamID       string `json:"workstream_id,omitempty"`
 	Objective          string `json:"objective"`
 	ObjectiveTruncated bool   `json:"objective_truncated"`
 	State              string `json:"state,omitempty"`
@@ -151,12 +152,14 @@ func (s *Store) ProjectSnapshot(projectID string) (ProjectSnapshot, error) {
 	view.Tasks, err = readSnapshotPage(ctx, tx, `
 		SELECT COALESCE(substr(CAST(t.id AS BLOB),1,?2),''),COALESCE(substr(CAST(t.mission_id AS BLOB),1,?2),''),
 			substr(t.objective,1,?3),length(t.objective)>?3,COALESCE(substr(CAST(t.state AS BLOB),1,?2),''),t.version,t.generation,t.priority,
-			COALESCE(substr(CAST(t.required_gate AS BLOB),1,?2),''),COALESCE(substr(CAST(t.required_role AS BLOB),1,?2),'')
+			COALESCE(substr(CAST(t.required_gate AS BLOB),1,?2),''),COALESCE(substr(CAST(t.required_role AS BLOB),1,?2),''),
+			COALESCE(substr(CAST(tw.workstream_id AS BLOB),1,?2),'')
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
+		LEFT JOIN task_workstreams tw ON tw.task_id=t.id AND tw.mission_id=m.id
 		WHERE m.project_id=?1 ORDER BY rtrim(t.created_at,'Z') DESC,t.id DESC LIMIT ?4`,
 		func(rows *sql.Rows, item *taskSnapshot) error {
-			err := rows.Scan(&item.ID, &item.MissionID, &item.Objective, &item.ObjectiveTruncated, &item.State, &item.Version, &item.Generation, &item.Priority, &item.RequiredGate, &item.RequiredRole)
-			item.DetailsOmitted = omitLongSnapshotFields(&item.ID, &item.MissionID, &item.State, &item.RequiredGate, &item.RequiredRole)
+			err := rows.Scan(&item.ID, &item.MissionID, &item.Objective, &item.ObjectiveTruncated, &item.State, &item.Version, &item.Generation, &item.Priority, &item.RequiredGate, &item.RequiredRole, &item.WorkstreamID)
+			item.DetailsOmitted = omitLongSnapshotFields(&item.ID, &item.MissionID, &item.State, &item.RequiredGate, &item.RequiredRole, &item.WorkstreamID)
 			return err
 		}, projectID, fieldProbeBytes, projectSnapshotObjectiveChars, projectSnapshotLimit+1)
 	if err != nil {

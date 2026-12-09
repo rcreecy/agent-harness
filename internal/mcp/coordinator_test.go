@@ -8,6 +8,61 @@ import (
 	"agent-harness/internal/store"
 )
 
+func TestCoordinatorWorkstreamToolsRecoverPersistedMembership(t *testing.T) {
+	db := newTestStore(t)
+	defer db.Close()
+	if err := db.EnrollSessionForProject("coordinator", "lab"); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorInitializationGrant("lab", "coordinator", 0, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	coordinator := &Server{Store: db, Project: "lab", Coordinator: &grant}
+	worker := &Server{Store: db, Project: "lab"}
+	create := map[string]any{"request_id": "lane", "name": "Recovery", "objective": "Verify restore readback"}
+	if _, err := callCoordinatorTaskFixture(t, worker, "coordinator_workstream_create", create); err == nil {
+		t.Fatal("worker created a workstream")
+	}
+	if _, err := callCoordinatorTaskFixture(t, coordinator, "coordinator_workstream_create", create); err == nil {
+		t.Fatal("pending mission created a workstream")
+	}
+	if _, err := callCoordinatorTaskFixture(t, coordinator, "coordinator_initialize", map[string]any{
+		"request_id": "init", "objective": "Verify the isolated workspace",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	context, err := callCoordinatorTaskFixture(t, coordinator, "coordinator_context", map[string]any{})
+	if err != nil || context["mission_objective"] != "Verify the isolated workspace" || context["mission_version"] != float64(2) {
+		t.Fatalf("coordinator cannot reconstruct the authoritative objective: %#v, %v", context, err)
+	}
+	lane, err := callCoordinatorTaskFixture(t, coordinator, "coordinator_workstream_create", create)
+	if err != nil || lane["workstream_id"] == "" {
+		t.Fatalf("workstream creation failed: %v, %v", lane, err)
+	}
+	laneID, ok := lane["workstream_id"].(string)
+	if !ok {
+		t.Fatalf("workstream ID was not usable: %#v", lane)
+	}
+	admission := map[string]any{"request_id": "admit", "objective": "Check the backup", "required_gate": "TEST", "role": "implementation", "workstream_id": laneID}
+	task, err := callCoordinatorTaskFixture(t, coordinator, "coordinator_task_admit", admission)
+	if err != nil || task["workstream_id"] != laneID {
+		t.Fatalf("task membership was unconfirmed: %v, %v", task, err)
+	}
+	listing, err := callCoordinatorTaskFixture(t, coordinator, "coordinator_workstreams", map[string]any{})
+	if err != nil || !strings.Contains(store.Marshal(listing), `"task_counts":{"READY":1}`) {
+		t.Fatalf("persisted workstream counts missing: %v, %v", listing, err)
+	}
+	snapshot, err := callCoordinatorTaskFixture(t, coordinator, "project_status", map[string]any{})
+	if err != nil || !strings.Contains(store.Marshal(snapshot), `"workstream_id":"`+laneID+`"`) {
+		t.Fatalf("project snapshot cannot reconstruct task membership: %v, %v", snapshot, err)
+	}
+	detail, err := callCoordinatorTaskFixture(t, coordinator, "task_get", map[string]any{"project_id": grant.ProjectID, "task_id": task["task_id"]})
+	if err != nil || detail["workstream_id"] != laneID {
+		t.Fatalf("task detail omitted its persisted workstream: %v, %v", detail, err)
+	}
+}
+
 func TestCoordinatorToolsRequireLiveGrantOnDedicatedConnection(t *testing.T) {
 	db := newTestStore(t)
 	defer db.Close()

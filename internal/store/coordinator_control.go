@@ -332,6 +332,13 @@ func readCoordinatorMission(tx *sql.Tx, grant CoordinatorGrant) (coordinatorMiss
 // original response for replay. It grants neither assignment ownership nor a
 // native dispatch operation.
 func (s *Store) CoordinatorAdmitTask(grant CoordinatorGrant, requestID, objective, requiredGate, role string, dependencies []string) (core.Task, error) {
+	return s.CoordinatorAdmitTaskInWorkstream(grant, requestID, objective, requiredGate, role, dependencies, "")
+}
+
+// CoordinatorAdmitTaskInWorkstream optionally creates immutable membership in
+// the granted mission. An empty workstream preserves the ungrouped admission
+// and replay contract.
+func (s *Store) CoordinatorAdmitTaskInWorkstream(grant CoordinatorGrant, requestID, objective, requiredGate, role string, dependencies []string, workstreamID string) (core.Task, error) {
 	if err := validateCoordinatorIdentifier("request", requestID); err != nil {
 		return core.Task{}, err
 	}
@@ -356,8 +363,14 @@ func (s *Store) CoordinatorAdmitTask(grant CoordinatorGrant, requestID, objectiv
 	if err := core.ValidateTask(task); err != nil {
 		return core.Task{}, err
 	}
-	payload := Marshal(map[string]any{"objective": objective, "required_gate": requiredGate, "role": role, "prerequisites": ordered})
-	digest := sha256.Sum256([]byte(payload))
+	payload := map[string]any{"objective": objective, "required_gate": requiredGate, "role": role, "prerequisites": ordered}
+	if workstreamID != "" {
+		if err := validateCoordinatorIdentifier("workstream", workstreamID); err != nil {
+			return core.Task{}, err
+		}
+		payload["workstream_id"] = workstreamID
+	}
+	digest := sha256.Sum256([]byte(Marshal(payload)))
 	payloadHash := hex.EncodeToString(digest[:])
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -391,8 +404,23 @@ func (s *Store) CoordinatorAdmitTask(grant CoordinatorGrant, requestID, objectiv
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return core.Task{}, err
 	}
+	if workstreamID != "" {
+		var bound bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workstreams WHERE id=? AND mission_id=?)`,
+			workstreamID, mission.MissionID).Scan(&bound); err != nil {
+			return core.Task{}, err
+		}
+		if !bound {
+			return core.Task{}, errors.New("workstream is not in the granted mission")
+		}
+	}
 	if err := admitTask(tx, mission, &task); err != nil {
 		return core.Task{}, err
+	}
+	if workstreamID != "" {
+		if _, err := tx.Exec(`INSERT INTO task_workstreams(task_id,mission_id,workstream_id) VALUES(?,?,?)`, task.ID, mission.MissionID, workstreamID); err != nil {
+			return core.Task{}, err
+		}
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := tx.Exec(`INSERT INTO idempotency(scope,request_id,payload_hash,response,created_at) VALUES(?,?,?,?,?)`,

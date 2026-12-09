@@ -530,6 +530,35 @@ func StartMissionLoop(m Manifest, missionID string, everyMinutes, durationHours 
 	if !confirm {
 		return m, scheduler.Result{}, errors.New("explicit confirmation is required")
 	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		return m, scheduler.Result{}, err
+	}
+	defer db.Close()
+	updated := m
+	var result scheduler.Result
+	err = db.WithDispatchLock(func() error {
+		current, err := readManifest(filepath.Join(m.StateRoot, "manifest.json"))
+		if err != nil {
+			return err
+		}
+		if current.ProjectID != m.ProjectID || !samePath(current.StateRoot, m.StateRoot) || current.Revision != m.Revision {
+			return errors.New("activation manifest changed before mission wake registration")
+		}
+		mode, err := db.RuntimeDispatchMode()
+		if err != nil {
+			return err
+		}
+		if mode != "ENABLED" {
+			return errors.New("mission wake registration requires enabled runtime dispatch")
+		}
+		updated, result, err = startMissionLoop(current, missionID, everyMinutes, durationHours)
+		return err
+	})
+	return updated, result, err
+}
+
+func startMissionLoop(m Manifest, missionID string, everyMinutes, durationHours int) (Manifest, scheduler.Result, error) {
 	if m.DispatchMode != "ACTIVE" || !m.CanaryVerified || m.NativeDelivery != "PASS" || m.Scheduler != "PASS" {
 		return m, scheduler.Result{}, errors.New("mission loop requires ACTIVE dispatch and verified native/scheduler evidence")
 	}
@@ -598,13 +627,37 @@ func StopMissionLoop(m Manifest, confirm bool) (Manifest, scheduler.Result, erro
 			return m, result, err
 		}
 	}
-	m = clearMissionLoop(m)
-	m.Revision++
-	m.UpdatedAt = now()
-	if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m); err != nil {
-		return m, result, err
+	updated, err := finalizeMissionLoopStop(m)
+	return updated, result, err
+}
+
+func finalizeMissionLoopStop(m Manifest) (Manifest, error) {
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		return m, err
 	}
-	return m, result, nil
+	defer db.Close()
+	updated := m
+	err = db.WithDispatchLock(func() error {
+		path := filepath.Join(m.StateRoot, "manifest.json")
+		current, err := readManifest(path)
+		if err != nil {
+			return err
+		}
+		if current.ProjectID != m.ProjectID || !samePath(current.StateRoot, m.StateRoot) {
+			return errors.New("activation manifest changed project before wake reconciliation")
+		}
+		updated = current
+		if current.LoopScheduleID != m.LoopScheduleID || current.LoopScheduleRevision != m.LoopScheduleRevision ||
+			current.LoopMissionID != m.LoopMissionID || current.CoordinatorSession != m.CoordinatorSession {
+			return nil
+		}
+		updated = clearMissionLoop(current)
+		updated.Revision++
+		updated.UpdatedAt = now()
+		return writeManifest(path, updated)
+	})
+	return updated, err
 }
 
 func clearMissionLoop(m Manifest) Manifest {
@@ -1037,40 +1090,52 @@ func validCanaryEvidence(m Manifest, evidence string) bool {
 }
 
 func Pause(m Manifest) (Manifest, error) {
-	if m.LoopScheduleID != "" {
-		updated, _, err := StopMissionLoop(m, true)
-		if err != nil {
-			return m, fmt.Errorf("pause blocked: mission loop cancellation failed: %w", err)
-		}
-		m = updated
-	}
+	return pauseWithLoopStop(m, StopMissionLoop)
+}
+
+func pauseWithLoopStop(m Manifest, stop func(Manifest, bool) (Manifest, scheduler.Result, error)) (Manifest, error) {
 	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
 	if err != nil {
 		return m, err
 	}
 	manifestPath := filepath.Join(m.StateRoot, "manifest.json")
-	previousManifest, readErr := os.ReadFile(manifestPath)
-	if readErr != nil {
-		_ = db.Close()
-		return m, readErr
-	}
+	var paused Manifest
 	transitionErr := db.SetDispatchModeWithManifest("PAUSED", func() (func() error, error) {
-		if m.DispatchMode != "PAUSED" {
-			m.DispatchMode = "PAUSED"
-			m.Revision++
-			m.UpdatedAt = now()
+		current, err := readManifest(manifestPath)
+		if err != nil {
+			return nil, err
 		}
-		err := writeManifest(manifestPath, m)
-		return func() error { return os.WriteFile(manifestPath, previousManifest, 0600) }, err
+		if current.ProjectID != m.ProjectID || !samePath(current.StateRoot, m.StateRoot) {
+			return nil, errors.New("activation manifest changed project during pause")
+		}
+		paused = current
+		if current.DispatchMode == "PAUSED" {
+			return nil, nil
+		}
+		previousManifest, err := os.ReadFile(manifestPath)
+		if err != nil {
+			return nil, err
+		}
+		paused.DispatchMode = "PAUSED"
+		paused.Revision++
+		paused.UpdatedAt = now()
+		return func() error { return os.WriteFile(manifestPath, previousManifest, 0600) }, writeManifest(manifestPath, paused)
 	})
 	closeErr := db.Close()
 	if transitionErr != nil {
 		return m, transitionErr
 	}
 	if closeErr != nil {
-		return m, closeErr
+		return paused, closeErr
 	}
-	return m, nil
+	if paused.LoopScheduleID == "" {
+		return paused, nil
+	}
+	updated, _, err := stop(paused, true)
+	if err != nil {
+		return paused, fmt.Errorf("dispatch paused; reconcile the outstanding mission wake: %w", err)
+	}
+	return updated, nil
 }
 
 func pathCheck(name, path string, required bool) PreflightCheck {
