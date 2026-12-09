@@ -407,6 +407,9 @@ func (s *Store) CoordinatorAdmitTaskInWorkstream(grant CoordinatorGrant, request
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return core.Task{}, err
 	}
+	if requiredGate == CommittedArtifactGate {
+		return core.Task{}, errCommittedArtifactPolicyRequired
+	}
 	if workstreamID != "" {
 		var bound bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workstreams WHERE id=? AND mission_id=?)`,

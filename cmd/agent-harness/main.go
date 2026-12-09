@@ -82,6 +82,22 @@ func main() {
 		}
 		return
 	}
+	if os.Args[1] == "task" && len(os.Args) > 2 {
+		var run func([]string) error
+		switch os.Args[2] {
+		case "admit-artifact":
+			run = runCommittedArtifactAdmission
+		case "verify-artifact":
+			run = runCommittedArtifactVerification
+		}
+		if run != nil {
+			if err := run(os.Args[3:]); err != nil {
+				fmt.Fprintln(os.Stderr, err)
+				os.Exit(1)
+			}
+			return
+		}
+	}
 	if os.Args[1] == "setup" {
 		runSetup()
 		return
@@ -241,7 +257,7 @@ func runOutbox(s *store.Store) {
 
 func runTask(s *store.Store) {
 	if len(os.Args) < 3 || (os.Args[2] != "admit" && os.Args[2] != "recover" && os.Args[2] != "writer-status" && os.Args[2] != "block" && os.Args[2] != "unblock" && os.Args[2] != "prioritize") {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness task admit|recover|writer-status|block|unblock|prioritize ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness task admit|admit-artifact|verify-artifact|approve-review|recover|writer-status|block|unblock|prioritize ...")
 		os.Exit(2)
 	}
 	if os.Args[2] == "block" || os.Args[2] == "unblock" {

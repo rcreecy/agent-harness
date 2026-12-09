@@ -794,6 +794,8 @@ CREATE TABLE IF NOT EXISTS assignments (id TEXT PRIMARY KEY, task_id TEXT NOT NU
 CREATE TABLE IF NOT EXISTS assignment_writers (assignment_id TEXT PRIMARY KEY REFERENCES assignments(id), task_id TEXT NOT NULL, generation INTEGER NOT NULL, session_id TEXT NOT NULL, runtime_id TEXT NOT NULL, process_id INTEGER NOT NULL, process_started_at TEXT NOT NULL, state TEXT NOT NULL, last_seen_at TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS checkpoints (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evidence (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, kind TEXT NOT NULL, assurance TEXT NOT NULL, outcome TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'LEGACY' CHECK(source IN ('LEGACY','WORKER','LOCAL')));
+CREATE TABLE IF NOT EXISTS committed_artifact_policies (task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id), repo_path TEXT NOT NULL, expected_sha256 TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS committed_artifact_verifications (task_id TEXT PRIMARY KEY NOT NULL REFERENCES committed_artifact_policies(task_id), evidence_id TEXT NOT NULL UNIQUE REFERENCES evidence(id), revision TEXT NOT NULL, blob_sha256 TEXT NOT NULL, blob_size INTEGER NOT NULL, verified_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS findings (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT, source_revision TEXT NOT NULL, invariant TEXT NOT NULL, impact TEXT NOT NULL, confidence TEXT NOT NULL, status TEXT NOT NULL, disposition TEXT, evidence TEXT, version INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS knowledge (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, kind TEXT NOT NULL, scope TEXT NOT NULL, source TEXT NOT NULL, confidence TEXT NOT NULL, proposition TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -847,10 +849,13 @@ CREATE TABLE IF NOT EXISTS idempotency (scope TEXT NOT NULL, request_id TEXT NOT
 }
 
 func (s *Store) Admit(m core.Mission, t core.Task) error {
-	return s.admit(m, &t)
+	return s.admit(m, &t, nil)
 }
 
-func (s *Store) admit(m core.Mission, t *core.Task) error {
+func (s *Store) admit(m core.Mission, t *core.Task, policy *committedArtifactPolicy) error {
+	if t.RequiredGate == CommittedArtifactGate && policy == nil {
+		return errCommittedArtifactPolicyRequired
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -858,6 +863,12 @@ func (s *Store) admit(m core.Mission, t *core.Task) error {
 	defer tx.Rollback()
 	if err := admitTask(tx, m, t, false); err != nil {
 		return err
+	}
+	if policy != nil {
+		if _, err := tx.Exec(`INSERT INTO committed_artifact_policies(task_id,repo_path,expected_sha256) VALUES(?,?,?)`,
+			t.ID, policy.Path, policy.ExpectedSHA256); err != nil {
+			return err
+		}
 	}
 	return tx.Commit()
 }
@@ -1556,6 +1567,10 @@ func (s *Store) AdmitProjectTaskForRole(projectID, objective, requiredGate, role
 }
 
 func (s *Store) AdmitTaskForMission(projectID, missionID, objective, requiredGate, role string, dependencies []string) (core.Mission, core.Task, error) {
+	return s.admitTaskForMission(projectID, missionID, objective, requiredGate, role, dependencies, nil)
+}
+
+func (s *Store) admitTaskForMission(projectID, missionID, objective, requiredGate, role string, dependencies []string, policy *committedArtifactPolicy) (core.Mission, core.Task, error) {
 	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(objective) == "" || strings.TrimSpace(requiredGate) == "" {
 		return core.Mission{}, core.Task{}, errors.New("project, objective and required gate are required")
 	}
@@ -1575,7 +1590,7 @@ func (s *Store) AdmitTaskForMission(projectID, missionID, objective, requiredGat
 		return core.Mission{}, core.Task{}, err
 	}
 	t := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: objective, Version: 1, RequiredGate: requiredGate, RequiredRole: role, Dependencies: dependencies}
-	if err := s.admit(m, &t); err != nil {
+	if err := s.admit(m, &t, policy); err != nil {
 		return core.Mission{}, core.Task{}, err
 	}
 	return m, t, nil
@@ -2593,8 +2608,6 @@ func (s *Store) submitEvidence(projectID *string, a core.Assignment, kind, assur
 	if gen != a.Generation {
 		return "", "", core.ErrStaleGeneration
 	}
-	id := core.NewID()
-	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if outcome != "PASS" && outcome != "FAIL" && outcome != "UNKNOWN" {
 		return "", "", errors.New("invalid evidence outcome")
 	}
@@ -2612,18 +2625,27 @@ func (s *Store) submitEvidence(projectID *string, a core.Assignment, kind, assur
 			assurance = "CLAIM"
 		}
 	}
-	if _, err = tx.Exec(`INSERT INTO evidence(id,task_id,assignment_id,generation,kind,assurance,outcome,digest,created_at,source) VALUES(?,?,?,?,?,?,?,?,?,?)`,
-		id, a.TaskID, a.ID, a.Generation, kind, assurance, outcome, digest, now, source); err != nil {
-		return "", "", err
-	}
-	payload := Marshal(map[string]string{"evidence_id": id, "assurance": assurance, "source": source})
-	if err = recordEffect(tx, "EVIDENCE_SUBMITTED", a.TaskID, a.ID, a.Generation, payload, now); err != nil {
+	id, err := insertEvidence(tx, a, kind, assurance, outcome, digest, source, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
 		return "", "", err
 	}
 	if err := tx.Commit(); err != nil {
 		return "", "", err
 	}
 	return id, assurance, nil
+}
+
+func insertEvidence(tx *sql.Tx, a core.Assignment, kind, assurance, outcome, digest, source, now string) (string, error) {
+	id := core.NewID()
+	if _, err := tx.Exec(`INSERT INTO evidence(id,task_id,assignment_id,generation,kind,assurance,outcome,digest,created_at,source) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		id, a.TaskID, a.ID, a.Generation, kind, assurance, outcome, digest, now, source); err != nil {
+		return "", err
+	}
+	payload := Marshal(map[string]string{"evidence_id": id, "assurance": assurance, "source": source})
+	if err := recordEffect(tx, "EVIDENCE_SUBMITTED", a.TaskID, a.ID, a.Generation, payload, now); err != nil {
+		return "", err
+	}
+	return id, nil
 }
 
 func (s *Store) Accept(a core.Assignment, evidenceID string) error {
@@ -2636,7 +2658,7 @@ func (s *Store) accept(projectID *string, a core.Assignment, evidenceID string) 
 		return err
 	}
 	defer tx.Rollback()
-	if err := acceptAssignment(tx, projectID, a, evidenceID, nil, ""); err != nil {
+	if err := acceptAssignment(tx, projectID, a, evidenceID, nil, "", false); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -2666,7 +2688,7 @@ func (s *Store) AcceptReviewed(projectID, taskID string, expectedVersion int, ev
 	if version != expectedVersion {
 		return core.ErrStaleVersion
 	}
-	if err := acceptAssignment(tx, &projectID, a, evidenceID, &review, expectedArtifactSHA); err != nil {
+	if err := acceptAssignment(tx, &projectID, a, evidenceID, &review, expectedArtifactSHA, false); err != nil {
 		return err
 	}
 	if err := confirmRevision(); err != nil {
@@ -2675,7 +2697,7 @@ func (s *Store) AcceptReviewed(projectID, taskID string, expectedVersion int, ev
 	return tx.Commit()
 }
 
-func acceptAssignment(tx *sql.Tx, projectID *string, a core.Assignment, evidenceID string, review *ReviewAttestation, expectedArtifactSHA string) error {
+func acceptAssignment(tx *sql.Tx, projectID *string, a core.Assignment, evidenceID string, review *ReviewAttestation, expectedArtifactSHA string, committedArtifactVerified bool) error {
 	var err error
 	if err = ensureDispatchEnabled(tx); err != nil {
 		return err
@@ -2693,6 +2715,9 @@ func acceptAssignment(tx *sql.Tx, projectID *string, a core.Assignment, evidence
 	}
 	if requiredGate == IndependentReviewGate && (review == nil || projectID == nil) {
 		return errors.New("independent review requires an operator-attested artifact")
+	}
+	if requiredGate == CommittedArtifactGate && !committedArtifactVerified {
+		return errors.New("committed artifact acceptance requires a verified Git blob at the recorded policy")
 	}
 	if requiredGate != IndependentReviewGate && review != nil {
 		return errors.New("task does not require the independent review gate")
@@ -2847,6 +2872,17 @@ func (s *Store) taskStatus(taskID, configuredProject string) (map[string]any, er
 		result["required_gate"] = gate.String
 	} else {
 		result["gate_details_omitted"] = true
+	}
+	if gate.Valid && gate.String == CommittedArtifactGate {
+		policy, err := readCommittedArtifactPolicy(tx, taskID)
+		switch {
+		case err == nil:
+			result["committed_artifact_policy"] = policy
+		case errors.Is(err, errCommittedArtifactPolicyRequired), errors.Is(err, errInvalidCommittedArtifactPolicy):
+			result["committed_artifact_policy_available"] = false
+		default:
+			return nil, err
+		}
 	}
 	dependencies, err := taskPrerequisites(tx, taskID)
 	if err != nil {
