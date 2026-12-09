@@ -50,6 +50,7 @@ func (s *Store) UnassignedBoundNativeWorkers(grant CoordinatorGrant, role string
 	rows, err := s.db.Query(`SELECT s.id FROM sessions s JOIN native_worker_provisions p ON `+observedNativeWorkerBinding+`
 		WHERE s.project_id=? AND s.role=? AND s.status='ENROLLED' AND p.mission_id=? AND p.grant_version=? AND p.coordinator_session_id=?
 		AND `+noUnresolvedNativeGoalForRoute+`
+		AND `+noWorkerDispatchHold+`
 		AND NOT EXISTS(SELECT 1 FROM assignments a WHERE a.session_id=s.id AND a.state IN ('CLAIMED','ACTIVE','HANDOFF'))
 		ORDER BY s.created_at,s.id LIMIT ?`, grant.ProjectID, role, grant.MissionID, grant.Version, grant.SessionID, nativeWorkerAttemptLimit)
 	if err != nil {

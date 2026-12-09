@@ -787,6 +787,7 @@ CREATE TABLE IF NOT EXISTS task_blockers (task_id TEXT NOT NULL REFERENCES tasks
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_task_blocker ON task_blockers(task_id) WHERE resolved_at IS NULL;
 CREATE TABLE IF NOT EXISTS native_worker_provisions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), grant_version INTEGER NOT NULL, coordinator_session_id TEXT NOT NULL, request_id TEXT NOT NULL, role TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('PENDING','OBSERVED','UNKNOWN','FAILED_DEFINITE','RECONCILED_UNKNOWN')), native_session_id TEXT, created_at TEXT NOT NULL, finished_at TEXT, UNIQUE(project_id,mission_id,request_id));
 CREATE UNIQUE INDEX IF NOT EXISTS one_native_worker_provision_identity ON native_worker_provisions(native_session_id) WHERE native_session_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS worker_dispatch_holds (reservation_id TEXT PRIMARY KEY NOT NULL REFERENCES native_worker_provisions(id), held INTEGER NOT NULL CHECK(held IN (0,1)), version INTEGER NOT NULL CHECK(version>0), updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS assignments (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), session_id TEXT NOT NULL, generation INTEGER NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(task_id, generation));
 CREATE TABLE IF NOT EXISTS assignment_writers (assignment_id TEXT PRIMARY KEY REFERENCES assignments(id), task_id TEXT NOT NULL, generation INTEGER NOT NULL, session_id TEXT NOT NULL, runtime_id TEXT NOT NULL, process_id INTEGER NOT NULL, process_started_at TEXT NOT NULL, state TEXT NOT NULL, last_seen_at TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS checkpoints (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -1469,6 +1470,7 @@ func readyDispatchTasks(db interface {
 		        SELECT 1 FROM native_worker_provisions p WHERE `+observedNativeWorkerBinding+`
 		        AND p.mission_id=m.id AND p.grant_version=?6 AND p.coordinator_session_id=?4)))
 		      AND `+noUnresolvedNativeGoalForRoute+`
+		      AND `+noWorkerDispatchHold+`
 		      AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.session_id=s.id AND a.state IN ('CLAIMED','ACTIVE','HANDOFF'))
 		  ))
 		ORDER BY t.priority DESC,t.created_at,t.id LIMIT ?5`, projectID, missionID, taskID, coordinator, limit, boundGrantVersion)
@@ -1495,8 +1497,9 @@ func (s *Store) ReadyTasksForSession(projectID, sessionID string, limit int) ([]
 	if strings.TrimSpace(projectID) == "" || limit < 1 || limit > 10 {
 		return nil, errors.New("invalid project or limit")
 	}
-	query := `SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.state='READY' AND ` + noQuarantinedNativeDirective
-	args := []any{projectID}
+	query := `SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.state='READY' AND ` + noQuarantinedNativeDirective + `
+		AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=? AND s.project_id=m.project_id AND ` + noWorkerDispatchHold + `)`
+	args := []any{projectID, sessionID}
 	if role != core.RoleCoordinator {
 		query += ` AND t.required_role=?`
 		args = append(args, role)
@@ -2226,6 +2229,9 @@ func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 	if version != expectedVersion || state != core.Ready {
 		return core.Assignment{}, "", "", core.ErrStaleVersion
 	}
+	if err := requireWorkerDispatchAvailable(tx, projectID, sessionID); err != nil {
+		return core.Assignment{}, "", "", err
+	}
 	if err := requireAssignmentCapacity(tx, projectID, sessionID); err != nil {
 		return core.Assignment{}, "", "", err
 	}
@@ -2319,6 +2325,9 @@ func claimTask(tx *sql.Tx, taskID, sessionID string, expectedVersion int, reques
 	}
 	if state != core.Ready {
 		return core.Assignment{}, fmt.Errorf("task not claimable: %s", state)
+	}
+	if err := requireWorkerDispatchAvailable(tx, taskProject, sessionID); err != nil {
+		return core.Assignment{}, err
 	}
 	if err := requireAssignmentCapacity(tx, taskProject, sessionID); err != nil {
 		return core.Assignment{}, err

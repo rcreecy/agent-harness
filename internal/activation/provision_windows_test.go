@@ -168,6 +168,7 @@ func TestProvisionDelegatedReviewerThroughIsolatedSocket(t *testing.T) {
 	}
 	if retryProbe {
 		t.Setenv("CODEX_HOME", home)
+		probeReviewerDispatchHold(t, ctx, db, binding.Manifest, grant, first)
 		probeReviewerPrelaunchRetry(t, ctx, db, binding.Manifest, grant, first.NativeSessionID, lab)
 	} else if os.Getenv("AGENT_HARNESS_NATIVE_QUEUE_TEST") == "1" {
 		t.Setenv("CODEX_HOME", home)
@@ -192,6 +193,29 @@ func TestProvisionDelegatedReviewerThroughIsolatedSocket(t *testing.T) {
 	if err == nil || retiredRead.Observation != nil {
 		t.Fatalf("revoked grant received an in-flight native observation: %+v, %v", retiredRead, err)
 	}
+}
+
+func probeReviewerDispatchHold(t *testing.T, ctx context.Context, db *store.Store, manifest Manifest, grant store.CoordinatorGrant, reviewer store.NativeWorkerReservation) {
+	t.Helper()
+	hold, err := db.CoordinatorSetWorkerDispatchHold(grant, reviewer.ID, 0, true)
+	if err != nil || !hold.Held || hold.Version != 1 {
+		t.Fatalf("could not hold the exact native reviewer from future dispatch: %+v, %v", hold, err)
+	}
+	if pool, err := db.UnassignedBoundNativeWorkers(grant, core.RoleReviewer); err != nil || len(pool) != 0 {
+		t.Fatalf("held reviewer remained eligible: %v, %v", pool, err)
+	}
+	native, err := nativecontrol.Inspect(ctx, grant.NativeSocket, manifest.ProjectRoot, reviewer.NativeSessionID)
+	if err != nil || native.State != nativecontrol.Observed || native.Thread == nil || native.Thread.Status != "idle" ||
+		native.Goal == nil || native.Goal.Status != "paused" || native.Goal.TokensUsed != 0 {
+		t.Fatalf("held reviewer native execution changed: %+v, %v", native, err)
+	}
+	if released, err := db.CoordinatorSetWorkerDispatchHold(grant, reviewer.ID, hold.Version, false); err != nil || released.Held || released.Version != 2 {
+		t.Fatalf("could not re-enable the exact reviewer: %+v, %v", released, err)
+	}
+	if pool, err := db.UnassignedBoundNativeWorkers(grant, core.RoleReviewer); err != nil || len(pool) != 1 || pool[0] != reviewer.NativeSessionID {
+		t.Fatalf("released reviewer did not recover eligibility: %v, %v", pool, err)
+	}
+	t.Logf("hold and release changed dispatch eligibility while native reviewer %s stayed idle with its Goal paused", reviewer.NativeSessionID)
 }
 
 func probeReviewerPrelaunchRetry(t *testing.T, ctx context.Context, db *store.Store, manifest Manifest, grant store.CoordinatorGrant, reviewer, lab string) {

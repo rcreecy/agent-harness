@@ -36,6 +36,14 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
 		})
 	}
+	workerDispatchDelegated := s.Coordinator.NativeSocket != "" && s.Coordinator.CodexExecutable != ""
+	if workerDispatchDelegated {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_worker_dispatch_hold",
+			"description": "Read the durable dispatch hold and its version for a reviewer provisioned under this private runtime grant.",
+			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
+		})
+	}
 	if s.Coordinator.InitializeMission && (mission.InitializationPending || mission.MutationsAvailable) {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_initialize",
@@ -111,6 +119,15 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"outbox_id": "string", "request_id": "string"}, "outbox_id", "request_id"),
 		})
 	}
+	if workerDispatchDelegated {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_set_worker_dispatch_hold",
+			"description": "Hold or release future Harness dispatch to this reviewer at the current hold version. Existing work and the native Goal retain their current state.",
+			"inputSchema": objectSchemaRequired(map[string]string{
+				"reservation_id": "string", "expected_version": "integer", "held": "boolean",
+			}, "reservation_id", "expected_version", "held"),
+		})
+	}
 	if s.Coordinator.NativeSocket != "" && s.ProvisionReviewer != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_provision_reviewer",
@@ -148,6 +165,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"dispatch_delegated":              available && mission.MutationsAvailable && grant.CodexExecutable != "" && s.DispatchMission != nil,
 			"reviewer_provisioning_delegated": available && mission.MutationsAvailable && grant.NativeSocket != "" && s.ProvisionReviewer != nil,
 			"worker_status_available":         available && grant.NativeSocket != "" && s.InspectWorker != nil,
+			"worker_dispatch_hold_delegated":  available && mission.MutationsAvailable && grant.NativeSocket != "" && grant.CodexExecutable != "",
 			"objective_amendment_delegated":   available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
 		}
 		if available {
@@ -186,6 +204,38 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = status
+	case "coordinator_worker_dispatch_hold":
+		if grant.NativeSocket == "" || grant.CodexExecutable == "" {
+			return nil, errors.New("reviewer dispatch hold requires a delegated private native dispatch runtime")
+		}
+		var args struct {
+			ReservationID string `json:"reservation_id"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.ReservationID == "" {
+			return nil, errors.New("reviewer dispatch hold requires the provisioning reservation ID")
+		}
+		hold, err := s.Store.CoordinatorWorkerDispatchHold(grant, args.ReservationID)
+		if err != nil {
+			return nil, err
+		}
+		result = hold
+	case "coordinator_set_worker_dispatch_hold":
+		if grant.NativeSocket == "" || grant.CodexExecutable == "" {
+			return nil, errors.New("reviewer dispatch hold requires a delegated private native dispatch runtime")
+		}
+		var args struct {
+			ReservationID   string `json:"reservation_id"`
+			ExpectedVersion *int   `json:"expected_version"`
+			Held            *bool  `json:"held"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.ReservationID == "" || args.ExpectedVersion == nil || args.Held == nil {
+			return nil, errors.New("reviewer dispatch hold requires the reservation ID, expected version, and held state")
+		}
+		hold, err := s.Store.CoordinatorSetWorkerDispatchHold(grant, args.ReservationID, *args.ExpectedVersion, *args.Held)
+		if err != nil {
+			return nil, err
+		}
+		result = hold
 	case "coordinator_workstreams":
 		var args struct{}
 		if err := decoder.Decode(&args); err != nil {

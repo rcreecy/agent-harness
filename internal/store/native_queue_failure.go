@@ -28,7 +28,8 @@ func (s *Store) CoordinatorDefiniteDirectiveFailures(grant CoordinatorGrant) ([]
 	}
 	rows, err := tx.QueryContext(ctx, nativeDirectiveBindings+`
 		SELECT d.id,d.task_id,d.generation,
-		  EXISTS(SELECT 1 FROM idempotency WHERE scope=?1||d.assignment_id AND request_id='once')
+		  EXISTS(SELECT 1 FROM idempotency WHERE scope=?1||d.assignment_id AND request_id='once'),
+		  NOT (`+noWorkerDispatchHold+`)
 		FROM directive_bindings d JOIN assignments a ON a.id=d.assignment_id
 		JOIN tasks t ON t.id=d.task_id AND t.generation=d.generation AND t.state='ASSIGNED'
 		JOIN sessions s ON s.id=a.session_id AND s.project_id=d.project_id AND s.status='ENROLLED' AND s.role=t.required_role
@@ -44,11 +45,11 @@ func (s *Store) CoordinatorDefiniteDirectiveFailures(grant CoordinatorGrant) ([]
 	for rows.Next() {
 		var outbox, task string
 		var generation int
-		var reserved bool
-		if err := rows.Scan(&outbox, &task, &generation, &reserved); err != nil {
+		var reserved, held bool
+		if err := rows.Scan(&outbox, &task, &generation, &reserved, &held); err != nil {
 			return nil, err
 		}
-		items = append(items, map[string]any{"outbox_id": outbox, "task_id": task, "generation": generation, "retry_reserved": reserved})
+		items = append(items, map[string]any{"outbox_id": outbox, "task_id": task, "generation": generation, "retry_reserved": reserved, "worker_held": held})
 	}
 	return items, rows.Err()
 }

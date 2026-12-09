@@ -20,6 +20,8 @@ Add `--allow-objective-amendment` when delegating changes to an existing mission
 
 For isolated native reviewer provisioning, an initialized mission can receive a grant with `--worker-socket <absolute-private-app-server-socket>`. `coordinator_provision_reviewer` reserves a read-only worker with a paused Goal and enrolls it only after native readback. The grant allows up to four attempts. An unresolved allocation requires operator reconciliation before another starts. Use a socket dedicated to the project and keep its operating-system permissions private. A grant with a worker socket sends delegated native directives to that same runtime.
 
+A grant combining private reviewer provisioning and native dispatch can also hold or release future Harness assignments to one reviewer. `coordinator_worker_dispatch_hold` supplies the current hold version. `coordinator_set_worker_dispatch_hold` requires that version. Read back the policy after a lost response. Running turns, pending native approvals and Goal state are controlled separately by Codex.
+
 Run `coordinator status --project-root <project-root>` during maintenance to read the current grant version. Revoke that version before replacing the approved native coordinator. Replacing a grant generates a separate workspace and the previous connection loses its mutation rights. The project and enrollment identifiers in the grant are local delegation records.
 
 ## Initialization prompt
@@ -49,6 +51,9 @@ admitting its tasks. Use project_status or task_get to recover membership.
 Use the current task version for priority, hold and release commands. Limit
 those changes to the granted mission. Check coordinator_context's availability
 and recent provisioning attempts before asking for another native reviewer.
+Use worker reservation IDs from the current grant internally. Check the
+reviewer's current dispatch hold version before holding or releasing future
+assignments. Read native execution separately through coordinator_worker_status.
 Begin with a concise status and continue only through supported, authorized
 operations. If a necessary operation is unavailable, report which action
 requires intervention and what evidence would resolve the gap.
@@ -65,6 +70,7 @@ requires intervention and what evidence would resolve the gap.
 - “Prioritize the parser test. Hold the packaging task until the certificate fixture is available. Record that dependency in the hold.”
 - “Prepare a read-only reviewer for this mission. Show me the provisioning result and leave its Goal paused.” This requires the private runtime grant.
 - “Check whether the reviewer is active, waiting for approval, or idle. Show the native Goal budget and current usage separately.” This uses an exact allocation in the current private runtime grant.
+- “Let this reviewer finish its current work, then hold its next assignment. Keep the other reviewers eligible.” This requires private runtime provisioning and native dispatch on the current grant.
 - “Reconcile the mission once and tell me which eligible task was submitted, if any.”
 - “Check the failed submission and retry it once if Codex never started the queue process.” The same-assignment retry requires the exact recorded pre-launch failure and a current bound native dispatch grant.
 - “I’m replacing the coordinator. Reconstruct our progress from Agent Harness and tell me what you can confirm.”

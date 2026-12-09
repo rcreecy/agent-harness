@@ -145,6 +145,9 @@ func readDefiniteDirectiveRetry(tx *sql.Tx, grant CoordinatorGrant, outboxID, re
 	if taskState != core.Assigned || a.State != "CLAIMED" || taskGeneration != a.Generation || unresolvedGoal {
 		return NativeDirectiveRetry{}, errors.New("native directive retry requires the original claim and an available target")
 	}
+	if err := requireWorkerDispatchAvailable(tx, grant.ProjectID, a.SessionID); err != nil {
+		return NativeDirectiveRetry{}, err
+	}
 	if err := requireNativeRepairClearance(tx, a.TaskID); err != nil {
 		return NativeDirectiveRetry{}, err
 	}
