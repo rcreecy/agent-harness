@@ -47,6 +47,13 @@ func main() {
 		}
 		return
 	}
+	if os.Args[1] == "session" && len(os.Args) > 2 && os.Args[2] == "native-status" {
+		if err := runNativeStatus(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if os.Args[1] == "setup" {
 		runSetup()
 		return
