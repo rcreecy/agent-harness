@@ -118,11 +118,19 @@ func TestProvisionDelegatedReviewerThroughIsolatedSocket(t *testing.T) {
 		t.Fatal(err)
 	}
 	retryProbe := os.Getenv("AGENT_HARNESS_NATIVE_RETRY_TEST") == "1"
+	parallelProbe := os.Getenv("AGENT_HARNESS_NATIVE_PARALLEL_TEST") == "1"
+	if parallelProbe && retryProbe {
+		t.Fatal("select a single native dispatch fixture")
+	}
 	var dispatchExecutable string
-	if retryProbe {
+	if retryProbe || parallelProbe {
 		dispatchExecutable = codex
 	}
-	grant, err := db.IssueCoordinatorRuntimeGrant(plan.ProjectID, plan.MissionID, plan.SessionID, plan.Version, 2, dispatchExecutable, socket)
+	ceiling := 2
+	if parallelProbe {
+		ceiling = 3
+	}
+	grant, err := db.IssueCoordinatorRuntimeGrant(plan.ProjectID, plan.MissionID, plan.SessionID, plan.Version, ceiling, dispatchExecutable, socket)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +174,10 @@ func TestProvisionDelegatedReviewerThroughIsolatedSocket(t *testing.T) {
 	if err != nil || !editReplay.Replayed || editReplay.State != edit.State {
 		t.Fatalf("durable native Goal replay lost its result: %+v, %v", editReplay, err)
 	}
-	if retryProbe {
+	if parallelProbe {
+		t.Setenv("CODEX_HOME", home)
+		probeThreeNativeAssignments(t, db, binding, grant, first)
+	} else if retryProbe {
 		t.Setenv("CODEX_HOME", home)
 		probeReviewerDispatchHold(t, ctx, db, binding.Manifest, grant, first)
 		probeReviewerPrelaunchRetry(t, ctx, db, binding.Manifest, grant, first.NativeSessionID, lab)
@@ -192,6 +203,81 @@ func TestProvisionDelegatedReviewerThroughIsolatedSocket(t *testing.T) {
 		})
 	if err == nil || retiredRead.Observation != nil {
 		t.Fatalf("revoked grant received an in-flight native observation: %+v, %v", retiredRead, err)
+	}
+}
+
+func probeThreeNativeAssignments(t *testing.T, db *store.Store, binding CoordinatorBinding, grant store.CoordinatorGrant, first store.NativeWorkerReservation) {
+	t.Helper()
+	workers := map[string]bool{first.NativeSessionID: true}
+	for _, request := range []string{"parallel-reviewer-2", "parallel-reviewer-3"} {
+		worker, err := ProvisionDelegatedReviewer(binding, grant, request)
+		if err != nil || worker.State != store.NativeWorkerObserved || workers[worker.NativeSessionID] {
+			t.Fatalf("could not provision a distinct parallel reviewer: %+v %v", worker, err)
+		}
+		workers[worker.NativeSessionID] = true
+	}
+	if _, err := db.CoordinatorSetConcurrency(grant, 1, 3); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"fixture-a", "fixture-b", "fixture-c", "fixture-at-capacity"} {
+		stream, err := db.CoordinatorCreateWorkstream(grant, name+"-stream", name, "Independent disposable review lane")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.CoordinatorAdmitTaskInWorkstream(grant, name+"-task", "Read-only disposable delivery sentinel", "TEST", core.RoleReviewer, nil, stream.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Only activation inputs are fixtures. Submission uses the actual isolated
+	// runtime, and continuation opens the existing database on every pass.
+	manifest := binding.Manifest
+	manifest.DispatchMode, manifest.RollbackOwner = "ACTIVE", "fixture operator;procedure=stop the disposable server"
+	manifest.CanaryVerified, manifest.TaskCanaryVerified = true, true
+	manifest.NativeDelivery, manifest.Scheduler = "PASS", "PASS"
+	seenWorkers, seenTasks, seenQueues := map[string]bool{}, map[string]bool{}, map[string]bool{}
+	var firstQueue string
+	for _, request := range []string{"parallel-dispatch-a", "parallel-dispatch-b", "parallel-dispatch-c"} {
+		result, err := ContinueDelegatedMission(manifest, grant, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decision, _ := result["decision"].(map[string]any)
+		dispatch, _ := decision["dispatch"].(map[string]any)
+		items, _ := dispatch["results"].([]map[string]any)
+		if len(items) != 1 {
+			t.Fatalf("expected one native submission: %+v", result)
+		}
+		item := items[0]
+		worker, _ := item["session_id"].(string)
+		task, _ := item["task_id"].(string)
+		queued, _ := item["queued_message_id"].(string)
+		if item["state"] != "SUBMITTED_UNKNOWN" || !workers[worker] || seenWorkers[worker] || task == "" || seenTasks[task] || queued == "" || seenQueues[queued] {
+			t.Fatalf("unexpected or duplicate native submission: %+v", item)
+		}
+		seenWorkers[worker], seenTasks[task], seenQueues[queued] = true, true, true
+		if firstQueue == "" {
+			firstQueue = queued
+		}
+		t.Logf("anonymous native submission task %s worker %s queue %s", task, worker, queued)
+	}
+	replayed, err := ContinueDelegatedMission(manifest, grant, "parallel-dispatch-a")
+	if err != nil || !strings.Contains(store.Marshal(replayed), firstQueue) {
+		t.Fatalf("replay did not return the original native queue ID: %v, %v", replayed, err)
+	}
+	for _, request := range []string{"parallel-at-capacity", "parallel-at-capacity-again"} {
+		result, err := ContinueDelegatedMission(manifest, grant, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		decision, _ := result["decision"].(map[string]any)
+		if decision["action"] != "WAIT" || decision["reason"] != "assignment capacity is exhausted" {
+			t.Fatalf("capacity case did not wait: %+v", decision)
+		}
+	}
+	view, err := db.ProjectSnapshot(grant.ProjectID)
+	if err != nil || view.TaskStates[core.Assigned] != 3 || view.TaskStates[core.Ready] != 1 ||
+		view.AssignmentCapacity["live_assignments"] != 3 || view.NativeDelivery.States["SUBMITTED_UNKNOWN"] != 3 {
+		t.Fatalf("unexpected durable assignments after replay and repeated capacity checks: %+v, %v", view, err)
 	}
 }
 

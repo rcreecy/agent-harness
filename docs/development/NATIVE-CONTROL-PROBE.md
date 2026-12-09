@@ -122,3 +122,17 @@ An independent anonymous probe opened a second connection to the same daemon wit
 ### Concurrent active peer follow-up
 
 `go test ./internal/nativecontrol -run '^TestInterruptTurnThroughIsolatedSocket$' -count=5 -v` passed five times on the same Windows build with the isolated executable setting. Each run used two anonymous connections and two persistent disposable threads. Both threads had an `inProgress` turn and paused Goal before the mutation. The exact target reached `interrupted`. A fresh read of the peer returned its original `inProgress` turn and paused Goal. Both Goals reported zero tokens. The test then stopped the peer explicitly for cleanup and terminated its owned App Server. The final run targeted turn `01a25ccc-c55c-7302-b565-7cf8ab080fe4` and observed peer turn `01a25ccc-c660-7f71-9eb0-483a998bc17c` still active. This establishes isolation of an active peer turn. Productive peer progress, tool cleanup and writer recovery still require evidence.
+
+## NC-21 — Three native queue submissions and capacity fencing
+
+Set `AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX` to the installed executable and `AGENT_HARNESS_NATIVE_PARALLEL_TEST=1`. Run `go test ./internal/activation -run '^TestProvisionDelegatedReviewerThroughIsolatedSocket$' -count=3 -v`. The Windows Codex `0.174.0-alpha.17` probe passed all three runs. It used a private socket and an empty profile with inference disabled. Scheduler and activation canary inputs were fixtures.
+
+Each run provisioned three distinct open reviewer threads, then admitted four independent lanes and set capacity to three. Separate continuation calls opened the same SQLite store and queued three directives through the real Codex runtime. Each task received a distinct worker and queue ID. The fourth task stayed `READY`; repeated reconciliation reported capacity exhausted, and replay recovered the first queue ID. The three live assignments persisted as `ASSIGNED` with `SUBMITTED_UNKNOWN` delivery. Owned disposable processes and data were cleaned up.
+
+| Final run task | Native reviewer | Queue receipt |
+|---|---|---|
+| `9526ae24-c158-4cae-9706-33ab2ad60983` | `01a25cd0-7c4d-7b11-b8a5-f6fd4d2eb164` | `01a25cd0-7fa5-7562-aa8f-6fa54068d656` |
+| `63740301-1269-48f9-812c-487d4a14d766` | `01a25cd0-7d74-76e0-b8a3-ca2ca5cfa503` | `01a25cd0-8032-7f72-92f5-0c7974edd122` |
+| `1959f902-4bb8-4183-a470-2161688599f3` | `01a25cd0-7e70-77c3-9345-e8560e05c22b` | `01a25cd0-80a6-7ea0-ab01-9ff9ecc80fce` |
+
+This verifies parallel assignment ownership, scoped native queue acknowledgement and repeat/capacity fences. Actual worker receipts, concurrent artifact progress and writer isolation require productive execution evidence.
