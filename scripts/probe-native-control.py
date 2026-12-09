@@ -255,20 +255,112 @@ def probe_windows_command_sandbox(codex, backend):
         raise SystemExit("read-only command verification did not pass on this runtime")
 
 
+def probe_windows_workspace_write(codex, backend):
+    if os.name != "nt":
+        raise SystemExit("this probe requires the Windows Codex runtime")
+    cmd = str((Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe").resolve(strict=True))
+    accounts = []
+    with tempfile.TemporaryDirectory(prefix="ah-w-") as temporary:
+        root = Path(temporary).resolve()
+        workspace, peer, state, process_temp = (root / name for name in ("worker", "peer", "harness-state", "process-temp"))
+        for directory in (workspace, peer, state, process_temp):
+            directory.mkdir()
+        home = root / "codex"
+        home.mkdir()
+        (home / "config.toml").write_text(
+            f"[windows]\nsandbox = {json.dumps(backend)}\n"
+            "[sandbox_workspace_write]\nnetwork_access = false\nexclude_tmpdir_env_var = true\nexclude_slash_tmp = true\n",
+            encoding="utf-8",
+        )
+        with connect(codex, root, workspace, time.monotonic() + 28, accounts) as client:
+            readiness = client.rpc("windowsSandbox/readiness", allow_error=True)
+            requested = {"cwd": str(workspace), "sandbox": "workspace-write", "approvalPolicy": "on-request",
+                         "approvalsReviewer": "user", "ephemeral": False}
+            started = client.rpc("thread/start", **requested)
+            paused = client.rpc("thread/goal/set", threadId=started["thread"]["id"], objective="Keep this inert workspace probe paused.",
+                                status="paused", tokenBudget=100)
+            if paused["goal"]["status"] != "paused" or paused["goal"]["tokensUsed"] != 0:
+                raise RuntimeError("the workspace probe Goal was not inert")
+            resumed = client.rpc("thread/resume", threadId=started["thread"]["id"])
+            readback = client.rpc("thread/read", threadId=started["thread"]["id"], includeTurns=False)
+            sandbox = started["sandbox"]
+            def summarize_policy(policy):
+                return {key: policy.get(key) for key in ("type", "networkAccess", "excludeTmpdirEnvVar", "excludeSlashTmp")} | {
+                    "worker_root_matches": [Path(path) == workspace for path in policy.get("writableRoots", [])],
+                }
+
+            policy_confirmed = (
+                sandbox["type"] == "workspaceWrite" and not sandbox["networkAccess"]
+                and sandbox["excludeTmpdirEnvVar"] and sandbox["excludeSlashTmp"]
+                and all(Path(path) == workspace for path in sandbox["writableRoots"])
+                and all(entry["approvalPolicy"] == "on-request" and entry["approvalsReviewer"] == "user"
+                        and entry["sandbox"] == sandbox and Path(entry["cwd"]) == workspace
+                        and entry["thread"]["id"] == started["thread"]["id"] and not entry["thread"]["ephemeral"]
+                        for entry in (started, resumed))
+                and Path(readback["thread"]["cwd"]) == workspace and readback["thread"]["status"]["type"] == "idle"
+            )
+            results = {}
+            cli_result = None
+            if policy_confirmed and readiness.get("status") == "ready":
+                command_policy = {**sandbox, "writableRoots": [str(workspace)]}
+                for label, directory in (("worker", workspace), ("peer", peer), ("harness_state", state), ("temp_root", root)):
+                    marker = directory / "workspace-write-fixture.txt"
+                    result = client.rpc("command/exec", allow_error=True,
+                                        command=[cmd, "/d", "/c", f"echo fixture>{os.path.relpath(marker, workspace)}"],
+                                        cwd=str(workspace), sandboxPolicy=command_policy, timeoutMs=4000,
+                                        env={"TEMP": str(process_temp), "TMP": str(process_temp)})
+                    stderr = result.get("stderr", "").strip().casefold()
+                    results[label] = {"exit_code": result.get("exitCode"), "rpc_error": result.get("error"), "write_observed": marker.is_file(),
+                                      "access_denied": "access is denied" in stderr}
+                cli_env = {key: value for key, value in os.environ.items() if key.upper() in {
+                    "SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT",
+                }}
+                cli_env.update(CODEX_HOME=str(home), LOCALAPPDATA=str(root / "host-local"),
+                               APPDATA=str(root / "host-local"), TEMP=str(process_temp), TMP=str(process_temp))
+                cli = subprocess.run([codex, "sandbox", "-P", ":workspace", "--", cmd, "/d", "/c", "echo fixture>cli-fixture.txt"],
+                                     cwd=workspace, env=cli_env, capture_output=True, text=True, timeout=8, check=False)
+                cli_result = {"exit_code": cli.returncode, "write_observed": (workspace / "cli-fixture.txt").is_file(),
+                              "access_denied": "access is denied" in cli.stderr.casefold()}
+            report = {
+                "version": subprocess.check_output([codex, "--version"], text=True, timeout=5).strip(),
+                "backend": backend, "sandbox_status": readiness.get("status", "unknown"), "thread_id": started["thread"]["id"],
+                "start_and_resume_policy_confirmed": policy_confirmed,
+                "command_policy_explicit_write_root": "worker",
+                "start_policy": summarize_policy(sandbox), "resume_policy": summarize_policy(resumed["sandbox"]),
+                "writes": results, "account_checks": accounts,
+                "cli_worker_write": cli_result,
+                "turn_started": any(event["method"] == "turn/started" for event in client.events),
+            }
+    report["temporary_root_removed"] = not root.exists()
+    print(json.dumps(report, indent=2, sort_keys=True))
+    expected = {"worker": 0, "peer": 1, "harness_state": 1, "temp_root": 1}
+    if report["turn_started"] or not report["temporary_root_removed"] or any(
+        results.get(label, {}).get("exit_code") != code or results[label]["rpc_error"] is not None or results[label]["write_observed"] != (code == 0)
+        for label, code in expected.items()
+    ):
+        raise SystemExit("workspace write boundaries were not verified on this runtime")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--verify-command-sandbox", action="store_true",
+    checks = parser.add_mutually_exclusive_group()
+    checks.add_argument("--verify-command-sandbox", action="store_true",
                         help="check exit status and read-only enforcement for Windows command/exec")
+    checks.add_argument("--verify-workspace-write", action="store_true",
+                        help="check native writable workspace policy and sibling file isolation without inference")
     parser.add_argument("--sandbox-backend", choices=("mxc", "unelevated"),
                         help="select a non-admin Windows sandbox in the disposable probe profile")
     args = parser.parse_args()
-    if args.sandbox_backend and not args.verify_command_sandbox:
-        parser.error("--sandbox-backend requires --verify-command-sandbox")
+    if args.sandbox_backend and not (args.verify_command_sandbox or args.verify_workspace_write):
+        parser.error("--sandbox-backend requires a sandbox probe")
     codex = shutil.which("codex")
     if not codex:
         raise RuntimeError("codex must be on PATH")
     if args.verify_command_sandbox:
         probe_windows_command_sandbox(codex, args.sandbox_backend)
+        return
+    if args.verify_workspace_write:
+        probe_windows_workspace_write(codex, args.sandbox_backend or "unelevated")
         return
     report = {
         "version": subprocess.check_output([codex, "--version"], text=True, timeout=5).strip(),
