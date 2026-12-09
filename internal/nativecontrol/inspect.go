@@ -78,6 +78,17 @@ func ValidateExecutable(path string) error {
 	return nil
 }
 
+func ValidateControlSocket(path string) error {
+	if !cleanLocalPath(path) || !directDirectory(filepath.Dir(path)) {
+		return errors.New("control endpoint requires a direct local socket path")
+	}
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSocket == 0 || info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("control endpoint must be an existing direct local socket")
+	}
+	return nil
+}
+
 // Inspect connects to an explicitly supplied local Codex control socket.
 // Input errors are returned separately from unavailable or mismatched native
 // observations. Callers must establish authority to use this endpoint first.

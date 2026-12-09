@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"agent-harness/internal/core"
+	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/nativequeue"
 	"agent-harness/internal/scheduler"
 	"agent-harness/internal/store"
@@ -813,7 +814,12 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 	if err != nil {
 		return nil, err
 	}
-	tasks, err := db.ReadyNativeTasks(m.ProjectID, missionID, selectedTaskID, coordinatorSession, limit)
+	var tasks []core.Task
+	if grant == nil {
+		tasks, err = db.ReadyNativeTasks(m.ProjectID, missionID, selectedTaskID, coordinatorSession, limit)
+	} else {
+		tasks, err = db.ReadyDelegatedNativeTasks(*grant, selectedTaskID, limit)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -825,7 +831,11 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 		}
 		targetSession := coordinatorSession
 		if task.RequiredRole != "" && task.RequiredRole != core.RoleCoordinator {
-			targetSession, err = db.UnassignedNativeDispatchSessionForRole(m.ProjectID, task.RequiredRole)
+			if grant != nil && grant.NativeSocket != "" {
+				targetSession, err = db.UnassignedBoundNativeWorker(*grant, task.RequiredRole)
+			} else {
+				targetSession, err = db.UnassignedNativeDispatchSessionForRole(m.ProjectID, task.RequiredRole)
+			}
 			if err != nil {
 				results = append(results, map[string]any{"task_id": task.ID, "required_role": task.RequiredRole, "state": "SKIPPED", "error": err.Error()})
 				continue
@@ -841,6 +851,11 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 		if err := db.WithDispatchLock(func() error {
 			if err := db.RequireEnrolledRole(m.ProjectID, coordinatorSession, core.RoleCoordinator); err != nil {
 				return err
+			}
+			if grant != nil && grant.NativeSocket != "" {
+				if err := nativecontrol.ValidateControlSocket(grant.NativeSocket); err != nil {
+					return err
+				}
 			}
 			var assignment core.Assignment
 			var outboxID, objective string
@@ -904,7 +919,13 @@ func ContinueMission(m Manifest, missionID, requestID, codexPath string, confirm
 }
 
 func ContinueDelegatedMission(m Manifest, grant store.CoordinatorGrant, requestID string) (map[string]any, error) {
-	return continueDelegatedMission(m, grant, requestID, nativequeue.Queue)
+	queue := nativequeue.Queue
+	if grant.NativeSocket != "" {
+		queue = func(ctx context.Context, codexPath, thread, message string) (nativequeue.Result, error) {
+			return nativequeue.QueueAtSocket(ctx, codexPath, thread, message, grant.NativeSocket)
+		}
+	}
+	return continueDelegatedMission(m, grant, requestID, queue)
 }
 
 func continueDelegatedMission(m Manifest, grant store.CoordinatorGrant, requestID string, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {

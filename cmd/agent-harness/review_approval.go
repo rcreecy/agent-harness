@@ -1,0 +1,101 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"agent-harness/internal/activation"
+	"agent-harness/internal/nativecontrol"
+	"agent-harness/internal/store"
+)
+
+func runReviewApproval() error {
+	f := flag.NewFlagSet("task approve-review", flag.ContinueOnError)
+	root := f.String("project-root", "", "installed project root")
+	task := f.String("task", "", "reviewed task ID")
+	version := f.Int("expected-version", 0, "task version at review")
+	evidence := f.String("evidence", "", "current task gate evidence ID")
+	reviewer := f.String("reviewer", "", "distinct enrolled reviewer session")
+	revision := f.String("revision", "", "reviewed commit ID")
+	file := f.String("review-file", "", "artifact path relative to the installed artifact root")
+	digest := f.String("review-sha256", "", "reviewed artifact SHA-256")
+	explanation := f.String("explanation", "", "operator observation of the review provenance")
+	git := f.String("git", "", "absolute approved Git executable")
+	confirm := f.Bool("confirm", false, "operator confirms the specified review and artifact")
+	if err := f.Parse(os.Args[3:]); err != nil {
+		return err
+	}
+	if !*confirm || *task == "" || *version < 1 || *evidence == "" || *reviewer == "" || *file == "" || *digest == "" || *explanation == "" {
+		return errors.New("review approval requires task, version, evidence, reviewer, artifact, digest, explanation and confirmation")
+	}
+	binding, err := activation.BindCoordinator(*root)
+	if err != nil {
+		return err
+	}
+	artifacts, err := binding.ReviewArtifactRoot()
+	if err != nil {
+		return err
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	project := binding.Manifest.ProjectID
+	status, err := db.StatusForProject(*task, project)
+	if err != nil {
+		return err
+	}
+	if status["version"] != *version || status["required_gate"] != store.IndependentReviewGate {
+		return errors.New("task version or review gate changed")
+	}
+	artifact, err := db.RegisterReviewedArtifact(project, *task, artifacts, *file, *digest)
+	if err != nil {
+		return err
+	}
+	artifactID, _ := artifact["artifact_id"].(string)
+	review := store.ReviewAttestation{Revision: *revision, ArtifactID: artifactID, ReviewerSessionID: *reviewer, Explanation: *explanation}
+	confirmRevision := func() error { return confirmReviewRevision(*git, binding.Manifest.ProjectRoot, *revision) }
+	if err := db.AcceptReviewed(project, *task, *version, *evidence, *digest, review, confirmRevision); err != nil {
+		return err
+	}
+	fmt.Println(store.Marshal(map[string]any{"ok": true, "task_id": *task, "state": "ACCEPTED", "revision": *revision, "assurance": store.OperatorAttestedAssurance}))
+	return nil
+}
+
+func confirmReviewRevision(git, root, expected string) error {
+	if err := nativecontrol.ValidateExecutable(git); err != nil {
+		return err
+	}
+	if len(expected) != 40 && len(expected) != 64 {
+		return errors.New("review approval requires the exact reviewed commit ID")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, git, "-C", root, "rev-parse", "--verify", "HEAD^{commit}")
+	for _, entry := range os.Environ() {
+		if !strings.HasPrefix(strings.ToUpper(entry), "GIT_") {
+			cmd.Env = append(cmd.Env, entry)
+		}
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	output, readErr := io.ReadAll(io.LimitReader(stdout, 128))
+	_ = stdout.Close()
+	if err := cmd.Wait(); err != nil || readErr != nil || strings.TrimSpace(string(output)) != expected {
+		return errors.New("reviewed revision differs from the registered project's Git HEAD")
+	}
+	return nil
+}

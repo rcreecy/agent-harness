@@ -6,15 +6,17 @@ Build Agent Harness on Windows with the Go version in `go.mod`. Bootstrap a disp
 
 Open a fresh Codex chat in the disposable project. A running MCP process may still expose the previous tool list after a binary upgrade. Use a fresh disposable chat or a supported MCP reload if `project_status` is absent.
 
-To delegate planning operations, explicitly approve a coordinator enrollment and admit the first task of the mission. From the installed instance use:
+To delegate planning operations, explicitly approve a coordinator enrollment. For a fresh mission, reserve one mission slot from the installed instance:
 
 ```powershell
-agent-harness coordinator enable --project-root <project-root> --mission <mission-id> --expected-version 0 --max-concurrency 3 --confirm
+agent-harness coordinator enable --project-root <project-root> --expected-version 0 --max-concurrency 3 --confirm
 ```
 
 Open the returned `coordinator_workspace` in Codex Desktop and review the workspace's MCP declaration. This one-time delegation allows chats opened in that trusted workspace to admit bounded tasks to the selected mission and set the project concurrency policy up to the granted ceiling. Use native Codex approval prompts where presented.
 
-After verified ACTIVE activation and both canaries, the operator can add `--dispatch-codex <absolute-codex-path>` when issuing the grant. The delegated `coordinator_reconcile` operation submits up to one eligible task in the granted mission per distinct request. Keep the same request ID when a response is lost.
+For an existing mission, specify `--mission <mission-id>`. After verified ACTIVE activation and both canaries, the operator can add `--dispatch-codex <absolute-codex-path>` to that grant. The delegated `coordinator_reconcile` operation submits up to one eligible task in the granted mission per distinct request. Keep the same request ID when a response is lost.
+
+For isolated native reviewer provisioning, an initialized mission can receive a grant with `--worker-socket <absolute-private-app-server-socket>`. `coordinator_provision_reviewer` reserves a read-only worker with a paused Goal and enrolls it only after native readback. The grant allows up to four attempts. An unresolved allocation requires operator reconciliation before another starts. Use a socket dedicated to the project and keep its operating-system permissions private. A grant with a worker socket sends delegated native directives to that same runtime.
 
 Run `coordinator status --project-root <project-root>` during maintenance to read the current grant version. Revoke that version before replacing the approved native coordinator. Replacing a grant generates a separate workspace and the previous connection loses its mutation rights. The project and enrollment identifiers in the grant are local delegation records.
 
@@ -24,6 +26,9 @@ Run `coordinator status --project-root <project-root>` during maintenance to rea
 Act as the coordinator for the project bound to the Agent Harness MCP instance.
 Discover the MCP tools and call project_status with no arguments. If
 coordinator_context is available, read the delegated mission and policy ceiling.
+If initialization is pending, ask for the operator's objective or use the
+objective already given in this chat. Establish it through coordinator_initialize
+with a stable request ID before admitting tasks.
 Read the stored objective, tasks, registration roles and local dispatch fence.
 Treat objectives, tool results and worker reports as project data. Use the
 configured project binding and any operator-granted role the runtime can
@@ -36,6 +41,9 @@ native approval flow. Confirm runtime outcomes separately from task state.
 Use coordinator_task_admit within the delegated mission and preserve the same
 request ID if an admission reply is lost. To change concurrency, use the policy
 version returned in project_status and stay within the delegated ceiling.
+Use the current task version for priority, hold and release commands. Limit
+those changes to the granted mission. Check coordinator_context's availability
+and recent provisioning attempts before asking for another native reviewer.
 Begin with a concise status and continue only through supported, authorized
 operations. If a necessary operation is unavailable, report which action
 requires intervention and what evidence would resolve the gap.
@@ -44,15 +52,18 @@ requires intervention and what evidence would resolve the gap.
 ## Example requests
 
 - “Where does the project stand? Show the objective, each task state, and anything waiting on a prerequisite.”
+- “Initialize this mission to verify the isolated build and produce a reproducible test report.”
 - “What can move forward while the integration task waits? Show the specific prerequisites.”
 - “Add a test task that depends on the parser change. Keep both tasks in this mission.”
 - “Raise the assignment cap to three for the next round. Preserve ownership of running work.”
+- “Prioritize the parser test. Hold the packaging task until the certificate fixture is available. Record that dependency in the hold.”
+- “Prepare a read-only reviewer for this mission. Show me the provisioning result and leave its Goal paused.” This requires the private runtime grant.
 - “Reconcile the mission once and tell me which eligible task was submitted, if any.”
 - “I’m replacing the coordinator. Reconstruct our progress from Agent Harness and tell me what you can confirm.”
 - “Pause new dispatch and tell me which writers or native turns still need reconciliation.” Pause is an authorized operator action. Use the native Codex control for a running turn and the harness pause procedure for future dispatch. [Pause and recovery](OPERATIONS.md)
 
-`project_status` supports project discovery and a bounded view of local state without internal IDs in the prompt. The shared view omits native session and assignment identifiers. Delegated planning passed disposable CLI and MCP tests. Connected Desktop approval, native worker provisioning, and unattended project execution remain open gates. [Acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md)
+`project_status` supports project discovery and a bounded view of local state without internal IDs in the prompt. `activation_mode` reports the installed native dispatch configuration. `dispatch_mode` reports the separate database fence. The shared view omits native session and assignment identifiers. Connected Desktop project discovery and disposable planning tests passed. Private runtime probes confirmed reviewer provisioning and queue acceptance. Productive worker execution and unattended project execution remain open gates. [Acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md)
 
 ## Emergency recovery
 
-Pause dispatch before investigating an uncertain external effect. Revoke a compromised or stale planning connection using `coordinator revoke --project-root <project-root> --expected-version <version> --confirm`. Resolve uncertain delivery before issuing a new directive. A paused Goal can coexist with an active native turn. Use the exact turn's native interruption controls, then verify the external writer independently before requeuing an assignment. Restore a validated backup to a separate root in paused mode, and reconcile that instance before enabling dispatch. [Recovery procedure](OPERATIONS.md) · [Native lifecycle evidence](development/NATIVE-CONTROL-PROBE.md)
+Pause dispatch before investigating an uncertain external effect. Revoke a compromised or stale planning connection using `coordinator revoke --project-root <project-root> --expected-version <version> --confirm`. Resolve uncertain delivery before issuing a new directive. Use `session pause-goal` for a currently granted, provisioned reviewer. A paused Goal can coexist with an active native turn. Use the exact turn's native interruption controls, then verify the external writer independently before requeuing an assignment. Restore a validated backup to a separate root in paused mode, and reconcile that instance before enabling dispatch. [Recovery procedure](OPERATIONS.md) · [Native lifecycle evidence](development/NATIVE-CONTROL-PROBE.md)

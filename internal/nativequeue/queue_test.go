@@ -36,3 +36,18 @@ func TestQueueRejectsThreadNameBeforeStartingCodex(t *testing.T) {
 		t.Fatal("thread name was accepted")
 	}
 }
+
+func TestQueuePinsExplicitLocalSocket(t *testing.T) {
+	const target = "01a25c29-0000-7000-8000-000000000001"
+	const path = `C:\isolated\a.sock`
+	result, err := queueWithRunner(context.Background(), `C:\codex.exe`, target, "bounded directive", path,
+		func(_ context.Context, _ string, args []string) ([]byte, error) {
+			if len(args) != 8 || args[5] != "--remote" || args[6] != "unix://"+path || args[7] != "--resume" {
+				t.Fatalf("native queue did not select explicitly delegated socket: %v", args)
+			}
+			return []byte("Queued message submitted for thread " + target + ".\nResume outcome unknown."), nil
+		})
+	if err != nil || result.QueuedID != "submitted" {
+		t.Fatalf("successful local queue submission was lost: %v, %v", result, err)
+	}
+}

@@ -18,13 +18,15 @@ import (
 const MaxMessageBytes = 256 * 1024
 
 type Server struct {
-	Store            *store.Store
-	Project          string
-	Coordinator      *store.CoordinatorGrant
-	DispatchMission  func(requestID string) (map[string]any, error)
-	RuntimeID        string
-	ProcessID        int
-	ProcessStartedAt string
+	Store             *store.Store
+	Project           string
+	Coordinator       *store.CoordinatorGrant
+	DispatchMission   func(requestID string) (map[string]any, error)
+	ProvisionReviewer func(requestID string) (store.NativeWorkerReservation, error)
+	ActivationMode    func() string
+	RuntimeID         string
+	ProcessID         int
+	ProcessStartedAt  string
 }
 
 func (s *Server) writerIdentity() *store.WriterIdentity {
@@ -114,7 +116,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		}, nil
 	case "tools/list":
 		available := []interface{}{
-			map[string]interface{}{"name": "project_status", "description": "Read a bounded recovery snapshot of the project configured for this MCP process. No project, task or session ID is required.", "inputSchema": objectSchemaRequired(map[string]string{})},
+			map[string]interface{}{"name": "project_status", "description": "Read the configured project's recovery snapshot. Activation mode describes the native dispatch configuration, while dispatch mode describes the local database fence. No IDs are required.", "inputSchema": objectSchemaRequired(map[string]string{})},
 			map[string]interface{}{"name": "mission_continue", "description": "Evaluate one durable mission continuation decision for an enrolled coordinator; it never retries unknown delivery or creates work.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "mission_id": "string", "request_id": "string", "session_id": "string"}, "project_id", "mission_id", "request_id", "session_id")},
 			map[string]interface{}{"name": "session_register", "description": "Register this cooperative session provisionally for a project and role; this is not authentication or production approval.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "role": "string"}, "project_id", "session_id", "role")},
 			map[string]interface{}{"name": "reconcile_get", "description": "List bounded READY work for the registered session role.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "limit": "string"}, "project_id", "session_id", "limit")},
@@ -170,7 +172,8 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			Arguments map[string]interface{}
 		}{Name: name, Arguments: arguments}
 		switch p.Name {
-		case "coordinator_context", "coordinator_task_admit", "coordinator_set_concurrency", "coordinator_reconcile":
+		case "coordinator_context", "coordinator_initialize", "coordinator_task_admit", "coordinator_set_concurrency",
+			"coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock", "coordinator_reconcile", "coordinator_provision_reviewer":
 			return s.callCoordinatorTool(p.Name, argsRaw)
 		}
 		if s.Coordinator != nil && !coordinatorReadTool(p.Name) {
@@ -185,7 +188,15 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 				return nil, err
 			}
 			snapshot.RedactSessionBindings()
-			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(snapshot)}}, "isError": false}, nil
+			activationMode := "UNKNOWN"
+			if s.ActivationMode != nil {
+				activationMode = s.ActivationMode()
+			}
+			view := struct {
+				store.ProjectSnapshot
+				ActivationMode string `json:"activation_mode"`
+			}{snapshot, activationMode}
+			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(view)}}, "isError": false}, nil
 		}
 		if p.Name != "mission_continue" && p.Name != "session_register" && p.Name != "reconcile_get" && p.Name != "task_claim" && p.Name != "task_writer_heartbeat" && p.Name != "task_delivery_status" && p.Name != "task_delivery_ack" && p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" && p.Name != "acceptance_evaluate" {
 			return nil, errors.New("tool is not available")

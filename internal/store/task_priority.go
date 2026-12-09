@@ -10,6 +10,10 @@ import (
 )
 
 func (s *Store) SetTaskPriority(projectID, taskID string, expectedVersion, priority int) (map[string]any, error) {
+	return s.setTaskPriority(projectID, taskID, expectedVersion, priority, nil)
+}
+
+func (s *Store) setTaskPriority(projectID, taskID string, expectedVersion, priority int, grant *CoordinatorGrant) (map[string]any, error) {
 	if err := validateBoundedIdentifier("project", projectID); err != nil {
 		return nil, err
 	}
@@ -24,11 +28,19 @@ func (s *Store) SetTaskPriority(projectID, taskID string, expectedVersion, prior
 		return nil, err
 	}
 	defer tx.Rollback()
+	missionID, err := taskControlMission(tx, grant)
+	if err != nil {
+		return nil, err
+	}
 	var state string
 	var version, generation, previous int
 	err = tx.QueryRow(`SELECT t.state,t.version,t.generation,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id
-		WHERE t.id=? AND m.project_id=?`, taskID, projectID).Scan(&state, &version, &generation, &previous)
+		WHERE t.id=?1 AND m.project_id=?2 AND (?3='' OR m.id=?3)`, taskID, projectID, missionID).
+		Scan(&state, &version, &generation, &previous)
 	if errors.Is(err, sql.ErrNoRows) {
+		if grant != nil {
+			return nil, errors.New("task is not in the granted mission")
+		}
 		return nil, errors.New("task is not in project")
 	}
 	if err != nil {
@@ -41,6 +53,7 @@ func (s *Store) SetTaskPriority(projectID, taskID string, expectedVersion, prior
 		return nil, errors.New("only pending and ready tasks can be prioritized")
 	}
 	result := map[string]any{"task_id": taskID, "project_id": projectID, "version": version, "priority": priority, "state": state}
+	addTaskControlGrant(result, grant)
 	if previous == priority {
 		return result, nil
 	}

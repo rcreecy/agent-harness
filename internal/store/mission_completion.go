@@ -27,7 +27,20 @@ func missionCompletionBlockers(tx *sql.Tx, projectID, missionID string) (map[str
 	if err != nil {
 		return nil, err
 	}
-	return map[string]int{"unresolved_directives": directives, "blocking_findings": findings}, nil
+	var provisions int
+	if err := tx.QueryRow(`SELECT count(*) FROM native_worker_provisions
+		WHERE project_id=? AND mission_id=? AND state IN ('PENDING','UNKNOWN')`, projectID, missionID).Scan(&provisions); err != nil {
+		return nil, err
+	}
+	blockers := map[string]int{"unresolved_directives": directives, "blocking_findings": findings, "unresolved_worker_provisions": provisions}
+	goal, err := unresolvedNativeGoalEffect(tx, projectID, missionID, "")
+	if err != nil {
+		return nil, err
+	}
+	if goal {
+		blockers["unresolved_native_goal_effect"] = 1
+	}
+	return blockers, nil
 }
 
 func countUnresolvedDirectives(tx *sql.Tx, projectID, missionID, assignmentID string) (int, error) {

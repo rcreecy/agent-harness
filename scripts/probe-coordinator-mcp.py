@@ -1,4 +1,4 @@
-"""Check native MCP tool discovery in disposable coordinator and worker workspaces."""
+"""Check native MCP discovery and readback in disposable workspaces."""
 
 import hashlib
 import json
@@ -13,7 +13,10 @@ import uuid
 
 
 Probe = runpy.run_path(str(Path(__file__).with_name("probe-native-control.py")))["Probe"]
-DELEGATED = {"coordinator_context", "coordinator_task_admit", "coordinator_set_concurrency"}
+DELEGATED = {
+    "coordinator_context", "coordinator_task_admit", "coordinator_set_concurrency",
+    "coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock",
+}
 READ_TOOLS = {"project_status", "status_get", "task_get", "knowledge_query"}
 
 
@@ -51,6 +54,14 @@ def discover(client, thread, name):
     }
 
 
+def read_tool(client, thread, server, tool):
+    result = client.rpc("mcpServer/tool/call", threadId=thread, server=server, tool=tool, arguments={})
+    content = result["content"]
+    if result.get("isError") or len(content) != 1 or content[0].get("type") != "text":
+        raise RuntimeError(f"native read-only {tool} did not return a text result")
+    return json.loads(content[0]["text"])
+
+
 def run_probe(root, source, report):
     codex = shutil.which("codex")
     if not codex:
@@ -75,6 +86,9 @@ def run_probe(root, source, report):
     env.update(CODEX_HOME=str(codex_home), LOCALAPPDATA=str(state), APPDATA=str(state), TEMP=str(root), TMP=str(root))
     checked_output(["git", "init", "-q", str(worker)], cwd=root, env=env)
     lab_env = dict(env)
+    host_local = root / "host-local"
+    host_local.mkdir()
+    env["LOCALAPPDATA"] = str(host_local)
 
     def lab(*args):
         return json.loads(checked_output([str(exe), *args], cwd=root, env=lab_env))
@@ -135,6 +149,17 @@ def run_probe(root, source, report):
             report["coordinator"] = discover(client, coordinator_thread, "agent_harness_control")
             report["worker_delegated_negative"] = discover(client, worker_thread, "agent_harness_control")
             report["coordinator_cooperative_negative"] = discover(client, coordinator_thread, "agent_harness")
+            snapshot = read_tool(client, coordinator_thread, "agent_harness_control", "project_status")
+            worker_snapshot = read_tool(client, worker_thread, "agent_harness", "project_status")
+            context = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_context")
+            report["scoped_readback"] = (
+                snapshot["project_id"] == worker_snapshot["project_id"] == context["project_id"] == manifest["project_id"]
+                and snapshot["task_states"].get("READY") == 1
+                and snapshot["activation_mode"] == worker_snapshot["activation_mode"] == "MANUAL"
+                and snapshot["dispatch_mode"] == worker_snapshot["dispatch_mode"] == "ENABLED"
+                and context["mission_id"] == mission and context["grant_version"] == 1
+                and context["available"] and not context["initialization_pending"]
+            )
             report["turn_started"] = any(event["method"] == "turn/started" for event in client.events)
         finally:
             process.stdin.close()
@@ -162,6 +187,7 @@ def main():
         or set(coordinator["tools"]) != DELEGATED | READ_TOOLS
         or report["worker_delegated_negative"] != {"found": False}
         or report["coordinator_cooperative_negative"] != {"found": False}
+        or not report["scoped_readback"]
     ):
         raise SystemExit("native discovery did not match the expected coordinator/worker separation")
 

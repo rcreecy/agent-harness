@@ -1,0 +1,100 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"regexp"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"agent-harness/internal/core"
+)
+
+const (
+	IndependentReviewGate     = "INDEPENDENT_REVIEW"
+	OperatorAttestedAssurance = "OPERATOR_ATTESTED"
+	reviewExplanationMaxBytes = 512
+)
+
+// ReviewAttestation is a provenance claim made through the operator's
+// acceptance path. Enrollment of a different reviewer session does not
+// authenticate independent human review or prove the artifact's revision.
+type ReviewAttestation struct {
+	Revision          string
+	ArtifactID        string
+	ReviewerSessionID string
+	Explanation       string
+}
+
+var reviewRevisionPattern = regexp.MustCompile("^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
+var reviewDigestPattern = regexp.MustCompile("^[0-9a-f]{64}$")
+
+// recordReviewAttestation validates and records the operator claim inside the
+// acceptance transaction and returns the raw lowercase artifact SHA-256. The
+// caller must verify authorization and the current assignment's generation,
+// handoff state, and acceptance gate before using this helper.
+func recordReviewAttestation(tx *sql.Tx, projectID string, a core.Assignment, evidenceID string, attestation ReviewAttestation, now string) (string, error) {
+	if !reviewRevisionPattern.MatchString(attestation.Revision) {
+		return "", errors.New("review requires an exact lowercase 40- or 64-hex revision")
+	}
+	if a.Generation < 1 {
+		return "", core.ErrStaleGeneration
+	}
+	for _, field := range []struct{ name, value string }{
+		{"project", projectID}, {"task", a.TaskID}, {"assignment", a.ID}, {"worker session", a.SessionID},
+		{"reviewer session", attestation.ReviewerSessionID}, {"artifact", attestation.ArtifactID}, {"evidence", evidenceID},
+	} {
+		if err := validateCoordinatorIdentifier(field.name, field.value); err != nil {
+			return "", err
+		}
+	}
+	if strings.EqualFold(strings.TrimSpace(attestation.ReviewerSessionID), strings.TrimSpace(a.SessionID)) {
+		return "", errors.New("reviewer session must differ from the assigned worker")
+	}
+	explanation := attestation.Explanation
+	if strings.TrimSpace(explanation) == "" || len(explanation) > reviewExplanationMaxBytes ||
+		!utf8.ValidString(explanation) || strings.IndexFunc(explanation, unicode.IsControl) >= 0 {
+		return "", errors.New("review requires a bounded operator explanation without control characters")
+	}
+
+	var missionID, digest sql.NullString
+	err := tx.QueryRow(`
+		SELECT CASE WHEN length(CAST(m.id AS BLOB))<=256 THEN m.id END,
+		  CASE WHEN length(CAST(ar.sha256 AS BLOB))=64 THEN ar.sha256 END
+		FROM artifact_manifest ar JOIN tasks t ON t.id=ar.task_id
+		JOIN missions m ON m.id=t.mission_id AND m.project_id=ar.project_id
+		WHERE ar.id=? AND ar.project_id=? AND ar.task_id=?`, attestation.ArtifactID, projectID, a.TaskID).Scan(&missionID, &digest)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", errors.New("review artifact is not registered for this project and task")
+	}
+	if err != nil {
+		return "", err
+	}
+	if !missionID.Valid || validateCoordinatorIdentifier("mission", missionID.String) != nil ||
+		!digest.Valid || !reviewDigestPattern.MatchString(digest.String) {
+		return "", errors.New("review artifact has invalid registered scope or digest")
+	}
+	var enrolled bool
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sessions
+		WHERE id=? AND project_id=? AND status='ENROLLED' AND role=?)`,
+		attestation.ReviewerSessionID, projectID, core.RoleReviewer).Scan(&enrolled)
+	if err != nil {
+		return "", err
+	}
+	if !enrolled {
+		return "", errors.New("review requires an explicitly enrolled reviewer in this project")
+	}
+
+	payload := Marshal(map[string]any{
+		"project_id": projectID, "mission_id": missionID.String, "task_id": a.TaskID, "assignment_id": a.ID,
+		"generation": a.Generation, "worker_session_id": a.SessionID, "reviewer_session_id": attestation.ReviewerSessionID,
+		"evidence_id": evidenceID, "artifact_id": attestation.ArtifactID, "artifact_sha256": digest.String,
+		"revision": attestation.Revision, "explanation": explanation, "gate": IndependentReviewGate, "assurance": OperatorAttestedAssurance,
+	})
+	if _, err := tx.Exec(`INSERT INTO events(id,kind,task_id,assignment_id,generation,payload,created_at)
+		VALUES(?,'REVIEW_ATTESTED',?,?,?,?,?)`, core.NewID(), a.TaskID, a.ID, a.Generation, payload, now); err != nil {
+		return "", err
+	}
+	return digest.String, nil
+}

@@ -1,0 +1,165 @@
+//go:build windows
+
+package activation
+
+import (
+	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"agent-harness/internal/core"
+	"agent-harness/internal/nativecontrol"
+	"agent-harness/internal/nativequeue"
+	"agent-harness/internal/store"
+	"golang.org/x/sys/windows"
+)
+
+func TestProvisionDelegatedReviewerThroughIsolatedSocket(t *testing.T) {
+	codex := os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX")
+	if codex == "" {
+		t.Skip("set AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX for the isolated Windows Codex probe")
+	}
+	if err := nativecontrol.ValidateExecutable(codex); err != nil {
+		t.Fatal(err)
+	}
+	lab, err := os.MkdirTemp("", "ahr-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if filepath.Dir(lab) == filepath.Clean(os.TempDir()) && strings.HasPrefix(filepath.Base(lab), "ahr-") {
+			_ = os.RemoveAll(lab)
+		}
+	})
+	workspace, home, socketDir := filepath.Join(lab, "repo"), filepath.Join(lab, "codex"), filepath.Join(lab, "s")
+	for _, dir := range []string{workspace, home, socketDir} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	sid := user.User.Sid
+	descriptor, err := windows.SecurityDescriptorFromString("O:" + sid.String() + "D:P(A;OICI;FA;;;" + sid.String() + ")")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := windows.SetNamedSecurityInfo(socketDir, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		sid, nil, dacl, nil); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(socketDir, "a.sock")
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
+	process := exec.CommandContext(ctx, codex, "app-server", "--listen", "unix://"+socket, "--disable", "apps", "--disable", "hooks", "--disable", "plugins",
+		"-c", `cli_auth_credentials_store="file"`, "-c", `openai_base_url="http://127.0.0.1:0/v1"`)
+	process.Dir = workspace
+	for _, key := range []string{"SystemRoot", "WINDIR", "COMSPEC", "PATH", "PATHEXT"} {
+		if value := os.Getenv(key); value != "" {
+			process.Env = append(process.Env, key+"="+value)
+		}
+	}
+	process.Env = append(process.Env, "CODEX_HOME="+home, "TEMP="+lab, "TMP="+lab, "LOCALAPPDATA="+lab)
+	if err := process.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		_ = process.Process.Kill()
+		_ = process.Wait()
+	}()
+	started := time.Now().Add(5 * time.Second)
+	for nativecontrol.ValidateControlSocket(socket) != nil {
+		if time.Now().After(started) {
+			t.Fatal("isolated Codex did not create its private local socket")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	nativeCoordinator, err := nativecontrol.ProvisionPaused(ctx, socket, workspace)
+	if err != nil || nativeCoordinator.State != nativecontrol.Observed {
+		t.Fatalf("could not establish the disposable native coordinator: %v, %v", nativeCoordinator, err)
+	}
+	t.Setenv("LOCALAPPDATA", filepath.Join(lab, "harness"))
+	bootstrap, err := Bootstrap(workspace, "disposable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrollment, err := SelfEnroll(bootstrap.Manifest, nativeCoordinator.ThreadID, core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Approve(bootstrap.Manifest, enrollment.Code); err != nil {
+		t.Fatal(err)
+	}
+	binding, err := BindCoordinator(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	plan, err := db.IssueCoordinatorInitializationGrant(binding.Manifest.ProjectID, nativeCoordinator.ThreadID, 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CoordinatorInitializeMission(plan, "lab-objective", "verify native reviewer provisioning"); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorRuntimeGrant(plan.ProjectID, plan.MissionID, plan.SessionID, plan.Version, 2, "", socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, err := ProvisionDelegatedReviewer(binding, grant, "reviewer-request")
+	if err != nil || first.State != "OBSERVED" || first.NativeSessionID == "" || strings.EqualFold(first.NativeSessionID, nativeCoordinator.ThreadID) {
+		t.Fatalf("unexpected reviewer provisioning: %v, %v", first, err)
+	}
+	replay, err := ProvisionDelegatedReviewer(binding, grant, "reviewer-request")
+	if err != nil || replay.Fresh || replay.NativeSessionID != first.NativeSessionID {
+		t.Fatalf("native provisioning replay changed the outcome: %v, %v", replay, err)
+	}
+	if err := db.RequireEnrolledRole(plan.ProjectID, first.NativeSessionID, core.RoleReviewer); err != nil {
+		t.Fatal(err)
+	}
+	observed, err := nativecontrol.Inspect(ctx, socket, workspace, first.NativeSessionID)
+	if err != nil || observed.State != nativecontrol.Observed || observed.Goal == nil || observed.Goal.Status != "paused" || observed.Goal.TokensUsed != 0 {
+		t.Fatalf("reviewer runtime state diverged: %v, %v", observed, err)
+	}
+	editGoal := func(path, session, objective string, budget int64) (nativecontrol.GoalEditResult, error) {
+		return nativecontrol.SetPausedGoal(ctx, path, workspace, session, objective, budget)
+	}
+	const objective = "Review the disposable assignment when explicitly dispatched."
+	edit, err := db.PauseNativeGoal(grant, "goal-edit-request", first.NativeSessionID, objective, 120, editGoal)
+	if err != nil || edit.State != "OBSERVED" || edit.Observation == nil || edit.Observation.Goal == nil ||
+		edit.Observation.Goal.TokenBudget == nil || *edit.Observation.Goal.TokenBudget != 120 || edit.Observation.Goal.TokensUsed != 0 {
+		t.Fatalf("durable reviewer Goal edit diverged from native readback: %+v, %v", edit, err)
+	}
+	editReplay, err := db.PauseNativeGoal(grant, "goal-edit-request", first.NativeSessionID, objective, 120,
+		func(string, string, string, int64) (nativecontrol.GoalEditResult, error) {
+			t.Fatal("Goal edit replay reached the native runtime")
+			return nativecontrol.GoalEditResult{}, nil
+		})
+	if err != nil || !editReplay.Replayed || editReplay.State != edit.State {
+		t.Fatalf("durable native Goal replay lost its result: %+v, %v", editReplay, err)
+	}
+	if os.Getenv("AGENT_HARNESS_NATIVE_QUEUE_TEST") == "1" {
+		t.Setenv("CODEX_HOME", home)
+		queued, err := nativequeue.QueueAtSocket(ctx, codex, first.NativeSessionID,
+			"Disposable read-only delivery sentinel. No files should be changed.", socket)
+		if err != nil || queued.QueuedID == "" {
+			t.Fatalf("native socket queue did not return a correlated message ID: %v", err)
+		}
+		t.Log("Runtime returned a queued message ID for the exact disposable reviewer. Execution remains unconfirmed.")
+	}
+}

@@ -179,6 +179,37 @@ func TestReconcileUnknownOutboxPreservesUncertainty(t *testing.T) {
 	}
 }
 
+func TestReconcileSubmittedOutboxRequiresPausedDispatch(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	mission, _, outboxID := completionDirectiveFixture(t, s, "alpha", "worker")
+	if err := s.SetOutboxSubmittedUnknown(outboxID, "fixture-queue"); err != nil {
+		t.Fatal(err)
+	}
+	report, err := s.ReconcileReport(mission.ProjectID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	items := report["unresolved_native_directive_items"].([]map[string]string)
+	if len(items) != 1 || items[0]["outbox_id"] != outboxID || items[0]["state"] != "SUBMITTED_UNKNOWN" {
+		t.Fatalf("could not discover unresolved directive: %v", items)
+	}
+	reason := "native writer independently checked and delivery remains unconfirmed"
+	if _, err := s.ReconcileUnknownOutbox(mission.ProjectID, outboxID, "fixture-disposition", reason); err == nil {
+		t.Fatal("submitted directive was reconciled while dispatch was enabled")
+	}
+	if err := s.PauseDispatch(); err != nil {
+		t.Fatal(err)
+	}
+	result, err := s.ReconcileUnknownOutbox(mission.ProjectID, outboxID, "fixture-disposition", reason)
+	if err != nil || result["previous_state"] != "SUBMITTED_UNKNOWN" || result["state"] != "RECONCILED_UNKNOWN" {
+		t.Fatalf("unexpected disposition: %#v %v", result, err)
+	}
+}
+
 func storeJSON(value map[string]any) string { return Marshal(value) }
 
 func TestStatusIncludesProjectHookObservationSummary(t *testing.T) {

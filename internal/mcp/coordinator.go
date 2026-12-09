@@ -20,7 +20,18 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{}),
 		},
 	}
-	if s.Store.ValidateCoordinatorGrant(*s.Coordinator) != nil {
+	mission, err := s.Store.CoordinatorMissionAvailability(*s.Coordinator)
+	if err != nil {
+		return available
+	}
+	if mission.InitializationPending {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_initialize",
+			"description": "Establish the objective in the one delegated mission slot. Use the same request ID to replay a lost reply.",
+			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "objective": "string"}, "request_id", "objective"),
+		})
+	}
+	if !mission.MutationsAvailable {
 		return available
 	}
 	admitSchema := objectSchemaRequired(map[string]string{
@@ -40,11 +51,36 @@ func (s *Server) coordinatorTools() []interface{} {
 				"expected_version": "integer", "limit": "integer",
 			}, "expected_version", "limit"),
 		},
+		map[string]interface{}{
+			"name": "coordinator_task_set_priority", "description": "Change the priority of a ready or pending task in the delegated mission at its current version. Higher priorities are selected first.",
+			"inputSchema": objectSchemaRequired(map[string]string{
+				"task_id": "string", "expected_version": "integer", "priority": "integer",
+			}, "task_id", "expected_version", "priority"),
+		},
+		map[string]interface{}{
+			"name": "coordinator_task_block", "description": "Hold an unassigned ready or pending task in the delegated mission and record the condition for releasing it.",
+			"inputSchema": objectSchemaRequired(map[string]string{
+				"task_id": "string", "expected_version": "integer", "cause": "string", "detail": "string", "unblock_condition": "string",
+			}, "task_id", "expected_version", "cause", "detail", "unblock_condition"),
+		},
+		map[string]interface{}{
+			"name": "coordinator_task_unblock", "description": "Resolve an unassigned task hold in the delegated mission. Current prerequisites determine whether the task becomes ready.",
+			"inputSchema": objectSchemaRequired(map[string]string{
+				"task_id": "string", "expected_version": "integer", "resolution": "string",
+			}, "task_id", "expected_version", "resolution"),
+		},
 	)
 	if s.Coordinator.CodexExecutable != "" && s.DispatchMission != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_reconcile",
 			"description": "Reconcile the delegated mission and submit at most one eligible native directive when current activation and policy permit. Use the same request ID to recover an uncertain result.",
+			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string"}, "request_id"),
+		})
+	}
+	if s.Coordinator.NativeSocket != "" && s.ProvisionReviewer != nil {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_provision_reviewer",
+			"description": "Prepare one read-only native reviewer in the registered workspace with a paused Goal. Use the same request ID after a lost reply.",
 			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string"}, "request_id"),
 		})
 	}
@@ -68,12 +104,39 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		if err := decoder.Decode(&args); err != nil {
 			return nil, errors.New("coordinator_context takes no arguments")
 		}
-		available := s.Store.ValidateCoordinatorGrant(grant) == nil
-		result = map[string]any{
+		mission, err := s.Store.CoordinatorMissionAvailability(grant)
+		available := err == nil
+		context := map[string]any{
 			"project_id": grant.ProjectID, "mission_id": grant.MissionID, "grant_version": grant.Version,
 			"available": available, "max_concurrency": grant.MaxConcurrency, "authority_source": "operator_delegated_workspace",
-			"dispatch_delegated": available && grant.CodexExecutable != "" && s.DispatchMission != nil,
+			"initialization_pending":          available && mission.InitializationPending,
+			"mutations_available":             available && mission.MutationsAvailable,
+			"dispatch_delegated":              available && mission.MutationsAvailable && grant.CodexExecutable != "" && s.DispatchMission != nil,
+			"reviewer_provisioning_delegated": available && mission.MutationsAvailable && grant.NativeSocket != "" && s.ProvisionReviewer != nil,
 		}
+		if available {
+			context["mission_state"] = mission.State
+			requests, err := s.Store.CoordinatorNativeWorkerRequests(grant)
+			if err != nil {
+				context["worker_requests_status"] = "UNKNOWN"
+			} else if len(requests) > 0 {
+				context["recent_worker_requests"] = requests
+			}
+		}
+		result = context
+	case "coordinator_initialize":
+		var args struct {
+			RequestID string `json:"request_id"`
+			Objective string `json:"objective"`
+		}
+		if err := decoder.Decode(&args); err != nil {
+			return nil, errors.New("invalid mission initialization arguments")
+		}
+		mission, err := s.Store.CoordinatorInitializeMission(grant, args.RequestID, args.Objective)
+		if err != nil {
+			return nil, err
+		}
+		result = mission
 	case "coordinator_task_admit":
 		var args struct {
 			RequestID     string   `json:"request_id"`
@@ -107,6 +170,50 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = policy
+	case "coordinator_task_set_priority":
+		var args struct {
+			TaskID          string `json:"task_id"`
+			ExpectedVersion int    `json:"expected_version"`
+			Priority        *int   `json:"priority"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.Priority == nil {
+			return nil, errors.New("invalid coordinator task priority arguments")
+		}
+		changed, err := s.Store.CoordinatorSetTaskPriority(grant, args.TaskID, args.ExpectedVersion, *args.Priority)
+		if err != nil {
+			return nil, err
+		}
+		result = changed
+	case "coordinator_task_block":
+		var args struct {
+			TaskID           string `json:"task_id"`
+			ExpectedVersion  int    `json:"expected_version"`
+			Cause            string `json:"cause"`
+			Detail           string `json:"detail"`
+			UnblockCondition string `json:"unblock_condition"`
+		}
+		if err := decoder.Decode(&args); err != nil {
+			return nil, errors.New("invalid coordinator task hold arguments")
+		}
+		held, err := s.Store.CoordinatorBlockTask(grant, args.TaskID, args.ExpectedVersion, args.Cause, args.Detail, args.UnblockCondition)
+		if err != nil {
+			return nil, err
+		}
+		result = held
+	case "coordinator_task_unblock":
+		var args struct {
+			TaskID          string `json:"task_id"`
+			ExpectedVersion int    `json:"expected_version"`
+			Resolution      string `json:"resolution"`
+		}
+		if err := decoder.Decode(&args); err != nil {
+			return nil, errors.New("invalid coordinator task hold resolution arguments")
+		}
+		resolved, err := s.Store.CoordinatorUnblockTask(grant, args.TaskID, args.ExpectedVersion, args.Resolution)
+		if err != nil {
+			return nil, err
+		}
+		result = resolved
 	case "coordinator_reconcile":
 		if grant.CodexExecutable == "" || s.DispatchMission == nil {
 			return nil, errors.New("native dispatch is unavailable on this coordinator connection")
@@ -118,6 +225,21 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, errors.New("coordinator_reconcile requires a request ID")
 		}
 		outcome, err := s.DispatchMission(args.RequestID)
+		if err != nil {
+			return nil, err
+		}
+		result = outcome
+	case "coordinator_provision_reviewer":
+		if grant.NativeSocket == "" || s.ProvisionReviewer == nil {
+			return nil, errors.New("native reviewer provisioning is unavailable on this coordinator connection")
+		}
+		var args struct {
+			RequestID string `json:"request_id"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.RequestID == "" {
+			return nil, errors.New("reviewer provisioning requires a request ID")
+		}
+		outcome, err := s.ProvisionReviewer(args.RequestID)
 		if err != nil {
 			return nil, err
 		}

@@ -1,0 +1,187 @@
+package nativecontrol
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+const provisionGoalObjective = "Agent Harness intake hold. Keep this Goal paused pending an authorized assignment."
+const provisionGoalBudget = 100
+
+// ProvisionResult separates an observed paused allocation from an uncertain
+// effect. Attempted means the thread/start request could have been submitted.
+// ThreadID is present only after the runtime confirms the workspace binding.
+type ProvisionResult struct {
+	State     State        `json:"state"`
+	Reason    string       `json:"reason,omitempty"`
+	Attempted bool         `json:"attempted"`
+	ThreadID  string       `json:"thread_id,omitempty"`
+	Thread    *ThreadState `json:"thread,omitempty"`
+	Goal      *GoalState   `json:"goal,omitempty"`
+}
+
+// ProvisionPaused establishes an inert native thread through an explicitly
+// supplied local Codex socket. The caller must authorize and persist the intent
+// before calling. Uncertain results require reconciliation rather than a retry.
+func ProvisionPaused(ctx context.Context, socketPath, workspace string) (ProvisionResult, error) {
+	if !cleanLocalPath(socketPath) || !cleanLocalPath(workspace) {
+		return ProvisionResult{}, errors.New("paused provisioning requires clean absolute local paths")
+	}
+	socketPath, workspace = filepath.Clean(socketPath), filepath.Clean(workspace)
+	if !directDirectory(workspace) {
+		return ProvisionResult{}, errors.New("provisioning workspace must be a direct local directory")
+	}
+	if !directDirectory(filepath.Dir(socketPath)) {
+		return ProvisionResult{State: Unknown, Reason: "control_socket_directory_unavailable"}, nil
+	}
+	socketInfo, err := os.Lstat(socketPath)
+	if err != nil {
+		return ProvisionResult{State: Unknown, Reason: "control_socket_unavailable"}, nil
+	}
+	if socketInfo.Mode()&os.ModeSocket == 0 || socketInfo.Mode()&os.ModeSymlink != 0 {
+		return ProvisionResult{}, errors.New("control endpoint must be a direct local socket")
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, inspectLimit)
+	defer cancel()
+	conn, err := dialControlSocket(ctx, socketPath)
+	if err != nil {
+		return ProvisionResult{State: Unknown, Reason: "control_socket_upgrade_unavailable"}, nil
+	}
+	defer conn.CloseNow()
+	return provisionPausedThread(ctx, newSocketRPC(ctx, conn), workspace), nil
+}
+
+type pausedThreadMetadata struct {
+	ID        string          `json:"id"`
+	CWD       string          `json:"cwd"`
+	Ephemeral *bool           `json:"ephemeral"`
+	Turns     json.RawMessage `json:"turns"`
+	Status    struct {
+		Type        string   `json:"type"`
+		ActiveFlags []string `json:"activeFlags"`
+	} `json:"status"`
+}
+
+func (t pausedThreadMetadata) matchesWorkspace(workspace string) bool {
+	return cleanLocalPath(t.CWD) && sameLocalPath(filepath.Clean(t.CWD), workspace)
+}
+
+func (t pausedThreadMetadata) isIdlePersistentThread() bool {
+	return t.Ephemeral != nil && !*t.Ephemeral && t.Status.Type == "idle" &&
+		len(t.Status.ActiveFlags) == 0 && (t.Turns == nil || bytes.Equal(bytes.TrimSpace(t.Turns), []byte("[]")))
+}
+
+func provisionPausedThread(ctx context.Context, client *rpcClient, workspace string) ProvisionResult {
+	if _, err := client.initialize(); err != nil {
+		return ProvisionResult{State: Unknown, Reason: "initialization_unavailable"}
+	}
+	if ctx.Err() != nil {
+		return ProvisionResult{State: Unknown, Reason: "provisioning_cancelled_before_thread_start"}
+	}
+	var started struct {
+		CWD               string `json:"cwd"`
+		ApprovalPolicy    string `json:"approvalPolicy"`
+		ApprovalsReviewer string `json:"approvalsReviewer"`
+		Sandbox           struct {
+			Type          string `json:"type"`
+			NetworkAccess bool   `json:"networkAccess"`
+		} `json:"sandbox"`
+		Thread pausedThreadMetadata `json:"thread"`
+	}
+	result := ProvisionResult{State: Unknown, Attempted: true}
+	if err := client.call("thread/start", map[string]any{
+		"cwd": workspace, "sandbox": "read-only", "approvalPolicy": "on-request",
+		"approvalsReviewer": "user", "ephemeral": false,
+	}, &started); err != nil {
+		result.Reason = "thread_start_unconfirmed"
+		return result
+	}
+	if !uuidPattern.MatchString(started.Thread.ID) {
+		result.Reason = "invalid_thread_start_binding"
+		return result
+	}
+	if !started.Thread.matchesWorkspace(workspace) || !cleanLocalPath(started.CWD) ||
+		!sameLocalPath(filepath.Clean(started.CWD), workspace) {
+		result.State, result.Reason = Mismatch, "thread_start_workspace_mismatch"
+		return result
+	}
+	result.ThreadID = started.Thread.ID
+	if !started.Thread.isIdlePersistentThread() || started.ApprovalPolicy != "on-request" ||
+		started.ApprovalsReviewer != "user" || started.Sandbox.Type != "readOnly" || started.Sandbox.NetworkAccess {
+		result.State, result.Reason = Mismatch, "thread_start_policy_or_state_mismatch"
+		return result
+	}
+
+	var goalReply struct {
+		Goal json.RawMessage `json:"goal"`
+	}
+	getGoal := map[string]string{"threadId": result.ThreadID}
+	if err := client.call("thread/goal/get", getGoal, &goalReply); err != nil || goalReply.Goal == nil {
+		result.Reason = "initial_goal_state_unconfirmed"
+		return result
+	}
+	if !isNull(goalReply.Goal) {
+		result.State, result.Reason = Mismatch, "new_thread_already_has_goal"
+		return result
+	}
+	goalReply.Goal = nil
+	if err := client.call("thread/goal/set", map[string]any{
+		"threadId": result.ThreadID, "objective": provisionGoalObjective, "status": "paused", "tokenBudget": provisionGoalBudget,
+	}, &goalReply); err != nil {
+		result.Reason = "paused_goal_write_unconfirmed"
+		return result
+	}
+	if _, err := confirmedProvisionGoal(goalReply.Goal, result.ThreadID); err != nil {
+		result.State, result.Reason = Mismatch, "paused_goal_write_readback_mismatch"
+		return result
+	}
+
+	var current struct {
+		Thread pausedThreadMetadata `json:"thread"`
+	}
+	if err := client.call("thread/read", map[string]any{"threadId": result.ThreadID, "includeTurns": false}, &current); err != nil {
+		result.Reason = "provisioned_thread_readback_unavailable"
+		return result
+	}
+	if !strings.EqualFold(current.Thread.ID, result.ThreadID) || !current.Thread.matchesWorkspace(workspace) ||
+		!current.Thread.isIdlePersistentThread() {
+		result.State, result.Reason = Mismatch, "provisioned_thread_readback_mismatch"
+		return result
+	}
+	result.Thread = &ThreadState{Status: current.Thread.Status.Type}
+
+	goalReply.Goal = nil
+	if err := client.call("thread/goal/get", getGoal, &goalReply); err != nil || goalReply.Goal == nil {
+		result.Reason = "paused_goal_readback_unavailable"
+		return result
+	}
+	goal, err := confirmedProvisionGoal(goalReply.Goal, result.ThreadID)
+	if err != nil {
+		result.State, result.Reason = Mismatch, "paused_goal_readback_mismatch"
+		return result
+	}
+	result.State, result.Goal = Observed, goal
+	return result
+}
+
+func confirmedProvisionGoal(raw json.RawMessage, threadID string) (*GoalState, error) {
+	goal, err := decodeGoal(raw, threadID)
+	if err != nil {
+		return nil, err
+	}
+	var body struct {
+		Objective string `json:"objective"`
+	}
+	if json.Unmarshal(raw, &body) != nil || body.Objective != provisionGoalObjective ||
+		goal.Status != "paused" || goal.TokenBudget == nil || *goal.TokenBudget != provisionGoalBudget ||
+		goal.TokensUsed != 0 || goal.TimeUsedSeconds != 0 {
+		return nil, errors.New("unexpected paused Goal")
+	}
+	return goal, nil
+}

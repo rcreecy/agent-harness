@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"agent-harness/internal/nativecontrol"
 )
 
 const maxCommandOutput = 64 << 10
@@ -47,24 +49,33 @@ func ValidThreadID(thread string) bool {
 }
 
 func Queue(ctx context.Context, codexPath, thread, message string) (Result, error) {
-	return queueWithRunner(ctx, codexPath, thread, message, func(ctx context.Context, path string, args []string) ([]byte, error) {
-		cmd := exec.CommandContext(ctx, path, args...)
-		var output cappedBuffer
-		cmd.Stdout = &output
-		cmd.Stderr = &output
-		err := cmd.Run()
-		if output.overflow {
-			return output.Bytes(), errors.New("native queue output exceeded bound")
-		}
-		return output.Bytes(), err
-	})
+	return queueWithRunner(ctx, codexPath, thread, message, "", runQueueCommand)
+}
+
+func QueueAtSocket(ctx context.Context, codexPath, thread, message, socketPath string) (Result, error) {
+	if err := nativecontrol.ValidateControlSocket(socketPath); err != nil {
+		return Result{}, err
+	}
+	return queueWithRunner(ctx, codexPath, thread, message, socketPath, runQueueCommand)
+}
+
+func runQueueCommand(ctx context.Context, path string, args []string) ([]byte, error) {
+	cmd := exec.CommandContext(ctx, path, args...)
+	var output cappedBuffer
+	cmd.Stdout = &output
+	cmd.Stderr = &output
+	err := cmd.Run()
+	if output.overflow {
+		return output.Bytes(), errors.New("native queue output exceeded bound")
+	}
+	return output.Bytes(), err
 }
 
 func QueueWithRunner(ctx context.Context, codexPath, thread, message string, runner Runner) (Result, error) {
-	return queueWithRunner(ctx, codexPath, thread, message, runner)
+	return queueWithRunner(ctx, codexPath, thread, message, "", runner)
 }
 
-func queueWithRunner(ctx context.Context, codexPath, thread, message string, runner Runner) (Result, error) {
+func queueWithRunner(ctx context.Context, codexPath, thread, message, socketPath string, runner Runner) (Result, error) {
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
@@ -76,7 +87,11 @@ func queueWithRunner(ctx context.Context, codexPath, thread, message string, run
 	if len(message) > 2000 || !ValidThreadID(thread) {
 		return Result{}, errors.New("native queue requires a thread UUID and a bounded directive")
 	}
-	data, err := runner(ctx, codexPath, []string{"queue", "--thread", thread, "--message", message})
+	args := []string{"queue", "--thread", thread, "--message", message}
+	if socketPath != "" {
+		args = append(args, "--remote", "unix://"+socketPath, "--resume")
+	}
+	data, err := runner(ctx, codexPath, args)
 	result := Result{Output: strings.TrimSpace(string(data))}
 	if err != nil {
 		return result, err

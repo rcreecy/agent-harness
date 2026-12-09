@@ -36,6 +36,10 @@ type blockerTaskState struct {
 // BlockTask applies a local hold to READY or PENDING work. It does not attempt
 // to stop a runtime, interrupt a turn, or transfer assignment ownership.
 func (s *Store) BlockTask(projectID, taskID string, expectedVersion int, cause, detail, condition string) (map[string]any, error) {
+	return s.blockTask(projectID, taskID, expectedVersion, cause, detail, condition, nil)
+}
+
+func (s *Store) blockTask(projectID, taskID string, expectedVersion int, cause, detail, condition string, grant *CoordinatorGrant) (map[string]any, error) {
 	for _, field := range []struct {
 		name  string
 		value string
@@ -53,7 +57,11 @@ func (s *Store) BlockTask(projectID, taskID string, expectedVersion int, cause, 
 		return nil, err
 	}
 	defer tx.Rollback()
-	task, err := readUnassignedBlockerTask(tx, projectID, taskID, expectedVersion)
+	missionID, err := taskControlMission(tx, grant)
+	if err != nil {
+		return nil, err
+	}
+	task, err := readUnassignedBlockerTask(tx, projectID, missionID, taskID, expectedVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -67,7 +75,7 @@ func (s *Store) BlockTask(projectID, taskID string, expectedVersion int, cause, 
 		VALUES(?,?,?,?,?,?,?)`, taskID, blocker.BlockedVersion, blocker.PreviousState, cause, detail, condition, now); err != nil {
 		return nil, err
 	}
-	result, err := recordTaskBlockerTransition(tx, projectID, taskID, task, core.Blocked, blocker, "TASK_BLOCKED", now)
+	result, err := recordTaskBlockerTransition(tx, projectID, taskID, task, core.Blocked, blocker, "TASK_BLOCKED", now, grant)
 	if err != nil {
 		return nil, err
 	}
@@ -80,6 +88,10 @@ func (s *Store) BlockTask(projectID, taskID string, expectedVersion int, cause, 
 // UnblockTask resolves the operator hold and derives readiness from the
 // prerequisite records in this transaction.
 func (s *Store) UnblockTask(projectID, taskID string, expectedVersion int, resolution string) (map[string]any, error) {
+	return s.unblockTask(projectID, taskID, expectedVersion, resolution, nil)
+}
+
+func (s *Store) unblockTask(projectID, taskID string, expectedVersion int, resolution string, grant *CoordinatorGrant) (map[string]any, error) {
 	if err := validateBlockerText("resolution", resolution, 512); err != nil {
 		return nil, err
 	}
@@ -91,7 +103,11 @@ func (s *Store) UnblockTask(projectID, taskID string, expectedVersion int, resol
 		return nil, err
 	}
 	defer tx.Rollback()
-	task, err := readUnassignedBlockerTask(tx, projectID, taskID, expectedVersion)
+	missionID, err := taskControlMission(tx, grant)
+	if err != nil {
+		return nil, err
+	}
+	task, err := readUnassignedBlockerTask(tx, projectID, missionID, taskID, expectedVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -116,7 +132,7 @@ func (s *Store) UnblockTask(projectID, taskID string, expectedVersion int, resol
 		return nil, errors.New("task blocker changed before it could be resolved")
 	}
 	blocker.ResolvedAt, blocker.Resolution = now, resolution
-	result, err := recordTaskBlockerTransition(tx, projectID, taskID, task, state, *blocker, "TASK_UNBLOCKED", now)
+	result, err := recordTaskBlockerTransition(tx, projectID, taskID, task, state, *blocker, "TASK_UNBLOCKED", now, grant)
 	if err != nil {
 		return nil, err
 	}
@@ -156,16 +172,19 @@ func validateTaskBlockerTarget(projectID, taskID string, expectedVersion int) er
 	return nil
 }
 
-func readUnassignedBlockerTask(tx *sql.Tx, projectID, taskID string, expectedVersion int) (blockerTaskState, error) {
+func readUnassignedBlockerTask(tx *sql.Tx, projectID, missionID, taskID string, expectedVersion int) (blockerTaskState, error) {
 	var task blockerTaskState
 	var occupied bool
 	err := tx.QueryRow(`SELECT t.mission_id,t.state,t.version,t.generation,EXISTS (
 			SELECT 1 FROM assignments a WHERE a.task_id=t.id AND a.state IN ('CLAIMED','ACTIVE','HANDOFF')
 		)
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
-		WHERE t.id=? AND m.project_id=? AND m.status IN ('ACTIVE','BLOCKED')`, taskID, projectID).
+		WHERE t.id=?1 AND m.project_id=?2 AND (?3='' OR m.id=?3) AND m.status IN ('ACTIVE','BLOCKED')`, taskID, projectID, missionID).
 		Scan(&task.missionID, &task.state, &task.version, &task.generation, &occupied)
 	if errors.Is(err, sql.ErrNoRows) {
+		if missionID != "" {
+			return blockerTaskState{}, errors.New("task is not in the granted mission")
+		}
 		return blockerTaskState{}, errors.New("task is not in an open mission in the project")
 	}
 	if err != nil {
@@ -210,7 +229,7 @@ func blockerPrerequisiteState(tx *sql.Tx, taskID, missionID string) (string, err
 	return prerequisiteState(tx, task)
 }
 
-func recordTaskBlockerTransition(tx *sql.Tx, projectID, taskID string, task blockerTaskState, next string, blocker TaskBlocker, kind, now string) (map[string]any, error) {
+func recordTaskBlockerTransition(tx *sql.Tx, projectID, taskID string, task blockerTaskState, next string, blocker TaskBlocker, kind, now string, grant *CoordinatorGrant) (map[string]any, error) {
 	updated, err := tx.Exec(`UPDATE tasks SET state=?,version=version+1 WHERE id=? AND version=? AND generation=? AND state=?`,
 		next, taskID, task.version, task.generation, task.state)
 	if err != nil {
@@ -222,6 +241,7 @@ func recordTaskBlockerTransition(tx *sql.Tx, projectID, taskID string, task bloc
 	result := map[string]any{"project_id": projectID, "mission_id": task.missionID, "task_id": taskID,
 		"previous_state": task.state, "state": next, "version": task.version + 1, "generation": task.generation,
 		"blocker": blocker, "actor": "operator"}
+	addTaskControlGrant(result, grant)
 	if _, err := tx.Exec(`INSERT INTO events(id,kind,task_id,generation,payload,created_at) VALUES(?,?,?,?,?,?)`,
 		core.NewID(), kind, taskID, task.generation, Marshal(result), now); err != nil {
 		return nil, err

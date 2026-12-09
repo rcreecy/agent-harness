@@ -60,8 +60,11 @@ func TestCoordinatorGrantChecksOpenMissionAndEnrollment(t *testing.T) {
 	if _, err := s.db.Exec(`UPDATE missions SET status='COMPLETED' WHERE id=?`, mission.MissionID); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ValidateCoordinatorGrant(second); err == nil {
-		t.Fatal("a closed mission retained coordinator control authority")
+	if err := s.ValidateCoordinatorGrant(second); err != nil {
+		t.Fatalf("a current terminal grant could not establish discovery: %v", err)
+	}
+	if _, err := s.CoordinatorAdmitTask(second, "closed-mission", "fixture work", "CANARY", core.RoleImplementation, nil); err == nil {
+		t.Fatal("a closed mission retained coordinator mutation authority")
 	}
 	if _, err := s.RevokeCoordinatorGrant("alpha", 1); !errors.Is(err, core.ErrStaleVersion) {
 		t.Fatalf("stale revoke = %v", err)

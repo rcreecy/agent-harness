@@ -71,3 +71,37 @@ func TestCoordinatorToolsRequireLiveGrantOnDedicatedConnection(t *testing.T) {
 		t.Fatalf("unexpected persisted policy: %v, %v", policy, err)
 	}
 }
+
+func TestCoordinatorInitializesObjectiveBeforeAdmittingWork(t *testing.T) {
+	db := newTestStore(t)
+	defer db.Close()
+	if err := db.EnrollSessionForProject("coordinator", "lab"); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorInitializationGrant("lab", "coordinator", 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{Store: db, Project: "lab", Coordinator: &grant}
+	tools, err := server.dispatch("tools/list", nil)
+	if err != nil || !strings.Contains(store.Marshal(tools), "coordinator_initialize") ||
+		strings.Contains(store.Marshal(tools), "coordinator_task_admit") {
+		t.Fatalf("unexpected pending tools: %v, %v", tools, err)
+	}
+	admit := json.RawMessage(`{"name":"coordinator_task_admit","arguments":{"request_id":"task","objective":"test plan","required_gate":"TEST","role":"implementation"}}`)
+	if _, err := server.dispatch("tools/call", admit); err == nil {
+		t.Fatal("uninitialized slot admitted work")
+	}
+	init := json.RawMessage(`{"name":"coordinator_initialize","arguments":{"request_id":"init","objective":"verify the isolated build"}}`)
+	first, err := server.dispatch("tools/call", init)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := server.dispatch("tools/call", init)
+	if err != nil || store.Marshal(first) != store.Marshal(second) {
+		t.Fatalf("initialization replay changed the outcome: %v", err)
+	}
+	if _, err := server.dispatch("tools/call", admit); err != nil {
+		t.Fatalf("initialized mission did not permit authorized planning: %v", err)
+	}
+}

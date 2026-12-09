@@ -1,0 +1,243 @@
+package store
+
+import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"agent-harness/internal/core"
+)
+
+func TestProtectedReviewRequiresOperatorAttestationBeforeAcceptance(t *testing.T) {
+	db, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for session, role := range map[string]string{"worker": core.RoleImplementation, "reviewer": core.RoleReviewer} {
+		if err := db.EnrollSessionForProjectRole(session, "lab", role); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, task, err := db.AdmitProjectTaskForRole("lab", "reviewed implementation", IndependentReviewGate, core.RoleImplementation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignment, err := db.Claim(task.ID, "worker", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CheckpointForSession("lab", assignment, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := db.SubmitEvidenceForSession("lab", assignment, IndependentReviewGate, "OBSERVED", "PASS", "sha256:worker-claim")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AcceptForSession("lab", assignment, evidence); err == nil {
+		t.Fatal("worker accepted a protected gate using its own evidence")
+	}
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "review.txt"), []byte("isolated review evidence fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	artifact, err := db.RegisterArtifact("lab", task.ID, root, "review.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := ReviewAttestation{
+		Revision: strings.Repeat("a", 40), ArtifactID: artifact["artifact_id"].(string),
+		ReviewerSessionID: "reviewer", Explanation: "operator-attested fixture",
+	}
+	confirmed := func() error { return nil }
+	if err := db.AcceptReviewed("lab", task.ID, 3, evidence, strings.Repeat("0", 64), proof, confirmed); err == nil {
+		t.Fatal("accepted a substituted artifact digest")
+	}
+	if err := db.AcceptReviewed("lab", task.ID, 3, evidence, artifact["sha256"].(string), proof,
+		func() error { return fmt.Errorf("test revision changed while accepting") }); err == nil {
+		t.Fatal("accepted a review after the revision check failed")
+	}
+	var auditCount int
+	if err := db.db.QueryRow(`SELECT count(*) FROM events WHERE kind='REVIEW_ATTESTED' AND task_id=?`, task.ID).Scan(&auditCount); err != nil || auditCount != 0 {
+		t.Fatalf("failed attestation left an audit effect: %d, %v", auditCount, err)
+	}
+	if err := db.AcceptReviewed("lab", task.ID, 3, evidence, artifact["sha256"].(string), proof, confirmed); err != nil {
+		t.Fatal(err)
+	}
+	status, err := db.StatusForProject(task.ID, "lab")
+	if err != nil || status["state"] != core.Accepted {
+		t.Fatalf("protected gate did not accept exact attestation: %v, %v", status, err)
+	}
+	_, peer, err := db.AdmitProjectTask("lab", "different task", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.RegisterReviewedArtifact("lab", peer.ID, root, "review.txt", artifact["sha256"].(string)); err == nil {
+		t.Fatal("review registration rebound an attested artifact")
+	}
+	if _, err := db.RegisterArtifact("lab", peer.ID, root, "review.txt"); err == nil {
+		t.Fatal("ordinary registration rebound an attested artifact")
+	}
+	replay, err := db.RegisterReviewedArtifact("lab", task.ID, root, "review.txt", artifact["sha256"].(string))
+	if err != nil || replay["artifact_id"] != artifact["artifact_id"] {
+		t.Fatalf("exact review artifact replay changed the binding: %v, %v", replay, err)
+	}
+}
+
+func TestReviewAttestationChecksScopeAndRecordsOperatorProvenance(t *testing.T) {
+	root := t.TempDir()
+	s, err := Open(filepath.Join(root, "review.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const project = "review-project"
+	const evidence = "evidence-attested"
+	const now = "2026-12-09T00:00:00Z"
+	mission, task, err := s.AdmitProjectTaskForRole(project, "verify fixture", IndependentReviewGate, core.RoleImplementation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, otherTask, err := s.AdmitProjectTask(project, "other fixture", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range []struct{ project, session, role string }{
+		{project, "worker-session", core.RoleImplementation},
+		{project, "WORKER-SESSION", core.RoleReviewer},
+		{project, "reviewer-session", core.RoleReviewer},
+		{project, "retired-reviewer", core.RoleReviewer},
+		{project, "unexpected-role", core.RoleImplementation},
+		{"other-project", "foreign-reviewer", core.RoleReviewer},
+	} {
+		if err := s.EnrollSessionForProjectRole(entry.session, entry.project, entry.role); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.RetireSession(project, "retired-reviewer"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.RegisterProvisionalSession("unapproved-reviewer", project, core.RoleReviewer); err != nil {
+		t.Fatal(err)
+	}
+	assignment, err := s.Claim(task.ID, "worker-session", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CheckpointForSession(project, assignment, "{}"); err != nil {
+		t.Fatal(err)
+	}
+
+	content := []byte("fixture review report")
+	register := func(name, artifactProject, taskID string) string {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(root, name), content, 0600); err != nil {
+			t.Fatal(err)
+		}
+		row, err := s.RegisterArtifact(artifactProject, taskID, root, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return row["artifact_id"].(string)
+	}
+	artifactID := register("report.txt", project, task.ID)
+	wrongTask := register("wrong-task.txt", project, otherTask.ID)
+	wrongProject := register("wrong-project.txt", "other-project", task.ID)
+	badDigest := register("bad-digest.txt", project, task.ID)
+	if _, err := s.db.Exec("UPDATE artifact_manifest SET sha256=? WHERE id=?", strings.Repeat("Z", 64), badDigest); err != nil {
+		t.Fatal(err)
+	}
+	valid := ReviewAttestation{
+		Revision: strings.Repeat("a", 40), ArtifactID: artifactID,
+		ReviewerSessionID: "reviewer-session", Explanation: "Reviewed the exact revision and the recorded artifact.",
+	}
+	cases := []struct {
+		name   string
+		change func(*ReviewAttestation)
+	}{
+		{"abbreviated revision", func(a *ReviewAttestation) { a.Revision = "abcdef" }},
+		{"uppercase revision", func(a *ReviewAttestation) { a.Revision = strings.Repeat("A", 40) }},
+		{"invalid hex revision", func(a *ReviewAttestation) { a.Revision = strings.Repeat("g", 64) }},
+		{"other task artifact", func(a *ReviewAttestation) { a.ArtifactID = wrongTask }},
+		{"other project artifact", func(a *ReviewAttestation) { a.ArtifactID = wrongProject }},
+		{"missing artifact", func(a *ReviewAttestation) { a.ArtifactID = "unknown-artifact" }},
+		{"invalid stored digest", func(a *ReviewAttestation) { a.ArtifactID = badDigest }},
+		{"worker as reviewer", func(a *ReviewAttestation) { a.ReviewerSessionID = "worker-session" }},
+		{"case alias as reviewer", func(a *ReviewAttestation) { a.ReviewerSessionID = "WORKER-SESSION" }},
+		{"retired reviewer", func(a *ReviewAttestation) { a.ReviewerSessionID = "retired-reviewer" }},
+		{"provisional reviewer", func(a *ReviewAttestation) { a.ReviewerSessionID = "unapproved-reviewer" }},
+		{"other role", func(a *ReviewAttestation) { a.ReviewerSessionID = "unexpected-role" }},
+		{"other project reviewer", func(a *ReviewAttestation) { a.ReviewerSessionID = "foreign-reviewer" }},
+		{"empty explanation", func(a *ReviewAttestation) { a.Explanation = " " }},
+		{"oversized explanation", func(a *ReviewAttestation) { a.Explanation = strings.Repeat("界", 171) }},
+		{"control character", func(a *ReviewAttestation) { a.Explanation = "review\ncontinued" }},
+	}
+	for _, tt := range cases {
+		t.Run(tt.name, func(t *testing.T) {
+			claim := valid
+			tt.change(&claim)
+			tx, err := s.db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			if _, err := recordReviewAttestation(tx, project, assignment, evidence, claim, now); err == nil {
+				t.Fatal("invalid attestation was recorded")
+			}
+			var count int
+			if err := tx.QueryRow("SELECT count(*) FROM events WHERE kind='REVIEW_ATTESTED'").Scan(&count); err != nil || count != 0 {
+				t.Fatalf("rejected attestation left audit data: %d, %v", count, err)
+			}
+		})
+	}
+
+	wantDigest := fmt.Sprintf("%x", sha256.Sum256(content))
+	record := func(revision string, commit bool) {
+		t.Helper()
+		tx, err := s.db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		claim := valid
+		claim.Revision = revision
+		digest, err := recordReviewAttestation(tx, project, assignment, evidence, claim, now)
+		if err != nil || digest != wantDigest {
+			t.Fatalf("artifact digest readback = %q, %v", digest, err)
+		}
+		if commit {
+			if err := tx.Commit(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	record(valid.Revision, true)
+	record(strings.Repeat("b", 64), false)
+
+	var count int
+	var raw, timestamp string
+	if err := s.db.QueryRow(`SELECT count(*),max(payload),max(created_at) FROM events
+		WHERE kind='REVIEW_ATTESTED' AND task_id=? AND assignment_id=? AND generation=?`,
+		task.ID, assignment.ID, assignment.Generation).Scan(&count, &raw, &timestamp); err != nil || count != 1 || timestamp != now {
+		t.Fatalf("audit event is missing, duplicated, or outside the caller transaction: %d, %q, %v", count, timestamp, err)
+	}
+	var audit map[string]any
+	if err := json.Unmarshal([]byte(raw), &audit); err != nil {
+		t.Fatal(err)
+	}
+	for key, want := range map[string]any{
+		"project_id": project, "mission_id": mission.MissionID, "task_id": task.ID, "assignment_id": assignment.ID,
+		"generation": float64(assignment.Generation), "worker_session_id": assignment.SessionID,
+		"reviewer_session_id": valid.ReviewerSessionID, "evidence_id": evidence, "artifact_id": artifactID,
+		"artifact_sha256": wantDigest, "revision": valid.Revision, "explanation": valid.Explanation,
+		"gate": IndependentReviewGate, "assurance": OperatorAttestedAssurance,
+	} {
+		if audit[key] != want {
+			t.Errorf("audit %s = %v, expected %v", key, audit[key], want)
+		}
+	}
+}

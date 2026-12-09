@@ -25,3 +25,17 @@ The first probe run observed the same native separation but exited nonzero becau
 ## Remaining verification
 
 No model used the discovered tools. Desktop and iPhone attachment, tool invocation through a productive coordinator chat, native approval interaction, runtime worker provisioning, unattended execution, and coordinator recovery with active assignments remain outside NC-02. No live scheduler or existing project was accessed. The CLI setup and grant decisions were fixture operator actions.
+
+## NC-06 — Native read-only MCP calls
+
+`python scripts/probe-coordinator-mcp.py` now calls `mcpServer/tool/call` for `project_status` on both workspaces and `coordinator_context` on the dedicated workspace. Both status calls returned the configured disposable project. Coordinator readback included one READY task and the granted mission at version 1. Both cross-workspace tool lookups were empty. The unauthenticated server exited 0 with no turn-start event and removed temporary state. Native model-driven tool invocation, Desktop approval, and iPhone Remote remain open. [Codex App Server RPCs](https://developers.openai.com/codex/app-server)
+
+The working tree was based on `a05fd095208e39ec1b9c27451b713b9c84a55aad`. The first passing trimmed build had SHA-256 `0691296aa480e55b1b3b5dd86367e6e0625e9d7a44378d703716a461a9244d9f`.
+
+The expanded probe passed at build SHA-256 `e8c010dd713f1012f0182452a9539fc01c7b2e30c066ec39c2ba55363492d213`. It verified scoped state with `activation_mode=MANUAL` and `dispatch_mode=ENABLED`. The Codex subprocess and coordinator MCP used distinct local app-data roots. The project-local MCP declaration passed the installed Agent Harness state base to its own process only. The native process reported the three new task-control tools on the delegated connection and omitted them from the worker connection.
+
+## NC-07 — Connected Desktop project discovery
+
+**2026-12-09 Pacific.** The operator opened `C:\dev\agent-harness\lab\desktop-validation-20261209\project` in a fresh Desktop chat. App-provided turn evidence records thread `01a25c6b-cb6a-75d2-9815-2914878d1383`, turn `01a25c6b-cd91-75f1-abad-66ab5ed7c04e`, and a completed `agent_harness.project_status {}` item `exec-48334eff-51e9-4792-a7de-29126c3b5d8c`, duration 13 ms. The turn completed in 6.723 seconds on `gpt-6.2-sol`, with zero shell command items. The operator relayed that the project was empty with two assignment slots. The matching manifest reports project `d7eb8ac7-92a8-4687-bb6f-874df52d5d2e`, revision 1 and `MANUAL` activation. The trimmed build digest was `da346269313ca91832c385e8e6231622f2166cc0d22cf2a3816800e8742e8d97`.
+
+The first operator attempt used a chat with the development repository as its current directory and reached the lab MCP via a shell subprocess. Count that attempt as a setup error. The corrected turn ran from the exact disposable workspace. The operator performed the workspace selection. No approval prompt is evidenced in the inspected turn. This case verifies connected Desktop discovery and readback. Delegated planning, productive dispatch, and iPhone Remote are separate cases.

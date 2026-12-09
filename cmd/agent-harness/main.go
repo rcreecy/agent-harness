@@ -24,7 +24,7 @@ func main() {
 		dbPath = filepath.Join(os.TempDir(), "agent-harness", "lab.db")
 	}
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|bootstrap|setup|enroll|activate|demo|status|task|policy|coordinator|reconcile|outbox|hook|mcp")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|bootstrap|setup|enroll|activate|demo|status|session|task|policy|coordinator|reconcile|outbox|hook|mcp")
 		os.Exit(2)
 	}
 	if os.Args[1] == "doctor" {
@@ -49,6 +49,34 @@ func main() {
 	}
 	if os.Args[1] == "session" && len(os.Args) > 2 && os.Args[2] == "native-status" {
 		if err := runNativeStatus(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if os.Args[1] == "session" && len(os.Args) > 2 && os.Args[2] == "reconcile-provision" {
+		if err := runProvisionReconciliation(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if os.Args[1] == "session" && len(os.Args) > 2 && os.Args[2] == "pause-goal" {
+		if err := runPauseGoal(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if os.Args[1] == "session" && len(os.Args) > 2 && os.Args[2] == "reconcile-goal" {
+		if err := runGoalReconciliation(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if os.Args[1] == "task" && len(os.Args) > 2 && os.Args[2] == "approve-review" {
+		if err := runReviewApproval(); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}
@@ -192,7 +220,7 @@ func runOutbox(s *store.Store) {
 	}
 	f := flag.NewFlagSet("outbox reconcile", flag.ExitOnError)
 	project := f.String("project", "", "project id")
-	outbox := f.String("outbox", "", "UNKNOWN outbox id")
+	outbox := f.String("outbox", "", "unresolved directive outbox id")
 	request := f.String("request-id", "", "idempotent reconciliation request id")
 	reason := f.String("reason", "", "operator reconciliation disposition")
 	confirm := f.Bool("confirm", false, "explicit operator confirmation")
@@ -365,7 +393,7 @@ func runEnroll() {
 
 func runActivate() {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|mission-loop-start|mission-loop-stop|canary|dispatch|pause ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|mission-loop-start|mission-loop-stop|canary|dispatch|pause|resume ...")
 		os.Exit(2)
 	}
 	subcommand := os.Args[2]
@@ -380,6 +408,7 @@ func runActivate() {
 	requestID := f.String("request-id", "", "idempotent continuation request id")
 	everyMinutes := f.Int("every-minutes", 0, "bounded recurring mission wake interval")
 	durationHours := f.Int("duration-hours", 0, "bounded mission wake lease duration")
+	expectedGeneration := f.Int("expected-generation", 0, "current paused dispatch generation")
 	limit := f.Int("limit", 1, "maximum tasks to reconcile (1-10)")
 	confirm := f.Bool("confirm", false, "explicit operator confirmation")
 	_ = f.Parse(os.Args[3:])
@@ -494,6 +523,13 @@ func runActivate() {
 			os.Exit(1)
 		}
 		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "pause", "manifest": updated}))
+	case "resume":
+		updated, err := activation.Resume(m, *expectedGeneration, *confirm)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "resume", "manifest": updated}))
 	default:
 		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|mission-loop-start|mission-loop-stop|canary|dispatch|pause ...")
 		os.Exit(2)
@@ -686,7 +722,9 @@ func runMCP(dbPath string) {
 	}
 	defer s.Close()
 	writer := mcp.DefaultWriterIdentityForProcess()
-	if err := (&mcp.Server{Store: s, Project: *project, RuntimeID: writer.RuntimeID, ProcessID: writer.ProcessID, ProcessStartedAt: writer.ProcessStartedAt}).Serve(os.Stdin, os.Stdout); err != nil {
+	server := &mcp.Server{Store: s, Project: *project, RuntimeID: writer.RuntimeID, ProcessID: writer.ProcessID, ProcessStartedAt: writer.ProcessStartedAt,
+		ActivationMode: func() string { return activation.ObservedMode(*db, *project) }}
+	if err := server.Serve(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}

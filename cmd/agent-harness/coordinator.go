@@ -23,9 +23,10 @@ func runCoordinator() error {
 	f := flag.NewFlagSet("coordinator "+operation, flag.ContinueOnError)
 	root := f.String("project-root", "", "already bootstrapped and enrolled project root")
 	expected := f.Int("expected-version", -1, "current grant version, zero for first setup")
-	mission := f.String("mission", "", "one existing mission to delegate")
+	mission := f.String("mission", "", "existing mission, omit to authorize one new objective")
 	ceiling := f.Int("max-concurrency", 0, "maximum assignments the coordinator can authorize, 1 through 4")
 	dispatchCodex := f.String("dispatch-codex", "", "explicitly delegate native dispatch via this approved absolute Codex executable")
+	workerSocket := f.String("worker-socket", "", "explicitly authorize read-only reviewer provisioning via this local runtime socket")
 	confirm := f.Bool("confirm", false, "explicitly authorize this delegation change")
 	if err := f.Parse(os.Args[3:]); err != nil {
 		return err
@@ -57,23 +58,30 @@ func runCoordinator() error {
 		if *expected != current.Version {
 			return errors.New("coordinator grant version changed")
 		}
-		if *mission == "" || *ceiling < 1 || *ceiling > 4 {
-			return errors.New("enable requires --mission and --max-concurrency from 1 through 4")
+		if *ceiling < 1 || *ceiling > 4 {
+			return errors.New("enable requires --max-concurrency from 1 through 4")
 		}
 		session, err := binding.ApprovedSession()
 		if err != nil {
 			return err
 		}
-		if *dispatchCodex != "" && (binding.Manifest.DispatchMode != "ACTIVE" || !binding.Manifest.CanaryVerified ||
+		if *dispatchCodex != "" && (*mission == "" || binding.Manifest.DispatchMode != "ACTIVE" || !binding.Manifest.CanaryVerified ||
 			!binding.Manifest.TaskCanaryVerified || binding.Manifest.NativeDelivery != "PASS" || binding.Manifest.Scheduler != "PASS") {
 			return errors.New("native dispatch delegation requires verified ACTIVE activation and both canaries")
+		}
+		if *workerSocket != "" && *mission == "" {
+			return errors.New("native reviewer provisioning requires an initialized mission")
 		}
 		workspace, err = binding.PrepareWorkspace(current.Version + 1)
 		if err != nil {
 			return err
 		}
 		var grant store.CoordinatorGrant
-		if *dispatchCodex == "" {
+		if *mission == "" {
+			grant, err = db.IssueCoordinatorInitializationGrant(project, session, *expected, *ceiling)
+		} else if *workerSocket != "" {
+			grant, err = db.IssueCoordinatorRuntimeGrant(project, *mission, session, *expected, *ceiling, *dispatchCodex, *workerSocket)
+		} else if *dispatchCodex == "" {
 			grant, err = db.IssueCoordinatorGrant(project, *mission, session, *expected, *ceiling)
 		} else {
 			grant, err = db.IssueCoordinatorDispatchGrant(project, *mission, session, *expected, *ceiling, *dispatchCodex)
@@ -126,7 +134,8 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	server := &mcp.Server{Store: db, Project: grant.ProjectID, Coordinator: &grant}
+	server := &mcp.Server{Store: db, Project: grant.ProjectID, Coordinator: &grant,
+		ActivationMode: func() string { return activation.ObservedMode(binding.Database, grant.ProjectID) }}
 	if grant.CodexExecutable != "" {
 		server.DispatchMission = func(requestID string) (map[string]any, error) {
 			current, err := activation.BindCoordinator(root)
@@ -137,6 +146,18 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 				return nil, errors.New("coordinator database binding changed")
 			}
 			return activation.ContinueDelegatedMission(current.Manifest, grant, requestID)
+		}
+	}
+	if grant.NativeSocket != "" {
+		server.ProvisionReviewer = func(requestID string) (store.NativeWorkerReservation, error) {
+			current, err := activation.BindCoordinator(root)
+			if err != nil {
+				return store.NativeWorkerReservation{}, err
+			}
+			if current.Database != binding.Database {
+				return store.NativeWorkerReservation{}, errors.New("coordinator database binding changed")
+			}
+			return activation.ProvisionDelegatedReviewer(current, grant, requestID)
 		}
 	}
 	return server, nil

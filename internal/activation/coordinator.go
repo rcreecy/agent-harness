@@ -18,6 +18,34 @@ type CoordinatorBinding struct {
 	Database string
 }
 
+// ObservedMode reads the installed activation manifest alongside an existing
+// database binding. It reports the manifest separately from the SQLite fence.
+func ObservedMode(database, projectID string) string {
+	path, err := filepath.Abs(database)
+	if err != nil || filepath.Base(path) != "agent-harness.db" || requireDirectCoordinatorPath(path) != nil {
+		return "UNKNOWN"
+	}
+	state := filepath.Dir(path)
+	manifest := filepath.Join(state, "manifest.json")
+	if requireDirectCoordinatorPath(manifest) != nil {
+		return "UNKNOWN"
+	}
+	info, err := os.Stat(manifest)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 {
+		return "UNKNOWN"
+	}
+	m, err := readManifest(manifest)
+	if err != nil || m.ProjectID != projectID || !samePath(m.StateRoot, state) {
+		return "UNKNOWN"
+	}
+	switch m.DispatchMode {
+	case "MANUAL", "CANARY", "ACTIVE", "PAUSED":
+		return m.DispatchMode
+	default:
+		return "UNKNOWN"
+	}
+}
+
 func BindCoordinator(projectRoot string) (CoordinatorBinding, error) {
 	root, err := canonicalRoot(projectRoot)
 	if err != nil {
@@ -74,6 +102,18 @@ func (b CoordinatorBinding) ApprovedSession() (string, error) {
 	return session, nil
 }
 
+func (b CoordinatorBinding) ReviewArtifactRoot() (string, error) {
+	state := filepath.Dir(b.Database)
+	expected := filepath.Join(filepath.Dir(state), "..", "artifacts", filepath.Base(state))
+	if !samePath(expected, b.Manifest.ArtifactRoot) {
+		return "", errors.New("review artifact root does not match the installed project")
+	}
+	if err := requireDirectCoordinatorPath(expected); err != nil {
+		return "", err
+	}
+	return expected, nil
+}
+
 func (b CoordinatorBinding) Workspace(version int) string {
 	return filepath.Join(filepath.Dir(b.Database), fmt.Sprintf("coordinator-%d", version))
 }
@@ -111,8 +151,10 @@ func (b CoordinatorBinding) PrepareWorkspace(version int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	config := fmt.Sprintf("[mcp_servers.agent_harness_control]\ncommand = %q\nargs = [\"mcp\", \"--coordinator-root\", %q, \"--grant-version\", \"%d\"]\ncwd = %q\n",
-		executable, b.Manifest.ProjectRoot, version, workspace)
+	state := filepath.Dir(b.Database)
+	stateBase := filepath.Dir(filepath.Dir(filepath.Dir(state)))
+	config := fmt.Sprintf("[mcp_servers.agent_harness_control]\ncommand = %q\nargs = [\"mcp\", \"--coordinator-root\", %q, \"--grant-version\", \"%d\"]\ncwd = %q\nenv = { LOCALAPPDATA = %q }\n",
+		executable, b.Manifest.ProjectRoot, version, workspace, stateBase)
 	path := filepath.Join(configDir, "config.toml")
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if errors.Is(err, os.ErrExist) {

@@ -22,13 +22,15 @@ const coordinatorGrantKey = "coordinator_grant/"
 // CoordinatorGrant records operator delegation for the configured local
 // control process. It is a policy record and carries no authentication secret.
 type CoordinatorGrant struct {
-	ProjectID       string `json:"project_id"`
-	MissionID       string `json:"mission_id,omitempty"`
-	SessionID       string `json:"session_id,omitempty"`
-	Version         int    `json:"version"`
-	MaxConcurrency  int    `json:"max_concurrency,omitempty"`
-	Active          bool   `json:"active"`
-	CodexExecutable string `json:"codex_executable,omitempty"`
+	ProjectID         string `json:"project_id"`
+	MissionID         string `json:"mission_id,omitempty"`
+	SessionID         string `json:"session_id,omitempty"`
+	Version           int    `json:"version"`
+	MaxConcurrency    int    `json:"max_concurrency,omitempty"`
+	Active            bool   `json:"active"`
+	CodexExecutable   string `json:"codex_executable,omitempty"`
+	NativeSocket      string `json:"native_socket,omitempty"`
+	InitializeMission bool   `json:"initialize_mission,omitempty"`
 }
 
 // CoordinatorGrant returns the persisted grant. A project without a grant has
@@ -56,7 +58,8 @@ func readCoordinatorGrant(db interface {
 	if !raw.Valid || json.Unmarshal([]byte(raw.String), &grant) != nil || Marshal(grant) != raw.String ||
 		grant.ProjectID != projectID || grant.Version < 1 || grant.MaxConcurrency < 1 || grant.MaxConcurrency > instanceConcurrencyLimit ||
 		validateCoordinatorIdentifier("mission", grant.MissionID) != nil || validateCoordinatorIdentifier("session", grant.SessionID) != nil ||
-		(grant.CodexExecutable != "" && (len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) {
+		(grant.CodexExecutable != "" && (grant.InitializeMission || len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) ||
+		(grant.NativeSocket != "" && (grant.InitializeMission || len(grant.NativeSocket) > 4096 || !filepath.IsAbs(grant.NativeSocket))) {
 		return CoordinatorGrant{}, errors.New("stored coordinator grant is invalid")
 	}
 	return grant, nil
@@ -65,7 +68,8 @@ func readCoordinatorGrant(db interface {
 // IssueCoordinatorGrant replaces any previous grant for the project with a
 // new generation. The operator supplies the expected current version.
 func (s *Store) IssueCoordinatorGrant(projectID, missionID, sessionID string, expectedVersion, maxConcurrency int) (CoordinatorGrant, error) {
-	return s.issueCoordinatorGrant(projectID, missionID, sessionID, expectedVersion, maxConcurrency, "")
+	return s.issueCoordinatorGrant(CoordinatorGrant{ProjectID: projectID, MissionID: missionID,
+		SessionID: sessionID, MaxConcurrency: maxConcurrency}, expectedVersion)
 }
 
 // IssueCoordinatorDispatchGrant adds explicit authority to send one bounded
@@ -74,16 +78,30 @@ func (s *Store) IssueCoordinatorDispatchGrant(projectID, missionID, sessionID st
 	if codexExecutable == "" {
 		return CoordinatorGrant{}, errors.New("native dispatch requires a local Codex executable")
 	}
-	return s.issueCoordinatorGrant(projectID, missionID, sessionID, expectedVersion, maxConcurrency, codexExecutable)
+	return s.issueCoordinatorGrant(CoordinatorGrant{ProjectID: projectID, MissionID: missionID,
+		SessionID: sessionID, MaxConcurrency: maxConcurrency, CodexExecutable: codexExecutable}, expectedVersion)
 }
 
-func (s *Store) issueCoordinatorGrant(projectID, missionID, sessionID string, expectedVersion, maxConcurrency int, codexExecutable string) (CoordinatorGrant, error) {
-	for _, field := range []struct{ name, value string }{{"project", projectID}, {"mission", missionID}, {"session", sessionID}} {
+func (s *Store) IssueCoordinatorRuntimeGrant(projectID, missionID, sessionID string, expectedVersion, maxConcurrency int, codexExecutable, socketPath string) (CoordinatorGrant, error) {
+	if socketPath == "" {
+		return CoordinatorGrant{}, errors.New("worker provisioning requires an explicitly selected local socket")
+	}
+	return s.issueCoordinatorGrant(CoordinatorGrant{ProjectID: projectID, MissionID: missionID,
+		SessionID: sessionID, MaxConcurrency: maxConcurrency, CodexExecutable: codexExecutable, NativeSocket: socketPath}, expectedVersion)
+}
+
+func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
+	for _, field := range []struct{ name, value string }{{"project", grant.ProjectID}, {"session", grant.SessionID}} {
 		if err := validateCoordinatorIdentifier(field.name, field.value); err != nil {
 			return CoordinatorGrant{}, err
 		}
 	}
-	if expectedVersion < 0 || maxConcurrency < 1 || maxConcurrency > instanceConcurrencyLimit {
+	if !grant.InitializeMission {
+		if err := validateCoordinatorIdentifier("mission", grant.MissionID); err != nil {
+			return CoordinatorGrant{}, err
+		}
+	}
+	if expectedVersion < 0 || grant.MaxConcurrency < 1 || grant.MaxConcurrency > instanceConcurrencyLimit {
 		return CoordinatorGrant{}, errors.New("coordinator grant requires a nonnegative expected version and a concurrency ceiling from 1 through 4")
 	}
 	var result CoordinatorGrant
@@ -93,7 +111,7 @@ func (s *Store) issueCoordinatorGrant(projectID, missionID, sessionID string, ex
 			return err
 		}
 		defer tx.Rollback()
-		current, err := readCoordinatorGrant(tx, projectID)
+		current, err := readCoordinatorGrant(tx, grant.ProjectID)
 		if err != nil {
 			return err
 		}
@@ -103,13 +121,27 @@ func (s *Store) issueCoordinatorGrant(projectID, missionID, sessionID string, ex
 		if current.Version == math.MaxInt {
 			return errors.New("coordinator grant version is exhausted")
 		}
-		grant := CoordinatorGrant{ProjectID: projectID, MissionID: missionID, SessionID: sessionID, Version: current.Version + 1,
-			MaxConcurrency: maxConcurrency, Active: true, CodexExecutable: codexExecutable}
-		if _, err := coordinatorMission(tx, grant); err != nil {
+		grant.Version, grant.Active = current.Version+1, true
+		if grant.InitializeMission {
+			grant.MissionID, err = reserveCoordinatorMissionSlot(tx, grant.ProjectID)
+			if err != nil {
+				return err
+			}
+		}
+		mission, err := readCoordinatorMission(tx, grant)
+		if err != nil {
 			return err
 		}
-		if codexExecutable != "" {
-			if err := nativecontrol.ValidateExecutable(codexExecutable); err != nil {
+		if !mission.isOpen(grant.InitializeMission) {
+			return errors.New("coordinator grant requires an open mission")
+		}
+		if grant.CodexExecutable != "" {
+			if err := nativecontrol.ValidateExecutable(grant.CodexExecutable); err != nil {
+				return err
+			}
+		}
+		if grant.NativeSocket != "" {
+			if err := nativecontrol.ValidateControlSocket(grant.NativeSocket); err != nil {
 				return err
 			}
 		}
@@ -182,36 +214,55 @@ func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason stri
 	return insertMissionEvent(tx, grant.MissionID, kind, map[string]any{
 		"project_id": grant.ProjectID, "session_id": grant.SessionID, "grant_version": grant.Version, "max_concurrency": grant.MaxConcurrency,
 		"reason": reason, "native_dispatch_enabled": grant.Active && grant.CodexExecutable != "",
+		"mission_initialization_delegated": grant.Active && grant.InitializeMission,
 	})
 }
 
-// ValidateCoordinatorGrant checks a launch-time grant. Every control mutation
-// must independently recheck it in its write transaction.
+// ValidateCoordinatorGrant checks a launch-time grant. A completed mission
+// remains discoverable. Every mutation must recheck the grant in its own
+// transaction and require an eligible mission state.
 func (s *Store) ValidateCoordinatorGrant(grant CoordinatorGrant) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	_, err = requireCoordinatorGrant(tx, grant)
-	return err
+	mission, err := requireCoordinatorGrantBinding(tx, grant)
+	if err != nil {
+		return err
+	}
+	if mission.status != core.MissionCompleted && !mission.isOpen(grant.InitializeMission) {
+		return errors.New("coordinator grant mission is unavailable")
+	}
+	return nil
 }
 
 func requireCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant) (core.Mission, error) {
-	if err := validateCoordinatorIdentifier("project", grant.ProjectID); err != nil {
-		return core.Mission{}, err
-	}
-	current, err := readCoordinatorGrant(tx, grant.ProjectID)
+	mission, err := requireCoordinatorGrantBinding(tx, grant)
 	if err != nil {
 		return core.Mission{}, err
 	}
+	if !mission.isOpen(false) {
+		return core.Mission{}, errors.New("coordinator operation requires an initialized open mission")
+	}
+	return mission.Mission, nil
+}
+
+func requireCoordinatorGrantBinding(tx *sql.Tx, grant CoordinatorGrant) (coordinatorMissionRecord, error) {
+	if err := validateCoordinatorIdentifier("project", grant.ProjectID); err != nil {
+		return coordinatorMissionRecord{}, err
+	}
+	current, err := readCoordinatorGrant(tx, grant.ProjectID)
+	if err != nil {
+		return coordinatorMissionRecord{}, err
+	}
 	if current.Version != grant.Version {
-		return core.Mission{}, core.ErrStaleVersion
+		return coordinatorMissionRecord{}, core.ErrStaleVersion
 	}
 	if !current.Active || current != grant {
-		return core.Mission{}, errors.New("active coordinator grant does not match the configured binding")
+		return coordinatorMissionRecord{}, errors.New("active coordinator grant does not match the configured binding")
 	}
-	return coordinatorMission(tx, current)
+	return readCoordinatorMission(tx, current)
 }
 
 // requireCoordinatorDispatch validates authority in the decision or claim
@@ -245,23 +296,33 @@ func requireCoordinatorDispatch(tx *sql.Tx, grant CoordinatorGrant, taskID strin
 	return nil
 }
 
-func coordinatorMission(tx *sql.Tx, grant CoordinatorGrant) (core.Mission, error) {
-	m := core.Mission{ProjectID: grant.ProjectID, MissionID: grant.MissionID}
+type coordinatorMissionRecord struct {
+	core.Mission
+	status  string
+	version int
+}
+
+func (m coordinatorMissionRecord) isOpen(allowPending bool) bool {
+	return m.status == core.MissionActive || m.status == core.MissionBlocked || (allowPending && m.status == missionPendingInitialization)
+}
+
+func readCoordinatorMission(tx *sql.Tx, grant CoordinatorGrant) (coordinatorMissionRecord, error) {
+	m := coordinatorMissionRecord{Mission: core.Mission{ProjectID: grant.ProjectID, MissionID: grant.MissionID}}
 	var objective, authority sql.NullString
 	err := tx.QueryRow(`SELECT CASE WHEN length(CAST(m.objective AS BLOB))<=16384 THEN m.objective END,
-		CASE WHEN length(CAST(m.authority AS BLOB))<=8192 THEN m.authority END, m.policy_version
+		CASE WHEN length(CAST(m.authority AS BLOB))<=8192 THEN m.authority END, m.policy_version,m.status,m.version
 		FROM missions m JOIN sessions s ON s.project_id=m.project_id
-		WHERE m.project_id=? AND m.id=? AND s.id=? AND s.status='ENROLLED' AND s.role='coordinator'
-		AND m.status IN ('ACTIVE','BLOCKED')`, grant.ProjectID, grant.MissionID, grant.SessionID).
-		Scan(&objective, &authority, &m.PolicyVersion)
+		WHERE m.project_id=? AND m.id=? AND s.id=? AND s.status='ENROLLED' AND s.role='coordinator'`,
+		grant.ProjectID, grant.MissionID, grant.SessionID).
+		Scan(&objective, &authority, &m.PolicyVersion, &m.status, &m.version)
 	if errors.Is(err, sql.ErrNoRows) {
-		return core.Mission{}, errors.New("coordinator grant requires an enrolled coordinator and an open mission in the project")
+		return coordinatorMissionRecord{}, errors.New("coordinator grant requires an enrolled coordinator and a mission in the project")
 	}
 	if err != nil {
-		return core.Mission{}, err
+		return coordinatorMissionRecord{}, err
 	}
 	if !objective.Valid || !authority.Valid {
-		return core.Mission{}, errors.New("coordinator grant requires bounded mission metadata")
+		return coordinatorMissionRecord{}, errors.New("coordinator grant requires bounded mission metadata")
 	}
 	m.Objective, m.Authority = objective.String, authority.String
 	return m, nil

@@ -55,7 +55,7 @@ func TestMissionCompletionBlockersUseExactMissionAndProject(t *testing.T) {
 	}
 	defer tx.Rollback()
 	got, err := missionCompletionBlockers(tx, "alpha", mission.MissionID)
-	want := map[string]int{"unresolved_directives": 4, "blocking_findings": 2}
+	want := map[string]int{"unresolved_directives": 4, "blocking_findings": 2, "unresolved_worker_provisions": 0}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("completion blockers = %+v, %v; want %+v", got, err, want)
 	}
@@ -106,7 +106,7 @@ func TestMissionCompletionFailsClosedForMalformedOrUnattributedDirectives(t *tes
 	}
 	defer tx.Rollback()
 	got, err := missionCompletionBlockers(tx, "alpha", mission.MissionID)
-	if err != nil || !reflect.DeepEqual(got, map[string]int{"unresolved_directives": 0, "blocking_findings": 0}) {
+	if err != nil || !reflect.DeepEqual(got, map[string]int{"unresolved_directives": 0, "blocking_findings": 0, "unresolved_worker_provisions": 0}) {
 		t.Fatalf("valid unrelated directive blocked completion: %+v, %v", got, err)
 	}
 }
