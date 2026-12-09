@@ -227,6 +227,21 @@ def run_probe(root, source, report, pending, amend, verify_artifact):
                     and plan["task_states"].get("READY") == 1
                 )
             if verify_artifact:
+                visible_hold = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_task_block", {
+                    "task_id": artifact["task_id"], "expected_version": 1, "cause": "DEPENDENCY",
+                    "detail": "Disposable review prerequisite is unavailable", "unblock_condition": "Fixture prerequisite confirmed",
+                })
+                blocked = read_tool(client, coordinator_thread, "agent_harness_control", "project_status")
+                blocked_task = next(task for task in blocked["tasks"]["items"] if task["task_id"] == artifact["task_id"])
+                report["blocker_readback"] = {
+                    "task_id": blocked_task["task_id"], "state": blocked_task["state"], "blocker": blocked_task["blocker"],
+                }
+                if (blocked["task_states"].get("BLOCKED") != 1
+                        or blocked_task["blocker"] != {"cause": "DEPENDENCY", "unblock_condition": "Fixture prerequisite confirmed"}):
+                    raise RuntimeError("disposable blocker is not visible in the project snapshot")
+                released = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_task_unblock", {
+                    "task_id": artifact["task_id"], "expected_version": visible_hold["version"], "resolution": "Fixture prerequisite confirmed",
+                })
                 registered = read_tool(client, worker_thread, "agent_harness", "session_register", {
                     "project_id": manifest["project_id"], "session_id": worker_thread, "role": "implementation",
                 })
@@ -234,7 +249,7 @@ def run_probe(root, source, report, pending, amend, verify_artifact):
                     raise RuntimeError("worker registration did not return a scoped result")
                 assignment = read_tool(client, worker_thread, "agent_harness", "task_claim", {
                     "project_id": manifest["project_id"], "task_id": artifact["task_id"], "session_id": worker_thread,
-                    "expected_version": "1", "request_id": "artifact-fixture-claim",
+                    "expected_version": str(released["version"]), "request_id": "artifact-fixture-claim",
                 })
                 read_tool(client, worker_thread, "agent_harness", "task_checkpoint", {
                     "project_id": manifest["project_id"], "task_id": artifact["task_id"], "session_id": worker_thread,
@@ -247,10 +262,18 @@ def run_probe(root, source, report, pending, amend, verify_artifact):
                 })
                 result = read_tool(client, coordinator_thread, "agent_harness_control", "task_get", task_args)
                 evidence = report["artifact_verification"]
+                accepted = read_tool(client, coordinator_thread, "agent_harness_control", "project_status")
+                status_task = next(task for task in accepted["tasks"]["items"] if task["task_id"] == artifact["task_id"])
+                report["acceptance_readback"] = status_task["acceptance"]
                 report["artifact_readback_confirmed"] = (
                     context["artifact_verification_delegated"] and handoff["state"] == "VERIFYING"
                     and result["state"] == "ACCEPTED" and evidence["state"] == "ACCEPTED" and evidence["assurance"] == "OBSERVED"
                     and evidence["revision"] == revision and evidence["sha256"] == artifact["sha256"]
+                    and accepted["task_states"].get("ACCEPTED") == 1 and "blocker" not in status_task
+                    and result["acceptance"] == status_task["acceptance"]
+                    and result["acceptance"]["status"] == "RECORDED" and result["acceptance"]["decision_assurance"] == "OBSERVED"
+                    and result["acceptance"]["evidence_source"] == "LOCAL" and result["acceptance"]["revision"] == revision
+                    and result["acceptance"]["evidence_id"] == evidence["evidence_id"]
                 )
             report["turn_started"] = any(event["method"] == "turn/started" for event in client.events)
         finally:

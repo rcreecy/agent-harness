@@ -83,6 +83,74 @@ func TestProjectSnapshotRecoversScopedStateAfterRestart(t *testing.T) {
 	}
 }
 
+func TestProjectSnapshotShowsAcceptanceDecisionAndCurrentBlocker(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	const project = "project"
+	mission, acceptedTask, err := s.AdmitProjectTask(project, "artifact check", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, blockedTask, err := s.AdmitTaskForMission(project, mission.MissionID, "blocked branch", "TEST", core.RoleCoordinator, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.BlockTask(project, blockedTask.ID, 1, "DEPENDENCY", "internal detail", "operator verifies prerequisite"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnrollSessionForProject("coordinator", project); err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.Claim(acceptedTask.ID, "coordinator", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Checkpoint(a, `{}`); err != nil {
+		t.Fatal(err)
+	}
+	winner, err := s.SubmitEvidence(a, "TEST", "OBSERVED", "sha256:chosen-evidence")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SubmitEvidence(a, "TEST", "OBSERVED", "sha256:other-evidence"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Accept(a, winner); err != nil {
+		t.Fatal(err)
+	}
+	view, err := s.ProjectSnapshot(project)
+	if err != nil || len(view.Tasks.Items) != 2 {
+		t.Fatalf("missing task snapshot: %+v, %v", view, err)
+	}
+	tasks := map[string]taskSnapshot{}
+	for _, task := range view.Tasks.Items {
+		tasks[task.ID] = task
+	}
+	accepted := tasks[acceptedTask.ID].Acceptance
+	if accepted == nil || accepted.Status != "RECORDED" || accepted.EvidenceID != winner || accepted.Assurance != "OBSERVED" || accepted.Source != "LOCAL" {
+		t.Fatalf("missing or inaccurate acceptance evidence: %+v", accepted)
+	}
+	blocker := tasks[blockedTask.ID].Blocker
+	if blocker == nil || blocker.Cause != "DEPENDENCY" || blocker.UnblockCondition != "operator verifies prerequisite" ||
+		strings.Contains(Marshal(view), "internal detail") {
+		t.Fatalf("blocker readback lost needed fields or exposed detail: %+v", blocker)
+	}
+	if _, err := s.db.Exec(`UPDATE events SET payload='{"state":"ACCEPTED"}' WHERE kind='TASK_ACCEPTED' AND task_id=?`, acceptedTask.ID); err != nil {
+		t.Fatal(err)
+	}
+	legacyStatus, err := s.StatusForProject(acceptedTask.ID, project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacy := legacyStatus["acceptance"].(taskAcceptance)
+	if legacy.Status != "EVIDENCE_UNATTRIBUTED" || legacy.EventID == "" || legacy.EvidenceID != "" || legacyStatus["state"] != core.Accepted {
+		t.Fatalf("legacy decision misattributed: %+v", legacy)
+	}
+}
+
 func TestProjectSnapshotBoundsRecentRecords(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
 	if err != nil {

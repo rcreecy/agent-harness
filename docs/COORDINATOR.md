@@ -74,6 +74,7 @@ requires intervention and what evidence would resolve the gap.
 - “Prioritize the parser test. Hold the packaging task until the certificate fixture is available. Record that dependency in the hold.”
 - “Prepare a read-only reviewer for this mission. Show me the provisioning result and leave its Goal paused.” This requires the private runtime grant.
 - “Check whether the reviewer is active, waiting for approval, or idle. Show the latest turn state and the Goal budget separately.” This uses an exact allocation in the current private runtime grant.
+- “Summarize what’s blocked, what would unblock it, and which recent tasks have a recorded acceptance decision.” Read the recent entries in `project_status` and use `task_get` for a specific task. Show the accepted revision and the decision’s assurance when they’re recorded.
 - “Let this reviewer finish its current work, then hold its next assignment. Keep the other reviewers eligible.” This requires private runtime provisioning and native dispatch on the current grant.
 - “Verify the handed-off committed artifact against its pinned policy. Report the observed revision and whether dependent work is ready.” This requires the artifact verification grant for the current mission.
 - “Reconcile the mission once and tell me which eligible task was submitted, if any.”

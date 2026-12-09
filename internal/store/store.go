@@ -821,6 +821,8 @@ INSERT OR IGNORE INTO runtime_state(key,value) VALUES('dispatch_mode','ENABLED')
 INSERT OR IGNORE INTO runtime_state(key,value) VALUES('generation','1');
 CREATE TABLE IF NOT EXISTS artifact_manifest (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT, relative_path TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL, UNIQUE(project_id,relative_path));
 CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, kind TEXT NOT NULL, task_id TEXT, assignment_id TEXT, generation INTEGER, payload TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS task_acceptance_events ON events(task_id,generation,kind,assignment_id)
+  WHERE kind='TASK_ACCEPTED' OR kind='REVIEW_ATTESTED';
 CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS outbox_kind_state ON outbox(kind,state);
 CREATE TABLE IF NOT EXISTS observations (id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, dedupe_key TEXT NOT NULL, event_name TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(instance_id,dedupe_key));
@@ -2825,7 +2827,8 @@ func acceptAssignment(tx *sql.Tx, projectID *string, a core.Assignment, evidence
 	if _, err = tx.Exec(`UPDATE assignment_writers SET state='RELEASED',last_seen_at=? WHERE assignment_id=? AND task_id=? AND generation=?`, now, a.ID, a.TaskID, a.Generation); err != nil {
 		return err
 	}
-	if err = recordEffect(tx, "TASK_ACCEPTED", a.TaskID, a.ID, a.Generation, `{"state":"ACCEPTED"}`, now); err != nil {
+	if err = recordEffect(tx, "TASK_ACCEPTED", a.TaskID, a.ID, a.Generation,
+		Marshal(map[string]string{"state": core.Accepted, "evidence_id": evidenceID}), now); err != nil {
 		return err
 	}
 	if err := releaseReadyDependents(tx, a.TaskID, now); err != nil {
@@ -2925,6 +2928,13 @@ func (s *Store) taskStatus(taskID, configuredProject string) (map[string]any, er
 		if blocker != nil {
 			result["blocker"] = blocker
 		}
+	}
+	if state == core.Accepted {
+		readback, err := readTaskAcceptance(tx, taskID, gen, gate.String)
+		if err != nil {
+			return nil, err
+		}
+		result["acceptance"] = readback
 	}
 	if observation, err := latestProjectObservation(tx, projectID); err == nil {
 		result["hook_observation"] = observation

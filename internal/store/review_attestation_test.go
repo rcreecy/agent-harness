@@ -79,6 +79,25 @@ func TestProtectedReviewRequiresOperatorAttestationBeforeAcceptance(t *testing.T
 	if err != nil || status["state"] != core.Accepted {
 		t.Fatalf("protected gate did not accept exact attestation: %v, %v", status, err)
 	}
+	readback := status["acceptance"].(taskAcceptance)
+	if readback.Status != "RECORDED" || readback.Assurance != OperatorAttestedAssurance ||
+		readback.EvidenceAssurance != "CLAIM" || readback.Source != "WORKER" || readback.Revision != proof.Revision || readback.EvidenceID != evidence {
+		t.Fatalf("readback lost the distinction between the review attestation and worker evidence: %+v", readback)
+	}
+	for _, test := range []struct{ payload, timeOverride, status string }{
+		{`{"state":"ACCEPTED"}`, "", "RECORDED"},
+		{`{"state":"ACCEPTED","evidence_id":null}`, "", "EVIDENCE_UNATTRIBUTED"},
+		{`{"state":"ACCEPTED"}`, "2020-01-01T00:00:00Z", "EVIDENCE_UNATTRIBUTED"},
+	} {
+		if _, err := db.db.Exec(`UPDATE events SET payload=?,created_at=COALESCE(NULLIF(?,''),created_at) WHERE kind='TASK_ACCEPTED' AND task_id=?`,
+			test.payload, test.timeOverride, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		view, err := db.StatusForProject(task.ID, "lab")
+		if err != nil || view["acceptance"].(taskAcceptance).Status != test.status {
+			t.Fatalf("legacy decision linked evidence incorrectly: %v, %v; want %s", view, err, test.status)
+		}
+	}
 	_, peer, err := db.AdmitProjectTask("lab", "different task", "TEST")
 	if err != nil {
 		t.Fatal(err)

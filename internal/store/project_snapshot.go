@@ -47,19 +47,21 @@ type missionSnapshot struct {
 }
 
 type taskSnapshot struct {
-	ID                 string `json:"task_id,omitempty"`
-	MissionID          string `json:"mission_id,omitempty"`
-	WorkstreamID       string `json:"workstream_id,omitempty"`
-	Objective          string `json:"objective"`
-	ObjectiveTruncated bool   `json:"objective_truncated"`
-	State              string `json:"state,omitempty"`
-	Version            int    `json:"version"`
-	Generation         int    `json:"generation"`
-	Priority           int    `json:"priority"`
-	RequiredGate       string `json:"required_gate,omitempty"`
-	RequiredRole       string `json:"required_role,omitempty"`
-	NativeRequired     bool   `json:"native_required,omitempty"`
-	DetailsOmitted     bool   `json:"details_omitted,omitempty"`
+	ID                 string           `json:"task_id,omitempty"`
+	MissionID          string           `json:"mission_id,omitempty"`
+	WorkstreamID       string           `json:"workstream_id,omitempty"`
+	Objective          string           `json:"objective"`
+	ObjectiveTruncated bool             `json:"objective_truncated"`
+	State              string           `json:"state,omitempty"`
+	Version            int              `json:"version"`
+	Generation         int              `json:"generation"`
+	Priority           int              `json:"priority"`
+	RequiredGate       string           `json:"required_gate,omitempty"`
+	RequiredRole       string           `json:"required_role,omitempty"`
+	NativeRequired     bool             `json:"native_required,omitempty"`
+	DetailsOmitted     bool             `json:"details_omitted,omitempty"`
+	Blocker            *blockerSnapshot `json:"blocker,omitempty"`
+	Acceptance         *taskAcceptance  `json:"acceptance,omitempty"`
 }
 
 type assignmentSnapshot struct {
@@ -86,6 +88,12 @@ type taskEventSnapshot struct {
 	Kind           string `json:"kind,omitempty"`
 	CreatedAt      string `json:"created_at,omitempty"`
 	DetailsOmitted bool   `json:"details_omitted,omitempty"`
+}
+
+type blockerSnapshot struct {
+	Cause            string `json:"cause,omitempty"`
+	UnblockCondition string `json:"unblock_condition,omitempty"`
+	DetailsOmitted   bool   `json:"details_omitted,omitempty"`
 }
 
 // RedactSessionBindings removes the identifiers used by cooperative mutation
@@ -154,13 +162,20 @@ func (s *Store) ProjectSnapshot(projectID string) (ProjectSnapshot, error) {
 		SELECT COALESCE(substr(CAST(t.id AS BLOB),1,?2),''),COALESCE(substr(CAST(t.mission_id AS BLOB),1,?2),''),
 			substr(t.objective,1,?3),length(t.objective)>?3,COALESCE(substr(CAST(t.state AS BLOB),1,?2),''),t.version,t.generation,t.priority,
 			COALESCE(substr(CAST(t.required_gate AS BLOB),1,?2),''),COALESCE(substr(CAST(t.required_role AS BLOB),1,?2),''),
-			COALESCE(substr(CAST(tw.workstream_id AS BLOB),1,?2),''),t.native_required
+			COALESCE(substr(CAST(tw.workstream_id AS BLOB),1,?2),''),t.native_required,
+			COALESCE(substr(CAST(b.cause AS BLOB),1,?2),''),COALESCE(substr(CAST(b.unblock_condition AS BLOB),1,?2),'')
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
 		LEFT JOIN task_workstreams tw ON tw.task_id=t.id AND tw.mission_id=m.id
+		LEFT JOIN task_blockers b ON b.task_id=t.id AND t.state='BLOCKED' AND b.blocked_version=t.version AND b.resolved_at IS NULL
 		WHERE m.project_id=?1 ORDER BY rtrim(t.created_at,'Z') DESC,t.id DESC LIMIT ?4`,
 		func(rows *sql.Rows, item *taskSnapshot) error {
-			err := rows.Scan(&item.ID, &item.MissionID, &item.Objective, &item.ObjectiveTruncated, &item.State, &item.Version, &item.Generation, &item.Priority, &item.RequiredGate, &item.RequiredRole, &item.WorkstreamID, &item.NativeRequired)
+			var blocker blockerSnapshot
+			err := rows.Scan(&item.ID, &item.MissionID, &item.Objective, &item.ObjectiveTruncated, &item.State, &item.Version, &item.Generation, &item.Priority, &item.RequiredGate, &item.RequiredRole, &item.WorkstreamID, &item.NativeRequired, &blocker.Cause, &blocker.UnblockCondition)
 			item.DetailsOmitted = omitLongSnapshotFields(&item.ID, &item.MissionID, &item.State, &item.RequiredGate, &item.RequiredRole, &item.WorkstreamID)
+			if blocker.Cause != "" || blocker.UnblockCondition != "" {
+				blocker.DetailsOmitted = omitLongSnapshotFields(&blocker.Cause, &blocker.UnblockCondition)
+				item.Blocker = &blocker
+			}
 			return err
 		}, projectID, fieldProbeBytes, projectSnapshotObjectiveChars, projectSnapshotLimit+1)
 	if err != nil {
@@ -206,6 +221,27 @@ func (s *Store) ProjectSnapshot(projectID string) (ProjectSnapshot, error) {
 		}, projectID, fieldProbeBytes, projectSnapshotLimit+1)
 	if err != nil {
 		return ProjectSnapshot{}, err
+	}
+	taskPageBytes := 2
+	for i := range view.Tasks.Items {
+		item := &view.Tasks.Items[i]
+		if item.State == "ACCEPTED" && item.ID != "" {
+			acceptance, err := readTaskAcceptance(tx, item.ID, item.Generation, item.RequiredGate)
+			if err != nil {
+				return ProjectSnapshot{}, err
+			}
+			item.Acceptance = &acceptance
+		}
+		encoded, err := json.Marshal(item)
+		if err != nil {
+			return ProjectSnapshot{}, err
+		}
+		taskPageBytes += len(encoded) + 1
+		if taskPageBytes > projectSnapshotPageBytes {
+			view.Tasks.Items = view.Tasks.Items[:i]
+			view.Tasks.Truncated = true
+			break
+		}
 	}
 	encoded, err := json.Marshal(view)
 	if err != nil {
