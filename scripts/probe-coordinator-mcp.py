@@ -199,6 +199,9 @@ def run_probe(root, source, report, pending, amend, verify_artifact):
                 and snapshot["task_states"].get("READY", 0) == (0 if pending else 1)
                 and snapshot["activation_mode"] == worker_snapshot["activation_mode"] == "MANUAL"
                 and snapshot["dispatch_mode"] == worker_snapshot["dispatch_mode"] == "ENABLED"
+                and snapshot["scheduler"] == worker_snapshot["scheduler"] == {"recorded_check": "UNKNOWN", "registration": "NONE_RECORDED"}
+                and snapshot["native_delivery"] == {"status": "LOCAL_STATE", "states": {}}
+                and snapshot["hook_observation"] == {"coverage": "UNKNOWN"}
                 and context["mission_id"] == mission and context["grant_version"] == 1
                 and context["available"] and context["initialization_pending"] == pending
             )

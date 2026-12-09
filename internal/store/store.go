@@ -826,6 +826,8 @@ CREATE INDEX IF NOT EXISTS task_acceptance_events ON events(task_id,generation,k
 CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS outbox_kind_state ON outbox(kind,state);
 CREATE TABLE IF NOT EXISTS observations (id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, dedupe_key TEXT NOT NULL, event_name TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(instance_id,dedupe_key));
+CREATE INDEX IF NOT EXISTS observations_project_recorded ON observations(
+  CASE WHEN json_valid(payload) THEN json_extract(payload,'$.project_id') END, rtrim(created_at,'Z') DESC, id DESC);
 CREATE TABLE IF NOT EXISTS idempotency (scope TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, response TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(scope, request_id));`)
 	if err != nil {
 		return err
@@ -2950,26 +2952,23 @@ func (s *Store) StatusForProject(taskID, projectID string) (map[string]any, erro
 }
 
 func latestProjectObservation(tx *sql.Tx, projectID string) (map[string]any, error) {
-	rows, err := tx.Query(`SELECT id,event_name,payload,created_at FROM observations ORDER BY created_at DESC LIMIT 50`)
+	var id, eventName, createdAt string
+	var coverage sql.NullString
+	var unsupported bool
+	err := tx.QueryRow(`SELECT substr(CAST(id AS BLOB),1,257),substr(CAST(event_name AS BLOB),1,257),
+		substr(CAST(created_at AS BLOB),1,257),CASE WHEN json_type(payload,'$.coverage')='text'
+		THEN substr(CAST(json_extract(payload,'$.coverage') AS BLOB),1,257) END,
+		CASE WHEN json_type(payload,'$.unsupported')='true' THEN 1 ELSE 0 END FROM observations
+		WHERE CASE WHEN json_valid(payload) THEN json_extract(payload,'$.project_id') END=?
+		ORDER BY rtrim(created_at,'Z') DESC,id DESC LIMIT 1`, projectID).Scan(&id, &eventName, &createdAt, &coverage, &unsupported)
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-	for rows.Next() {
-		var id, eventName, payload, createdAt string
-		if err := rows.Scan(&id, &eventName, &payload, &createdAt); err != nil {
-			return nil, err
-		}
-		var event observe.Event
-		if json.Unmarshal([]byte(payload), &event) != nil || event.ProjectID != projectID {
-			continue
-		}
-		return map[string]any{"observation_id": id, "event_name": eventName, "coverage": event.Coverage, "unsupported": event.Unsupported, "created_at": createdAt}, nil
+	coverageLabel := coverage.String
+	if omitLongSnapshotFields(&id, &eventName, &createdAt, &coverageLabel) || coverageLabel == "" {
+		coverageLabel = "UNKNOWN"
 	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	return nil, errors.New("no project observation found")
+	return map[string]any{"observation_id": id, "event_name": eventName, "coverage": coverageLabel, "unsupported": unsupported, "created_at": createdAt}, nil
 }
 
 func (s *Store) Demo() (map[string]any, error) {

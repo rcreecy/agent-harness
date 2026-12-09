@@ -8,7 +8,55 @@ import (
 	"testing"
 
 	"agent-harness/internal/core"
+	"agent-harness/internal/observe"
 )
+
+func TestProjectSnapshotScopesDeliveryAndReportsHookCoverage(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "state.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	for _, project := range []string{"alpha", "beta"} {
+		_, task, err := s.AdmitProjectTask(project, "queued task", "TEST")
+		if err != nil {
+			t.Fatal(err)
+		}
+		worker := project + "-coordinator"
+		if err := s.EnrollSessionForProject(worker, project); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := s.ClaimAndQueueTaskDirective(task.ID, worker, project, task.Version, "queue"); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := s.RecordObservation(observe.Event{ProjectID: project, SessionID: worker, InstanceID: project,
+			DedupeKey: "native-observation", EventName: "UserPromptSubmit", Coverage: "observed_metadata_only"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.db.Exec(`INSERT INTO outbox(id,kind,payload,state,created_at)
+		VALUES('unbound','TASK_DIRECTIVE','not a valid payload','UNKNOWN','2026-12-09T00:00:00Z')`); err != nil {
+		t.Fatal(err)
+	}
+	for n := range 51 {
+		if _, _, err := s.RecordObservation(observe.Event{ProjectID: "beta", SessionID: "beta-coordinator", InstanceID: "beta",
+			DedupeKey: fmt.Sprintf("newer-%d", n), EventName: "Stop", Coverage: "observed_metadata_only"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view, err := s.ProjectSnapshot("alpha")
+	if err != nil || view.NativeDelivery.Status != "PARTIAL" || !reflect.DeepEqual(view.NativeDelivery.States, map[string]int{"PENDING": 1}) {
+		t.Fatalf("incorrect delivery scope: %+v, %v", view.NativeDelivery, err)
+	}
+	if view.HookObservation.Coverage != "observed_metadata_only" || view.HookObservation.EventName != "UserPromptSubmit" ||
+		view.HookObservation.RecordedAt == "" || strings.Contains(Marshal(view.HookObservation), "coordinator") {
+		t.Fatalf("incorrect hook coverage: %+v", view.HookObservation)
+	}
+	unknown, err := s.ProjectSnapshot("other")
+	if err != nil || unknown.HookObservation.Coverage != "UNKNOWN" || len(unknown.NativeDelivery.States) != 0 {
+		t.Fatalf("unobserved project received unrelated metadata: %+v, %v", unknown, err)
+	}
+}
 
 func TestProjectSnapshotRecoversScopedStateAfterRestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "state.db")

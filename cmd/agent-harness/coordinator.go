@@ -147,7 +147,9 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		return nil, err
 	}
 	server := &mcp.Server{Store: db, Project: grant.ProjectID, Coordinator: &grant,
-		ActivationMode: func() string { return activation.ObservedMode(binding.Database, grant.ProjectID) }}
+		ProjectRuntime: func() (string, activation.SchedulerObservation) {
+			return activation.ObservedProjectRuntime(binding.Database, grant.ProjectID)
+		}}
 	if grant.ArtifactGitExecutable != "" {
 		server.VerifyArtifact = func(taskID string, version int, revision string) (map[string]any, error) {
 			current, err := activation.BindCoordinator(root)

@@ -25,6 +25,8 @@ type ProjectSnapshot struct {
 	TaskStates         map[string]int                          `json:"task_states"`
 	AssignmentCapacity map[string]int                          `json:"assignment_capacity,omitempty"`
 	CapacityStatus     string                                  `json:"capacity_status"`
+	NativeDelivery     snapshotDelivery                        `json:"native_delivery"`
+	HookObservation    snapshotHookObservation                 `json:"hook_observation"`
 	Missions           projectSnapshotPage[missionSnapshot]    `json:"missions"`
 	Tasks              projectSnapshotPage[taskSnapshot]       `json:"tasks"`
 	Assignments        projectSnapshotPage[assignmentSnapshot] `json:"assignments"`
@@ -90,6 +92,18 @@ type taskEventSnapshot struct {
 	DetailsOmitted bool   `json:"details_omitted,omitempty"`
 }
 
+type snapshotDelivery struct {
+	Status string         `json:"status"`
+	States map[string]int `json:"states"`
+}
+
+type snapshotHookObservation struct {
+	Coverage    string `json:"coverage"`
+	EventName   string `json:"event_name,omitempty"`
+	RecordedAt  string `json:"recorded_at,omitempty"`
+	Unsupported bool   `json:"unsupported,omitempty"`
+}
+
 type blockerSnapshot struct {
 	Cause            string `json:"cause,omitempty"`
 	UnblockCondition string `json:"unblock_condition,omitempty"`
@@ -135,6 +149,21 @@ func (s *Store) ProjectSnapshot(projectID string) (ProjectSnapshot, error) {
 	}
 	view.TaskStates = counts
 	view.DetailsOmitted = omitLongSnapshotFields(&view.DispatchMode) || stateDetailsOmitted
+	view.HookObservation = snapshotHookObservation{Coverage: "UNKNOWN"}
+	observation, err := latestProjectObservation(tx, projectID)
+	if err == nil {
+		coverage, _ := observation["coverage"].(string)
+		event, _ := observation["event_name"].(string)
+		at, _ := observation["created_at"].(string)
+		unsupported, _ := observation["unsupported"].(bool)
+		if !omitLongSnapshotFields(&coverage, &event, &at) && coverage != "" {
+			view.HookObservation = snapshotHookObservation{Coverage: coverage, EventName: event, RecordedAt: at, Unsupported: unsupported}
+		}
+	}
+	view.NativeDelivery, err = projectSnapshotDelivery(ctx, tx, projectID)
+	if err != nil {
+		return ProjectSnapshot{}, err
+	}
 	view.CapacityStatus = "UNKNOWN"
 	if policy, policyErr := readProjectConcurrency(tx, projectID); policyErr == nil {
 		if active, limit, capacityErr := assignmentCapacity(tx, projectID); capacityErr == nil {
@@ -317,4 +346,33 @@ func projectSnapshotTaskStates(ctx context.Context, tx *sql.Tx, projectID string
 		counts[state] = count
 	}
 	return counts, omitted, rows.Err()
+}
+
+func projectSnapshotDelivery(ctx context.Context, tx *sql.Tx, projectID string) (snapshotDelivery, error) {
+	rows, err := tx.QueryContext(ctx, nativeDirectiveBindings+`
+		SELECT CASE
+		WHEN mission_id IS NULL THEN 'UNATTRIBUTED'
+		WHEN state IN ('PENDING','SUBMITTED_UNKNOWN','DELIVERED_UNKNOWN','UNKNOWN','RECONCILED_UNKNOWN','FAILED_DEFINITE','DELIVERED') THEN state
+		ELSE 'UNRECOGNIZED' END AS delivery_state, count(*)
+		FROM directive_bindings WHERE project_id=? OR (mission_id IS NULL AND state IN ('PENDING','SUBMITTED_UNKNOWN','DELIVERED_UNKNOWN','UNKNOWN'))
+		GROUP BY delivery_state`, projectID)
+	if err != nil {
+		return snapshotDelivery{}, err
+	}
+	defer rows.Close()
+	result := snapshotDelivery{Status: "LOCAL_STATE", States: map[string]int{}}
+	for rows.Next() {
+		var state string
+		var count int
+		if err := rows.Scan(&state, &count); err != nil {
+			return snapshotDelivery{}, err
+		}
+		if state == "UNATTRIBUTED" {
+			// The project scope of these records cannot be established.
+			result.Status = "PARTIAL"
+			continue
+		}
+		result.States[state] = count
+	}
+	return result, rows.Err()
 }

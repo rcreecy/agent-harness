@@ -753,7 +753,9 @@ func runMCP(dbPath string) {
 	defer s.Close()
 	writer := mcp.DefaultWriterIdentityForProcess()
 	server := &mcp.Server{Store: s, Project: *project, RuntimeID: writer.RuntimeID, ProcessID: writer.ProcessID, ProcessStartedAt: writer.ProcessStartedAt,
-		ActivationMode: func() string { return activation.ObservedMode(*db, *project) }}
+		ProjectRuntime: func() (string, activation.SchedulerObservation) {
+			return activation.ObservedProjectRuntime(*db, *project)
+		}}
 	if err := server.Serve(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

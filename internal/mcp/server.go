@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"agent-harness/internal/activation"
 	"agent-harness/internal/core"
 	"agent-harness/internal/store"
 )
@@ -26,7 +27,7 @@ type Server struct {
 	VerifyArtifact    func(taskID string, version int, revision string) (map[string]any, error)
 	ProvisionReviewer func(requestID string) (store.NativeWorkerReservation, error)
 	InspectWorker     func(reservationID string) (any, error)
-	ActivationMode    func() string
+	ProjectRuntime    func() (string, activation.SchedulerObservation)
 	RuntimeID         string
 	ProcessID         int
 	ProcessStartedAt  string
@@ -194,13 +195,15 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			}
 			snapshot.RedactSessionBindings()
 			activationMode := "UNKNOWN"
-			if s.ActivationMode != nil {
-				activationMode = s.ActivationMode()
+			scheduler := activation.SchedulerObservation{RecordedCheck: "UNKNOWN", Registration: "UNKNOWN"}
+			if s.ProjectRuntime != nil {
+				activationMode, scheduler = s.ProjectRuntime()
 			}
 			view := struct {
 				store.ProjectSnapshot
-				ActivationMode string `json:"activation_mode"`
-			}{snapshot, activationMode}
+				ActivationMode string                          `json:"activation_mode"`
+				Scheduler      activation.SchedulerObservation `json:"scheduler"`
+			}{snapshot, activationMode, scheduler}
 			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(view)}}, "isError": false}, nil
 		}
 		if p.Name != "mission_continue" && p.Name != "session_register" && p.Name != "reconcile_get" && p.Name != "task_claim" && p.Name != "task_writer_heartbeat" && p.Name != "task_delivery_status" && p.Name != "task_delivery_ack" && p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" && p.Name != "acceptance_evaluate" {

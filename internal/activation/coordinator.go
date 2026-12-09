@@ -18,32 +18,57 @@ type CoordinatorBinding struct {
 	Database string
 }
 
-// ObservedMode reads the installed activation manifest alongside an existing
-// database binding. It reports the manifest separately from the SQLite fence.
-func ObservedMode(database, projectID string) string {
+// SchedulerObservation reports recorded setup and registration state. Pending
+// execution and scheduler reachability require a separate native observation.
+type SchedulerObservation struct {
+	RecordedCheck string `json:"recorded_check"`
+	Registration  string `json:"registration"`
+}
+
+// ObservedProjectRuntime reads the activation mode and scheduler record from
+// one bound manifest. The SQLite dispatch fence is a separate observation.
+func ObservedProjectRuntime(database, projectID string) (string, SchedulerObservation) {
+	mode := "UNKNOWN"
+	result := SchedulerObservation{RecordedCheck: "UNKNOWN", Registration: "UNKNOWN"}
+	manifest, ok := observedProjectManifest(database, projectID)
+	if !ok {
+		return mode, result
+	}
+	switch manifest.DispatchMode {
+	case "MANUAL", "CANARY", "ACTIVE", "PAUSED":
+		mode = manifest.DispatchMode
+	}
+	if manifest.Scheduler == "PASS" {
+		result.RecordedCheck = "PASS"
+	}
+	result.Registration = "NONE_RECORDED"
+	if manifest.LoopScheduleID != "" {
+		result.Registration = "WAKE_RECORDED"
+	} else if manifest.CanaryScheduleID != "" {
+		result.Registration = "CANARY_RECORDED"
+	}
+	return mode, result
+}
+
+func observedProjectManifest(database, projectID string) (Manifest, bool) {
 	path, err := filepath.Abs(database)
 	if err != nil || filepath.Base(path) != "agent-harness.db" || requireDirectCoordinatorPath(path) != nil {
-		return "UNKNOWN"
+		return Manifest{}, false
 	}
 	state := filepath.Dir(path)
 	manifest := filepath.Join(state, "manifest.json")
 	if requireDirectCoordinatorPath(manifest) != nil {
-		return "UNKNOWN"
+		return Manifest{}, false
 	}
 	info, err := os.Stat(manifest)
 	if err != nil || !info.Mode().IsRegular() || info.Size() > 64<<10 {
-		return "UNKNOWN"
+		return Manifest{}, false
 	}
 	m, err := readManifest(manifest)
 	if err != nil || m.ProjectID != projectID || !samePath(m.StateRoot, state) {
-		return "UNKNOWN"
+		return Manifest{}, false
 	}
-	switch m.DispatchMode {
-	case "MANUAL", "CANARY", "ACTIVE", "PAUSED":
-		return m.DispatchMode
-	default:
-		return "UNKNOWN"
-	}
+	return m, true
 }
 
 func BindCoordinator(projectRoot string) (CoordinatorBinding, error) {
