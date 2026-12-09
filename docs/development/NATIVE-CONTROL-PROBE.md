@@ -49,3 +49,18 @@ The native adapter started persistent thread `01a25c66-328a-7491-8ccf-95a35adc28
 ## NC-05 — Paused Goal edits
 
 `go test ./internal/nativecontrol -run '^TestSetPausedGoalThroughIsolatedSocket$' -count=1 -v` passed on the same installed runtime. The probe set a paused Goal on thread `01a25c66-303a-7971-b0e9-023e1116df89`, amended the objective and budget, then changed only the budget to 120 and replayed a pure pause. Readback confirmed the amended objective, budget 120, idle thread, paused Goal and zero Goal usage. Wrong identity, omitted Goal, and uncertain write checks are local protocol fixtures.
+
+## NC-09 — One signed-in native worker turn
+
+**Environment** Windows amd64, Go `1.27.4`, Codex CLI `0.174.0-alpha.17`, source base `32ed529`. The operator authorized a disposable Codex profile and completed Codex device authorization. The native login exited 0 and an independent `codex login status` reported ChatGPT sign-in before inference. The profile and private AF_UNIX transport used user-only Windows ACLs. No credentials or browser callback data were collected.
+
+`go test ./internal/nativecontrol -run '^TestSignedInReviewer$' -count=1 -v` passed in 3.33 seconds with `AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX` set to the installed binary and `AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE` set to the authorized profile. One attempt, 60-second overall deadline, standard speed, low reasoning, read-only sandbox, on-request native user approvals. Apps, hooks, plugins and web search were disabled in the isolated test server.
+
+| Check | Observed |
+| --- | --- |
+| Identity and Goal | App Server confirmed the disposable profile and native ChatGPT account type. Native thread `01a25c81-860e-7541-bda2-c6b17f722551` had a paused 100-token Goal before the turn. |
+| Direct native submission | One `turn/start` acknowledged turn `01a25c81-8b12-79d3-a474-8789ca2d87ca`. |
+| Execution and persistence | Matching `turn/started` and `turn/completed` notifications arrived. Exact-thread persisted readback returned `AGENT_HARNESS_SIGNED_IN_OK`, one completed turn and no tool items. The Goal stayed paused. |
+| Reported usage | 14,749 total tokens, including 14,736 input and 13 output. These are turn counters. |
+
+The test stopped the disposable App Server process and removed its transient workspace and socket. The authorized sign-in profile was retained privately for later worker validation. This was direct native execution. Harness queue delivery, acceptance, and autonomous continuation were outside this probe. [Codex App Server protocol](https://developers.openai.com/codex/app-server)
