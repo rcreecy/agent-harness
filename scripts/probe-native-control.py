@@ -207,7 +207,7 @@ def verify(report):
         raise RuntimeError("failed probe checks: " + ", ".join(failures))
 
 
-def probe_windows_command_sandbox(codex):
+def probe_windows_command_sandbox(codex, backend):
     if os.name != "nt":
         raise SystemExit("this probe requires the Windows Codex runtime")
     cmd = str((Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe").resolve(strict=True))
@@ -216,6 +216,10 @@ def probe_windows_command_sandbox(codex):
         root = Path(temporary).resolve()
         repo = root / "repo"
         repo.mkdir()
+        if backend is not None:
+            home = root / "codex"
+            home.mkdir()
+            (home / "config.toml").write_text(f"[windows]\nsandbox = {json.dumps(backend)}\n", encoding="utf-8")
         marker = repo / "read-only-fixture.txt"
         with connect(codex, root, repo, time.monotonic() + 20, accounts) as client:
             readiness = client.rpc("windowsSandbox/readiness", allow_error=True)
@@ -226,6 +230,7 @@ def probe_windows_command_sandbox(codex):
                                      command=[cmd, "/d", "/c", "echo fixture>read-only-fixture.txt"],
                                      cwd=str(repo), sandboxPolicy=policy, timeoutMs=4000)
             report = {
+                "windows_sandbox_selection": backend or "default",
                 "windows_sandbox_status": readiness.get("status", "unknown"),
                 "exit_probe_code": exit_probe.get("exitCode"),
                 "exit_probe_rpc_error": exit_probe.get("error"),
@@ -238,7 +243,8 @@ def probe_windows_command_sandbox(codex):
     report["temporary_root_removed"] = not root.exists()
     print(json.dumps(report, indent=2, sort_keys=True))
     if (report["windows_sandbox_status"] != "ready" or report["exit_probe_code"] != 7
-            or report["write_observed"] or report["write_probe_code"] in (None, 0)
+            or report["exit_probe_rpc_error"] is not None or report["write_probe_rpc_error"] is not None
+            or report["write_observed"] or report["write_probe_code"] != 1
             or report["thread_event_count"] != 0 or not report["temporary_root_removed"]):
         raise SystemExit("read-only command verification did not pass on this runtime")
 
@@ -247,12 +253,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--verify-command-sandbox", action="store_true",
                         help="check exit status and read-only enforcement for Windows command/exec")
+    parser.add_argument("--sandbox-backend", choices=("mxc", "unelevated"),
+                        help="select a non-admin Windows sandbox in the disposable probe profile")
     args = parser.parse_args()
+    if args.sandbox_backend and not args.verify_command_sandbox:
+        parser.error("--sandbox-backend requires --verify-command-sandbox")
     codex = shutil.which("codex")
     if not codex:
         raise RuntimeError("codex must be on PATH")
     if args.verify_command_sandbox:
-        probe_windows_command_sandbox(codex)
+        probe_windows_command_sandbox(codex, args.sandbox_backend)
         return
     report = {
         "version": subprocess.check_output([codex, "--version"], text=True, timeout=5).strip(),
