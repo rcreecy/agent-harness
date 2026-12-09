@@ -91,26 +91,44 @@ func runCommittedArtifactVerification(args []string) error {
 	if err != nil {
 		return err
 	}
-	if target.Version != *version {
-		return errors.New("artifact task version changed")
-	}
 	reader := committedArtifactGit{executable: *git, root: binding.Manifest.ProjectRoot}
-	confirmHead := func() error { return reader.confirmHead(*revision) }
-	if err := confirmHead(); err != nil {
-		return err
-	}
-	observation, err := reader.observe(*revision, target.Path)
+	result, err := reader.verify(target, *version, *revision, func(observation store.CommittedArtifactObservation, confirmHead func() error) (string, error) {
+		return db.AcceptCommittedArtifact(target, observation, confirmHead)
+	})
 	if err != nil {
 		return err
 	}
-	id, err := db.AcceptCommittedArtifact(target, observation, confirmHead)
-	if err != nil {
-		return err
-	}
-	fmt.Println(store.Marshal(map[string]any{"ok": true, "task_id": *task, "state": "ACCEPTED",
-		"evidence_id": id, "revision": observation.Revision, "path": observation.Path,
-		"sha256": observation.SHA256, "size": observation.Size, "assurance": "OBSERVED"}))
+	fmt.Println(store.Marshal(result))
 	return nil
+}
+
+func (g committedArtifactGit) verify(target store.CommittedArtifactVerificationTarget, version int, revision string,
+	accept func(store.CommittedArtifactObservation, func() error) (string, error)) (map[string]any, error) {
+	if target.Version != version {
+		return nil, errors.New("artifact task version changed")
+	}
+	head, err := g.currentHead()
+	if err != nil {
+		return nil, err
+	}
+	if revision == "" {
+		revision = head
+	}
+	if revision != head {
+		return nil, errors.New("artifact verification revision differs from the installed project's Git HEAD")
+	}
+	confirmHead := func() error { return g.confirmHead(revision) }
+	observation, err := g.observe(revision, target.Path)
+	if err != nil {
+		return nil, err
+	}
+	id, err := accept(observation, confirmHead)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]any{"ok": true, "task_id": target.TaskID, "state": "ACCEPTED",
+		"evidence_id": id, "revision": observation.Revision, "path": observation.Path,
+		"sha256": observation.SHA256, "size": observation.Size, "assurance": "OBSERVED"}, nil
 }
 
 type committedArtifactGit struct {
@@ -122,15 +140,26 @@ func (g committedArtifactGit) confirmHead(revision string) error {
 	if !artifactGitOID.MatchString(revision) {
 		return errors.New("artifact verification requires a full lowercase Git commit ID")
 	}
-	out, err := g.read(132, "rev-parse", "HEAD", "HEAD^{commit}")
+	head, err := g.currentHead()
 	if err != nil {
 		return err
 	}
-	refs := strings.Fields(string(out))
-	if len(refs) != 2 || refs[0] != revision || refs[1] != revision {
+	if head != revision {
 		return errors.New("artifact verification revision differs from the installed project's Git HEAD")
 	}
 	return nil
+}
+
+func (g committedArtifactGit) currentHead() (string, error) {
+	out, err := g.read(132, "rev-parse", "HEAD", "HEAD^{commit}")
+	if err != nil {
+		return "", err
+	}
+	refs := strings.Fields(string(out))
+	if len(refs) != 2 || refs[0] != refs[1] || !artifactGitOID.MatchString(refs[0]) {
+		return "", errors.New("artifact verification requires an exact Git HEAD commit")
+	}
+	return refs[0], nil
 }
 
 func (g committedArtifactGit) observe(revision, path string) (store.CommittedArtifactObservation, error) {

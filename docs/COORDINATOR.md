@@ -24,6 +24,8 @@ When both private reviewer provisioning and native dispatch are granted, newly a
 
 A grant combining private reviewer provisioning and native dispatch can also hold or release future Harness assignments to one reviewer. `coordinator_worker_dispatch_hold` supplies the current hold version. `coordinator_set_worker_dispatch_hold` requires that version. Read back the policy after a lost response. Running turns, pending native approvals and Goal state are controlled separately by Codex.
 
+For an existing mission with operator-admitted `COMMITTED_ARTIFACT` tasks, add `--artifact-git <approved-absolute-git-path>` when enabling its grant. `coordinator_verify_artifact` accepts a handed-off task using its pinned policy. Look up the task version from `task_get`. The verifier records the current Git HEAD, or checks an exact revision if supplied. The tool has no inputs for changing Git, the artifact path, or the expected digest.
+
 Run `coordinator status --project-root <project-root>` during maintenance to read the current grant version. Revoke that version before replacing the approved native coordinator. Replacing a grant generates a separate workspace and the previous connection loses its mutation rights. The project and enrollment identifiers in the grant are local delegation records.
 
 ## Initialization prompt
@@ -73,6 +75,7 @@ requires intervention and what evidence would resolve the gap.
 - “Prepare a read-only reviewer for this mission. Show me the provisioning result and leave its Goal paused.” This requires the private runtime grant.
 - “Check whether the reviewer is active, waiting for approval, or idle. Show the native Goal budget and current usage separately.” This uses an exact allocation in the current private runtime grant.
 - “Let this reviewer finish its current work, then hold its next assignment. Keep the other reviewers eligible.” This requires private runtime provisioning and native dispatch on the current grant.
+- “Verify the handed-off committed artifact against its pinned policy. Report the observed revision and whether dependent work is ready.” This requires the artifact verification grant for the current mission.
 - “Reconcile the mission once and tell me which eligible task was submitted, if any.”
 - “Check the failed submission and retry it once if Codex never started the queue process.” The same-assignment retry requires the exact recorded pre-launch failure and a current bound native dispatch grant.
 - “I’m replacing the coordinator. Reconstruct our progress from Agent Harness and tell me what you can confirm.”

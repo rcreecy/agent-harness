@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -12,6 +14,7 @@ import (
 
 	"agent-harness/internal/activation"
 	"agent-harness/internal/core"
+	"agent-harness/internal/mcp"
 	"agent-harness/internal/store"
 )
 
@@ -110,6 +113,129 @@ func TestCommittedArtifactGitRejectsRepositoryAndRevisionRedirection(t *testing.
 	if err := reader.confirmHead(revision); err == nil {
 		t.Fatal("artifact reader accepted repository configuration with an include")
 	}
+}
+
+func TestCoordinatorVerifiesCommittedArtifactThroughMCP(t *testing.T) {
+	git, repo, revision := committedArtifactTestRepository(t)
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	bootstrap, err := activation.Bootstrap(repo, "disposable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const coordinator, worker = "fixture-coordinator", "fixture-reviewer"
+	enrollment, err := activation.SelfEnroll(bootstrap.Manifest, coordinator, core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := activation.Approve(bootstrap.Manifest, enrollment.Code); err != nil {
+		t.Fatal(err)
+	}
+	binding, err := activation.BindCoordinator(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	project := binding.Manifest.ProjectID
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte("committed result\n")))
+	mission, task, err := db.AdmitCommittedArtifactTask(project, "", "Verify the committed result", core.RoleReviewer,
+		"verified artifact.txt", digest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, next, err := db.AdmitTaskForMission(project, mission.MissionID, "Consume the verified output", "TEST", core.RoleImplementation, []string{task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnrollSessionForProjectRole(worker, project, core.RoleReviewer); err != nil {
+		t.Fatal(err)
+	}
+	a, outbox, _, err := db.ClaimAndQueueTaskDirective(task.ID, worker, project, task.Version, "fixture-dispatch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetOutboxSubmittedUnknown(outbox, "fixture-queue"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AcknowledgeDirectiveDelivery(project, task.ID, a.ID, a.Generation, worker, outbox, "fixture-queue", "sha256:fixture", "fixture-ack"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CheckpointForSession(project, a, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	target, err := db.CommittedArtifactTarget(project, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	planning, err := db.IssueCoordinatorGrant(project, mission.MissionID, coordinator, 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open := func(version int) *mcp.Server {
+		t.Helper()
+		workspace, err := binding.PrepareWorkspace(version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(workspace)
+		server, err := openCoordinatorMCP(repo, version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = server.Store.Close() })
+		return server
+	}
+	planningServer := open(planning.Version)
+	const tool = "coordinator_verify_artifact"
+	args := map[string]any{"task_id": task.ID, "expected_version": target.Version, "revision": revision}
+	if output := coordinatorArtifactMCP(t, planningServer, "tools/list", nil); strings.Contains(output, tool) {
+		t.Fatal("planning-only grant advertised artifact verification")
+	}
+	request := map[string]any{"name": tool, "arguments": args}
+	if output := coordinatorArtifactMCP(t, planningServer, "tools/call", request); !strings.Contains(output, `"error":`) {
+		t.Fatalf("planning-only grant verification did not fail: %s", output)
+	}
+	grant, err := db.IssueCoordinatorArtifactGrant(project, mission.MissionID, coordinator, planning.Version, 2, "", "", git, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := open(grant.Version)
+	if output := coordinatorArtifactMCP(t, server, "tools/list", nil); !strings.Contains(output, tool) {
+		t.Fatal("explicit artifact grant omitted its tool")
+	}
+	args["git"] = git
+	if output := coordinatorArtifactMCP(t, server, "tools/call", request); !strings.Contains(output, `"error":`) {
+		t.Fatalf("untrusted executable input was accepted: %s", output)
+	}
+	delete(args, "git")
+	if output := coordinatorArtifactMCP(t, server, "tools/call", request); strings.Contains(output, `"error":`) || !strings.Contains(output, "ACCEPTED") {
+		t.Fatalf("coordinator artifact verification did not accept: %s", output)
+	}
+	if state, err := db.StatusForProject(next.ID, project); err != nil || state["state"] != core.Ready {
+		t.Fatalf("dependent state = %+v, %v", state, err)
+	}
+	if _, err := db.RevokeCoordinatorGrant(project, grant.Version); err != nil {
+		t.Fatal(err)
+	}
+	if output := coordinatorArtifactMCP(t, server, "tools/call", request); !strings.Contains(output, `"error":`) {
+		t.Fatalf("revoked coordinator retained verification: %s", output)
+	}
+}
+
+func coordinatorArtifactMCP(t *testing.T, s *mcp.Server, method string, params any) string {
+	t.Helper()
+	request, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var output bytes.Buffer
+	if err := s.Serve(bytes.NewReader(append(request, '\n')), &output); err != nil {
+		t.Fatal(err)
+	}
+	return output.String()
 }
 
 func TestCommittedArtifactGitRejectsLinkedObjectMetadata(t *testing.T) {

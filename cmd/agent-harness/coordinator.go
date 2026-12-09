@@ -28,6 +28,7 @@ func runCoordinator() error {
 	dispatchCodex := f.String("dispatch-codex", "", "explicitly delegate native dispatch via this approved absolute Codex executable")
 	workerSocket := f.String("worker-socket", "", "explicitly authorize read-only reviewer provisioning via this local runtime socket")
 	amendObjective := f.Bool("allow-objective-amendment", false, "explicitly authorize objective amendments in the selected existing mission")
+	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
 	confirm := f.Bool("confirm", false, "explicitly authorize this delegation change")
 	if err := f.Parse(os.Args[3:]); err != nil {
 		return err
@@ -76,12 +77,17 @@ func runCoordinator() error {
 		if *amendObjective && *mission == "" {
 			return errors.New("objective amendment requires an initialized mission")
 		}
+		if *artifactGit != "" && *mission == "" {
+			return errors.New("committed artifact verification requires an initialized mission")
+		}
 		workspace, err = binding.PrepareWorkspace(current.Version + 1)
 		if err != nil {
 			return err
 		}
 		var grant store.CoordinatorGrant
-		if *amendObjective {
+		if *artifactGit != "" {
+			grant, err = db.IssueCoordinatorArtifactGrant(project, *mission, session, *expected, *ceiling, *dispatchCodex, *workerSocket, *artifactGit, *amendObjective)
+		} else if *amendObjective {
 			grant, err = db.IssueCoordinatorObjectiveGrant(project, *mission, session, *expected, *ceiling, *dispatchCodex, *workerSocket)
 		} else if *mission == "" {
 			grant, err = db.IssueCoordinatorInitializationGrant(project, session, *expected, *ceiling)
@@ -142,6 +148,29 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 	}
 	server := &mcp.Server{Store: db, Project: grant.ProjectID, Coordinator: &grant,
 		ActivationMode: func() string { return activation.ObservedMode(binding.Database, grant.ProjectID) }}
+	if grant.ArtifactGitExecutable != "" {
+		server.VerifyArtifact = func(taskID string, version int, revision string) (map[string]any, error) {
+			current, err := activation.BindCoordinator(root)
+			if err != nil {
+				return nil, err
+			}
+			if current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID {
+				return nil, errors.New("coordinator database binding changed")
+			}
+			approvedSession, err := current.ApprovedSession()
+			if err != nil || approvedSession != grant.SessionID {
+				return nil, errors.New("coordinator enrollment binding changed")
+			}
+			target, err := db.CoordinatorCommittedArtifactTarget(grant, taskID)
+			if err != nil {
+				return nil, err
+			}
+			reader := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: current.Manifest.ProjectRoot}
+			return reader.verify(target, version, revision, func(observation store.CommittedArtifactObservation, confirmHead func() error) (string, error) {
+				return db.CoordinatorAcceptCommittedArtifact(grant, target, observation, confirmHead)
+			})
+		}
+	}
 	if grant.CodexExecutable != "" {
 		server.DispatchMission = func(requestID string) (map[string]any, error) {
 			current, err := activation.BindCoordinator(root)

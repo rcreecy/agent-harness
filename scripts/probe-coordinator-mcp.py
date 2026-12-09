@@ -56,8 +56,8 @@ def discover(client, thread, name):
     }
 
 
-def read_tool(client, thread, server, tool):
-    result = client.rpc("mcpServer/tool/call", threadId=thread, server=server, tool=tool, arguments={})
+def read_tool(client, thread, server, tool, arguments=None):
+    result = client.rpc("mcpServer/tool/call", threadId=thread, server=server, tool=tool, arguments=arguments or {})
     content = result["content"]
     if result.get("isError") or len(content) != 1 or content[0].get("type") != "text":
         raise RuntimeError(f"native read-only {tool} did not return a text result")
@@ -81,7 +81,7 @@ def write_fixture(exe, worker, workspace, env, tool, arguments):
         raise RuntimeError(f"isolated stdio fixture did not complete {tool}")
 
 
-def run_probe(root, source, report, pending, amend):
+def run_probe(root, source, report, pending, amend, verify_artifact):
     codex = shutil.which("codex")
     if not codex:
         raise RuntimeError("codex must be on PATH")
@@ -103,7 +103,12 @@ def run_probe(root, source, report, pending, amend):
     allowed = {"SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT"}
     env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
     env.update(CODEX_HOME=str(codex_home), LOCALAPPDATA=str(state), APPDATA=str(state), TEMP=str(root), TMP=str(root))
-    checked_output(["git", "init", "-q", str(worker)], cwd=root, env=env)
+    git_path = shutil.which("git")
+    if not git_path:
+        raise RuntimeError("Git must be on PATH")
+    git = str(Path(git_path).resolve(strict=True))
+    git_env = dict(env, GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="")
+    checked_output([git, "init", "-q", str(worker)], cwd=root, env=git_env)
     lab_env = dict(env)
     host_local = root / "host-local"
     host_local.mkdir()
@@ -116,8 +121,19 @@ def run_probe(root, source, report, pending, amend):
     state_root = Path(manifest["state_root"])
     workspace = state_root / "coordinator-1"
     lab_env["AGENT_HARNESS_DB"] = str(state_root / "agent-harness.db")
-    mission_args = []
-    if not pending:
+    mission_args, artifact = [], None
+    if verify_artifact:
+        artifact_path = "verified-artifact.txt"
+        content = b"Agent Harness artifact probe\n"
+        (worker / artifact_path).write_bytes(content)
+        checked_output([git, "add", "--", artifact_path], cwd=worker, env=git_env)
+        checked_output([git, "-c", "user.name=Agent Harness Fixture", "-c", "user.email=fixture@example.invalid",
+                        "-c", "commit.gpgSign=false", "commit", "--quiet", "-m", "Artifact fixture"], cwd=worker, env=git_env)
+        revision = checked_output([git, "rev-parse", "HEAD"], cwd=worker, env=git_env)
+        artifact = lab("task", "admit-artifact", "--project-root", str(worker), "--objective", "Verify a committed fixture",
+                       "--path", artifact_path, "--sha256", hashlib.sha256(content).hexdigest(), "--confirm")
+        mission_args = ["--mission", artifact["mission_id"], "--artifact-git", git]
+    elif not pending:
         mission = lab(
             "task", "admit", "--project", manifest["project_id"], "--objective",
             "Inert native tool discovery fixture", "--gate", "TEST", "--confirm",
@@ -210,6 +226,32 @@ def run_probe(root, source, report, pending, amend):
                     and updated["mission_version"] == context["mission_version"] + 1
                     and plan["task_states"].get("READY") == 1
                 )
+            if verify_artifact:
+                registered = read_tool(client, worker_thread, "agent_harness", "session_register", {
+                    "project_id": manifest["project_id"], "session_id": worker_thread, "role": "implementation",
+                })
+                if not registered:
+                    raise RuntimeError("worker registration did not return a scoped result")
+                assignment = read_tool(client, worker_thread, "agent_harness", "task_claim", {
+                    "project_id": manifest["project_id"], "task_id": artifact["task_id"], "session_id": worker_thread,
+                    "expected_version": "1", "request_id": "artifact-fixture-claim",
+                })
+                read_tool(client, worker_thread, "agent_harness", "task_checkpoint", {
+                    "project_id": manifest["project_id"], "task_id": artifact["task_id"], "session_id": worker_thread,
+                    "assignment_id": assignment["assignment_id"], "generation": str(assignment["generation"]), "payload": "{}",
+                })
+                task_args = {"project_id": manifest["project_id"], "task_id": artifact["task_id"]}
+                handoff = read_tool(client, coordinator_thread, "agent_harness_control", "task_get", task_args)
+                report["artifact_verification"] = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_verify_artifact", {
+                    "task_id": artifact["task_id"], "expected_version": handoff["version"],
+                })
+                result = read_tool(client, coordinator_thread, "agent_harness_control", "task_get", task_args)
+                evidence = report["artifact_verification"]
+                report["artifact_readback_confirmed"] = (
+                    context["artifact_verification_delegated"] and handoff["state"] == "VERIFYING"
+                    and result["state"] == "ACCEPTED" and evidence["state"] == "ACCEPTED" and evidence["assurance"] == "OBSERVED"
+                    and evidence["revision"] == revision and evidence["sha256"] == artifact["sha256"]
+                )
             report["turn_started"] = any(event["method"] == "turn/started" for event in client.events)
         finally:
             process.stdin.close()
@@ -226,19 +268,22 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--pending-initialization", action="store_true")
     modes.add_argument("--objective-amendment", action="store_true")
+    modes.add_argument("--artifact-verification", action="store_true")
     args = parser.parse_args()
     pending, amend = args.pending_initialization, args.objective_amendment
     source = Path(__file__).resolve().parent.parent
     report = {}
     with tempfile.TemporaryDirectory(prefix="agent-harness-mcp-discovery-") as disposable:
         root = Path(disposable)
-        run_probe(root, source, report, pending, amend)
+        run_probe(root, source, report, pending, amend, args.artifact_verification)
     report["temporary_root_removed"] = not root.exists()
     print(json.dumps(report, indent=2, sort_keys=True))
     worker, coordinator = report["worker"], report["coordinator"]
     expected = DELEGATED | READ_TOOLS | ({"coordinator_initialize"} if pending else set())
     if amend:
         expected.add("coordinator_amend_objective")
+    if args.artifact_verification:
+        expected.add("coordinator_verify_artifact")
     if (
         report["server_exit"] != 0 or report["turn_started"] or not report["temporary_root_removed"]
         or not worker.get("initialized") or not coordinator.get("initialized")
@@ -250,6 +295,7 @@ def main():
         or report["workstream_readback"] != {"items": [], "truncated": False}
         or (pending and not all(report[k] for k in ("catalog_stable_after_initialization", "native_readback_after_fixture_initialization")))
         or (amend and not report["native_objective_readback"])
+        or (args.artifact_verification and ("coordinator_verify_artifact" in worker["tools"] or not report["artifact_readback_confirmed"]))
     ):
         raise SystemExit("native discovery did not match the expected coordinator/worker separation")
 

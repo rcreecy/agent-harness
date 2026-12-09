@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"agent-harness/internal/core"
+	"agent-harness/internal/nativecontrol"
 )
 
 const CommittedArtifactGate = "COMMITTED_ARTIFACT"
@@ -88,6 +89,14 @@ func readCommittedArtifactPolicy(tx *sql.Tx, taskID string) (committedArtifactPo
 }
 
 func (s *Store) CommittedArtifactTarget(projectID, taskID string) (CommittedArtifactVerificationTarget, error) {
+	return s.committedArtifactTarget(nil, projectID, taskID)
+}
+
+func (s *Store) CoordinatorCommittedArtifactTarget(grant CoordinatorGrant, taskID string) (CommittedArtifactVerificationTarget, error) {
+	return s.committedArtifactTarget(&grant, grant.ProjectID, taskID)
+}
+
+func (s *Store) committedArtifactTarget(grant *CoordinatorGrant, projectID, taskID string) (CommittedArtifactVerificationTarget, error) {
 	if err := validateBoundedIdentifier("project", projectID); err != nil {
 		return CommittedArtifactVerificationTarget{}, err
 	}
@@ -99,10 +108,17 @@ func (s *Store) CommittedArtifactTarget(projectID, taskID string) (CommittedArti
 		return CommittedArtifactVerificationTarget{}, err
 	}
 	defer tx.Rollback()
-	return readCommittedArtifactTarget(tx, projectID, taskID)
+	missionID := ""
+	if grant != nil {
+		if err := requireCoordinatorArtifactVerification(tx, *grant); err != nil {
+			return CommittedArtifactVerificationTarget{}, err
+		}
+		missionID = grant.MissionID
+	}
+	return readCommittedArtifactTarget(tx, projectID, missionID, taskID)
 }
 
-func readCommittedArtifactTarget(tx *sql.Tx, projectID, taskID string) (CommittedArtifactVerificationTarget, error) {
+func readCommittedArtifactTarget(tx *sql.Tx, projectID, missionID, taskID string) (CommittedArtifactVerificationTarget, error) {
 	var target CommittedArtifactVerificationTarget
 	target.ProjectID, target.TaskID = projectID, taskID
 	a := &target.Assignment
@@ -110,8 +126,9 @@ func readCommittedArtifactTarget(tx *sql.Tx, projectID, taskID string) (Committe
 	err := tx.QueryRow(`SELECT m.id,t.version,a.id,a.session_id,a.generation
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
 		JOIN assignments a ON a.task_id=t.id AND a.generation=t.generation
-		WHERE t.id=? AND m.project_id=? AND t.required_gate=? AND t.state='VERIFYING' AND a.state='HANDOFF'`,
-		taskID, projectID, CommittedArtifactGate).Scan(&target.MissionID, &target.Version, &a.ID, &a.SessionID, &a.Generation)
+		WHERE t.id=?1 AND m.project_id=?2 AND t.required_gate=?3 AND t.state='VERIFYING' AND a.state='HANDOFF'
+		AND (?4='' OR m.id=?4)`, taskID, projectID, CommittedArtifactGate, missionID).
+		Scan(&target.MissionID, &target.Version, &a.ID, &a.SessionID, &a.Generation)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CommittedArtifactVerificationTarget{}, errors.New("task has no verifiable committed artifact handoff in this project")
 	}
@@ -133,6 +150,16 @@ func readCommittedArtifactTarget(tx *sql.Tx, projectID, taskID string) (Committe
 // dependents in one transaction. confirmHead must verify that the observed
 // revision is still HEAD before the transaction commits.
 func (s *Store) AcceptCommittedArtifact(target CommittedArtifactVerificationTarget, observation CommittedArtifactObservation, confirmHead func() error) (string, error) {
+	return s.acceptCommittedArtifact(nil, target, observation, confirmHead)
+}
+
+// CoordinatorAcceptCommittedArtifact rechecks delegated verification authority
+// and the exact handoff in the transaction that commits the observation.
+func (s *Store) CoordinatorAcceptCommittedArtifact(grant CoordinatorGrant, target CommittedArtifactVerificationTarget, observation CommittedArtifactObservation, confirmHead func() error) (string, error) {
+	return s.acceptCommittedArtifact(&grant, target, observation, confirmHead)
+}
+
+func (s *Store) acceptCommittedArtifact(grant *CoordinatorGrant, target CommittedArtifactVerificationTarget, observation CommittedArtifactObservation, confirmHead func() error) (string, error) {
 	if target.Version < 1 || confirmHead == nil || !reviewRevisionPattern.MatchString(observation.Revision) ||
 		!reviewDigestPattern.MatchString(observation.SHA256) || observation.Size < 0 || observation.Size > MaxArtifactBytes {
 		return "", errors.New("committed artifact acceptance requires a bounded Git observation, task version, and HEAD confirmation")
@@ -148,7 +175,17 @@ func (s *Store) AcceptCommittedArtifact(target CommittedArtifactVerificationTarg
 		return "", err
 	}
 	defer tx.Rollback()
-	current, err := readCommittedArtifactTarget(tx, target.ProjectID, target.TaskID)
+	missionID := ""
+	if grant != nil {
+		if err := requireCoordinatorArtifactVerification(tx, *grant); err != nil {
+			return "", err
+		}
+		if target.ProjectID != grant.ProjectID || target.MissionID != grant.MissionID {
+			return "", errors.New("committed artifact target is outside the granted mission")
+		}
+		missionID = grant.MissionID
+	}
+	current, err := readCommittedArtifactTarget(tx, target.ProjectID, missionID, target.TaskID)
 	if err != nil {
 		return "", err
 	}
@@ -171,10 +208,11 @@ func (s *Store) AcceptCommittedArtifact(target CommittedArtifactVerificationTarg
 		VALUES(?,?,?,?,?,?)`, current.TaskID, evidenceID, observation.Revision, observation.SHA256, observation.Size, now); err != nil {
 		return "", err
 	}
-	payload := Marshal(map[string]any{"project_id": current.ProjectID, "mission_id": current.MissionID,
-		"task_id": current.TaskID, "assignment_id": a.ID, "generation": a.Generation, "evidence_id": evidenceID, "observation": observation})
+	payload := map[string]any{"project_id": current.ProjectID, "mission_id": current.MissionID,
+		"task_id": current.TaskID, "assignment_id": a.ID, "generation": a.Generation, "evidence_id": evidenceID, "observation": observation}
+	addTaskControlGrant(payload, grant)
 	if _, err := tx.Exec(`INSERT INTO events(id,kind,task_id,assignment_id,generation,payload,created_at)
-		VALUES(?,'COMMITTED_ARTIFACT_VERIFIED',?,?,?,?,?)`, core.NewID(), a.TaskID, a.ID, a.Generation, payload, now); err != nil {
+		VALUES(?,'COMMITTED_ARTIFACT_VERIFIED',?,?,?,?,?)`, core.NewID(), a.TaskID, a.ID, a.Generation, Marshal(payload), now); err != nil {
 		return "", err
 	}
 	if err := acceptAssignment(tx, &current.ProjectID, a, evidenceID, nil, "", true); err != nil {
@@ -187,4 +225,21 @@ func (s *Store) AcceptCommittedArtifact(target CommittedArtifactVerificationTarg
 		return "", err
 	}
 	return evidenceID, nil
+}
+
+func requireCoordinatorArtifactVerification(tx *sql.Tx, grant CoordinatorGrant) error {
+	if _, err := requireCoordinatorGrant(tx, grant); err != nil {
+		return err
+	}
+	if grant.ArtifactGitExecutable == "" {
+		return errors.New("coordinator grant does not authorize committed artifact verification")
+	}
+	return validateArtifactGitExecutable(grant.ArtifactGitExecutable)
+}
+
+func validateArtifactGitExecutable(path string) error {
+	if err := nativecontrol.ValidateExecutable(path); err != nil {
+		return errors.New("committed artifact verification requires a clean absolute path to a direct local Git executable")
+	}
+	return nil
 }

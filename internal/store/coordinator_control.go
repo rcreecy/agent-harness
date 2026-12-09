@@ -18,6 +18,7 @@ import (
 )
 
 const coordinatorGrantKey = "coordinator_grant/"
+const coordinatorGrantMaxBytes = 16 << 10
 
 // CoordinatorGrant records operator delegation for the configured local
 // control process. It is a policy record and carries no authentication secret.
@@ -32,6 +33,7 @@ type CoordinatorGrant struct {
 	NativeSocket            string `json:"native_socket,omitempty"`
 	InitializeMission       bool   `json:"initialize_mission,omitempty"`
 	AllowObjectiveAmendment bool   `json:"allow_objective_amendment,omitempty"`
+	ArtifactGitExecutable   string `json:"artifact_git_executable,omitempty"`
 }
 
 // CoordinatorGrant returns the persisted grant. A project without a grant has
@@ -47,8 +49,8 @@ func readCoordinatorGrant(db interface {
 	QueryRow(string, ...any) *sql.Row
 }, projectID string) (CoordinatorGrant, error) {
 	var raw sql.NullString
-	err := db.QueryRow(`SELECT CASE WHEN length(CAST(value AS BLOB))<=16384 THEN value END
-		FROM runtime_state WHERE key=?`, coordinatorGrantKey+projectID).Scan(&raw)
+	err := db.QueryRow(`SELECT CASE WHEN length(CAST(value AS BLOB))<=? THEN value END
+		FROM runtime_state WHERE key=?`, coordinatorGrantMaxBytes, coordinatorGrantKey+projectID).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CoordinatorGrant{ProjectID: projectID}, nil
 	}
@@ -61,7 +63,8 @@ func readCoordinatorGrant(db interface {
 		validateCoordinatorIdentifier("mission", grant.MissionID) != nil || validateCoordinatorIdentifier("session", grant.SessionID) != nil ||
 		(grant.InitializeMission && grant.AllowObjectiveAmendment) ||
 		(grant.CodexExecutable != "" && (grant.InitializeMission || len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) ||
-		(grant.NativeSocket != "" && (grant.InitializeMission || len(grant.NativeSocket) > 4096 || !filepath.IsAbs(grant.NativeSocket))) {
+		(grant.NativeSocket != "" && (grant.InitializeMission || len(grant.NativeSocket) > 4096 || !filepath.IsAbs(grant.NativeSocket))) ||
+		(grant.ArtifactGitExecutable != "" && (grant.InitializeMission || len(grant.ArtifactGitExecutable) > 4096 || !filepath.IsAbs(grant.ArtifactGitExecutable))) {
 		return CoordinatorGrant{}, errors.New("stored coordinator grant is invalid")
 	}
 	return grant, nil
@@ -90,6 +93,17 @@ func (s *Store) IssueCoordinatorRuntimeGrant(projectID, missionID, sessionID str
 	}
 	return s.issueCoordinatorGrant(CoordinatorGrant{ProjectID: projectID, MissionID: missionID,
 		SessionID: sessionID, MaxConcurrency: maxConcurrency, CodexExecutable: codexExecutable, NativeSocket: socketPath}, expectedVersion)
+}
+
+// IssueCoordinatorArtifactGrant delegates deterministic verification of existing
+// committed artifact policies. Additional capabilities remain explicitly opt-in.
+func (s *Store) IssueCoordinatorArtifactGrant(projectID, missionID, sessionID string, expectedVersion, maxConcurrency int, codexExecutable, socketPath, artifactGitExecutable string, allowObjectiveAmendment bool) (CoordinatorGrant, error) {
+	if artifactGitExecutable == "" {
+		return CoordinatorGrant{}, errors.New("committed artifact verification requires an explicitly approved local Git executable")
+	}
+	return s.issueCoordinatorGrant(CoordinatorGrant{ProjectID: projectID, MissionID: missionID,
+		SessionID: sessionID, MaxConcurrency: maxConcurrency, CodexExecutable: codexExecutable, NativeSocket: socketPath,
+		ArtifactGitExecutable: artifactGitExecutable, AllowObjectiveAmendment: allowObjectiveAmendment}, expectedVersion)
 }
 
 func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
@@ -144,6 +158,11 @@ func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion in
 		}
 		if grant.NativeSocket != "" {
 			if err := nativecontrol.ValidateControlSocket(grant.NativeSocket); err != nil {
+				return err
+			}
+		}
+		if grant.ArtifactGitExecutable != "" {
+			if err := validateArtifactGitExecutable(grant.ArtifactGitExecutable); err != nil {
 				return err
 			}
 		}
@@ -209,8 +228,12 @@ func revokeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, reason string) (
 }
 
 func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason string) error {
+	encoded := Marshal(grant)
+	if len(encoded) > coordinatorGrantMaxBytes {
+		return errors.New("coordinator grant exceeds the stored policy size limit")
+	}
 	if _, err := tx.Exec(`INSERT INTO runtime_state(key,value) VALUES(?,?)
-		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, coordinatorGrantKey+grant.ProjectID, Marshal(grant)); err != nil {
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, coordinatorGrantKey+grant.ProjectID, encoded); err != nil {
 		return err
 	}
 	return insertMissionEvent(tx, grant.MissionID, kind, map[string]any{
@@ -218,6 +241,7 @@ func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason stri
 		"reason": reason, "native_dispatch_enabled": grant.Active && grant.CodexExecutable != "",
 		"mission_initialization_delegated": grant.Active && grant.InitializeMission,
 		"objective_amendment_delegated":    grant.Active && grant.AllowObjectiveAmendment,
+		"artifact_verification_delegated":  grant.Active && grant.ArtifactGitExecutable != "",
 	})
 }
 

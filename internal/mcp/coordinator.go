@@ -57,6 +57,15 @@ func (s *Server) coordinatorTools() []interface{} {
 	if !mission.InitializationPending && !mission.MutationsAvailable {
 		return available
 	}
+	if mission.MutationsAvailable && s.Coordinator.ArtifactGitExecutable != "" && s.VerifyArtifact != nil {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_verify_artifact",
+			"description": "Verify and accept one handed-off COMMITTED_ARTIFACT task against its pinned policy and current Git HEAD. Supply revision to require a particular commit.",
+			"inputSchema": objectSchemaRequired(map[string]string{
+				"task_id": "string", "expected_version": "integer", "revision": "string",
+			}, "task_id", "expected_version"),
+		})
+	}
 	if s.Coordinator.AllowObjectiveAmendment {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_amend_objective",
@@ -167,6 +176,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"worker_status_available":         available && grant.NativeSocket != "" && s.InspectWorker != nil,
 			"worker_dispatch_hold_delegated":  available && mission.MutationsAvailable && grant.NativeSocket != "" && grant.CodexExecutable != "",
 			"objective_amendment_delegated":   available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
+			"artifact_verification_delegated": available && mission.MutationsAvailable && grant.ArtifactGitExecutable != "" && s.VerifyArtifact != nil,
 		}
 		if available {
 			context["mission_state"] = mission.State
@@ -369,6 +379,23 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = resolved
+	case "coordinator_verify_artifact":
+		if grant.ArtifactGitExecutable == "" || s.VerifyArtifact == nil {
+			return nil, errors.New("committed artifact verification is unavailable on this coordinator connection")
+		}
+		var args struct {
+			TaskID          string `json:"task_id"`
+			ExpectedVersion int    `json:"expected_version"`
+			Revision        string `json:"revision"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.TaskID == "" || args.ExpectedVersion < 1 {
+			return nil, errors.New("artifact verification requires a task ID and current version")
+		}
+		outcome, err := s.VerifyArtifact(args.TaskID, args.ExpectedVersion, args.Revision)
+		if err != nil {
+			return nil, err
+		}
+		result = outcome
 	case "coordinator_reconcile":
 		if grant.CodexExecutable == "" || s.DispatchMission == nil {
 			return nil, errors.New("native dispatch is unavailable on this coordinator connection")

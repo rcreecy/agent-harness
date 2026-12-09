@@ -57,7 +57,7 @@ Use `task approve-review` for an `INDEPENDENT_REVIEW` task after independently c
 
 ### Verify a committed artifact
 
-Use `task admit-artifact` when the operator can pin the expected SHA-256 and Git path before dispatch. After handoff, read the current task version with `task_get` and invoke `task verify-artifact` with the installed project root, task, version, exact Git HEAD, approved Git executable and `--confirm`. A successful result records `OBSERVED` evidence for those committed bytes and releases eligible dependents. If verification fails, inspect the stored policy, task state and actual commit before retrying. The task retains its admission policy. [Commands](CONTRACTS.md#cli-minimum-surface-by-milestone) · [Evidence scope](EVIDENCE.md#committed-artifact-gate)
+Use `task admit-artifact` when the operator can pin the expected SHA-256 and Git path before dispatch. To delegate verification for that mission, enable a coordinator grant with `--artifact-git <approved-absolute-git-path>`. After handoff, the coordinator reads the current version with `task_get` and calls `coordinator_verify_artifact`. The operator can also run `task verify-artifact` directly with the installed project root, task, version, exact Git HEAD, approved Git executable and `--confirm`. A successful result records `OBSERVED` evidence for those committed bytes and releases eligible dependents. If verification fails, inspect the stored policy, task state and actual commit before retrying. [Commands](CONTRACTS.md#cli-minimum-surface-by-milestone) · [Evidence scope](EVIDENCE.md#committed-artifact-gate)
 
 ## Metrics (not goals to optimize at expense of correctness)
 

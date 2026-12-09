@@ -1,0 +1,179 @@
+package store
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"agent-harness/internal/core"
+)
+
+func TestCoordinatorArtifactGrantVerifiesOnlyCurrentScopedHandoff(t *testing.T) {
+	s := openCommittedArtifactFixture(t)
+	const project, coordinator = "lab", "coordinator"
+	if err := s.EnrollSessionForProject(coordinator, project); err != nil {
+		t.Fatal(err)
+	}
+	target, observed := coordinatorArtifactHandoff(t, s, project, "worker-a")
+	other, otherObserved := coordinatorArtifactHandoff(t, s, project, "worker-b")
+	foreign, foreignObserved := coordinatorArtifactHandoff(t, s, "foreign-project", "worker-c")
+	planning, err := s.IssueCoordinatorGrant(project, target.MissionID, coordinator, 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CoordinatorCommittedArtifactTarget(planning, target.TaskID); err == nil {
+		t.Fatal("planning-only grant gained verification readback")
+	}
+	git := artifactExecutableFixture(t)
+	grant, err := s.IssueCoordinatorArtifactGrant(project, target.MissionID, coordinator, planning.Version, 2, "", "", git, false)
+	if err != nil || grant.ArtifactGitExecutable != git || grant.CodexExecutable != "" || grant.NativeSocket != "" || grant.AllowObjectiveAmendment {
+		t.Fatalf("artifact-only grant = %+v, %v", grant, err)
+	}
+	if got, err := s.CoordinatorCommittedArtifactTarget(grant, target.TaskID); err != nil || got != target {
+		t.Fatalf("current scoped target = %+v, %v", got, err)
+	}
+	if _, err := s.CoordinatorCommittedArtifactTarget(grant, other.TaskID); err == nil {
+		t.Fatal("grant read another mission's verification policy")
+	}
+	if _, err := s.CoordinatorCommittedArtifactTarget(grant, foreign.TaskID); err == nil {
+		t.Fatal("grant read another project's verification policy")
+	}
+	confirmCalls := 0
+	confirm := func() error { confirmCalls++; return nil }
+	if _, err := s.CoordinatorAcceptCommittedArtifact(grant, other, otherObserved, confirm); err == nil {
+		t.Fatal("grant verified a different mission")
+	}
+	if _, err := s.CoordinatorAcceptCommittedArtifact(grant, foreign, foreignObserved, confirm); err == nil {
+		t.Fatal("grant verified a different project")
+	}
+	forgedTarget := other
+	forgedTarget.MissionID = grant.MissionID
+	if _, err := s.CoordinatorAcceptCommittedArtifact(grant, forgedTarget, otherObserved, confirm); err == nil {
+		t.Fatal("caller-supplied mission id concealed a foreign task")
+	}
+	forgedGrant := grant
+	forgedGrant.ArtifactGitExecutable = artifactExecutableFixture(t)
+	if _, err := s.CoordinatorCommittedArtifactTarget(forgedGrant, target.TaskID); err == nil {
+		t.Fatal("caller-supplied Git executable replaced the approved executable")
+	}
+	if _, err := s.CoordinatorAcceptCommittedArtifact(forgedGrant, target, observed, confirm); err == nil {
+		t.Fatal("spoofed grant reached acceptance")
+	}
+	if _, err := s.db.Exec(`UPDATE missions SET status='COMPLETED' WHERE id=?`, grant.MissionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CoordinatorAcceptCommittedArtifact(grant, target, observed, confirm); err == nil {
+		t.Fatal("a grant on a terminal mission reached acceptance")
+	}
+	if _, err := s.db.Exec(`UPDATE missions SET status='ACTIVE' WHERE id=?`, grant.MissionID); err != nil {
+		t.Fatal(err)
+	}
+	revoked, err := s.RevokeCoordinatorGrant(project, grant.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CoordinatorCommittedArtifactTarget(grant, target.TaskID); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("revoked grant target = %v", err)
+	}
+	if _, err := s.CoordinatorAcceptCommittedArtifact(grant, target, observed, confirm); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("revoked grant acceptance = %v", err)
+	}
+	if confirmCalls != 0 {
+		t.Fatalf("denied verification ran its confirmation %d times", confirmCalls)
+	}
+	assertCommittedArtifactRows(t, s, target.TaskID, 0, 0)
+	assertCommittedArtifactRows(t, s, other.TaskID, 0, 0)
+	assertCommittedArtifactRows(t, s, foreign.TaskID, 0, 0)
+	replacement, err := s.IssueCoordinatorArtifactGrant(project, target.MissionID, coordinator, revoked.Version, 2, "", "", git, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if id, err := s.CoordinatorAcceptCommittedArtifact(replacement, target, observed, confirm); err != nil || id == "" || confirmCalls != 1 {
+		t.Fatalf("authorized replacement verification = %q, %v, confirms=%d", id, err, confirmCalls)
+	}
+	assertCommittedArtifactRows(t, s, target.TaskID, 1, 1)
+	if id, err := s.AcceptCommittedArtifact(other, otherObserved, confirm); err != nil || id == "" {
+		t.Fatalf("existing direct operator verification = %q, %v", id, err)
+	}
+}
+
+func TestCoordinatorArtifactGrantValidatesPathAndPreservesLegacyEncoding(t *testing.T) {
+	s, planning, _ := sessionAuthorityFixture(t)
+	var raw string
+	if err := s.db.QueryRow(`SELECT value FROM runtime_state WHERE key=?`, coordinatorGrantKey+planning.ProjectID).Scan(&raw); err != nil || raw != Marshal(planning) || strings.Contains(raw, "artifact_git_executable") {
+		t.Fatalf("legacy grant encoding changed: %q, %v", raw, err)
+	}
+	git := artifactExecutableFixture(t)
+	issue := func(session, gitPath, socket string, version int) (CoordinatorGrant, error) {
+		return s.IssueCoordinatorArtifactGrant(planning.ProjectID, planning.MissionID, session, version, 2,
+			coordinatorExecutableFixture(t), socket, gitPath, true)
+	}
+	for _, invalid := range []string{"", "relative.exe", filepath.Dir(git), git + ".missing.exe"} {
+		if _, err := issue(planning.SessionID, invalid, "", planning.Version); err == nil {
+			t.Fatalf("invalid Git executable received authority: %q", invalid)
+		}
+	}
+	if _, err := issue("foreign-session", git, "", planning.Version); err == nil {
+		t.Fatal("unenrolled coordinator received artifact authority")
+	}
+	if _, err := issue(planning.SessionID, git, filepath.Join(t.TempDir(), "unavailable.sock"), planning.Version); err == nil {
+		t.Fatal("artifact delegation bypassed the existing socket validation")
+	}
+	grant, err := issue(planning.SessionID, git, "", planning.Version)
+	if err != nil || grant.ArtifactGitExecutable != git || grant.CodexExecutable == "" || !grant.AllowObjectiveAmendment || grant.Version != planning.Version+1 {
+		t.Fatalf("explicit combined grant = %+v, %v", grant, err)
+	}
+	if current, err := s.CoordinatorGrant(planning.ProjectID); err != nil || current != grant {
+		t.Fatalf("persisted combined grant = %+v, %v", current, err)
+	}
+	var audit string
+	if err := s.db.QueryRow(`SELECT payload FROM events WHERE kind='COORDINATOR_GRANT_ISSUED' AND json_extract(payload,'$.result.grant_version')=?`,
+		grant.Version).Scan(&audit); err != nil || !strings.Contains(audit, `"artifact_verification_delegated":true`) ||
+		strings.Contains(audit, "artifact_git_executable") || strings.Contains(audit, filepath.Base(git)) {
+		t.Fatalf("artifact capability audit disclosed its path or omitted its authority: %q, %v", audit, err)
+	}
+	if err := os.Remove(git); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ValidateCoordinatorGrant(grant); err != nil {
+		t.Fatalf("a missing Git executable disabled unrelated grant operations: %v", err)
+	}
+	if _, err := s.CoordinatorCommittedArtifactTarget(grant, "missing-task"); err == nil || !strings.Contains(err.Error(), "direct local Git executable") {
+		t.Fatalf("verification availability did not account for the removed Git executable: %v", err)
+	}
+}
+
+func coordinatorArtifactHandoff(t *testing.T, s *Store, project, worker string) (CommittedArtifactVerificationTarget, CommittedArtifactObservation) {
+	t.Helper()
+	if err := s.EnrollSessionForProjectRole(worker, project, core.RoleImplementation); err != nil {
+		t.Fatal(err)
+	}
+	sha := strings.Repeat("a", 64)
+	_, task, err := s.AdmitCommittedArtifactTask(project, "", "Verify committed artifact", core.RoleImplementation, "evidence/fixture.txt", sha, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.ClaimIdempotentForProject(task.ID, project, worker, task.Version, "claim")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CheckpointForSession(project, a, "{}"); err != nil {
+		t.Fatal(err)
+	}
+	target, err := s.CommittedArtifactTarget(project, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return target, CommittedArtifactObservation{Revision: strings.Repeat("b", 40), Path: target.Path, SHA256: sha, Size: 4}
+}
+
+func artifactExecutableFixture(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "git-fixture.exe")
+	if err := os.WriteFile(path, []byte("inert fixture for path validation"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}

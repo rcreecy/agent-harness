@@ -73,6 +73,7 @@ Use protocol-compatible names such as `mission_get` (not arbitrary punctuation) 
 | `task_handoff` | Mutate | assignment/generation + revision + checkpoint -> transition to verifying, release cooperative writer ownership |
 | `evidence_submit` | Mutate | assignment binding and bounded report -> evidence ID and stored assurance. A native-directed worker submission has `CLAIM` assurance. |
 | `evidence_verify` | Read/verify | evidence ID -> digest/provenance check and limitations; no execution of artifacts |
+| `coordinator_verify_artifact` | Verify and accept | Current task ID and expected version, plus optional full Git revision. Available only under the active mission's explicit artifact verification grant. The installed repository, Git executable and immutable task policy supply the other inputs. |
 | `finding_record` | Mutate | stable source/revision, invariant, impact, confidence, proof -> finding ID |
 | `finding_disposition` | Mutate | expected version, evidence, disposition -> allowed transition, provenance |
 | `knowledge_query` | Read | bounded scoped terms -> validated facts/decisions/hypotheses with evidence IDs; no semantic promotion |
