@@ -17,10 +17,88 @@ import (
 
 	"agent-harness/internal/core"
 	"agent-harness/internal/nativecontrol"
+	"agent-harness/internal/nativequeue"
 	"agent-harness/internal/store"
 )
 
 const productiveArtifactPath = "review-fixture.txt"
+
+func checkNativeContinuationRestart(t *testing.T, ctx context.Context, socket, profile, codex string, binding CoordinatorBinding,
+	grant store.CoordinatorGrant, reviewer store.NativeWorkerReservation,
+) {
+	t.Helper()
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	task, err := db.CoordinatorAdmitTask(grant, "recovery-admit", "Disposable read-only restart fixture", "TEST", core.RoleReviewer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const request = "recovery-before-finalize"
+	var assignment core.Assignment
+	var outbox, queued string
+	err = db.WithDispatchLock(func() error {
+		decision, err := db.ContinueDelegatedNativeMission(grant, request)
+		if err != nil || decision["task_id"] != task.ID {
+			return errors.Join(err, errors.New("disposable continuation failed to select its fixture"))
+		}
+		var objective string
+		assignment, outbox, objective, err = db.ClaimAndQueueMissionDispatch(grant.ProjectID, task.ID, reviewer.NativeSessionID, task.Version,
+			"recovery-fixture-claim", &grant, store.MissionDispatch{MissionID: grant.MissionID, RequestID: request, Coordinator: grant.SessionID})
+		if err != nil {
+			return err
+		}
+		result, err := submitTaskDirective(db, grant.ProjectID, assignment, outbox, objective, codex,
+			func(ctx context.Context, executable, session, message string) (nativequeue.Result, error) {
+				return nativequeue.QueueAtSocket(ctx, executable, session, message, socket)
+			})
+		queued, _ = result["queued_message_id"].(string)
+		if err != nil || queued == "" {
+			return errors.Join(err, errors.New("anonymous native queue did not acknowledge the exact fixture"))
+		}
+		return nil // Leave the recorded queue effect unfinalized.
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reader := connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), true)
+	var discovered struct {
+		Requests []string `json:"unfinished_dispatch_requests"`
+	}
+	if err := callProductiveCoordinator(ctx, reader, "coordinator_context", map[string]any{}, &discovered); err != nil ||
+		len(discovered.Requests) != 1 || discovered.Requests[0] != request {
+		t.Fatalf("fresh native coordinator did not discover the interrupted dispatch: %+v, %v", discovered, err)
+	}
+	for range 2 {
+		var replay map[string]any
+		if err := callProductiveCoordinator(ctx, reader, "coordinator_reconcile", map[string]string{"request_id": discovered.Requests[0]}, &replay); err != nil {
+			t.Fatal(err)
+		}
+		got, gotOutbox, gotQueue := productiveTaskDispatch(t, replay, task.ID, reviewer.NativeSessionID)
+		if got.ID != assignment.ID || gotOutbox != outbox || gotQueue != queued || !strings.Contains(store.Marshal(replay), `"recovered":true`) {
+			t.Fatal("fresh native coordinator did not recover the original durable dispatch")
+		}
+	}
+	discovered.Requests = nil
+	if err := callProductiveCoordinator(ctx, reader, "coordinator_context", map[string]any{}, &discovered); err != nil || len(discovered.Requests) != 0 {
+		t.Fatalf("finalized replay remained in context: %+v, %v", discovered, err)
+	}
+	readOnly, err := store.OpenReadOnly(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readOnly.Close()
+	view, err := readOnly.ProjectSnapshot(grant.ProjectID)
+	if err != nil || view.TaskStates[core.Assigned] != 1 || view.AssignmentCapacity["live_assignments"] != 1 || view.NativeDelivery.States["SUBMITTED_UNKNOWN"] != 1 {
+		t.Fatal("restart replay changed the persisted assignment or queue cardinality")
+	}
+	t.Logf("fresh native coordinator %s recovered one existing submission %s for assignment %s and outbox %s; delivery remains unconfirmed", reader.threadID, queued, assignment.ID, outbox)
+}
 
 func prepareProductiveArtifact(t *testing.T, ctx context.Context, git, workspace string) (string, string) {
 	t.Helper()

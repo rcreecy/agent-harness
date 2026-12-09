@@ -202,6 +202,15 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			context["mission_objective"] = mission.Objective
 			context["mission_version"] = mission.Version
 			context["mission_policy_version"] = mission.PolicyVersion
+			if dispatchDelegated {
+				requests, more, err := s.Store.CoordinatorUnfinishedDispatchRequests(grant)
+				if err != nil {
+					context["unfinished_dispatch_status"] = "UNKNOWN"
+				} else if len(requests) > 0 {
+					context["unfinished_dispatch_requests"] = requests
+					context["unfinished_dispatch_truncated"] = more
+				}
+			}
 			if artifactVerificationDelegated {
 				handoffs, more, err := s.Store.CoordinatorCommittedArtifactHandoffs(grant)
 				switch {

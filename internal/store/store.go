@@ -828,7 +828,11 @@ CREATE INDEX IF NOT EXISTS outbox_kind_state ON outbox(kind,state);
 CREATE TABLE IF NOT EXISTS observations (id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, dedupe_key TEXT NOT NULL, event_name TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(instance_id,dedupe_key));
 CREATE INDEX IF NOT EXISTS observations_project_recorded ON observations(
   CASE WHEN json_valid(payload) THEN json_extract(payload,'$.project_id') END, rtrim(created_at,'Z') DESC, id DESC);
-CREATE TABLE IF NOT EXISTS idempotency (scope TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, response TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(scope, request_id));`)
+CREATE TABLE IF NOT EXISTS idempotency (scope TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, response TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(scope, request_id));
+CREATE TABLE IF NOT EXISTS mission_dispatch_links (
+  mission_id TEXT NOT NULL REFERENCES missions(id), request_id TEXT NOT NULL,
+  assignment_id TEXT NOT NULL UNIQUE REFERENCES assignments(id), outbox_id TEXT NOT NULL UNIQUE REFERENCES outbox(id),
+  PRIMARY KEY(mission_id,request_id));`)
 	if err != nil {
 		return err
 	}
@@ -2222,14 +2226,14 @@ func (s *Store) ClaimIdempotentForProjectWithWriter(taskID, projectID, sessionID
 // ClaimAndQueueTaskDirective atomically claims one ready task and creates its
 // directive outbox entry. Native delivery happens after this transaction.
 func (s *Store) ClaimAndQueueTaskDirective(taskID, sessionID, projectID string, expectedVersion int, requestID string) (core.Assignment, string, string, error) {
-	return s.claimAndQueueTaskDirective(taskID, sessionID, projectID, expectedVersion, requestID, nil)
+	return s.claimAndQueueTaskDirective(taskID, sessionID, projectID, expectedVersion, requestID, nil, nil)
 }
 
 func (s *Store) ClaimAndQueueDelegatedTaskDirective(grant CoordinatorGrant, taskID, sessionID string, expectedVersion int, requestID string) (core.Assignment, string, string, error) {
-	return s.claimAndQueueTaskDirective(taskID, sessionID, grant.ProjectID, expectedVersion, requestID, &grant)
+	return s.claimAndQueueTaskDirective(taskID, sessionID, grant.ProjectID, expectedVersion, requestID, &grant, nil)
 }
 
-func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, expectedVersion int, requestID string, grant *CoordinatorGrant) (core.Assignment, string, string, error) {
+func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, expectedVersion int, requestID string, grant *CoordinatorGrant, continuation *MissionDispatch) (core.Assignment, string, string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return core.Assignment{}, "", "", err
@@ -2240,10 +2244,10 @@ func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 			return core.Assignment{}, "", "", err
 		}
 	}
-	var state, objective, taskProject, requiredRole, missionState string
+	var state, objective, taskProject, requiredRole, missionState, missionID string
 	var version, generation int
 	var nativeRequired bool
-	if err = tx.QueryRow(`SELECT t.state,t.version,t.generation,t.objective,t.required_role,m.project_id,t.native_required,m.status FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=?`, taskID).Scan(&state, &version, &generation, &objective, &requiredRole, &taskProject, &nativeRequired, &missionState); err != nil {
+	if err = tx.QueryRow(`SELECT t.state,t.version,t.generation,t.objective,t.required_role,m.project_id,t.native_required,m.status,m.id FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=?`, taskID).Scan(&state, &version, &generation, &objective, &requiredRole, &taskProject, &nativeRequired, &missionState, &missionID); err != nil {
 		return core.Assignment{}, "", "", err
 	}
 	if taskProject != projectID {
@@ -2337,6 +2341,11 @@ func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 	outboxID := core.NewID()
 	if _, err = tx.Exec(`INSERT INTO outbox(id,kind,payload,state,created_at) VALUES(?,?,?,'PENDING',?)`, outboxID, "TASK_DIRECTIVE", directivePayload, now); err != nil {
 		return core.Assignment{}, "", "", err
+	}
+	if continuation != nil {
+		if err := linkMissionDispatch(tx, projectID, missionID, expectedVersion, *continuation, a, outboxID); err != nil {
+			return core.Assignment{}, "", "", err
+		}
 	}
 	response, _ := json.Marshal(a)
 	if _, err = tx.Exec(`INSERT INTO idempotency(scope,request_id,payload_hash,response,created_at) VALUES(?,?,?,?,?)`, sessionID, requestID, payloadHash, string(response), now); err != nil {

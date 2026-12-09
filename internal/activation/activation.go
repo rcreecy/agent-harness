@@ -879,14 +879,14 @@ func taskCanaryAssignment(m Manifest) core.Assignment {
 }
 
 func Reconcile(m Manifest, codexPath string, limit int, confirm bool) (map[string]any, error) {
-	return reconcileWithQueueForMissionTask(m, "", "", 0, 0, codexPath, limit, confirm, true, nil, nativequeue.Queue, nil)
+	return reconcileWithQueueForMissionTask(m, "", "", 0, 0, codexPath, limit, confirm, true, nil, nativequeue.Queue, nil, "")
 }
 
 func reconcileWithQueue(m Manifest, codexPath string, limit int, confirm bool, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
-	return reconcileWithQueueForMissionTask(m, "", "", 0, 0, codexPath, limit, confirm, false, nil, queue, nil)
+	return reconcileWithQueueForMissionTask(m, "", "", 0, 0, codexPath, limit, confirm, false, nil, queue, nil, "")
 }
 
-func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID string, selectedVersion, dispatchEpoch int, codexPath string, limit int, confirm, requireNativeID bool, grant *store.CoordinatorGrant, queue func(context.Context, string, string, string) (nativequeue.Result, error), continuationDB *store.Store) (map[string]any, error) {
+func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID string, selectedVersion, dispatchEpoch int, codexPath string, limit int, confirm, requireNativeID bool, grant *store.CoordinatorGrant, queue func(context.Context, string, string, string) (nativequeue.Result, error), continuationDB *store.Store, continuationRequest string) (map[string]any, error) {
 	if !confirm {
 		return nil, errors.New("explicit confirmation is required")
 	}
@@ -994,7 +994,10 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 			var assignment core.Assignment
 			var outboxID, objective string
 			var claimErr error
-			if grant == nil {
+			if continuationRequest != "" {
+				assignment, outboxID, objective, claimErr = db.ClaimAndQueueMissionDispatch(m.ProjectID, task.ID, targetSession, task.Version, requestID, grant,
+					store.MissionDispatch{MissionID: missionID, RequestID: continuationRequest, Coordinator: coordinatorSession})
+			} else if grant == nil {
 				assignment, outboxID, objective, claimErr = db.ClaimAndQueueTaskDirective(task.ID, targetSession, m.ProjectID, task.Version, requestID)
 			} else {
 				assignment, outboxID, objective, claimErr = db.ClaimAndQueueDelegatedTaskDirective(*grant, task.ID, targetSession, task.Version, requestID)
@@ -1145,6 +1148,19 @@ func continueMissionLocked(db *store.Store, m Manifest, missionID, requestID, co
 	if existing, ok := decision["dispatch"].(map[string]any); ok && existing != nil {
 		return map[string]any{"ok": true, "operation": "mission_continue", "decision": decision}, nil
 	}
+	scope := store.MissionDispatch{MissionID: missionID, RequestID: requestID, Coordinator: coordinatorSession}
+	recovered, err := db.RecoverMissionDispatch(m.ProjectID, scope)
+	if err != nil {
+		return nil, err
+	}
+	if recovered != nil {
+		dispatch := map[string]any{"project_id": m.ProjectID, "mission_id": missionID, "mode": m.DispatchMode, "limit": 1, "considered": 1, "results": []map[string]any{recovered}}
+		result, err := db.FinalizeMissionContinuation(m.ProjectID, missionID, requestID, dispatch)
+		if err != nil {
+			return nil, err
+		}
+		return map[string]any{"ok": true, "operation": "mission_continue", "decision": result}, nil
+	}
 	taskID, _ := decision["task_id"].(string)
 	taskVersion, err := strconv.Atoi(fmt.Sprint(decision["task_version"]))
 	if err != nil || taskVersion < 1 || taskID == "" {
@@ -1157,7 +1173,7 @@ func continueMissionLocked(db *store.Store, m Manifest, missionID, requestID, co
 			return nil, errors.New("continuation has no valid dispatch fence")
 		}
 	}
-	dispatch, err := reconcileWithQueueForMissionTask(m, missionID, taskID, taskVersion, dispatchEpoch, codexPath, 1, true, true, grant, queue, db)
+	dispatch, err := reconcileWithQueueForMissionTask(m, missionID, taskID, taskVersion, dispatchEpoch, codexPath, 1, true, true, grant, queue, db, requestID)
 	if err != nil {
 		return nil, err
 	}

@@ -3,6 +3,7 @@ package activation
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -788,6 +789,78 @@ func TestDelegatedNativeContinuationSubmitsOnceAndHonorsRevocation(t *testing.T)
 	status, err := db.StatusForProject(foreign.ID, m.ProjectID)
 	if err != nil || sends != 1 || status["state"] != core.Ready {
 		t.Fatalf("unexpected effect after replay or revoke: sends=%d %v %v", sends, status, err)
+	}
+}
+
+func TestContinuationRecoversExactDispatchAfterRestart(t *testing.T) {
+	for _, receipt := range []bool{false, true} {
+		t.Run(fmt.Sprint("queue-receipt=", receipt), func(t *testing.T) {
+			t.Setenv("LOCALAPPDATA", t.TempDir())
+			m, err := Setup(t.TempDir(), "disposable")
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.CoordinatorSession, m.DispatchMode, m.RollbackOwner = core.NewID(), "ACTIVE", "fixture;procedure=pause"
+			m.CanaryVerified, m.TaskCanaryVerified = true, true
+			m.NativeDelivery, m.Scheduler = "PASS", "PASS"
+			db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err := db.EnrollSessionForProject(m.CoordinatorSession, m.ProjectID); err != nil {
+				t.Fatal(err)
+			}
+			mission, task, err := db.AdmitProjectTask(m.ProjectID, "Recover the exact dispatch receipt", "TEST")
+			if err != nil {
+				t.Fatal(err)
+			}
+			codex, err := os.Executable()
+			if err != nil {
+				t.Fatal(err)
+			}
+			grant, err := db.IssueCoordinatorDispatchGrant(m.ProjectID, mission.MissionID, m.CoordinatorSession, 0, 2, codex)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const request = "interrupted-dispatch"
+			if decision, err := db.ContinueDelegatedNativeMission(grant, request); err != nil || decision["action"] != "DISPATCH" {
+				t.Fatalf("initial decision = %+v, %v", decision, err)
+			}
+			scope := store.MissionDispatch{MissionID: mission.MissionID, RequestID: request, Coordinator: grant.SessionID}
+			assignment, outbox, _, err := db.ClaimAndQueueMissionDispatch(m.ProjectID, task.ID, grant.SessionID, task.Version, "fixture-claim", &grant, scope)
+			if err != nil {
+				t.Fatal(err)
+			}
+			want := "PENDING"
+			if receipt {
+				if err := db.SetOutboxSubmittedUnknown(outbox, "fixture-receipt"); err != nil {
+					t.Fatal(err)
+				}
+				want = "SUBMITTED_UNKNOWN"
+			}
+			if _, err := db.CoordinatorSetMissionPaused(grant, 1, true); err != nil {
+				t.Fatal(err)
+			}
+			if requests, more, err := db.CoordinatorUnfinishedDispatchRequests(grant); err != nil || more || len(requests) != 1 || requests[0] != request {
+				t.Fatalf("unfinished dispatch context = %v, truncated=%v, %v", requests, more, err)
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			for range 2 {
+				result, err := continueDelegatedMission(m, grant, request, func(context.Context, string, string, string) (nativequeue.Result, error) {
+					t.Fatal("restarted continuation resubmitted its old directive")
+					return nativequeue.Result{}, nil
+				})
+				encoded := store.Marshal(result)
+				if err != nil || !strings.Contains(encoded, `"recovered":true`) || !strings.Contains(encoded, `"delivery_unconfirmed":true`) ||
+					!strings.Contains(encoded, `"state":"`+want+`"`) || !strings.Contains(encoded, outbox) || !strings.Contains(encoded, assignment.ID) ||
+					strings.Contains(encoded, "fixture-receipt") != receipt {
+					t.Fatalf("restarted continuation = %s, %v", encoded, err)
+				}
+			}
+		})
 	}
 }
 

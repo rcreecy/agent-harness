@@ -41,6 +41,7 @@ const productiveTaskApprovalTrial = "AGENT_HARNESS_PRODUCTIVE_MCP_APPROVAL_TRIAL
 const productiveTaskConsoleHelper = "AGENT_HARNESS_PRODUCTIVE_MCP_CONSOLE_HELPER"
 const productiveTaskReadyFile = "AGENT_HARNESS_PRODUCTIVE_MCP_READY_FILE"
 const productiveTaskArtifactGit = "AGENT_HARNESS_PRODUCTIVE_MCP_ARTIFACT_GIT"
+const productiveTaskRecovery = "AGENT_HARNESS_PRODUCTIVE_MCP_RECOVERY"
 
 // TestProductiveHarnessTask requires separate authorization for one reviewer
 // turn and trust for its one disposable generated project MCP registration.
@@ -64,6 +65,9 @@ func TestProductiveHarnessTask(t *testing.T) {
 	directTrial := trialSetting == "direct"
 	if os.Getenv(productiveTaskArtifactGit) != "" && !directTrial && preflight != "anonymous" {
 		t.Fatal("artifact continuation requires anonymous preflight or the direct native approval trial")
+	}
+	if os.Getenv(productiveTaskRecovery) != "" && (os.Getenv(productiveTaskRecovery) != "1" || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
+		t.Fatal("restart recovery probe requires the anonymous artifact preflight")
 	}
 	if os.Getenv(productiveTaskProcess) != "1" {
 		if approvalTrial && !directTrial && os.Getenv("WT_SESSION") == "" {
@@ -101,6 +105,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			productiveTaskApprovalTrial+"="+trialSetting,
 			productiveTaskReadyFile+"="+os.Getenv(productiveTaskReadyFile),
 			productiveTaskArtifactGit+"="+os.Getenv(productiveTaskArtifactGit),
+			productiveTaskRecovery+"="+os.Getenv(productiveTaskRecovery),
 			"AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE="+profile,
 			"AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX="+os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX"),
 			"AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS="+os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"))
@@ -342,6 +347,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if preflight != "" {
 		if control != nil && preflight == "anonymous" {
 			checkProductiveMissionPause(t, ctx, control)
+			if os.Getenv(productiveTaskRecovery) == "1" {
+				checkNativeContinuationRestart(t, ctx, socket, profile, codex, binding, grant, reviewer)
+				return
+			}
 			checkProductiveReviewerRetirement(t, ctx, control, reviewer)
 		}
 		t.Log("preflight stopped before admitting or dispatching any model turn; this generated workspace is cleaned up")

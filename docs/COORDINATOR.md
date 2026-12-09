@@ -25,6 +25,8 @@ Add the returned `coordinator_workspace` in the Codex sidebar, select it, and st
 
 For an existing mission, specify `--mission <mission-id>`. After verified ACTIVE activation and both canaries, the operator can add `--dispatch-codex <absolute-codex-path>` to that grant. The delegated `coordinator_reconcile` operation submits up to one eligible task in the granted mission per distinct request. Keep the same request ID when a response is lost.
 
+After an interruption, read `unfinished_dispatch_requests` in `coordinator_context`. Replay a listed ID with `coordinator_reconcile` to recover its original assignment, outbox and queue receipt when recorded. `delivery_unconfirmed` means the worker's receipt remains unproven. Preserve the owner while reconciling that directive. A replaced native coordinator can inspect project status and request operator recovery for unfinished requests owned by the prior binding.
+
 A recurring wake requires a current dispatch grant for the selected mission and the approved scheduler target. It is an optional operator setup step. The existing scheduler uses the default Codex queue route. Observe the exact target chat receive the wake and call `coordinator_context` from the delegated workspace before relying on continued execution. A scheduler registration or queue receipt alone leaves that outcome unconfirmed. Use manual coordinator reconciliation when the route is unavailable. [Wake and recovery procedures](OPERATIONS.md)
 
 Add `--allow-objective-amendment` when delegating changes to an existing mission's objective. Use the mission version reported by `coordinator_context` and a stable request ID. Existing task scopes and ownership remain in effect through the amendment.
@@ -57,6 +59,8 @@ Summarize eligible work, blocked prerequisites, unresolved execution and
 evidence. Use task_get for a specific task or prerequisite when needed. If
 the native runtime needs approval, surface the exact operation through the
 native approval flow. Confirm runtime outcomes separately from task state.
+Recover any unfinished_dispatch_requests listed by coordinator_context using
+their original IDs. Report delivery uncertainty and preserve existing owners.
 Use coordinator_task_admit within the delegated mission and preserve the same
 request ID if an admission reply is lost. To change concurrency, use the policy
 version returned in project_status and stay within the delegated ceiling.
