@@ -37,7 +37,7 @@ func runNativeStatus() error {
 	if err != nil || db.RequireEnrolledRole(project, *session, role) != nil {
 		return errors.New("native inspection requires an explicitly enrolled session for the project")
 	}
-	inspection, err := nativecontrol.Inspect(context.Background(), *socket, binding.Manifest.ProjectRoot, *session)
+	inspection, err := nativecontrol.InspectWithTurn(context.Background(), *socket, binding.Manifest.ProjectRoot, *session)
 	if err != nil {
 		return err
 	}

@@ -1,0 +1,269 @@
+package store
+
+import (
+	"errors"
+	"strings"
+	"testing"
+
+	"agent-harness/internal/core"
+	"agent-harness/internal/nativecontrol"
+)
+
+const fixtureInterruptTurn = "a2345678-abcd-7abc-8abc-123456789abc"
+const fixtureSecondInterruptTurn = "b2345678-abcd-7abc-8abc-123456789abc"
+
+func TestNativeInterruptReservesExactTurnAndNeverReleasesAssignment(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	grant, project := f.grant, f.grant.ProjectID
+	worker := f.provision(t, "reviewer", workerFixtureUUID, core.RoleReviewer)
+	task := f.admitReview(t, "review")
+	a, _, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(grant, task.ID, worker.NativeSessionID, task.Version, "work")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.PauseDispatch(); err != nil {
+		t.Fatal(err)
+	}
+	const request = "interrupt-exact-turn"
+	calls := 0
+	interrupt := func(socket, thread, turn string) (nativecontrol.InterruptResult, error) {
+		calls++
+		if socket != grant.NativeSocket || thread != worker.NativeSessionID || turn != fixtureInterruptTurn {
+			t.Fatalf("native adapter received wrong scope: %q %q %q", socket, thread, turn)
+		}
+		var response string
+		var pending bool
+		if err := f.db.db.QueryRow(`SELECT response,state='PENDING' AND permit_retry=0 AND disposition IS NULL FROM native_turn_interrupts
+			WHERE project_id=? AND mission_id=? AND request_id=? AND session_id=? AND turn_id=?`,
+			project, grant.MissionID, request, thread, turn).
+			Scan(&response, &pending); err != nil || !pending || !strings.Contains(response, `"state":"PENDING"`) {
+			t.Fatalf("adapter ran before its durable reservation: %q/%v, %v", response, pending, err)
+		}
+		return observedInterrupt(thread, turn), nil
+	}
+	first, err := f.db.InterruptNativeTurn(grant, request, worker.NativeSessionID, strings.ToUpper(fixtureInterruptTurn), interrupt)
+	if err != nil || first.Replayed || first.State != string(nativecontrol.Observed) || first.ProvisionID != worker.ID ||
+		first.Observation == nil || first.Observation.TurnStatus != "interrupted" || calls != 1 {
+		t.Fatalf("interrupt = %+v, %v, calls=%d", first, err, calls)
+	}
+	if state, err := f.db.AssignmentTaskState(project, a); err != nil || state != core.Assigned {
+		t.Fatalf("native interruption altered ownership: %s, %v", state, err)
+	}
+	if mode, err := f.db.RuntimeDispatchMode(); err != nil || mode != "PAUSED" {
+		t.Fatalf("native interruption altered dispatch state: %s, %v", mode, err)
+	}
+	f.reopen(t)
+	if replay, err := f.db.InterruptNativeTurn(grant, request, worker.NativeSessionID, fixtureInterruptTurn, interrupt); err != nil || !replay.Replayed || replay.State != first.State || calls != 1 {
+		t.Fatalf("restart replay = %+v, %v, calls=%d", replay, err, calls)
+	}
+	if _, err := f.db.InterruptNativeTurn(grant, request, worker.NativeSessionID, fixtureSecondInterruptTurn, interrupt); err == nil || calls != 1 {
+		t.Fatalf("changed request target reached the adapter: %v, calls=%d", err, calls)
+	}
+	if _, err := f.db.InterruptNativeTurn(grant, "new-request", worker.NativeSessionID, fixtureInterruptTurn, interrupt); err == nil || calls != 1 {
+		t.Fatalf("different request repeated an interrupted turn: %v, calls=%d", err, calls)
+	}
+	replacement := issueNativeWorkerFixture(t, f.db, grant)
+	if _, err := f.db.InterruptNativeTurn(grant, request, worker.NativeSessionID, fixtureInterruptTurn, interrupt); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("displaced grant retained access: %v", err)
+	}
+	if replay, err := f.db.InterruptNativeTurn(replacement, request, worker.NativeSessionID, fixtureInterruptTurn, interrupt); err != nil || !replay.Replayed || replay.GrantVersion != grant.Version || calls != 1 {
+		t.Fatalf("replacement-scoped readback = %+v, %v, calls=%d", replay, err, calls)
+	}
+	// Re-create the exact enrollment under the replacement binding to exercise
+	// the turn marker independently of the changed provision generation.
+	if _, err := f.db.db.Exec(`UPDATE native_worker_provisions SET grant_version=? WHERE id=?`, replacement.Version, worker.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.InterruptNativeTurn(replacement, "replacement-request", worker.NativeSessionID, fixtureInterruptTurn, interrupt); err == nil || calls != 1 {
+		t.Fatalf("grant rotation repeated an interrupted turn: %v, calls=%d", err, calls)
+	}
+	var reserved, finished int
+	if err := f.db.db.QueryRow(`SELECT count(CASE WHEN kind='NATIVE_TURN_INTERRUPT_RESERVED' THEN 1 END),
+		count(CASE WHEN kind='NATIVE_TURN_INTERRUPT_FINISHED' THEN 1 END) FROM events`).Scan(&reserved, &finished); err != nil || reserved != 1 || finished != 1 {
+		t.Fatalf("interrupt audit counts = %d/%d, %v", reserved, finished, err)
+	}
+}
+
+func TestNativeInterruptRejectsUnboundIdentityAndUnresolvedGoal(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	grant, project := f.grant, f.grant.ProjectID
+	worker := f.provision(t, "reviewer", workerFixtureUUID, core.RoleReviewer)
+	const manual = "34567812-abcd-7abc-8abc-123456789abc"
+	if err := f.db.EnrollSessionForProjectRole(manual, project, core.RoleReviewer); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	interrupt := func(_, thread, turn string) (nativecontrol.InterruptResult, error) {
+		calls++
+		return observedInterrupt(thread, turn), nil
+	}
+	for _, ids := range [][2]string{{manual, fixtureInterruptTurn}, {"invented", fixtureInterruptTurn}, {worker.NativeSessionID, "latest"}, {worker.NativeSessionID, "00000000-0000-0000-0000-000000000000"}} {
+		if _, err := f.db.InterruptNativeTurn(grant, "interrupt", ids[0], ids[1], interrupt); err == nil || calls != 0 {
+			t.Fatalf("invalid identity reached interrupt: %v, calls=%d", err, calls)
+		}
+	}
+	if _, err := f.db.PauseNativeGoal(grant, "possible-goal-edit", worker.NativeSessionID, "", 0,
+		func(_, thread, _ string, _ int64) (nativecontrol.GoalEditResult, error) {
+			return nativecontrol.GoalEditResult{State: nativecontrol.Unknown, Attempted: true, ThreadID: thread}, nil
+		}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.InterruptNativeTurn(grant, "interrupt", worker.NativeSessionID, fixtureInterruptTurn, interrupt); err == nil ||
+		!strings.Contains(err.Error(), "unresolved Goal edit") || calls != 0 {
+		t.Fatalf("unresolved Goal edit did not hold interruption: %v, calls=%d", err, calls)
+	}
+	if _, err := f.db.ReconcileNativeGoal(project, grant.MissionID, worker.NativeSessionID, "possible-goal-edit", "fixture disposition"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.RetireSession(project, worker.NativeSessionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.InterruptNativeTurn(grant, "interrupt", worker.NativeSessionID, fixtureInterruptTurn, interrupt); err == nil || calls != 0 {
+		t.Fatalf("retired worker reached interruption: %v, calls=%d", err, calls)
+	}
+}
+
+func TestNativeInterruptDefinitePreflightDeclineAllowsNewExplicitRequest(t *testing.T) {
+	for _, decline := range []nativecontrol.InterruptResult{
+		{State: nativecontrol.Mismatch, Reason: "interrupt_requires_paused_or_absent_goal"},
+		{State: nativecontrol.Unknown, Reason: "control_socket_unavailable"},
+	} {
+		t.Run(decline.Reason, func(t *testing.T) {
+			f := newWorkerHoldFixture(t)
+			worker := f.provision(t, "reviewer", workerFixtureUUID, core.RoleReviewer)
+			calls := 0
+			interrupt := func(_, thread, turn string) (nativecontrol.InterruptResult, error) {
+				calls++
+				if calls == 1 {
+					decline.ThreadID, decline.TurnID = thread, turn
+					return decline, nil
+				}
+				return observedInterrupt(thread, turn), nil
+			}
+			first, err := f.db.InterruptNativeTurn(f.grant, "declined", worker.NativeSessionID, fixtureInterruptTurn, interrupt)
+			if err != nil || first.Replayed || !first.PreflightDeclined || first.State != string(decline.State) || calls != 1 {
+				t.Fatalf("preflight decline = %+v, %v, calls=%d", first, err, calls)
+			}
+			f.reopen(t)
+			if replay, err := f.db.InterruptNativeTurn(f.grant, "declined", worker.NativeSessionID, fixtureInterruptTurn, interrupt); err != nil || !replay.Replayed || !replay.PreflightDeclined || calls != 1 {
+				t.Fatalf("old request replayed the adapter: %+v, %v, calls=%d", replay, err, calls)
+			}
+			if second, err := f.db.InterruptNativeTurn(f.grant, "explicit-retry", worker.NativeSessionID, fixtureInterruptTurn, interrupt); err != nil || second.Replayed || second.PreflightDeclined || second.State != string(nativecontrol.Observed) || calls != 2 {
+				t.Fatalf("new explicit request after verified no-write = %+v, %v, calls=%d", second, err, calls)
+			}
+			if replay, err := f.db.InterruptNativeTurn(f.grant, "declined", worker.NativeSessionID, fixtureInterruptTurn, interrupt); err != nil || !replay.Replayed || replay.State != string(decline.State) || calls != 2 {
+				t.Fatalf("retry overwrote original disposition: %+v, %v, calls=%d", replay, err, calls)
+			}
+			if _, err := f.db.InterruptNativeTurn(f.grant, "third-request", worker.NativeSessionID, fixtureInterruptTurn, interrupt); err == nil || calls != 2 {
+				t.Fatalf("sent interruption did not reserve the turn: %v, calls=%d", err, calls)
+			}
+		})
+	}
+}
+
+func TestNativeInterruptDoesNotReleaseTurnOnUnprovenPreflight(t *testing.T) {
+	base := nativecontrol.InterruptResult{State: nativecontrol.Unknown, Reason: "control_socket_unavailable",
+		ThreadID: workerFixtureUUID, TurnID: fixtureInterruptTurn}
+	for _, tc := range []struct {
+		name string
+		edit func(*nativecontrol.InterruptResult) error
+	}{
+		{"adapter error", func(*nativecontrol.InterruptResult) error { return errors.New("fixture error") }},
+		{"attempted", func(r *nativecontrol.InterruptResult) error { r.Attempted = true; return nil }},
+		{"different turn", func(r *nativecontrol.InterruptResult) error { r.TurnID = fixtureSecondInterruptTurn; return nil }},
+		{"missing session", func(r *nativecontrol.InterruptResult) error { r.ThreadID = ""; return nil }},
+		{"unrecognized reason", func(r *nativecontrol.InterruptResult) error { r.Reason = "unclassified"; return nil }},
+		{"malformed status", func(r *nativecontrol.InterruptResult) error { r.TurnStatus = "invalid_status"; return nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWorkerHoldFixture(t)
+			worker := f.provision(t, "reviewer", workerFixtureUUID, core.RoleReviewer)
+			calls := 0
+			interrupt := func(_, _, _ string) (nativecontrol.InterruptResult, error) {
+				calls++
+				result := base
+				err := tc.edit(&result)
+				return result, err
+			}
+			attempt, err := f.db.InterruptNativeTurn(f.grant, "initial", worker.NativeSessionID, fixtureInterruptTurn, interrupt)
+			if err != nil || attempt.PreflightDeclined || calls != 1 {
+				t.Fatalf("unproven preflight = %+v, %v, calls=%d", attempt, err, calls)
+			}
+			if _, err := f.db.InterruptNativeTurn(f.grant, "repeat", worker.NativeSessionID, fixtureInterruptTurn, interrupt); err == nil || calls != 1 {
+				t.Fatalf("unproven preflight released the marker: %v, calls=%d", err, calls)
+			}
+		})
+	}
+}
+
+func TestNativeInterruptRetainsPendingWhenFinalAuditFails(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	grant := f.grant
+	worker := f.provision(t, "reviewer", workerFixtureUUID, core.RoleReviewer)
+	if _, err := f.db.db.Exec(`CREATE TRIGGER fail_interrupt_audit BEFORE INSERT ON events
+		WHEN NEW.kind='NATIVE_TURN_INTERRUPT_FINISHED' BEGIN SELECT RAISE(ABORT,'fixture'); END`); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	interrupt := func(_, thread, turn string) (nativecontrol.InterruptResult, error) {
+		calls++
+		return observedInterrupt(thread, turn), nil
+	}
+	first, err := f.db.InterruptNativeTurn(grant, "interrupt", worker.NativeSessionID, fixtureInterruptTurn, interrupt)
+	if err == nil || first.State != NativeWorkerPending || first.Observation != nil || calls != 1 {
+		t.Fatalf("failed disposition returned %+v, %v, calls=%d", first, err, calls)
+	}
+	f.reopen(t)
+	if replay, err := f.db.InterruptNativeTurn(grant, "interrupt", worker.NativeSessionID, fixtureInterruptTurn, interrupt); err != nil || !replay.Replayed || replay.State != NativeWorkerPending || calls != 1 {
+		t.Fatalf("failed disposition did not preserve pending proof: %+v, %v, calls=%d", replay, err, calls)
+	}
+	if _, err := f.db.InterruptNativeTurn(grant, "second-request", worker.NativeSessionID, fixtureInterruptTurn, interrupt); err == nil || calls != 1 {
+		t.Fatalf("a pending turn was interrupted again: %v, calls=%d", err, calls)
+	}
+	if _, err := f.db.db.Exec(`DROP TRIGGER fail_interrupt_audit`); err != nil {
+		t.Fatal(err)
+	}
+	if other, err := f.db.InterruptNativeTurn(grant, "disjoint-turn", worker.NativeSessionID, fixtureSecondInterruptTurn, interrupt); err != nil || other.State != string(nativecontrol.Observed) || calls != 2 {
+		t.Fatalf("spent attempt incorrectly blocked another exact turn: %+v, %v, calls=%d", other, err, calls)
+	}
+}
+
+func TestNativeInterruptPreflightAuditFailureRetainsPairMarker(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	worker := f.provision(t, "reviewer", workerFixtureUUID, core.RoleReviewer)
+	if _, err := f.db.db.Exec(`CREATE TRIGGER fail_interrupt_audit BEFORE INSERT ON events
+		WHEN NEW.kind='NATIVE_TURN_INTERRUPT_FINISHED' BEGIN SELECT RAISE(ABORT,'fixture'); END`); err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	interrupt := func(_, thread, turn string) (nativecontrol.InterruptResult, error) {
+		calls++
+		return nativecontrol.InterruptResult{State: nativecontrol.Unknown, Reason: "control_socket_unavailable", ThreadID: thread, TurnID: turn}, nil
+	}
+	if attempt, err := f.db.InterruptNativeTurn(f.grant, "declined", worker.NativeSessionID, fixtureInterruptTurn, interrupt); err == nil || attempt.State != NativeWorkerPending || attempt.PreflightDeclined || calls != 1 {
+		t.Fatalf("uncommitted preflight returned %+v, %v, calls=%d", attempt, err, calls)
+	}
+	if _, err := f.db.InterruptNativeTurn(f.grant, "repeat", worker.NativeSessionID, fixtureInterruptTurn, interrupt); err == nil || calls != 1 {
+		t.Fatalf("failed audit released the turn reservation: %v, calls=%d", err, calls)
+	}
+}
+
+func TestNativeInterruptObservationRequiresMatchingTerminalTurn(t *testing.T) {
+	for _, tc := range []struct {
+		observation nativecontrol.InterruptResult
+		state       nativecontrol.State
+	}{
+		{nativecontrol.InterruptResult{State: nativecontrol.Observed, Attempted: true, ThreadID: workerFixtureUUID, TurnID: fixtureSecondInterruptTurn, TurnStatus: "interrupted"}, nativecontrol.Mismatch},
+		{nativecontrol.InterruptResult{State: nativecontrol.Observed, Attempted: true, ThreadID: workerFixtureUUID, TurnID: fixtureInterruptTurn, TurnStatus: "completed"}, nativecontrol.Unknown},
+		{nativecontrol.InterruptResult{State: nativecontrol.Observed, ThreadID: workerFixtureUUID, TurnID: fixtureInterruptTurn, TurnStatus: "interrupted"}, nativecontrol.Unknown},
+	} {
+		result := checkNativeInterruptObservation(tc.observation, workerFixtureUUID, fixtureInterruptTurn)
+		if result.State != tc.state || result.Reason == "" || result.TurnID == fixtureSecondInterruptTurn {
+			t.Fatalf("unconfirmed interrupt observation accepted: %+v", result)
+		}
+	}
+}
+
+func observedInterrupt(thread, turn string) nativecontrol.InterruptResult {
+	return nativecontrol.InterruptResult{State: nativecontrol.Observed, Attempted: true, ThreadID: thread, TurnID: turn, TurnStatus: "interrupted"}
+}

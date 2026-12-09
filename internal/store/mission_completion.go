@@ -53,6 +53,13 @@ func missionCompletionBlockers(tx *sql.Tx, projectID, missionID string) (map[str
 	if goal {
 		blockers["unresolved_native_goal_effect"] = 1
 	}
+	interrupts, err := countUnresolvedNativeInterrupts(tx, projectID, missionID)
+	if err != nil {
+		return nil, err
+	}
+	if interrupts != 0 {
+		blockers["unresolved_native_interrupts"] = interrupts
+	}
 	return blockers, nil
 }
 

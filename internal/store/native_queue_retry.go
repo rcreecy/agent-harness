@@ -102,10 +102,10 @@ func readDefiniteDirectiveRetry(tx *sql.Tx, grant CoordinatorGrant, outboxID, re
 	var result NativeDirectiveRetry
 	var taskState string
 	var taskGeneration int
-	var unresolvedGoal bool
+	var unresolvedEffect bool
 	a := &result.Assignment
 	err = tx.QueryRow(`SELECT a.id,a.task_id,a.session_id,a.generation,a.state,t.state,t.generation,t.objective,
-		NOT (`+noUnresolvedNativeGoalForRoute+`)
+		NOT (`+noUnresolvedNativeGoalForRoute+` AND `+noUnresolvedNativeInterruptForRoute+`)
 		FROM assignments a JOIN tasks t ON t.id=a.task_id JOIN missions m ON m.id=t.mission_id
 		JOIN sessions s ON s.id=a.session_id AND s.project_id=m.project_id AND s.role=t.required_role AND s.status='ENROLLED'
 		WHERE a.id=?1 AND a.task_id=?2 AND a.generation=?3 AND a.session_id=?4
@@ -116,7 +116,7 @@ func readDefiniteDirectiveRetry(tx *sql.Tx, grant CoordinatorGrant, outboxID, re
 			AND p.mission_id=m.id AND p.grant_version=?8 AND p.coordinator_session_id=?7)))`,
 		directive.AssignmentID, directive.TaskID, directive.Generation, directive.SessionID,
 		grant.ProjectID, grant.MissionID, grant.SessionID, nativeGrantVersion(&grant)).
-		Scan(&a.ID, &a.TaskID, &a.SessionID, &a.Generation, &a.State, &taskState, &taskGeneration, &result.Objective, &unresolvedGoal)
+		Scan(&a.ID, &a.TaskID, &a.SessionID, &a.Generation, &a.State, &taskState, &taskGeneration, &result.Objective, &unresolvedEffect)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !directive.matches(grant.ProjectID, *a)) {
 		return NativeDirectiveRetry{}, errors.New("native directive is not bound to an enrolled target in the granted mission")
 	}
@@ -143,7 +143,7 @@ func readDefiniteDirectiveRetry(tx *sql.Tx, grant CoordinatorGrant, outboxID, re
 	if state != "FAILED_DEFINITE" || directive.QueuedMessageID != "" {
 		return NativeDirectiveRetry{}, errors.New("native directive has no current definite prelaunch failure")
 	}
-	if taskState != core.Assigned || a.State != "CLAIMED" || taskGeneration != a.Generation || unresolvedGoal {
+	if taskState != core.Assigned || a.State != "CLAIMED" || taskGeneration != a.Generation || unresolvedEffect {
 		return NativeDirectiveRetry{}, errors.New("native directive retry requires the original claim and an available target")
 	}
 	if err := requireWorkerDispatchAvailable(tx, grant.ProjectID, a.SessionID); err != nil {

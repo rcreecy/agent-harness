@@ -128,6 +128,13 @@ func ensureResumeEffectsResolved(tx *sql.Tx, projectID string) error {
 	if goal {
 		return errors.New("dispatch resume requires reconciliation of unresolved native Goal edits")
 	}
+	interrupts, err := countUnresolvedNativeInterrupts(tx, projectID, "")
+	if err != nil {
+		return err
+	}
+	if interrupts != 0 {
+		return errors.New("dispatch resume requires reconciliation of unresolved native interruptions")
+	}
 	return nil
 }
 

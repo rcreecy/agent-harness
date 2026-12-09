@@ -22,7 +22,7 @@ type WorkerStatus struct {
 // InspectDelegatedWorker reads the exact current worker without accepting a
 // caller-supplied native UUID, endpoint, workspace, or transcript request.
 func InspectDelegatedWorker(binding CoordinatorBinding, grant store.CoordinatorGrant, reservationID string) (WorkerStatus, error) {
-	return inspectDelegatedWorker(binding, grant, reservationID, nativecontrol.Inspect)
+	return inspectDelegatedWorker(binding, grant, reservationID, nativecontrol.InspectWithTurn)
 }
 
 func inspectDelegatedWorker(binding CoordinatorBinding, grant store.CoordinatorGrant, reservationID string,

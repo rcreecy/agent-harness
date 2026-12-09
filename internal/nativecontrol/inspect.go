@@ -1,6 +1,6 @@
-// Package nativecontrol reads exact native Codex state through a supplied
-// app-server socket. Its observations are neither an authority grant nor an
-// atomic snapshot across thread and Goal RPCs.
+// Package nativecontrol observes and controls exact native Codex targets
+// through a supplied app-server socket. Binding and authority are established
+// by the caller. Consecutive native reads are not an atomic snapshot.
 package nativecontrol
 
 import (
@@ -40,10 +40,12 @@ const (
 // Inspection describes consecutive runtime observations. A nil Goal in an
 // Observed result means the runtime explicitly reported no Goal.
 type Inspection struct {
-	State  State        `json:"state"`
-	Reason string       `json:"reason,omitempty"`
-	Thread *ThreadState `json:"thread,omitempty"`
-	Goal   *GoalState   `json:"goal,omitempty"`
+	State           State        `json:"state"`
+	Reason          string       `json:"reason,omitempty"`
+	Thread          *ThreadState `json:"thread,omitempty"`
+	Goal            *GoalState   `json:"goal,omitempty"`
+	Turn            *TurnState   `json:"latest_turn,omitempty"`
+	TurnUnavailable bool         `json:"latest_turn_unavailable,omitempty"`
 }
 
 type ThreadState struct {
@@ -93,6 +95,16 @@ func ValidateControlSocket(path string) error {
 // Input errors are returned separately from unavailable or mismatched native
 // observations. Callers must establish authority to use this endpoint first.
 func Inspect(ctx context.Context, socketPath, expectedWorkspace, knownThreadID string) (Inspection, error) {
+	return inspect(ctx, socketPath, expectedWorkspace, knownThreadID, false)
+}
+
+// InspectWithTurn also attempts a bounded metadata-only read of the latest
+// turn on a persistent thread. A failure leaves the prior observations intact.
+func InspectWithTurn(ctx context.Context, socketPath, expectedWorkspace, knownThreadID string) (Inspection, error) {
+	return inspect(ctx, socketPath, expectedWorkspace, knownThreadID, true)
+}
+
+func inspect(ctx context.Context, socketPath, expectedWorkspace, knownThreadID string, includeTurn bool) (Inspection, error) {
 	if !uuidPattern.MatchString(knownThreadID) {
 		return Inspection{}, errors.New("native inspection requires a thread UUID")
 	}
@@ -118,7 +130,7 @@ func Inspect(ctx context.Context, socketPath, expectedWorkspace, knownThreadID s
 
 	ctx, cancel := context.WithTimeout(ctx, inspectLimit)
 	defer cancel()
-	result := inspectSocket(ctx, socketPath, expectedWorkspace, knownThreadID)
+	result := inspectSocket(ctx, socketPath, expectedWorkspace, knownThreadID, includeTurn)
 	if result.State == Unknown && ctx.Err() != nil {
 		result.Reason = "inspection_deadline_or_cancellation"
 	}
@@ -160,7 +172,7 @@ func directDirectory(path string) bool {
 	return err == nil && info.IsDir()
 }
 
-func inspectSocket(ctx context.Context, socketPath, workspace, threadID string) Inspection {
+func inspectSocket(ctx context.Context, socketPath, workspace, threadID string, includeTurn bool) Inspection {
 	conn, err := dialControlSocket(ctx, socketPath)
 	if err != nil {
 		return Inspection{State: Unknown, Reason: "control_socket_upgrade_unavailable"}
@@ -170,7 +182,12 @@ func inspectSocket(ctx context.Context, socketPath, workspace, threadID string) 
 	if _, err := client.initialize(); err != nil {
 		return Inspection{State: Unknown, Reason: "initialization_unavailable"}
 	}
-	return inspectThread(client, workspace, threadID)
+	result := inspectThread(client, workspace, threadID)
+	if includeTurn && result.State == Observed && !result.Thread.Ephemeral {
+		turn, err := readLatestTurn(client, threadID)
+		result.Turn, result.TurnUnavailable = turn, err != nil
+	}
+	return result
 }
 
 func dialControlSocket(ctx context.Context, socketPath string) (*websocket.Conn, error) {
@@ -270,7 +287,7 @@ func (c *rpcClient) call(method string, params any, dst any) error {
 		}
 		if envelope.Method != "" {
 			if envelope.ID != nil || envelope.Result != nil || envelope.Error != nil {
-				return errors.New("read-only inspector received a server request")
+				return errors.New("native control client received a server request")
 			}
 			continue
 		}

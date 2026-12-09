@@ -32,7 +32,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	if s.Coordinator.NativeSocket != "" && s.InspectWorker != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_worker_status",
-			"description": "Inspect current enrollment, native thread activity, approval flags and Goal budget for one reviewer allocated by this grant.",
+			"description": "Inspect current enrollment, thread activity, approval flags, Goal budget, and latest turn metadata when available for one reviewer allocated by this grant.",
 			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
 		})
 	}

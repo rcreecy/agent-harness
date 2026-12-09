@@ -75,6 +75,20 @@ func main() {
 		}
 		return
 	}
+	if os.Args[1] == "session" && len(os.Args) > 2 && os.Args[2] == "interrupt-turn" {
+		if err := runNativeInterrupt(os.Args[3:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if os.Args[1] == "session" && len(os.Args) > 2 && os.Args[2] == "reconcile-interrupt" {
+		if err := runNativeInterruptReconciliation(os.Args[3:]); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if os.Args[1] == "task" && len(os.Args) > 2 && os.Args[2] == "approve-review" {
 		if err := runReviewApproval(); err != nil {
 			fmt.Fprintln(os.Stderr, err)

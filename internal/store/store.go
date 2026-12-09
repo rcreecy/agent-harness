@@ -289,6 +289,12 @@ func (s *Store) ReconcileReport(projectID, artifactRoot string) (map[string]any,
 	if err != nil {
 		return nil, err
 	}
+	interruptContext, cancelInterruptRead := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelInterruptRead()
+	unresolvedInterruptCount, unresolvedInterrupts, err := s.unresolvedNativeInterruptItems(interruptContext, projectID)
+	if err != nil {
+		return nil, err
+	}
 	reconciledUnknownItems, err := s.ReconciledUnknownOutbox()
 	if err != nil {
 		return nil, err
@@ -299,7 +305,7 @@ func (s *Store) ReconcileReport(projectID, artifactRoot string) (map[string]any,
 	}
 	action := "NO_ACTIONABLE_EXTERNAL_EFFECTS"
 	if unknownNative > 0 || deliveredUnknown > 0 || submitted > 0 || pendingNative > 0 ||
-		unresolvedProvisionCount > 0 || unresolvedGoalCount > 0 || len(orphans) > 0 {
+		unresolvedProvisionCount > 0 || unresolvedGoalCount > 0 || unresolvedInterruptCount > 0 || len(orphans) > 0 {
 		action = "MANUAL_RECONCILE_REQUIRED"
 	} else if definiteFailureCount > 0 {
 		action = "REVIEW_DEFINITE_NATIVE_DISPATCH_FAILURE"
@@ -325,6 +331,8 @@ func (s *Store) ReconcileReport(projectID, artifactRoot string) (map[string]any,
 		"unresolved_worker_provision_items": unresolvedProvisions,
 		"unresolved_native_goal_edits":      unresolvedGoalCount,
 		"unresolved_native_goal_edit_items": unresolvedGoals,
+		"unresolved_native_interrupts":      unresolvedInterruptCount,
+		"unresolved_native_interrupt_items": unresolvedInterrupts,
 		"reconciled_unknown_outbox":         reconciledUnknown,
 		"reconciled_unknown_outbox_items":   reconciledUnknownItems,
 		"orphan_artifacts":                  orphans,
@@ -790,6 +798,14 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_open_task_blocker ON task_blockers(task_id
 CREATE TABLE IF NOT EXISTS native_worker_provisions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), grant_version INTEGER NOT NULL, coordinator_session_id TEXT NOT NULL, request_id TEXT NOT NULL, role TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('PENDING','OBSERVED','UNKNOWN','FAILED_DEFINITE','RECONCILED_UNKNOWN')), native_session_id TEXT, created_at TEXT NOT NULL, finished_at TEXT, UNIQUE(project_id,mission_id,request_id));
 CREATE UNIQUE INDEX IF NOT EXISTS one_native_worker_provision_identity ON native_worker_provisions(native_session_id) WHERE native_session_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS worker_dispatch_holds (reservation_id TEXT PRIMARY KEY NOT NULL REFERENCES native_worker_provisions(id), held INTEGER NOT NULL CHECK(held IN (0,1)), version INTEGER NOT NULL CHECK(version>0), updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS native_turn_interrupts (
+  project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), request_id TEXT NOT NULL,
+  session_id TEXT NOT NULL, turn_id TEXT NOT NULL, response TEXT NOT NULL, created_at TEXT NOT NULL,
+  state TEXT NOT NULL DEFAULT 'PENDING' CHECK(state IN ('PENDING','OBSERVED','UNKNOWN','MISMATCH')),
+  disposition TEXT, permit_retry INTEGER NOT NULL DEFAULT 0 CHECK(permit_retry IN (0,1)),
+  PRIMARY KEY(project_id,mission_id,request_id));
+CREATE UNIQUE INDEX IF NOT EXISTS one_native_turn_interrupt ON native_turn_interrupts(session_id,turn_id) WHERE permit_retry=0;
+CREATE INDEX IF NOT EXISTS native_turn_interrupt_worker ON native_turn_interrupts(project_id,session_id) WHERE permit_retry=0 AND disposition IS NULL;
 CREATE TABLE IF NOT EXISTS assignments (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), session_id TEXT NOT NULL, generation INTEGER NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(task_id, generation));
 CREATE TABLE IF NOT EXISTS assignment_writers (assignment_id TEXT PRIMARY KEY REFERENCES assignments(id), task_id TEXT NOT NULL, generation INTEGER NOT NULL, session_id TEXT NOT NULL, runtime_id TEXT NOT NULL, process_id INTEGER NOT NULL, process_started_at TEXT NOT NULL, state TEXT NOT NULL, last_seen_at TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS checkpoints (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -1123,7 +1139,8 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 				return nil, err
 			}
 			if blockers["unresolved_directives"] > 0 || blockers["blocking_findings"] > 0 ||
-				blockers["unresolved_worker_provisions"] > 0 || blockers["unresolved_native_goal_effect"] > 0 {
+				blockers["unresolved_worker_provisions"] > 0 || blockers["unresolved_native_goal_effect"] > 0 ||
+				blockers["unresolved_native_interrupts"] > 0 {
 				result["action"] = "WAIT"
 				result["reason"] = "mission has unresolved completion evidence"
 				result["completion_blockers"] = blockers
@@ -1506,6 +1523,7 @@ func readyDispatchTasks(db interface {
 		        SELECT 1 FROM native_worker_provisions p WHERE `+observedNativeWorkerBinding+`
 		        AND p.mission_id=m.id AND p.grant_version=?6 AND p.coordinator_session_id=?4)))
 		      AND `+noUnresolvedNativeGoalForRoute+`
+		      AND `+noUnresolvedNativeInterruptForRoute+`
 		      AND `+noWorkerDispatchHold+`
 		      AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.session_id=s.id AND a.state IN ('CLAIMED','ACTIVE','HANDOFF'))
 		  ))
@@ -2257,6 +2275,14 @@ func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 			err = errors.New("target has an unresolved native Goal edit")
 		}
 		return core.Assignment{}, "", "", err
+	}
+	var interruptResolved bool
+	if err := tx.QueryRow(`SELECT `+noUnresolvedNativeInterruptForRoute+` FROM sessions s WHERE s.id=? AND s.project_id=?`,
+		sessionID, projectID).Scan(&interruptResolved); err != nil {
+		return core.Assignment{}, "", "", err
+	}
+	if !interruptResolved {
+		return core.Assignment{}, "", "", errors.New("target has an unresolved native interruption")
 	}
 	if err := requireNativeRepairClearance(tx, taskID); err != nil {
 		return core.Assignment{}, "", "", err
