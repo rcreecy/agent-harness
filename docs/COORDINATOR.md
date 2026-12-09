@@ -14,6 +14,8 @@ agent-harness coordinator enable --project-root <project-root> --mission <missio
 
 Open the returned `coordinator_workspace` in Codex Desktop and review the workspace's MCP declaration. This one-time delegation allows chats opened in that trusted workspace to admit bounded tasks to the selected mission and set the project concurrency policy up to the granted ceiling. Use native Codex approval prompts where presented.
 
+After verified ACTIVE activation and both canaries, the operator can add `--dispatch-codex <absolute-codex-path>` when issuing the grant. The delegated `coordinator_reconcile` operation submits up to one eligible task in the granted mission per distinct request. Keep the same request ID when a response is lost.
+
 Run `coordinator status --project-root <project-root>` during maintenance to read the current grant version. Revoke that version before replacing the approved native coordinator. Replacing a grant generates a separate workspace and the previous connection loses its mutation rights. The project and enrollment identifiers in the grant are local delegation records.
 
 ## Initialization prompt
@@ -45,6 +47,7 @@ requires intervention and what evidence would resolve the gap.
 - “What can move forward while the integration task waits? Show the specific prerequisites.”
 - “Add a test task that depends on the parser change. Keep both tasks in this mission.”
 - “Raise the assignment cap to three for the next round. Preserve ownership of running work.”
+- “Reconcile the mission once and tell me which eligible task was submitted, if any.”
 - “I’m replacing the coordinator. Reconstruct our progress from Agent Harness and tell me what you can confirm.”
 - “Pause new dispatch and tell me which writers or native turns still need reconciliation.” Pause is an authorized operator action. Use the native Codex control for a running turn and the harness pause procedure for future dispatch. [Pause and recovery](OPERATIONS.md)
 

@@ -21,6 +21,7 @@ type Server struct {
 	Store            *store.Store
 	Project          string
 	Coordinator      *store.CoordinatorGrant
+	DispatchMission  func(requestID string) (map[string]any, error)
 	RuntimeID        string
 	ProcessID        int
 	ProcessStartedAt string
@@ -119,6 +120,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			map[string]interface{}{"name": "reconcile_get", "description": "List bounded READY work for the registered session role.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "limit": "string"}, "project_id", "session_id", "limit")},
 			map[string]interface{}{"name": "task_claim", "description": "Claim one READY task for an explicitly registered session with version and role fencing.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "session_id": "string", "expected_version": "string", "request_id": "string"}, "project_id", "task_id", "session_id", "expected_version", "request_id")},
 			map[string]interface{}{"name": "task_writer_heartbeat", "description": "Record a bounded heartbeat for the exact local MCP runtime that claimed an assignment; this never authorizes takeover.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id")},
+			map[string]interface{}{"name": "task_delivery_status", "description": "Read delivery state and queued message ID for an exact live assignment and outbox record.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id")},
 			map[string]interface{}{"name": "task_delivery_ack", "description": "Record a bounded observed native receipt for a submitted task directive; this is cooperative same-user evidence, not authentication.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "queued_message_id": "string", "receipt_digest": "string", "request_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id", "queued_message_id", "receipt_digest", "request_id")},
 			map[string]interface{}{"name": "status_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "task_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
@@ -168,7 +170,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			Arguments map[string]interface{}
 		}{Name: name, Arguments: arguments}
 		switch p.Name {
-		case "coordinator_context", "coordinator_task_admit", "coordinator_set_concurrency":
+		case "coordinator_context", "coordinator_task_admit", "coordinator_set_concurrency", "coordinator_reconcile":
 			return s.callCoordinatorTool(p.Name, argsRaw)
 		}
 		if s.Coordinator != nil && !coordinatorReadTool(p.Name) {
@@ -185,7 +187,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			snapshot.RedactSessionBindings()
 			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(snapshot)}}, "isError": false}, nil
 		}
-		if p.Name != "mission_continue" && p.Name != "session_register" && p.Name != "reconcile_get" && p.Name != "task_claim" && p.Name != "task_writer_heartbeat" && p.Name != "task_delivery_ack" && p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" && p.Name != "acceptance_evaluate" {
+		if p.Name != "mission_continue" && p.Name != "session_register" && p.Name != "reconcile_get" && p.Name != "task_claim" && p.Name != "task_writer_heartbeat" && p.Name != "task_delivery_status" && p.Name != "task_delivery_ack" && p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" && p.Name != "acceptance_evaluate" {
 			return nil, errors.New("tool is not available")
 		}
 		if err := validateArguments(p.Name, p.Arguments); err != nil {
@@ -284,7 +286,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			}
 			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(result)}}, "isError": false}, nil
 		}
-		if p.Name == "task_delivery_ack" {
+		if p.Name == "task_delivery_ack" || p.Name == "task_delivery_status" {
 			if project != s.Project {
 				return nil, errors.New("project_id must match the configured project")
 			}
@@ -295,6 +297,13 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 				return nil, errors.New("generation must be a positive integer")
 			}
 			outboxID, _ := p.Arguments["outbox_id"].(string)
+			if p.Name == "task_delivery_status" {
+				result, err := s.Store.DirectiveStatus(project, core.Assignment{TaskID: taskID, ID: assignmentID, Generation: generation, SessionID: sessionID}, outboxID)
+				if err != nil {
+					return nil, err
+				}
+				return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(result)}}, "isError": false}, nil
+			}
 			queuedMessageID, _ := p.Arguments["queued_message_id"].(string)
 			receiptDigest, _ := p.Arguments["receipt_digest"].(string)
 			requestID, _ := p.Arguments["request_id"].(string)
@@ -426,8 +435,12 @@ func validateArguments(tool string, args map[string]interface{}) error {
 			required[key] = true
 			allowed[key] = true
 		}
-	} else if tool == "task_delivery_ack" {
-		for _, key := range []string{"task_id", "assignment_id", "generation", "session_id", "outbox_id", "queued_message_id", "receipt_digest", "request_id"} {
+	} else if tool == "task_delivery_ack" || tool == "task_delivery_status" {
+		fields := []string{"task_id", "assignment_id", "generation", "session_id", "outbox_id"}
+		if tool == "task_delivery_ack" {
+			fields = append(fields, "queued_message_id", "receipt_digest", "request_id")
+		}
+		for _, key := range fields {
 			required[key] = true
 			allowed[key] = true
 		}

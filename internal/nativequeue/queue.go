@@ -40,6 +40,11 @@ type Result struct {
 }
 
 var queuedPattern = regexp.MustCompile(`Queued message ([^ ]+) for thread ([^ .]+)`)
+var threadIDPattern = regexp.MustCompile(`^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$`)
+
+func ValidThreadID(thread string) bool {
+	return threadIDPattern.MatchString(thread)
+}
 
 func Queue(ctx context.Context, codexPath, thread, message string) (Result, error) {
 	return queueWithRunner(ctx, codexPath, thread, message, func(ctx context.Context, path string, args []string) ([]byte, error) {
@@ -68,8 +73,8 @@ func queueWithRunner(ctx context.Context, codexPath, thread, message string, run
 	if strings.TrimSpace(codexPath) == "" || strings.TrimSpace(thread) == "" || strings.TrimSpace(message) == "" {
 		return Result{}, errors.New("codex path, thread and message are required")
 	}
-	if len(message) > 2000 || strings.ContainsAny(thread, "\r\n\\/\x00") {
-		return Result{}, errors.New("invalid native queue input")
+	if len(message) > 2000 || !ValidThreadID(thread) {
+		return Result{}, errors.New("native queue requires a thread UUID and a bounded directive")
 	}
 	data, err := runner(ctx, codexPath, []string{"queue", "--thread", thread, "--message", message})
 	result := Result{Output: strings.TrimSpace(string(data))}
@@ -77,7 +82,7 @@ func queueWithRunner(ctx context.Context, codexPath, thread, message string, run
 		return result, err
 	}
 	match := queuedPattern.FindStringSubmatch(result.Output)
-	if len(match) != 3 || match[2] != thread {
+	if len(match) != 3 || !strings.EqualFold(match[2], thread) {
 		return result, fmt.Errorf("native queue returned no verified queued message for target")
 	}
 	result.QueuedID = match[1]

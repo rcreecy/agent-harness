@@ -1,0 +1,89 @@
+package store
+
+import (
+	"database/sql"
+	"errors"
+	"time"
+
+	"agent-harness/internal/core"
+)
+
+func (s *Store) enrollProjectSessionRole(id, projectID, role string) error {
+	if id == "" || projectID == "" {
+		return errors.New("session and project are required")
+	}
+	role, err := core.NormalizeRole(role)
+	if err != nil {
+		return err
+	}
+	return s.WithDispatchLock(func() error {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		var previousProject sql.NullString
+		var previousStatus, previousRole string
+		err = tx.QueryRow(`SELECT project_id,status,role FROM sessions WHERE id=?`, id).
+			Scan(&previousProject, &previousStatus, &previousRole)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if previousProject.Valid && previousProject.String != projectID {
+			return errors.New("session is already bound to another project")
+		}
+		if previousProject.Valid && previousStatus == core.SessionEnrolled && previousRole == role {
+			return nil
+		}
+		if previousRole == core.RoleCoordinator || role == core.RoleCoordinator {
+			// Revocation also covers re-enrolling a legacy retired coordinator
+			// whose older retirement may have left a grant active on disk.
+			if err := revokeGrantForSession(tx, projectID, id, "coordinator enrollment changed"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(`INSERT INTO sessions(id,project_id,status,role,created_at) VALUES(?,?,'ENROLLED',?,?)
+			ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,status='ENROLLED',role=excluded.role`,
+			id, projectID, role, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+func (s *Store) retireProjectSession(projectID, sessionID string) error {
+	return s.WithDispatchLock(func() error {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		result, err := tx.Exec(`UPDATE sessions SET status=? WHERE id=? AND project_id=?`, core.SessionRetired, sessionID, projectID)
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count != 1 {
+			return errors.New("session is not enrolled for project")
+		}
+		if err := revokeGrantForSession(tx, projectID, sessionID, "coordinator session retired"); err != nil {
+			return err
+		}
+		return tx.Commit()
+	})
+}
+
+func revokeGrantForSession(tx *sql.Tx, projectID, sessionID, reason string) error {
+	grant, err := readCoordinatorGrant(tx, projectID)
+	if err != nil {
+		return err
+	}
+	if !grant.Active || grant.SessionID != sessionID {
+		return nil
+	}
+	_, err = revokeCoordinatorGrant(tx, grant, reason)
+	return err
+}

@@ -8,11 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"path/filepath"
 	"slices"
 	"time"
 	"unicode/utf8"
 
 	"agent-harness/internal/core"
+	"agent-harness/internal/nativecontrol"
 )
 
 const coordinatorGrantKey = "coordinator_grant/"
@@ -20,12 +22,13 @@ const coordinatorGrantKey = "coordinator_grant/"
 // CoordinatorGrant records operator delegation for the configured local
 // control process. It is a policy record and carries no authentication secret.
 type CoordinatorGrant struct {
-	ProjectID      string `json:"project_id"`
-	MissionID      string `json:"mission_id,omitempty"`
-	SessionID      string `json:"session_id,omitempty"`
-	Version        int    `json:"version"`
-	MaxConcurrency int    `json:"max_concurrency,omitempty"`
-	Active         bool   `json:"active"`
+	ProjectID       string `json:"project_id"`
+	MissionID       string `json:"mission_id,omitempty"`
+	SessionID       string `json:"session_id,omitempty"`
+	Version         int    `json:"version"`
+	MaxConcurrency  int    `json:"max_concurrency,omitempty"`
+	Active          bool   `json:"active"`
+	CodexExecutable string `json:"codex_executable,omitempty"`
 }
 
 // CoordinatorGrant returns the persisted grant. A project without a grant has
@@ -41,7 +44,7 @@ func readCoordinatorGrant(db interface {
 	QueryRow(string, ...any) *sql.Row
 }, projectID string) (CoordinatorGrant, error) {
 	var raw sql.NullString
-	err := db.QueryRow(`SELECT CASE WHEN length(CAST(value AS BLOB))<=8192 THEN value END
+	err := db.QueryRow(`SELECT CASE WHEN length(CAST(value AS BLOB))<=16384 THEN value END
 		FROM runtime_state WHERE key=?`, coordinatorGrantKey+projectID).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CoordinatorGrant{ProjectID: projectID}, nil
@@ -52,7 +55,8 @@ func readCoordinatorGrant(db interface {
 	var grant CoordinatorGrant
 	if !raw.Valid || json.Unmarshal([]byte(raw.String), &grant) != nil || Marshal(grant) != raw.String ||
 		grant.ProjectID != projectID || grant.Version < 1 || grant.MaxConcurrency < 1 || grant.MaxConcurrency > instanceConcurrencyLimit ||
-		validateCoordinatorIdentifier("mission", grant.MissionID) != nil || validateCoordinatorIdentifier("session", grant.SessionID) != nil {
+		validateCoordinatorIdentifier("mission", grant.MissionID) != nil || validateCoordinatorIdentifier("session", grant.SessionID) != nil ||
+		(grant.CodexExecutable != "" && (len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) {
 		return CoordinatorGrant{}, errors.New("stored coordinator grant is invalid")
 	}
 	return grant, nil
@@ -61,6 +65,19 @@ func readCoordinatorGrant(db interface {
 // IssueCoordinatorGrant replaces any previous grant for the project with a
 // new generation. The operator supplies the expected current version.
 func (s *Store) IssueCoordinatorGrant(projectID, missionID, sessionID string, expectedVersion, maxConcurrency int) (CoordinatorGrant, error) {
+	return s.issueCoordinatorGrant(projectID, missionID, sessionID, expectedVersion, maxConcurrency, "")
+}
+
+// IssueCoordinatorDispatchGrant adds explicit authority to send one bounded
+// native task directive at a time through the approved local Codex executable.
+func (s *Store) IssueCoordinatorDispatchGrant(projectID, missionID, sessionID string, expectedVersion, maxConcurrency int, codexExecutable string) (CoordinatorGrant, error) {
+	if codexExecutable == "" {
+		return CoordinatorGrant{}, errors.New("native dispatch requires a local Codex executable")
+	}
+	return s.issueCoordinatorGrant(projectID, missionID, sessionID, expectedVersion, maxConcurrency, codexExecutable)
+}
+
+func (s *Store) issueCoordinatorGrant(projectID, missionID, sessionID string, expectedVersion, maxConcurrency int, codexExecutable string) (CoordinatorGrant, error) {
 	for _, field := range []struct{ name, value string }{{"project", projectID}, {"mission", missionID}, {"session", sessionID}} {
 		if err := validateCoordinatorIdentifier(field.name, field.value); err != nil {
 			return CoordinatorGrant{}, err
@@ -69,29 +86,43 @@ func (s *Store) IssueCoordinatorGrant(projectID, missionID, sessionID string, ex
 	if expectedVersion < 0 || maxConcurrency < 1 || maxConcurrency > instanceConcurrencyLimit {
 		return CoordinatorGrant{}, errors.New("coordinator grant requires a nonnegative expected version and a concurrency ceiling from 1 through 4")
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return CoordinatorGrant{}, err
-	}
-	defer tx.Rollback()
-	current, err := readCoordinatorGrant(tx, projectID)
-	if err != nil {
-		return CoordinatorGrant{}, err
-	}
-	if current.Version != expectedVersion {
-		return CoordinatorGrant{}, core.ErrStaleVersion
-	}
-	if current.Version == math.MaxInt {
-		return CoordinatorGrant{}, errors.New("coordinator grant version is exhausted")
-	}
-	grant := CoordinatorGrant{ProjectID: projectID, MissionID: missionID, SessionID: sessionID, Version: current.Version + 1, MaxConcurrency: maxConcurrency, Active: true}
-	if _, err := coordinatorMission(tx, grant); err != nil {
-		return CoordinatorGrant{}, err
-	}
-	if err := commitCoordinatorGrant(tx, grant, "COORDINATOR_GRANT_ISSUED"); err != nil {
-		return CoordinatorGrant{}, err
-	}
-	return grant, nil
+	var result CoordinatorGrant
+	err := s.WithDispatchLock(func() error {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		current, err := readCoordinatorGrant(tx, projectID)
+		if err != nil {
+			return err
+		}
+		if current.Version != expectedVersion {
+			return core.ErrStaleVersion
+		}
+		if current.Version == math.MaxInt {
+			return errors.New("coordinator grant version is exhausted")
+		}
+		grant := CoordinatorGrant{ProjectID: projectID, MissionID: missionID, SessionID: sessionID, Version: current.Version + 1,
+			MaxConcurrency: maxConcurrency, Active: true, CodexExecutable: codexExecutable}
+		if _, err := coordinatorMission(tx, grant); err != nil {
+			return err
+		}
+		if codexExecutable != "" {
+			if err := nativecontrol.ValidateExecutable(codexExecutable); err != nil {
+				return err
+			}
+		}
+		if err := writeCoordinatorGrant(tx, grant, "COORDINATOR_GRANT_ISSUED", "operator delegation"); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		result = grant
+		return nil
+	})
+	return result, err
 }
 
 // RevokeCoordinatorGrant fences already launched control processes. It remains
@@ -100,43 +131,58 @@ func (s *Store) RevokeCoordinatorGrant(projectID string, expectedVersion int) (C
 	if err := validateCoordinatorIdentifier("project", projectID); err != nil {
 		return CoordinatorGrant{}, err
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return CoordinatorGrant{}, err
-	}
-	defer tx.Rollback()
-	grant, err := readCoordinatorGrant(tx, projectID)
-	if err != nil {
-		return CoordinatorGrant{}, err
-	}
-	if grant.Version != expectedVersion {
-		return CoordinatorGrant{}, core.ErrStaleVersion
-	}
-	if !grant.Active {
-		return grant, nil
-	}
+	var result CoordinatorGrant
+	err := s.WithDispatchLock(func() error {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		grant, err := readCoordinatorGrant(tx, projectID)
+		if err != nil {
+			return err
+		}
+		if grant.Version != expectedVersion {
+			return core.ErrStaleVersion
+		}
+		if !grant.Active {
+			result = grant
+			return nil
+		}
+		grant, err = revokeCoordinatorGrant(tx, grant, "operator revocation")
+		if err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		result = grant
+		return nil
+	})
+	return result, err
+}
+
+func revokeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, reason string) (CoordinatorGrant, error) {
 	if grant.Version == math.MaxInt {
 		return CoordinatorGrant{}, errors.New("coordinator grant version is exhausted")
 	}
 	grant.Active = false
 	grant.Version++
-	if err := commitCoordinatorGrant(tx, grant, "COORDINATOR_GRANT_REVOKED"); err != nil {
+	if err := writeCoordinatorGrant(tx, grant, "COORDINATOR_GRANT_REVOKED", reason); err != nil {
 		return CoordinatorGrant{}, err
 	}
 	return grant, nil
 }
 
-func commitCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind string) error {
+func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason string) error {
 	if _, err := tx.Exec(`INSERT INTO runtime_state(key,value) VALUES(?,?)
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, coordinatorGrantKey+grant.ProjectID, Marshal(grant)); err != nil {
 		return err
 	}
-	if err := insertMissionEvent(tx, grant.MissionID, kind, map[string]any{
+	return insertMissionEvent(tx, grant.MissionID, kind, map[string]any{
 		"project_id": grant.ProjectID, "session_id": grant.SessionID, "grant_version": grant.Version, "max_concurrency": grant.MaxConcurrency,
-	}); err != nil {
-		return err
-	}
-	return tx.Commit()
+		"reason": reason, "native_dispatch_enabled": grant.Active && grant.CodexExecutable != "",
+	})
 }
 
 // ValidateCoordinatorGrant checks a launch-time grant. Every control mutation
@@ -166,6 +212,37 @@ func requireCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant) (core.Mission, 
 		return core.Mission{}, errors.New("active coordinator grant does not match the configured binding")
 	}
 	return coordinatorMission(tx, current)
+}
+
+// requireCoordinatorDispatch validates authority in the decision or claim
+// transaction. A nonempty task ID must belong to the granted mission.
+func requireCoordinatorDispatch(tx *sql.Tx, grant CoordinatorGrant, taskID string) error {
+	mission, err := requireCoordinatorGrant(tx, grant)
+	if err != nil {
+		return err
+	}
+	if grant.CodexExecutable == "" {
+		return errors.New("coordinator grant does not authorize native dispatch")
+	}
+	if err := nativecontrol.ValidateExecutable(grant.CodexExecutable); err != nil {
+		return err
+	}
+	if taskID == "" {
+		return nil
+	}
+	if err := validateCoordinatorIdentifier("task", taskID); err != nil {
+		return err
+	}
+	var scoped bool
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks t JOIN missions m ON m.id=t.mission_id
+		WHERE t.id=? AND m.id=? AND m.project_id=?)`, taskID, mission.MissionID, mission.ProjectID).Scan(&scoped)
+	if err != nil {
+		return err
+	}
+	if !scoped {
+		return errors.New("coordinator grant does not authorize this task")
+	}
+	return nil
 }
 
 func coordinatorMission(tx *sql.Tx, grant CoordinatorGrant) (core.Mission, error) {

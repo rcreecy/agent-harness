@@ -66,6 +66,7 @@ type Manifest struct {
 	TaskCanaryAssignID   string   `json:"task_canary_assignment_id,omitempty"`
 	TaskCanaryOutboxID   string   `json:"task_canary_outbox_id,omitempty"`
 	TaskCanaryQueueID    string   `json:"task_canary_queue_id,omitempty"`
+	TaskCanaryWakeID     string   `json:"task_canary_wake_id,omitempty"`
 	TaskCanaryVerified   bool     `json:"task_canary_verified"`
 	LoopScheduleID       string   `json:"loop_schedule_id,omitempty"`
 	LoopScheduleRevision int      `json:"loop_schedule_revision,omitempty"`
@@ -487,6 +488,17 @@ func StartCanary(m Manifest, confirm bool) (Manifest, scheduler.Result, error) {
 	if m.CanaryScheduleID != "" && !m.CanaryVerified {
 		return m, scheduler.Result{}, errors.New("canary already pending; verify or reconcile the existing registration")
 	}
+	if m.TaskCanaryOutboxID != "" {
+		db, err := store.OpenReadOnly(filepath.Join(m.StateRoot, "agent-harness.db"))
+		if err != nil {
+			return m, scheduler.Result{}, err
+		}
+		status, err := db.HistoricalDirectiveStatus(m.ProjectID, taskCanaryAssignment(m), m.TaskCanaryOutboxID)
+		_ = db.Close()
+		if err != nil || (status["state"] != "DELIVERED" && status["state"] != "RECONCILED_UNKNOWN") {
+			return m, scheduler.Result{}, errors.New("reconcile the existing task canary before opening a new wake cycle")
+		}
+	}
 	instance := filepath.Base(m.ProjectRoot)
 	nowUTC := time.Now().UTC()
 	spec := scheduler.TriggerSpec{Instance: instance, Project: m.ProjectID, Mission: "activation-canary", TriggerID: "activation-canary-" + fmt.Sprint(m.Revision+1), Generation: 1, Thread: m.CoordinatorSession, Earliest: nowUTC.Add(10 * time.Second), Expires: nowUTC.Add(5 * time.Minute)}
@@ -498,6 +510,12 @@ func StartCanary(m Manifest, confirm bool) (Manifest, scheduler.Result, error) {
 	}
 	m.CanaryScheduleID = result.ID
 	m.CanaryVerified = false
+	m.TaskCanaryTaskID = ""
+	m.TaskCanaryAssignID = ""
+	m.TaskCanaryOutboxID = ""
+	m.TaskCanaryQueueID = ""
+	m.TaskCanaryWakeID = ""
+	m.TaskCanaryVerified = false
 	m.DispatchMode = "CANARY"
 	m.Revision++
 	m.UpdatedAt = now()
@@ -630,105 +648,147 @@ func VerifyCanary(m Manifest, evidence string, confirm bool) (Manifest, schedule
 }
 
 func StartTaskCanary(m Manifest, codexPath string, confirm bool) (Manifest, nativequeue.Result, error) {
+	return startTaskCanary(m, codexPath, confirm, true, nativequeue.Queue)
+}
+
+func startTaskCanary(m Manifest, codexPath string, confirm, requireNativeID bool, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (Manifest, nativequeue.Result, error) {
 	if !confirm {
 		return m, nativequeue.Result{}, errors.New("explicit confirmation is required")
 	}
-	if !m.CanaryVerified || m.DispatchMode != "CANARY" {
-		return m, nativequeue.Result{}, errors.New("task canary requires a verified native-wake canary")
-	}
-	if m.TaskCanaryOutboxID != "" && !m.TaskCanaryVerified {
-		return m, nativequeue.Result{}, errors.New("task canary already pending; verify or reconcile the existing delivery")
-	}
-	coordinatorSession, err := discoverCoordinatorSession(m)
-	if err != nil {
-		return m, nativequeue.Result{}, errors.New("task canary blocked: coordinator session is missing")
-	}
-	m.CoordinatorSession = coordinatorSession
 	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
 	if err != nil {
 		return m, nativequeue.Result{}, err
 	}
-	mission, task, assignment, err := db.CreateCanary(m.ProjectID, m.CoordinatorSession)
-	if err != nil {
-		_ = db.Close()
-		return m, nativequeue.Result{}, err
-	}
-	outboxID, err := db.QueueTaskDirective(assignment, m.ProjectID)
-	if err != nil {
-		_ = db.Close()
-		return m, nativequeue.Result{}, err
-	}
-	directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;mission=%s;task=%s;assignment=%s;generation=%d;objective=read-only task canary;next=perform one bounded read-only reconciliation and reply AGENT_HARNESS_TASK_CANARY_OK;do not modify files or dispatch work", m.ProjectID, mission.MissionID, task.ID, assignment.ID, assignment.Generation)
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	queueResult, queueErr := nativequeue.Queue(ctx, codexPath, m.CoordinatorSession, directive)
-	cancel()
-	if queueErr != nil {
-		stateErr := db.SetOutboxState(outboxID, "UNKNOWN")
-		closeErr := db.Close()
-		if stateErr != nil {
-			return m, queueResult, fmt.Errorf("task canary queue failed and outbox state is unresolved: %w", stateErr)
+	defer db.Close()
+	var queued nativequeue.Result
+	err = db.WithDispatchLock(func() error {
+		path := filepath.Join(m.StateRoot, "manifest.json")
+		current, err := readManifest(path)
+		if err != nil {
+			return err
 		}
-		if closeErr != nil {
-			return m, queueResult, closeErr
+		if current.ProjectID != m.ProjectID || !samePath(current.StateRoot, m.StateRoot) ||
+			current.CanaryScheduleID != m.CanaryScheduleID || current.CoordinatorSession != m.CoordinatorSession {
+			return errors.New("canary activation binding changed")
 		}
-		return m, queueResult, queueErr
-	}
-	if err := db.SetOutboxSubmittedUnknown(outboxID, queueResult.QueuedID); err != nil {
-		_ = db.Close()
-		return m, queueResult, err
-	}
-	if err := db.Close(); err != nil {
-		return m, queueResult, err
-	}
-	m.TaskCanaryTaskID = task.ID
-	m.TaskCanaryAssignID = assignment.ID
-	m.TaskCanaryOutboxID = outboxID
-	m.TaskCanaryQueueID = queueResult.QueuedID
-	m.TaskCanaryVerified = false
-	m.Revision++
-	m.UpdatedAt = now()
-	if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m); err != nil {
-		return m, queueResult, err
-	}
-	return m, queueResult, nil
+		m = current
+		if !m.CanaryVerified || m.DispatchMode != "CANARY" || m.CanaryScheduleID == "" || m.CoordinatorSession == "" {
+			return errors.New("task canary requires a verified native-wake canary and an enrolled coordinator")
+		}
+		coordinator, err := dispatchCoordinator(db, m)
+		if err != nil {
+			return err
+		}
+		if requireNativeID && !nativequeue.ValidThreadID(coordinator) {
+			return errors.New("task canary requires the coordinator's native thread UUID")
+		}
+		if m.TaskCanaryOutboxID != "" {
+			if m.TaskCanaryWakeID != m.CanaryScheduleID {
+				return errors.New("previous task canary is not bound to the current wake cycle")
+			}
+			queued.QueuedID = m.TaskCanaryQueueID
+			if queued.QueuedID != "" {
+				return nil
+			}
+			receipt, err := db.HistoricalDirectiveStatus(m.ProjectID, taskCanaryAssignment(m), m.TaskCanaryOutboxID)
+			if err != nil || receipt["queued_message_id"] == "" {
+				return errors.New("existing task canary requires delivery reconciliation")
+			}
+			queued.QueuedID = receipt["queued_message_id"]
+			m.TaskCanaryQueueID = queued.QueuedID
+			return writeManifest(path, m)
+		}
+		reservation, err := db.ReserveTaskCanary(m.ProjectID, coordinator, m.CanaryScheduleID)
+		if err != nil {
+			return err
+		}
+		m.TaskCanaryTaskID = reservation.TaskID
+		m.TaskCanaryAssignID = reservation.AssignmentID
+		m.TaskCanaryOutboxID = reservation.OutboxID
+		m.TaskCanaryWakeID = m.CanaryScheduleID
+		m.TaskCanaryVerified = false
+		m.Revision++
+		m.UpdatedAt = now()
+		if err := writeManifest(path, m); err != nil {
+			return err
+		}
+		if !reservation.Fresh {
+			return errors.New("task canary reservation recovered; reconcile its existing effect")
+		}
+		directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;mission=%s;task=%s;assignment=%s;generation=%d;session=%s;outbox=%s;objective=read-only task canary;next=perform one bounded read-only reconciliation and reply AGENT_HARNESS_TASK_CANARY_OK;do not modify files or dispatch work",
+			m.ProjectID, reservation.MissionID, reservation.TaskID, reservation.AssignmentID, reservation.Generation, coordinator, reservation.OutboxID)
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		queued, err = queue(ctx, codexPath, coordinator, directive)
+		if err != nil {
+			return errors.Join(err, db.SetOutboxState(reservation.OutboxID, "UNKNOWN"))
+		}
+		if err := db.SetOutboxSubmittedUnknown(reservation.OutboxID, queued.QueuedID); err != nil {
+			return err
+		}
+		m.TaskCanaryQueueID = queued.QueuedID
+		return writeManifest(path, m)
+	})
+	return m, queued, err
 }
 
 func VerifyTaskCanary(m Manifest, evidence string, confirm bool) (Manifest, error) {
 	if !confirm {
 		return m, errors.New("explicit confirmation is required")
 	}
-	if m.TaskCanaryOutboxID == "" || m.TaskCanaryQueueID == "" {
-		return m, errors.New("no task canary delivery is pending")
-	}
-	if !validTaskCanaryEvidence(m, evidence) {
-		return m, errors.New("task canary evidence must include the exact coordinator session, success marker, and queued message ID")
-	}
-	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	db, err := store.OpenReadOnly(filepath.Join(m.StateRoot, "agent-harness.db"))
 	if err != nil {
 		return m, err
 	}
-	if err := db.SetOutboxState(m.TaskCanaryOutboxID, "DELIVERED_UNKNOWN"); err != nil {
-		_ = db.Close()
-		return m, err
-	}
-	if err := db.Close(); err != nil {
-		return m, err
-	}
-	m.TaskCanaryVerified = true
-	m.Revision++
-	m.UpdatedAt = now()
-	return m, writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m)
+	defer db.Close()
+	err = db.WithDispatchLock(func() error {
+		path := filepath.Join(m.StateRoot, "manifest.json")
+		current, err := readManifest(path)
+		if err != nil {
+			return err
+		}
+		if current.ProjectID != m.ProjectID || !samePath(current.StateRoot, m.StateRoot) ||
+			current.CanaryScheduleID != m.CanaryScheduleID || current.TaskCanaryOutboxID != m.TaskCanaryOutboxID {
+			return errors.New("task canary binding changed")
+		}
+		m = current
+		if m.TaskCanaryOutboxID == "" || m.TaskCanaryQueueID == "" {
+			return errors.New("no task canary delivery is pending")
+		}
+		if m.TaskCanaryWakeID != "" && m.TaskCanaryWakeID != m.CanaryScheduleID {
+			return errors.New("task canary belongs to a different wake cycle")
+		}
+		if !validTaskCanaryEvidence(m, evidence) {
+			return errors.New("task canary evidence must include the exact coordinator session, success marker, and queued message ID")
+		}
+		status, err := db.HistoricalDirectiveStatus(m.ProjectID, taskCanaryAssignment(m), m.TaskCanaryOutboxID)
+		if err != nil || status["queued_message_id"] != m.TaskCanaryQueueID {
+			return errors.New("task canary queue readback could not be verified")
+		}
+		if m.TaskCanaryVerified {
+			return nil
+		}
+		m.TaskCanaryVerified = true
+		m.Revision++
+		m.UpdatedAt = now()
+		return writeManifest(path, m)
+	})
+	return m, err
+}
+
+func taskCanaryAssignment(m Manifest) core.Assignment {
+	return core.Assignment{ID: m.TaskCanaryAssignID, TaskID: m.TaskCanaryTaskID, SessionID: m.CoordinatorSession, Generation: 1}
 }
 
 func Reconcile(m Manifest, codexPath string, limit int, confirm bool) (map[string]any, error) {
-	return reconcileWithQueueForMissionTask(m, "", "", 0, codexPath, limit, confirm, nativequeue.Queue)
+	return reconcileWithQueueForMissionTask(m, "", "", 0, codexPath, limit, confirm, true, nil, nativequeue.Queue)
 }
 
 func reconcileWithQueue(m Manifest, codexPath string, limit int, confirm bool, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
-	return reconcileWithQueueForMissionTask(m, "", "", 0, codexPath, limit, confirm, queue)
+	return reconcileWithQueueForMissionTask(m, "", "", 0, codexPath, limit, confirm, false, nil, queue)
 }
 
-func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID string, selectedVersion int, codexPath string, limit int, confirm bool, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
+func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID string, selectedVersion int, codexPath string, limit int, confirm, requireNativeID bool, grant *store.CoordinatorGrant, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
 	if !confirm {
 		return nil, errors.New("explicit confirmation is required")
 	}
@@ -771,11 +831,25 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 				continue
 			}
 		}
+		if requireNativeID && !nativequeue.ValidThreadID(targetSession) {
+			results = append(results, map[string]any{"task_id": task.ID, "state": "UNAVAILABLE", "error": "target is not enrolled with a native thread UUID"})
+			continue
+		}
 		requestID := "reconcile/" + fmt.Sprint(m.Revision) + "/" + task.ID + "/" + fmt.Sprint(task.Version)
 		var result map[string]any
 		stopAfter := false
 		if err := db.WithDispatchLock(func() error {
-			assignment, outboxID, objective, claimErr := db.ClaimAndQueueTaskDirective(task.ID, targetSession, m.ProjectID, task.Version, requestID)
+			if err := db.RequireEnrolledRole(m.ProjectID, coordinatorSession, core.RoleCoordinator); err != nil {
+				return err
+			}
+			var assignment core.Assignment
+			var outboxID, objective string
+			var claimErr error
+			if grant == nil {
+				assignment, outboxID, objective, claimErr = db.ClaimAndQueueTaskDirective(task.ID, targetSession, m.ProjectID, task.Version, requestID)
+			} else {
+				assignment, outboxID, objective, claimErr = db.ClaimAndQueueDelegatedTaskDirective(*grant, task.ID, targetSession, task.Version, requestID)
+			}
 			if claimErr != nil {
 				result = map[string]any{"task_id": task.ID, "state": "SKIPPED", "error": claimErr.Error()}
 				return nil
@@ -784,7 +858,7 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 			if len(safeObjective) > 500 {
 				safeObjective = safeObjective[:500]
 			}
-			directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;task=%s;assignment=%s;generation=%d;objective=%s;next=perform the bounded assigned work and report through Agent Harness MCP;do not dispatch additional work", m.ProjectID, task.ID, assignment.ID, assignment.Generation, safeObjective)
+			directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;task=%s;assignment=%s;generation=%d;session=%s;outbox=%s;objective=%s;next=check task_delivery_status and acknowledge matching receipt when available, perform the bounded assigned work, report through Agent Harness MCP, and do not dispatch additional work", m.ProjectID, task.ID, assignment.ID, assignment.Generation, assignment.SessionID, outboxID, safeObjective)
 			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			queueResult, queueErr := queue(ctx, codexPath, targetSession, directive)
 			cancel()
@@ -826,6 +900,22 @@ func dispatchCoordinator(db *store.Store, m Manifest) (string, error) {
 // decision selects a READY successor, performs one bounded native dispatch.
 // Unknown delivery is returned to the operator; it is never retried here.
 func ContinueMission(m Manifest, missionID, requestID, codexPath string, confirm bool) (map[string]any, error) {
+	return continueMission(m, missionID, requestID, codexPath, confirm, nil, nativequeue.Queue)
+}
+
+func ContinueDelegatedMission(m Manifest, grant store.CoordinatorGrant, requestID string) (map[string]any, error) {
+	return continueDelegatedMission(m, grant, requestID, nativequeue.Queue)
+}
+
+func continueDelegatedMission(m Manifest, grant store.CoordinatorGrant, requestID string, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
+	if m.ProjectID != grant.ProjectID || m.CoordinatorSession != grant.SessionID ||
+		!m.CanaryVerified || !m.TaskCanaryVerified || m.NativeDelivery != "PASS" || m.Scheduler != "PASS" {
+		return nil, errors.New("delegated dispatch requires the bound coordinator and verified native activation")
+	}
+	return continueMission(m, grant.MissionID, requestID, grant.CodexExecutable, true, &grant, queue)
+}
+
+func continueMission(m Manifest, missionID, requestID, codexPath string, confirm bool, grant *store.CoordinatorGrant, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
 	if !confirm {
 		return nil, errors.New("explicit confirmation is required")
 	}
@@ -850,7 +940,12 @@ func ContinueMission(m Manifest, missionID, requestID, codexPath string, confirm
 		_ = db.Close()
 		return nil, err
 	}
-	decision, err := db.ContinueNativeMission(m.ProjectID, missionID, requestID, coordinatorSession)
+	var decision map[string]any
+	if grant == nil {
+		decision, err = db.ContinueNativeMission(m.ProjectID, missionID, requestID, coordinatorSession)
+	} else {
+		decision, err = db.ContinueDelegatedNativeMission(*grant, requestID)
+	}
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -869,7 +964,7 @@ func ContinueMission(m Manifest, missionID, requestID, codexPath string, confirm
 	if err != nil || taskVersion < 1 || taskID == "" {
 		return nil, errors.New("continuation has no valid selected task version")
 	}
-	dispatch, err := reconcileWithQueueForMissionTask(m, missionID, taskID, taskVersion, codexPath, 1, confirm, nativequeue.Queue)
+	dispatch, err := reconcileWithQueueForMissionTask(m, missionID, taskID, taskVersion, codexPath, 1, confirm, true, grant, queue)
 	if err != nil {
 		return nil, err
 	}

@@ -30,9 +30,12 @@ Transport supplies its observed caller/session binding separately from payload; 
 | `agent-harness project register --config <file>` | Local operator-controlled registration; verify roots, policy and uniqueness; no global enrollment |
 | `agent-harness mission admit --file <file>` | Validate explicit contract, dependency DAG, finite grants and budgets; no authority inferred from file alone |
 | `agent-harness task admit --project <id> --objective <text> --gate <id> --confirm` | Admit a standalone task or use `--mission <id>` to append to an existing open mission. Repeat `--depends-on <task-id>` for existing tasks in that mission. The task remains PENDING until all prerequisites are accepted. |
+| `agent-harness task block|unblock --project <id> --task <id> --expected-version <version> --confirm` | Block an unassigned task with a cause, detail and unblock condition. Unblock on recorded resolution and evaluate the current prerequisites. |
+| `agent-harness task prioritize --project <id> --task <id> --expected-version <version> --priority <number> --confirm` | Change a pending or ready task's priority. Higher priorities are selected first among eligible work. |
 | `agent-harness policy get --project <id>` | Read configured concurrency and policy version. |
 | `agent-harness policy set-concurrency --project <id> --expected-version <version> --limit <1-4> --confirm` | Change the limit for future assignment claims. A lower limit preserves existing owners. |
 | `agent-harness coordinator status|enable|revoke --project-root <path>` | Inspect, issue, or revoke explicit delegation. Enable takes one existing mission, a concurrency ceiling, the current grant version, and confirmation. Revoke takes the current grant version and confirmation. |
+| `agent-harness session native-status --project-root <path> --session <uuid> --socket <path>` | Read exact native thread and Goal state through an explicitly supplied local socket. Require project enrollment and matching runtime workspace. |
 | `agent-harness session enroll ...` | Explicit operator enrollment of observed native session and allowed role; reconcile actual runtime identity before use |
 | `session_register` | Cooperative provisional session/role registration; never authenticates identity or grants production trust |
 | `agent-harness reconcile --project <id> --trigger <id>` | Bounded idempotent pass; no new grant; manual or verified scheduler-triggered |
@@ -56,11 +59,13 @@ Use protocol-compatible names such as `mission_get` (not arbitrary punctuation) 
 | `coordinator_context` | Read, delegated connection | No arguments. Returns the configured project and mission, grant version, ceiling and current availability. |
 | `coordinator_task_admit` | Mutate, delegated connection | Bounded objective, required gate, role, request ID and optional same-mission prerequisites. Validates the current grant. Identical replay returns the original task under a current grant for that mission. |
 | `coordinator_set_concurrency` | Mutate, delegated connection | Expected policy version and limit within the current grant ceiling. Applies to future assignments. |
+| `coordinator_reconcile` | Mutate, explicit native delegation | Request ID. With verified ACTIVE activation, select and submit at most one eligible directive within the granted mission. Recheck the native grant before claim and preserve uncertain effects. |
 | `mission_get` | Read | project/mission ID -> versioned contract, constraints, concise state |
 | `task_get` | Read | task ID -> gates, ownership, checkpoint, blockers |
 | `status_get` | Read | project ID -> compact status and confidence |
 | `task_claim` | Mutate | task + expected version + observed session binding -> assignment/generation, or conflict |
-| `task_delivery_ack` | Mutate | project/task/assignment/generation/session + outbox/queued-message IDs + bounded receipt digest + request ID -> `DELIVERED`, only from `SUBMITTED_UNKNOWN`; identical retries replay |
+| `task_delivery_status` | Read | Exact live assignment, session, generation and outbox binding → delivery state and queued ID when available. |
+| `task_delivery_ack` | Mutate | Exact project/task/assignment/generation/session/outbox/queued-message IDs, bounded receipt digest, and request ID → `DELIVERED` from `SUBMITTED_UNKNOWN` or legacy `DELIVERED_UNKNOWN`. Identical requests replay. |
 | `task_writer_heartbeat` | Mutate | assignment/generation/session + local MCP runtime identity -> bounded last-seen writer record; never grants takeover or proves another writer stopped |
 | `task_checkpoint` | Mutate | assignment/generation + snapshot/evidence/remaining gates/next action -> checkpoint ID |
 | `task_handoff` | Mutate | assignment/generation + revision + checkpoint -> transition to verifying, release cooperative writer ownership |

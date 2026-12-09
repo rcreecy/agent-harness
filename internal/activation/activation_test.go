@@ -633,6 +633,138 @@ func TestOverlappingReconcileClaimsAndQueuesOnce(t *testing.T) {
 	}
 }
 
+func TestDelegatedNativeContinuationSubmitsOnceAndHonorsRevocation(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	m, err := Setup(t.TempDir(), "disposable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.CoordinatorSession = core.NewID()
+	m.DispatchMode = "ACTIVE"
+	m.RollbackOwner = "operator;procedure=pause"
+	m.CanaryVerified, m.TaskCanaryVerified = true, true
+	m.NativeDelivery, m.Scheduler = "PASS", "PASS"
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.EnrollSessionForProject(m.CoordinatorSession, m.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	mission, task, err := db.AdmitProjectTask(m.ProjectID, "delegated delivery fixture", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, foreign, err := db.AdmitProjectTask(m.ProjectID, "another mission", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorDispatchGrant(m.ProjectID, mission.MissionID, m.CoordinatorSession, 0, 2, executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sends := 0
+	queue := func(_ context.Context, path, target, directive string) (nativequeue.Result, error) {
+		sends++
+		if path != executable || target != m.CoordinatorSession || !strings.Contains(directive, task.ID) {
+			t.Fatalf("delegated dispatch changed its scope: %s %s %s", path, target, directive)
+		}
+		return nativequeue.Result{QueuedID: "fixture-queue"}, nil
+	}
+	for range 2 {
+		if _, err := continueDelegatedMission(m, grant, "logical-wake", queue); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := db.RevokeCoordinatorGrant(m.ProjectID, grant.Version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := continueDelegatedMission(m, grant, "after-revocation", queue); err == nil {
+		t.Fatal("revoked coordinator reached native dispatch")
+	}
+	status, err := db.StatusForProject(foreign.ID, m.ProjectID)
+	if err != nil || sends != 1 || status["state"] != core.Ready {
+		t.Fatalf("unexpected effect after replay or revoke: sends=%d %v %v", sends, status, err)
+	}
+}
+
+func TestTaskCanaryReplaysWithoutAnotherNativeSend(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		name := "submitted"
+		if fail {
+			name = "unknown"
+		}
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("LOCALAPPDATA", t.TempDir())
+			m, err := Setup(t.TempDir(), "disposable")
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.CoordinatorSession = "test-coordinator"
+			m.CanaryVerified = true
+			m.CanaryScheduleID = "disposable-observed-wake"
+			m.DispatchMode = "CANARY"
+			db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			if err := db.EnrollSessionForProject(m.CoordinatorSession, m.ProjectID); err != nil {
+				t.Fatal(err)
+			}
+			if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m); err != nil {
+				t.Fatal(err)
+			}
+			nativeCalls := 0
+			queue := func(_ context.Context, _, target, directive string) (nativequeue.Result, error) {
+				nativeCalls++
+				if target != "test-coordinator" || !strings.Contains(directive, ";outbox=") {
+					t.Fatalf("canary omitted native binding: %q", directive)
+				}
+				if fail {
+					return nativequeue.Result{}, errors.New("simulated lost response")
+				}
+				return nativequeue.Result{QueuedID: "message-1"}, nil
+			}
+			first, _, err := startTaskCanary(m, "codex.exe", true, false, queue)
+			if (err != nil) != fail {
+				t.Fatalf("initial outcome: %v", err)
+			}
+			replay, result, err := startTaskCanary(m, "codex.exe", true, false, queue)
+			if (err != nil) != fail || nativeCalls != 1 || first.TaskCanaryOutboxID != replay.TaskCanaryOutboxID {
+				t.Fatalf("canary replay changed effect: calls=%d err=%v", nativeCalls, err)
+			}
+			if !fail && result.QueuedID != "message-1" {
+				t.Fatalf("canary replay lost readback: %v", result)
+			}
+			if !fail {
+				evidence := "native-session:test-coordinator;marker:AGENT_HARNESS_TASK_CANARY_OK;queued:message-1"
+				verified, err := VerifyTaskCanary(replay, evidence, true)
+				if err != nil || !verified.TaskCanaryVerified {
+					t.Fatalf("operator marker verification failed: %v", err)
+				}
+				receipt, err := db.HistoricalDirectiveStatus(verified.ProjectID, taskCanaryAssignment(verified), verified.TaskCanaryOutboxID)
+				if err != nil || receipt["state"] != "SUBMITTED_UNKNOWN" {
+					t.Fatalf("marker verification changed receipt eligibility: %v, %v", receipt, err)
+				}
+				a := taskCanaryAssignment(verified)
+				if _, err := db.AcknowledgeDirectiveDelivery(verified.ProjectID, a.TaskID, a.ID, a.Generation, a.SessionID,
+					verified.TaskCanaryOutboxID, "message-1", "sha256:fixture", "canary-receipt"); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := VerifyTaskCanary(replay, evidence, true); err != nil {
+					t.Fatalf("canary verification could not replay after acknowledgment: %v", err)
+				}
+			}
+		})
+	}
+}
+
 func TestCanaryEvidenceRequiresExactBinding(t *testing.T) {
 	m := Manifest{CoordinatorSession: "session", CanaryScheduleID: "schedule"}
 	if validCanaryEvidence(m, "native-session:;marker=AGENT_HARNESS_CANARY_OK;schedule:schedule") {

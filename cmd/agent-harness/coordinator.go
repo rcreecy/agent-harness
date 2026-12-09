@@ -25,6 +25,7 @@ func runCoordinator() error {
 	expected := f.Int("expected-version", -1, "current grant version, zero for first setup")
 	mission := f.String("mission", "", "one existing mission to delegate")
 	ceiling := f.Int("max-concurrency", 0, "maximum assignments the coordinator can authorize, 1 through 4")
+	dispatchCodex := f.String("dispatch-codex", "", "explicitly delegate native dispatch via this approved absolute Codex executable")
 	confirm := f.Bool("confirm", false, "explicitly authorize this delegation change")
 	if err := f.Parse(os.Args[3:]); err != nil {
 		return err
@@ -63,11 +64,20 @@ func runCoordinator() error {
 		if err != nil {
 			return err
 		}
+		if *dispatchCodex != "" && (binding.Manifest.DispatchMode != "ACTIVE" || !binding.Manifest.CanaryVerified ||
+			!binding.Manifest.TaskCanaryVerified || binding.Manifest.NativeDelivery != "PASS" || binding.Manifest.Scheduler != "PASS") {
+			return errors.New("native dispatch delegation requires verified ACTIVE activation and both canaries")
+		}
 		workspace, err = binding.PrepareWorkspace(current.Version + 1)
 		if err != nil {
 			return err
 		}
-		grant, err := db.IssueCoordinatorGrant(project, *mission, session, *expected, *ceiling)
+		var grant store.CoordinatorGrant
+		if *dispatchCodex == "" {
+			grant, err = db.IssueCoordinatorGrant(project, *mission, session, *expected, *ceiling)
+		} else {
+			grant, err = db.IssueCoordinatorDispatchGrant(project, *mission, session, *expected, *ceiling, *dispatchCodex)
+		}
 		if err != nil {
 			return err
 		}
@@ -116,5 +126,18 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		_ = db.Close()
 		return nil, err
 	}
-	return &mcp.Server{Store: db, Project: grant.ProjectID, Coordinator: &grant}, nil
+	server := &mcp.Server{Store: db, Project: grant.ProjectID, Coordinator: &grant}
+	if grant.CodexExecutable != "" {
+		server.DispatchMission = func(requestID string) (map[string]any, error) {
+			current, err := activation.BindCoordinator(root)
+			if err != nil {
+				return nil, err
+			}
+			if current.Database != binding.Database {
+				return nil, errors.New("coordinator database binding changed")
+			}
+			return activation.ContinueDelegatedMission(current.Manifest, grant, requestID)
+		}
+	}
+	return server, nil
 }

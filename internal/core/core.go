@@ -76,6 +76,7 @@ type Task struct {
 	Objective    string
 	State        string
 	Version      int
+	Priority     int
 	Dependencies []string
 	RequiredGate string
 	RequiredRole string

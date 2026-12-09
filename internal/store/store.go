@@ -203,11 +203,19 @@ func (s *Store) ReconcileReport(projectID, artifactRoot string) (map[string]any,
 	if err := s.db.QueryRow(`SELECT value FROM runtime_state WHERE key='generation'`).Scan(&generation); err != nil {
 		return nil, err
 	}
-	var pending, unknown, reconciledUnknown int
-	if err := s.db.QueryRow(`SELECT count(*) FROM outbox WHERE state='PENDING'`).Scan(&pending); err != nil {
+	var pending, pendingNative, submitted, deliveredUnknown, unknown, unknownNative, reconciledUnknown int
+	if err := s.db.QueryRow(`SELECT count(*),count(CASE WHEN kind='TASK_DIRECTIVE' THEN 1 END)
+		FROM outbox WHERE state='PENDING'`).Scan(&pending, &pendingNative); err != nil {
 		return nil, err
 	}
-	if err := s.db.QueryRow(`SELECT count(*) FROM outbox WHERE state='UNKNOWN'`).Scan(&unknown); err != nil {
+	if err := s.db.QueryRow(`SELECT count(*) FROM outbox WHERE kind='TASK_DIRECTIVE' AND state='SUBMITTED_UNKNOWN'`).Scan(&submitted); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRow(`SELECT count(*) FROM outbox WHERE kind='TASK_DIRECTIVE' AND state='DELIVERED_UNKNOWN'`).Scan(&deliveredUnknown); err != nil {
+		return nil, err
+	}
+	if err := s.db.QueryRow(`SELECT count(*),count(CASE WHEN kind='TASK_DIRECTIVE' THEN 1 END)
+		FROM outbox WHERE state='UNKNOWN'`).Scan(&unknown, &unknownNative); err != nil {
 		return nil, err
 	}
 	if err := s.db.QueryRow(`SELECT count(*) FROM outbox WHERE state='RECONCILED_UNKNOWN'`).Scan(&reconciledUnknown); err != nil {
@@ -226,25 +234,29 @@ func (s *Store) ReconcileReport(projectID, artifactRoot string) (map[string]any,
 		return nil, err
 	}
 	action := "NO_ACTIONABLE_EXTERNAL_EFFECTS"
-	if unknown > 0 || pending > 0 || len(orphans) > 0 {
+	if unknownNative > 0 || deliveredUnknown > 0 || submitted > 0 || pendingNative > 0 || len(orphans) > 0 {
 		action = "MANUAL_RECONCILE_REQUIRED"
 	}
 	return map[string]any{
-		"project_id":                      projectID,
-		"read_only":                       true,
-		"dispatch_mode":                   mode,
-		"generation":                      generation,
-		"task_count":                      projectTasks,
-		"task_states":                     counts,
-		"pending_outbox":                  pending,
-		"unknown_outbox":                  unknown,
-		"unknown_outbox_items":            unknownItems,
-		"reconciled_unknown_outbox":       reconciledUnknown,
-		"reconciled_unknown_outbox_items": reconciledUnknownItems,
-		"orphan_artifacts":                orphans,
-		"orphan_artifact_bytes":           orphanBytes,
-		"orphan_artifacts_truncated":      orphanTruncated,
-		"action":                          action,
+		"project_id":                       projectID,
+		"read_only":                        true,
+		"dispatch_mode":                    mode,
+		"generation":                       generation,
+		"task_count":                       projectTasks,
+		"task_states":                      counts,
+		"pending_outbox":                   pending,
+		"pending_native_directives":        pendingNative,
+		"submitted_unconfirmed_directives": submitted,
+		"delivered_unknown_directives":     deliveredUnknown,
+		"unknown_outbox":                   unknown,
+		"unknown_native_directives":        unknownNative,
+		"unknown_outbox_items":             unknownItems,
+		"reconciled_unknown_outbox":        reconciledUnknown,
+		"reconciled_unknown_outbox_items":  reconciledUnknownItems,
+		"orphan_artifacts":                 orphans,
+		"orphan_artifact_bytes":            orphanBytes,
+		"orphan_artifacts_truncated":       orphanTruncated,
+		"action":                           action,
 	}, nil
 }
 
@@ -677,6 +689,8 @@ CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, project_id TEXT, statu
 CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id), objective TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0, required_gate TEXT NOT NULL, required_role TEXT NOT NULL DEFAULT 'coordinator', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS task_dependencies (task_id TEXT NOT NULL REFERENCES tasks(id), prerequisite_id TEXT NOT NULL REFERENCES tasks(id), PRIMARY KEY(task_id,prerequisite_id), CHECK(task_id<>prerequisite_id));
 CREATE INDEX IF NOT EXISTS task_dependencies_prerequisite ON task_dependencies(prerequisite_id,task_id);
+CREATE TABLE IF NOT EXISTS task_blockers (task_id TEXT NOT NULL REFERENCES tasks(id), blocked_version INTEGER NOT NULL, previous_state TEXT NOT NULL, cause TEXT NOT NULL, detail TEXT NOT NULL, unblock_condition TEXT NOT NULL, opened_at TEXT NOT NULL, resolved_at TEXT, resolution TEXT, PRIMARY KEY(task_id,blocked_version));
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_task_blocker ON task_blockers(task_id) WHERE resolved_at IS NULL;
 CREATE TABLE IF NOT EXISTS assignments (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), session_id TEXT NOT NULL, generation INTEGER NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(task_id, generation));
 CREATE TABLE IF NOT EXISTS assignment_writers (assignment_id TEXT PRIMARY KEY REFERENCES assignments(id), task_id TEXT NOT NULL, generation INTEGER NOT NULL, session_id TEXT NOT NULL, runtime_id TEXT NOT NULL, process_id INTEGER NOT NULL, process_started_at TEXT NOT NULL, state TEXT NOT NULL, last_seen_at TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS checkpoints (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
@@ -691,6 +705,7 @@ INSERT OR IGNORE INTO runtime_state(key,value) VALUES('generation','1');
 CREATE TABLE IF NOT EXISTS artifact_manifest (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT, relative_path TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL, UNIQUE(project_id,relative_path));
 CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, kind TEXT NOT NULL, task_id TEXT, assignment_id TEXT, generation INTEGER, payload TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS outbox_kind_state ON outbox(kind,state);
 CREATE TABLE IF NOT EXISTS observations (id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, dedupe_key TEXT NOT NULL, event_name TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(instance_id,dedupe_key));
 CREATE TABLE IF NOT EXISTS idempotency (scope TEXT NOT NULL, request_id TEXT NOT NULL, payload_hash TEXT NOT NULL, response TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(scope, request_id));`)
 	if err != nil {
@@ -711,6 +726,7 @@ CREATE TABLE IF NOT EXISTS idempotency (scope TEXT NOT NULL, request_id TEXT NOT
 	for _, column := range []struct{ table, name, definition string }{
 		{"sessions", "role", "TEXT NOT NULL DEFAULT 'coordinator'"},
 		{"tasks", "required_role", "TEXT NOT NULL DEFAULT 'coordinator'"},
+		{"tasks", "priority", "INTEGER NOT NULL DEFAULT 0"},
 	} {
 		var count int
 		if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, column.table, column.name).Scan(&count); err != nil {
@@ -787,7 +803,7 @@ func admitTask(tx *sql.Tx, m core.Mission, t *core.Task) error {
 	if err != nil {
 		return err
 	}
-	_, err = tx.Exec(`INSERT INTO tasks(id,mission_id,objective,state,version,generation,required_gate,required_role,created_at) VALUES(?,?,?,?,1,0,?,?,?)`, t.ID, t.MissionID, t.Objective, state, t.RequiredGate, role, now)
+	_, err = tx.Exec(`INSERT INTO tasks(id,mission_id,objective,state,version,generation,required_gate,required_role,priority,created_at) VALUES(?,?,?,?,1,0,?,?,?,?)`, t.ID, t.MissionID, t.Objective, state, t.RequiredGate, role, t.Priority, now)
 	if err != nil {
 		return err
 	}
@@ -808,17 +824,21 @@ func admitTask(tx *sql.Tx, m core.Mission, t *core.Task) error {
 // retries unknown delivery and never creates a task. The request ID makes a
 // lost response replayable.
 func (s *Store) ContinueMission(projectID, missionID, requestID string) (map[string]any, error) {
-	return s.continueMission(projectID, missionID, requestID, "")
+	return s.continueMission(projectID, missionID, requestID, "", nil)
 }
 
 func (s *Store) ContinueNativeMission(projectID, missionID, requestID, coordinator string) (map[string]any, error) {
 	if coordinator == "" {
 		return nil, errors.New("native continuation requires an enrolled coordinator")
 	}
-	return s.continueMission(projectID, missionID, requestID, coordinator)
+	return s.continueMission(projectID, missionID, requestID, coordinator, nil)
 }
 
-func (s *Store) continueMission(projectID, missionID, requestID, coordinator string) (map[string]any, error) {
+func (s *Store) ContinueDelegatedNativeMission(grant CoordinatorGrant, requestID string) (map[string]any, error) {
+	return s.continueMission(grant.ProjectID, grant.MissionID, requestID, grant.SessionID, &grant)
+}
+
+func (s *Store) continueMission(projectID, missionID, requestID, coordinator string, grant *CoordinatorGrant) (map[string]any, error) {
 	if err := validateBoundedIdentifier("project", projectID); err != nil {
 		return nil, err
 	}
@@ -833,6 +853,11 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 		return nil, err
 	}
 	defer tx.Rollback()
+	if grant != nil {
+		if err := requireCoordinatorDispatch(tx, *grant, ""); err != nil {
+			return nil, err
+		}
+	}
 	scope := "mission_continue/" + missionID
 	if coordinator == "" {
 		scope = "mission_advisory/" + missionID
@@ -968,6 +993,21 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 			result["action"] = "WAIT"
 			result["reason"] = "dependencies are awaiting acceptance"
 		default:
+			blockers, err := missionCompletionBlockers(tx, projectID, missionID)
+			if errors.Is(err, errUnattributedMissionDirective) {
+				result["action"] = "WAIT"
+				result["reason"] = "an unresolved native directive has no verified ownership"
+				break
+			}
+			if err != nil {
+				return nil, err
+			}
+			if blockers["unresolved_directives"] > 0 || blockers["blocking_findings"] > 0 {
+				result["action"] = "WAIT"
+				result["reason"] = "mission has unresolved completion evidence"
+				result["completion_blockers"] = blockers
+				break
+			}
 			result["action"] = "COMPLETE"
 			result["reason"] = "all mission tasks are accepted"
 			if _, err := tx.Exec(`UPDATE missions SET status='COMPLETED',version=version+1 WHERE id=? AND status=?`, missionID, missionState); err != nil {
@@ -1062,15 +1102,7 @@ func (s *Store) EnrollSessionForProject(id, projectID string) error {
 }
 
 func (s *Store) EnrollSessionForProjectRole(id, projectID, role string) error {
-	if id == "" || projectID == "" {
-		return errors.New("session and project are required")
-	}
-	role, err := core.NormalizeRole(role)
-	if err != nil {
-		return err
-	}
-	_, err = s.db.Exec(`INSERT INTO sessions(id,project_id,status,role,created_at) VALUES(?,?, 'ENROLLED',?,?) ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,status='ENROLLED',role=excluded.role`, id, projectID, role, time.Now().UTC().Format(time.RFC3339Nano))
-	return err
+	return s.enrollProjectSessionRole(id, projectID, role)
 }
 
 // RegisterProvisionalSession records a cooperative provisional session claim.
@@ -1128,18 +1160,7 @@ func (s *Store) RegisterProvisionalSession(id, projectID, role string) (string, 
 }
 
 func (s *Store) RetireSession(projectID, sessionID string) error {
-	result, err := s.db.Exec(`UPDATE sessions SET status=? WHERE id=? AND project_id=?`, core.SessionRetired, sessionID, projectID)
-	if err != nil {
-		return err
-	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if count != 1 {
-		return errors.New("session is not enrolled for project")
-	}
-	return nil
+	return s.retireProjectSession(projectID, sessionID)
 }
 
 func (s *Store) SessionRole(projectID, sessionID string) (string, error) {
@@ -1275,7 +1296,7 @@ func (s *Store) ReadyTasks(projectID string, limit int) ([]core.Task, error) {
 	if limit < 1 || limit > 10 {
 		return nil, errors.New("limit must be between 1 and 10")
 	}
-	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.state='READY' ORDER BY t.created_at,t.id LIMIT ?`, projectID, limit)
+	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.state='READY' ORDER BY t.priority DESC,t.created_at,t.id LIMIT ?`, projectID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1283,7 +1304,7 @@ func (s *Store) ReadyTasks(projectID string, limit int) ([]core.Task, error) {
 	tasks := []core.Task{}
 	for rows.Next() {
 		var t core.Task
-		if err := rows.Scan(&t.ID, &t.MissionID, &t.Objective, &t.State, &t.Version, &t.RequiredGate, &t.RequiredRole); err != nil {
+		if err := rows.Scan(&t.ID, &t.MissionID, &t.Objective, &t.State, &t.Version, &t.RequiredGate, &t.RequiredRole, &t.Priority); err != nil {
 			return nil, err
 		}
 		tasks = append(tasks, t)
@@ -1295,7 +1316,7 @@ func (s *Store) ReadyTasksForMission(projectID, missionID string, limit int) ([]
 	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(missionID) == "" || limit < 1 || limit > 10 {
 		return nil, errors.New("invalid project, mission or limit")
 	}
-	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.mission_id=? AND t.state='READY' ORDER BY t.created_at,t.id LIMIT ?`, projectID, missionID, limit)
+	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.mission_id=? AND t.state='READY' ORDER BY t.priority DESC,t.created_at,t.id LIMIT ?`, projectID, missionID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1303,7 +1324,7 @@ func (s *Store) ReadyTasksForMission(projectID, missionID string, limit int) ([]
 	tasks := []core.Task{}
 	for rows.Next() {
 		var t core.Task
-		if err := rows.Scan(&t.ID, &t.MissionID, &t.Objective, &t.State, &t.Version, &t.RequiredGate, &t.RequiredRole); err != nil {
+		if err := rows.Scan(&t.ID, &t.MissionID, &t.Objective, &t.State, &t.Version, &t.RequiredGate, &t.RequiredRole, &t.Priority); err != nil {
 			return nil, err
 		}
 		tasks = append(tasks, t)
@@ -1322,7 +1343,7 @@ func readyDispatchTasks(db interface {
 	Query(string, ...any) (*sql.Rows, error)
 }, projectID, missionID, taskID, coordinator string, limit int) ([]core.Task, error) {
 	rows, err := db.Query(`
-		SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role
+		SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
 		WHERE m.project_id=?1 AND t.state='READY'
 		  AND (?2='' OR t.mission_id=?2) AND (?3='' OR t.id=?3)
@@ -1331,7 +1352,7 @@ func readyDispatchTasks(db interface {
 		      AND (t.required_role<>'coordinator' OR s.id=?4)
 		      AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.session_id=s.id AND a.state IN ('CLAIMED','ACTIVE','HANDOFF'))
 		  ))
-		ORDER BY t.created_at,t.id LIMIT ?5`, projectID, missionID, taskID, coordinator, limit)
+		ORDER BY t.priority DESC,t.created_at,t.id LIMIT ?5`, projectID, missionID, taskID, coordinator, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1339,7 +1360,7 @@ func readyDispatchTasks(db interface {
 	tasks := []core.Task{}
 	for rows.Next() {
 		var t core.Task
-		if err := rows.Scan(&t.ID, &t.MissionID, &t.Objective, &t.State, &t.Version, &t.RequiredGate, &t.RequiredRole); err != nil {
+		if err := rows.Scan(&t.ID, &t.MissionID, &t.Objective, &t.State, &t.Version, &t.RequiredGate, &t.RequiredRole, &t.Priority); err != nil {
 			return nil, err
 		}
 		tasks = append(tasks, t)
@@ -1355,13 +1376,13 @@ func (s *Store) ReadyTasksForSession(projectID, sessionID string, limit int) ([]
 	if strings.TrimSpace(projectID) == "" || limit < 1 || limit > 10 {
 		return nil, errors.New("invalid project or limit")
 	}
-	query := `SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.state='READY'`
+	query := `SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.state='READY'`
 	args := []any{projectID}
 	if role != core.RoleCoordinator {
 		query += ` AND t.required_role=?`
 		args = append(args, role)
 	}
-	query += ` ORDER BY t.created_at,t.id LIMIT ?`
+	query += ` ORDER BY t.priority DESC,t.created_at,t.id LIMIT ?`
 	args = append(args, limit)
 	rows, err := s.db.Query(query, args...)
 	if err != nil {
@@ -1371,7 +1392,7 @@ func (s *Store) ReadyTasksForSession(projectID, sessionID string, limit int) ([]
 	result := []core.Task{}
 	for rows.Next() {
 		var t core.Task
-		if err := rows.Scan(&t.ID, &t.MissionID, &t.Objective, &t.State, &t.Version, &t.RequiredGate, &t.RequiredRole); err != nil {
+		if err := rows.Scan(&t.ID, &t.MissionID, &t.Objective, &t.State, &t.Version, &t.RequiredGate, &t.RequiredRole, &t.Priority); err != nil {
 			return nil, err
 		}
 		result = append(result, t)
@@ -1629,27 +1650,23 @@ func (s *Store) AcknowledgeDirectiveDelivery(projectID, taskID, assignmentID str
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, err
 	}
-	var taskProject, assignmentSession, assignmentState string
-	if err := tx.QueryRow(`SELECT m.project_id,a.session_id,a.state FROM assignments a JOIN tasks t ON t.id=a.task_id JOIN missions m ON m.id=t.mission_id WHERE a.id=? AND a.task_id=? AND a.generation=?`, assignmentID, taskID, generation).Scan(&taskProject, &assignmentSession, &assignmentState); err != nil {
-		return nil, errors.New("assignment not found")
+	assignment := core.Assignment{ID: assignmentID, TaskID: taskID, SessionID: sessionID, Generation: generation}
+	if _, err := assignmentTaskState(tx, projectID, assignment); err != nil {
+		return nil, err
 	}
-	if taskProject != projectID || assignmentSession != sessionID || (assignmentState != "CLAIMED" && assignmentState != "ACTIVE") {
-		return nil, errors.New("assignment delivery binding mismatch")
+	directive, state, err := readDirectiveBinding(tx, outboxID)
+	if err != nil {
+		return nil, err
 	}
-	var payload, state string
-	if err := tx.QueryRow(`SELECT payload,state FROM outbox WHERE id=? AND kind='TASK_DIRECTIVE'`, outboxID).Scan(&payload, &state); err != nil {
-		return nil, errors.New("task directive outbox item not found")
-	}
-	if state != "SUBMITTED_UNKNOWN" {
+	if state != "SUBMITTED_UNKNOWN" && state != "DELIVERED_UNKNOWN" {
 		return nil, errors.New("task directive is not awaiting delivery acknowledgment")
 	}
-	var directive map[string]any
-	if err := json.Unmarshal([]byte(payload), &directive); err != nil || directive["project_id"] != projectID || directive["task_id"] != taskID || directive["assignment_id"] != assignmentID || intValue(directive["generation"]) != generation || directive["session_id"] != sessionID || directive["queued_message_id"] != queuedMessageID {
+	if !directive.matches(projectID, assignment) || directive.QueuedMessageID != queuedMessageID {
 		return nil, errors.New("task directive binding mismatch")
 	}
 	result := map[string]string{"project_id": projectID, "task_id": taskID, "assignment_id": assignmentID, "generation": fmt.Sprint(generation), "session_id": sessionID, "outbox_id": outboxID, "queued_message_id": queuedMessageID, "state": "DELIVERED"}
 	receipt := Marshal(map[string]any{"project_id": projectID, "task_id": taskID, "assignment_id": assignmentID, "generation": generation, "session_id": sessionID, "outbox_id": outboxID, "queued_message_id": queuedMessageID, "receipt_digest": receiptDigest})
-	updated, err := tx.Exec(`UPDATE outbox SET state='DELIVERED' WHERE id=? AND state='SUBMITTED_UNKNOWN'`, outboxID)
+	updated, err := tx.Exec(`UPDATE outbox SET state='DELIVERED' WHERE id=? AND state=?`, outboxID, state)
 	if err != nil {
 		return nil, err
 	}
@@ -1680,6 +1697,16 @@ func validateBoundedIdentifier(name, value string) error {
 // the external writer stopped: the caller must provide a bounded reason and
 // confirm that the old writer is no longer active before requeueing.
 func (s *Store) RecoverStaleAssignment(projectID, taskID string, generation int, reason string) (map[string]any, error) {
+	var result map[string]any
+	err := s.WithDispatchLock(func() error {
+		var err error
+		result, err = s.recoverStaleAssignment(projectID, taskID, generation, reason)
+		return err
+	})
+	return result, err
+}
+
+func (s *Store) recoverStaleAssignment(projectID, taskID string, generation int, reason string) (map[string]any, error) {
 	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(taskID) == "" || generation < 1 || strings.TrimSpace(reason) == "" {
 		return nil, errors.New("project, task, generation and recovery reason are required")
 	}
@@ -1997,11 +2024,24 @@ func (s *Store) ClaimIdempotentForProjectWithWriter(taskID, projectID, sessionID
 // ClaimAndQueueTaskDirective atomically claims one ready task and creates its
 // directive outbox entry. Native delivery happens after this transaction.
 func (s *Store) ClaimAndQueueTaskDirective(taskID, sessionID, projectID string, expectedVersion int, requestID string) (core.Assignment, string, string, error) {
+	return s.claimAndQueueTaskDirective(taskID, sessionID, projectID, expectedVersion, requestID, nil)
+}
+
+func (s *Store) ClaimAndQueueDelegatedTaskDirective(grant CoordinatorGrant, taskID, sessionID string, expectedVersion int, requestID string) (core.Assignment, string, string, error) {
+	return s.claimAndQueueTaskDirective(taskID, sessionID, grant.ProjectID, expectedVersion, requestID, &grant)
+}
+
+func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, expectedVersion int, requestID string, grant *CoordinatorGrant) (core.Assignment, string, string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return core.Assignment{}, "", "", err
 	}
 	defer tx.Rollback()
+	if grant != nil {
+		if err := requireCoordinatorDispatch(tx, *grant, taskID); err != nil {
+			return core.Assignment{}, "", "", err
+		}
+	}
 	var state, objective, taskProject, requiredRole string
 	var version, generation int
 	if err = tx.QueryRow(`SELECT t.state,t.version,t.generation,t.objective,t.required_role,m.project_id FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=?`, taskID).Scan(&state, &version, &generation, &objective, &requiredRole, &taskProject); err != nil {
@@ -2396,6 +2436,13 @@ func (s *Store) accept(projectID *string, a core.Assignment, evidenceID string) 
 	if assignmentState != "HANDOFF" {
 		return fmt.Errorf("assignment not handed off: %s", assignmentState)
 	}
+	unresolved, err := countUnresolvedDirectives(tx, "", "", a.ID)
+	if err != nil {
+		return err
+	}
+	if unresolved > 0 {
+		return errors.New("assignment has an unresolved native directive")
+	}
 	var count int
 	var assurance string
 	var evidenceAssignment string
@@ -2463,39 +2510,67 @@ func hashDeliveryReceipt(projectID, taskID, assignmentID string, generation int,
 }
 
 func (s *Store) Status(taskID string) (map[string]any, error) {
-	var state string
-	var version, gen int
-	var objective, projectID string
-	if err := s.db.QueryRow(`SELECT t.state,t.version,t.generation,t.objective,m.project_id FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=?`, taskID).Scan(&state, &version, &gen, &objective, &projectID); err != nil {
+	return s.taskStatus(taskID, "")
+}
+
+func (s *Store) taskStatus(taskID, configuredProject string) (map[string]any, error) {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
 		return nil, err
 	}
-	result := map[string]any{"task_id": taskID, "objective": objective, "state": state, "version": version, "generation": gen}
-	dependencies, err := s.taskPrerequisites(taskID)
+	defer tx.Rollback()
+	var state string
+	var version, gen, priority int
+	var objective, projectID, missionID, role string
+	var gate sql.NullString
+	err = tx.QueryRow(`SELECT t.state,t.version,t.generation,t.objective,m.project_id,m.id,t.required_role,t.priority,
+		CASE WHEN length(CAST(t.required_gate AS BLOB))<=256 THEN t.required_gate END
+		FROM tasks t JOIN missions m ON m.id=t.mission_id
+		WHERE t.id=? AND (?='' OR m.project_id=?)`, taskID, configuredProject, configuredProject).
+		Scan(&state, &version, &gen, &objective, &projectID, &missionID, &role, &priority, &gate)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errors.New("task is not in project")
+	}
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]any{"task_id": taskID, "mission_id": missionID, "objective": objective, "state": state, "version": version, "generation": gen, "required_role": role, "priority": priority}
+	if gate.Valid {
+		result["required_gate"] = gate.String
+	} else {
+		result["gate_details_omitted"] = true
+	}
+	dependencies, err := taskPrerequisites(tx, taskID)
 	if err != nil {
 		return nil, err
 	}
 	if len(dependencies) > 0 {
 		result["prerequisites"] = dependencies
 	}
-	if observation, err := s.latestProjectObservation(projectID); err == nil {
+	if state == core.Blocked {
+		blocker, err := readTaskBlocker(tx, taskID)
+		if err != nil {
+			return nil, err
+		}
+		if blocker != nil {
+			result["blocker"] = blocker
+		}
+	}
+	if observation, err := latestProjectObservation(tx, projectID); err == nil {
 		result["hook_observation"] = observation
 	}
 	return result, nil
 }
 
 func (s *Store) StatusForProject(taskID, projectID string) (map[string]any, error) {
-	var matches int
-	if err := s.db.QueryRow(`SELECT count(*) FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=? AND m.project_id=?`, taskID, projectID).Scan(&matches); err != nil {
-		return nil, err
+	if strings.TrimSpace(projectID) == "" {
+		return nil, errors.New("project is required")
 	}
-	if matches != 1 {
-		return nil, errors.New("task is not in project")
-	}
-	return s.Status(taskID)
+	return s.taskStatus(taskID, projectID)
 }
 
-func (s *Store) latestProjectObservation(projectID string) (map[string]any, error) {
-	rows, err := s.db.Query(`SELECT id,event_name,payload,created_at FROM observations ORDER BY created_at DESC LIMIT 50`)
+func latestProjectObservation(tx *sql.Tx, projectID string) (map[string]any, error) {
+	rows, err := tx.Query(`SELECT id,event_name,payload,created_at FROM observations ORDER BY created_at DESC LIMIT 50`)
 	if err != nil {
 		return nil, err
 	}

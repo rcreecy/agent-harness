@@ -186,7 +186,7 @@ func dedupe(s TriggerSpec) string {
 func directive(s TriggerSpec) string {
 	next := "reconcile current authoritative state once"
 	if s.EveryMinutes > 0 {
-		next = "run one bounded mission continuation for this mission; do not dispatch from this wake message"
+		next = "run one bounded mission continuation for this mission through coordinator_context and coordinator_reconcile if delegated; do not dispatch from this wake message"
 	}
 	return "AGENT-HARNESS v1;kind=RECONCILE_WAKE;instance=" + s.Instance + ";project=" + s.Project + ";mission=" + s.Mission + ";trigger=" + s.TriggerID + ";generation=" + fmt.Sprint(s.Generation) + ";next=" + next + ";do not dispatch from this message"
 }

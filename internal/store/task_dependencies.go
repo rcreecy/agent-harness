@@ -77,8 +77,10 @@ type taskPrerequisite struct {
 	State  string `json:"state"`
 }
 
-func (s *Store) taskPrerequisites(taskID string) ([]taskPrerequisite, error) {
-	rows, err := s.db.Query(`
+func taskPrerequisites(db interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, taskID string) ([]taskPrerequisite, error) {
+	rows, err := db.Query(`
 		SELECT p.id,p.state FROM task_dependencies d JOIN tasks p ON p.id=d.prerequisite_id
 		WHERE d.task_id=? ORDER BY p.id`, taskID)
 	if err != nil {

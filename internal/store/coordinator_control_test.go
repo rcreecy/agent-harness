@@ -111,7 +111,7 @@ func TestCoordinatorTaskAdmissionIsScopedDurableAndIdempotent(t *testing.T) {
 		Scan(&stored.ID, &stored.MissionID, &stored.Objective, &stored.State, &stored.Version, &stored.RequiredGate, &stored.RequiredRole); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := s.taskPrerequisites(admitted.ID)
+	rows, err := taskPrerequisites(s.db, admitted.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -129,9 +129,9 @@ func TestCoordinatorTaskAdmissionIsScopedDurableAndIdempotent(t *testing.T) {
 	if _, err := s.CoordinatorAdmitTask(grant, "retired", objective, "REVIEW", core.RoleImplementation, nil); err == nil {
 		t.Fatal("retired session retained write authority")
 	}
-	revoked, err := s.RevokeCoordinatorGrant("alpha", grant.Version)
-	if err != nil {
-		t.Fatal(err)
+	revoked, err := s.CoordinatorGrant("alpha")
+	if err != nil || revoked.Active || revoked.Version <= grant.Version {
+		t.Fatalf("retirement did not revoke the existing grant: %v, %v", revoked, err)
 	}
 	if _, err := s.CoordinatorAdmitTask(grant, "admit-1", objective, "REVIEW", core.RoleImplementation, admitted.Dependencies); !errors.Is(err, core.ErrStaleVersion) {
 		t.Fatalf("revoked grant replay returned an active response: %v", err)

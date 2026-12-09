@@ -29,7 +29,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	admitSchema["properties"].(map[string]interface{})["prerequisites"] = map[string]interface{}{
 		"type": "array", "items": map[string]string{"type": "string"}, "maxItems": 32,
 	}
-	return append(available,
+	available = append(available,
 		map[string]interface{}{
 			"name": "coordinator_task_admit", "description": "Admit a bounded task to the delegated mission. A ready task becomes eligible for existing dispatch policy. Requires a durable request ID.",
 			"inputSchema": admitSchema,
@@ -41,6 +41,14 @@ func (s *Server) coordinatorTools() []interface{} {
 			}, "expected_version", "limit"),
 		},
 	)
+	if s.Coordinator.CodexExecutable != "" && s.DispatchMission != nil {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_reconcile",
+			"description": "Reconcile the delegated mission and submit at most one eligible native directive when current activation and policy permit. Use the same request ID to recover an uncertain result.",
+			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string"}, "request_id"),
+		})
+	}
+	return available
 }
 
 func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interface{}, error) {
@@ -64,6 +72,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		result = map[string]any{
 			"project_id": grant.ProjectID, "mission_id": grant.MissionID, "grant_version": grant.Version,
 			"available": available, "max_concurrency": grant.MaxConcurrency, "authority_source": "operator_delegated_workspace",
+			"dispatch_delegated": available && grant.CodexExecutable != "" && s.DispatchMission != nil,
 		}
 	case "coordinator_task_admit":
 		var args struct {
@@ -98,6 +107,21 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = policy
+	case "coordinator_reconcile":
+		if grant.CodexExecutable == "" || s.DispatchMission == nil {
+			return nil, errors.New("native dispatch is unavailable on this coordinator connection")
+		}
+		var args struct {
+			RequestID string `json:"request_id"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.RequestID == "" {
+			return nil, errors.New("coordinator_reconcile requires a request ID")
+		}
+		outcome, err := s.DispatchMission(args.RequestID)
+		if err != nil {
+			return nil, err
+		}
+		result = outcome
 	default:
 		return nil, errors.New("unknown coordinator operation")
 	}

@@ -212,9 +212,17 @@ func runOutbox(s *store.Store) {
 }
 
 func runTask(s *store.Store) {
-	if len(os.Args) < 3 || (os.Args[2] != "admit" && os.Args[2] != "recover" && os.Args[2] != "writer-status") {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness task admit|recover|writer-status ...")
+	if len(os.Args) < 3 || (os.Args[2] != "admit" && os.Args[2] != "recover" && os.Args[2] != "writer-status" && os.Args[2] != "block" && os.Args[2] != "unblock" && os.Args[2] != "prioritize") {
+		fmt.Fprintln(os.Stderr, "usage: agent-harness task admit|recover|writer-status|block|unblock|prioritize ...")
 		os.Exit(2)
+	}
+	if os.Args[2] == "block" || os.Args[2] == "unblock" {
+		runTaskBlock(s, os.Args[2])
+		return
+	}
+	if os.Args[2] == "prioritize" {
+		runTaskPrioritize(s)
+		return
 	}
 	if os.Args[2] == "writer-status" {
 		f := flag.NewFlagSet("task writer-status", flag.ExitOnError)

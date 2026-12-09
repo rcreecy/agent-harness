@@ -321,11 +321,14 @@ func TestIdempotentReplayRevalidatesProjectEnrollment(t *testing.T) {
 	if _, err = s.ClaimIdempotent(task.ID, "session", 1, "request"); err != nil {
 		t.Fatal(err)
 	}
-	if err = s.EnrollSessionForProject("session", "project-b"); err != nil {
+	if err = s.EnrollSessionForProject("session", "project-b"); err == nil {
+		t.Fatal("enrollment rebound a session to another project")
+	}
+	if err = s.RetireSession("project-a", "session"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err = s.ClaimIdempotent(task.ID, "session", 1, "request"); err == nil {
-		t.Fatal("replay bypassed changed project enrollment")
+		t.Fatal("replay bypassed retired project enrollment")
 	}
 }
 
