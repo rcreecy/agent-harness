@@ -2,6 +2,8 @@
 
 **Baseline:** 0.1.0 | **Date:** 2026-12-06 | **Project:** Agent Harness
 
+The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tracks the current completion goal and scenarios A–M. Earlier milestone entries below apply only to their recorded scope.
+
 ## Current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.
@@ -312,3 +314,10 @@ Do not mark a requirement verified solely because the specification exists or a 
 - Safety: writer identity is observed runtime metadata, not authentication. Missing, stale or unverified process state remains UNKNOWN; no lease timeout, heartbeat absence or process assertion authorizes automatic takeover. Existing explicit recovery still requires operator confirmation that the exact writer is stopped.
 - Evidence: fixture tests cover same-transaction claim correlation, valid heartbeat, mismatched writer rejection, missing legacy identity fail-closed status, and MCP tool exposure. Full tests, vet, Windows build and diff check pass. Independent review was attempted twice but no verdict was returned; final review is self-review and is not claimed as independent acceptance.
 - Known limitation: historical assignments created before this slice, including the winbin-mcp B1 generation-7 assignment, have no writer record and remain unresolved until an operator can identify the exact writer or apply a separately authorized disposition.
+
+## 2026-12-09 checkpoint — control plane reconciliation and MCP scope
+
+- Baseline `c580a62`, Windows amd64, Go 1.27.4, installed Codex CLI 0.174.0-alpha.17. Baseline `go test ./... -count=1` passed eight packages. Existing untracked `agent-harness.exe` was preserved.
+- Independent source review identified project and current enrollment checks missing from MCP checkpoint/evidence/acceptance, and ID-less calls executing without a reply. Added red-to-green regression coverage and transactional scope checks. `go test ./internal/mcp ./internal/store -count=1`, `go test ./... -count=1`, `go vet ./...` and `git diff --check` passed. Separate source review approved this bounded change. [Escape ledger](ESCAPES.md)
+- Runtime probe NC-01 observed thread creation, paused Goal persistence, automatic turn start on activation, and exact turn interruption. The probe used isolated unauthenticated stdio, zero model tokens, and removed temporary state. [Native control probe](NATIVE-CONTROL-PROBE.md)
+- Privileged lifecycle controls, independent acceptance and the capability gates in the acceptance ledger remain open. Current work is limited to the Agent Harness repository and disposable tests.

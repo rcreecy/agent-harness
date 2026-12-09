@@ -1,0 +1,291 @@
+"""Observe native Codex thread and Goal RPCs in an empty, unauthenticated home."""
+
+import contextlib
+import json
+import os
+from pathlib import Path
+import queue
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import uuid
+
+
+class Probe:
+    def __init__(self, process, deadline):
+        self.process = process
+        self.deadline = deadline
+        self.request_id = 0
+        self.packets = queue.Queue(maxsize=64)
+        self.events = []
+        self.reader = threading.Thread(target=self.read, daemon=True)
+        self.reader.start()
+
+    def read(self):
+        try:
+            while line := self.process.stdout.readline(256 * 1024):
+                self.packets.put(json.loads(line), timeout=2)
+        finally:
+            self.packets.put(None, timeout=2)
+
+    def receive(self):
+        remaining = min(5, self.deadline - time.monotonic())
+        if remaining <= 0:
+            raise RuntimeError("probe deadline elapsed")
+        packet = self.packets.get(timeout=remaining)
+        if packet is None:
+            raise RuntimeError("app-server stdout closed")
+        return packet
+
+    def send(self, method, params, request_id=None):
+        packet = {"method": method, "params": params}
+        if request_id is not None:
+            packet["id"] = request_id
+        self.process.stdin.write(json.dumps(packet) + "\n")
+        self.process.stdin.flush()
+
+    def observe(self, packet):
+        if "id" in packet or len(self.events) >= 64:
+            raise RuntimeError("unexpected RPC request, response or notification volume")
+        method = packet["method"]
+        params = packet.get("params", {})
+        thread = params.get("thread", {})
+        turn = params.get("turn", {})
+        event = {
+            "method": method,
+            "thread": params.get("threadId", thread.get("id")),
+            "turn": params.get("turnId", turn.get("id")),
+            "status": turn.get("status", params.get("goal", {}).get("status")),
+        }
+        if event["thread"]:
+            self.events.append(event)
+
+    def rpc(self, method, *, allow_error=False, **params):
+        self.request_id += 1
+        self.send(method, params, self.request_id)
+        while True:
+            packet = self.receive()
+            if packet.get("id") == self.request_id and "method" not in packet:
+                break
+            self.observe(packet)
+        if "error" in packet:
+            error = packet["error"]
+            if not allow_error:
+                raise RuntimeError(f"{method} returned RPC error {error['code']}")
+            return {"error": error["code"], "message": error["message"]}
+        return packet["result"]
+
+    def event(self, method, thread_id, start):
+        while True:
+            for event in self.events[start:]:
+                if (event["method"], event["thread"]) == (method, thread_id):
+                    return event
+            self.observe(self.receive())
+
+
+@contextlib.contextmanager
+def connect(codex, root, repo, deadline, account_checks):
+    state = root / "codex"
+    # Inherit operating-system essentials only. Codex uses its documented
+    # process-local home and file credential store, both empty at startup.
+    allowed = {"SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT"}
+    env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
+    env.update(CODEX_HOME=str(state), TEMP=str(root), TMP=str(root))
+    command = [
+        codex, "app-server", "--listen", "stdio://",
+        "--disable", "apps", "--disable", "hooks", "--disable", "plugins",
+        "-c", 'cli_auth_credentials_store="file"',
+        # Active Goals can initiate turns. TCP port zero cannot serve requests.
+        "-c", 'openai_base_url="http://127.0.0.1:0/v1"',
+    ]
+    with subprocess.Popen(
+        command, cwd=repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+    ) as process:
+        client = Probe(process, deadline)
+        try:
+            hello = client.rpc(
+                "initialize", clientInfo={"name": "agent_harness_native_probe", "version": "0.1.0"},
+                capabilities={"experimentalApi": False},
+            )
+            if Path(hello["codexHome"]) != state:
+                raise RuntimeError("app-server did not confirm its disposable home")
+            client.send("initialized", {})
+            account = client.rpc("account/read", refreshToken=False)
+            if account["account"] is not None or account["requiresOpenaiAuth"] is not True:
+                raise RuntimeError("app-server must be unauthenticated")
+            account_checks.append({"account": None, "requiresOpenaiAuth": True})
+            yield client
+        finally:
+            process.stdin.close()
+            try:
+                process.wait(timeout=4)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=4)
+            if process.returncode != 0:
+                raise RuntimeError(f"app-server exited with code {process.returncode}")
+
+
+def summary(result):
+    if "thread" not in result:
+        return result
+    thread = result["thread"]
+    return {key: thread[key] for key in ("id", "ephemeral", "status")}
+
+
+def verify(report):
+    thread = report["provisioned"]["id"]
+    uuid.UUID(thread)
+    turn = report["auto_turn_event"]["turn"]
+    uuid.UUID(turn)
+    expected_threads = {
+        "provisioned": "idle",
+        "fresh_read_after_restart": "notLoaded",
+        "fresh_resume_after_restart": "idle",
+        "thread_after_pause": "active",
+        "thread_read": "notLoaded",
+        "thread_resume": "idle",
+        "unarchive": "notLoaded",
+    }
+    for key, status in expected_threads.items():
+        observed = report[key]
+        if (observed["id"], observed["ephemeral"], observed["status"]["type"]) != (thread, False, status):
+            raise RuntimeError(f"{key}: expected original persistent thread in {status}")
+
+    expected_goals = {
+        "create_paused": ("paused", 100, "Inert native control probe"),
+        "activate_goal": ("active", 100, "Inert native control probe"),
+        "pause_goal": ("paused", 100, "Inert native control probe"),
+        "goal_read": ("paused", 100, "Inert native control probe"),
+        "goal_amend": ("paused", 120, "Amended inert native control probe"),
+    }
+    for key, expected in expected_goals.items():
+        goal = report[key]
+        observed = (goal["status"], goal["tokenBudget"], goal["objective"])
+        if observed != expected or goal["threadId"] != thread or goal["tokensUsed"] != 0:
+            raise RuntimeError(f"{key}: expected {expected} for the original thread with zero tokens")
+
+    terminal = report["turn_terminal_event"]
+    checks = {
+        "three isolated unauthenticated connections": report["account_checks"] == [
+            {"account": None, "requiresOpenaiAuth": True}
+        ] * 3,
+        "thread started event bound to provisioned thread": report["provision_event"]["thread"] == thread,
+        "empty initial listing and Goal": report["listed_before_turn"] == [] and report["initial_goal"] is None,
+        "original thread listed after paused Goal": report["listed_after_paused_goal"] == [thread],
+        "original paused Goal persisted across restart": report["fresh_goal_after_restart"]["goal"] == report["create_paused"],
+        "activation event reports active Goal with no turn ID": (
+            report["goal_update_event"]["status"], report["goal_update_event"]["turn"]
+        ) == ("active", None),
+        "automatic turn started on original thread": (
+            report["auto_turn_event"]["thread"], report["auto_turn_event"]["status"]
+        ) == (thread, "inProgress"),
+        "interrupt returned success and the exact turn terminated": (
+            report["interrupt_rpc"], terminal["thread"], terminal["turn"], terminal["status"]
+        ) == ({}, thread, turn, "interrupted"),
+        "original thread listed after interrupt": report["listed_after_turn"] == [thread],
+        "Goal was cleared and confirmed absent": (
+            report["goal_clear"], report["goal_clear_event"]["thread"], report["goal_read_after_clear"]
+        ) == ({"cleared": True}, thread, None),
+        "original thread listed as archived": report["listed_archived"] == [thread],
+        "original thread listed as active after unarchive": report["listed_after_unarchive"] == [thread],
+        "bare thread unavailable after restart": report["bare_thread_read_after_restart"].get("error") == -32600,
+        "unknown thread rejected for read": report["unknown_thread_read"].get("error") == -32600,
+        "unknown thread rejected for Goal creation": report["unknown_thread_goal_set"].get("error") == -32600,
+        "temporary root removed": report["temp_root_removed"],
+    }
+    failures = [name for name, passed in checks.items() if not passed]
+    if failures:
+        raise RuntimeError("failed probe checks: " + ", ".join(failures))
+
+
+def main():
+    codex = shutil.which("codex")
+    if not codex:
+        raise RuntimeError("codex must be on PATH")
+    report = {
+        "version": subprocess.check_output([codex, "--version"], text=True, timeout=5).strip(),
+        "account_checks": [],
+    }
+    deadline = time.monotonic() + 45
+    with tempfile.TemporaryDirectory(prefix="agent-harness-native-control-") as disposable:
+        root = Path(disposable)
+        repo = root / "repo"
+        repo.mkdir()
+        (root / "codex").mkdir()
+        with connect(codex, root, repo, deadline, report["account_checks"]) as client:
+            params = {"cwd": str(repo), "sandbox": "read-only", "approvalPolicy": "on-request", "ephemeral": False}
+            unknown = str(uuid.uuid4())
+            report["unknown_thread_read"] = summary(
+                client.rpc("thread/read", threadId=unknown, includeTurns=False, allow_error=True)
+            )
+            report["unknown_thread_goal_set"] = client.rpc(
+                "thread/goal/set", threadId=unknown, objective="Orphan Goal sentinel",
+                status="paused", tokenBudget=100, allow_error=True,
+            )
+            fresh = client.rpc("thread/start", **params)["thread"]
+            provisioned = fresh["id"]
+            report["provisioned"] = summary({"thread": fresh})
+            report["provision_event"] = client.event("thread/started", provisioned, 0)
+            report["listed_before_turn"] = [t["id"] for t in client.rpc("thread/list", cwd=str(repo), limit=10)["data"]]
+            report["initial_goal"] = client.rpc("thread/goal/get", threadId=provisioned)["goal"]
+            report["create_paused"] = client.rpc(
+                "thread/goal/set", threadId=provisioned,
+                objective="Inert native control probe", status="paused", tokenBudget=100,
+            )["goal"]
+            report["listed_after_paused_goal"] = [
+                t["id"] for t in client.rpc("thread/list", cwd=str(repo), limit=10)["data"]
+            ]
+            bare_id = client.rpc("thread/start", **params)["thread"]["id"]
+        with connect(codex, root, repo, deadline, report["account_checks"]) as client:
+            report["bare_thread_read_after_restart"] = summary(
+                client.rpc("thread/read", threadId=bare_id, includeTurns=False, allow_error=True)
+            )
+            report["fresh_read_after_restart"] = summary(
+                client.rpc("thread/read", threadId=provisioned, includeTurns=False)
+            )
+            report["fresh_resume_after_restart"] = summary(
+                client.rpc("thread/resume", threadId=provisioned, excludeTurns=True)
+            )
+            report["fresh_goal_after_restart"] = client.rpc("thread/goal/get", threadId=provisioned)
+            if report["fresh_resume_after_restart"]["id"] != provisioned:
+                raise RuntimeError("resume returned a different thread ID")
+            start = len(client.events)
+            report["activate_goal"] = client.rpc("thread/goal/set", threadId=provisioned, status="active")["goal"]
+            report["goal_update_event"] = client.event("thread/goal/updated", provisioned, start)
+            report["auto_turn_event"] = client.event("turn/started", provisioned, start)
+            turn_id = report["auto_turn_event"]["turn"]
+            report["pause_goal"] = client.rpc("thread/goal/set", threadId=provisioned, status="paused")["goal"]
+            report["thread_after_pause"] = summary(client.rpc("thread/read", threadId=provisioned, includeTurns=False))
+            report["interrupt_rpc"] = client.rpc("turn/interrupt", threadId=provisioned, turnId=turn_id)
+            report["turn_terminal_event"] = client.event("turn/completed", provisioned, start)
+        with connect(codex, root, repo, deadline, report["account_checks"]) as client:
+            report["listed_after_turn"] = [t["id"] for t in client.rpc("thread/list", cwd=str(repo), limit=10)["data"]]
+            report["thread_read"] = summary(client.rpc("thread/read", threadId=provisioned, includeTurns=False))
+            report["thread_resume"] = summary(client.rpc("thread/resume", threadId=provisioned, excludeTurns=True))
+            report["goal_read"] = client.rpc("thread/goal/get", threadId=provisioned)["goal"]
+            report["goal_amend"] = client.rpc(
+                "thread/goal/set", threadId=provisioned,
+                objective="Amended inert native control probe", status="paused", tokenBudget=120,
+            )["goal"]
+            report["goal_clear"] = client.rpc("thread/goal/clear", threadId=provisioned)
+            report["goal_clear_event"] = client.event("thread/goal/cleared", provisioned, 0)
+            report["goal_read_after_clear"] = client.rpc("thread/goal/get", threadId=provisioned)["goal"]
+            report["archive"] = client.rpc("thread/archive", threadId=provisioned)
+            report["listed_archived"] = [
+                t["id"] for t in client.rpc("thread/list", cwd=str(repo), archived=True, limit=10)["data"]
+            ]
+            report["unarchive"] = summary(client.rpc("thread/unarchive", threadId=provisioned))
+            report["listed_after_unarchive"] = [
+                t["id"] for t in client.rpc("thread/list", cwd=str(repo), limit=10)["data"]
+            ]
+    report["temp_root_removed"] = not root.exists()
+    print(json.dumps(report, indent=2, sort_keys=True))
+    verify(report)
+
+
+if __name__ == "__main__":
+    main()
