@@ -21,7 +21,7 @@ $enrollment = .\bin\agent-harness.exe enroll self --project-root $projectRoot --
 .\bin\agent-harness.exe coordinator enable --project-root $projectRoot --expected-version 0 --max-concurrency 3 --confirm
 ```
 
-Open the returned `coordinator_workspace` in Codex Desktop and review the workspace's MCP declaration. This one-time delegation allows chats opened in that trusted workspace to admit bounded tasks to the selected mission and set the project concurrency policy up to the granted ceiling. Use native Codex approval prompts where presented.
+Add the returned `coordinator_workspace` in the Codex sidebar, select it, and start a new Codex chat with the coordinator workspace in its header. Review the workspace's MCP declaration if prompted. This one-time delegation allows chats opened in that trusted workspace to admit bounded tasks to the selected mission and set the project concurrency policy up to the granted ceiling. A regular ChatGPT chat has no project workspace for this local MCP server.
 
 For an existing mission, specify `--mission <mission-id>`. After verified ACTIVE activation and both canaries, the operator can add `--dispatch-codex <absolute-codex-path>` to that grant. The delegated `coordinator_reconcile` operation submits up to one eligible task in the granted mission per distinct request. Keep the same request ID when a response is lost.
 
