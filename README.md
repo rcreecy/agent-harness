@@ -77,7 +77,7 @@ Record rollback authority before production-like activation:
   --procedure 'operator requests activate pause in chat; preserve state and unknown effects; restore only to a separate validated backup root after explicit review'
 ```
 
-The executable is `.inagent-harness.exe`. Keep runtime databases outside source control.
+The executable is `.\bin\agent-harness.exe`. Keep runtime databases outside source control.
 
 ## Runtime state
 

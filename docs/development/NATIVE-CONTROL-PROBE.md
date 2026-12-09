@@ -64,3 +64,41 @@ The native adapter started persistent thread `01a25c66-328a-7491-8ccf-95a35adc28
 | Reported usage | 14,749 total tokens, including 14,736 input and 13 output. These are turn counters. |
 
 The test stopped the disposable App Server process and removed its transient workspace and socket. The authorized sign-in profile was retained privately for later worker validation. This was direct native execution. Harness queue delivery, acceptance, and autonomous continuation were outside this probe. [Codex App Server protocol](https://developers.openai.com/codex/app-server)
+
+## NC-10 — Signed-in Harness dispatch stops at native interaction
+
+The operator approved one task in a generated disposable MCP project. The test used `TestProductiveHarnessTask` with the explicit Codex and Harness executables and isolated signed-in profile. It trusted only that project's MCP declaration in the process configuration, exposed four Harness tools, and kept the native reviewer read-only with on-request user approval. The activation inputs for scheduler and canaries were fixtures. No scheduler operation ran.
+
+1. The first signed-in preflight found no exact MCP registration and exited before task submission. The anonymous preflight reproduced zero registered servers with the dotted Windows project override. The process-local `projects` table restored discovery. The anonymous test saw exactly four approved tools and zero unexpected surfaces. It performed no inference or dispatch.
+2. The authorized signed-in run discovered `agent_harness` for reviewer `01a25c89-f6cf-7562-bfa6-30e0566ae796`. The Harness persisted task ownership and directive outbox `35265213-8527-4f42-bf6c-e391a588dcdb`. Production `QueueAtSocket` returned queue ID `01a25c89-f836-7a83-b1ef-370f53630085` for that reviewer.
+3. The native observer reported a waiting-on-approval or waiting-on-input flag. The observer stopped without answering a server request or sending another directive. It observed no terminal outcome, worker delivery acknowledgment, handoff or acceptance. The test reported failure for the full workflow after 9.14 seconds. The disposable process, project and SQLite state were cleaned up. The separate signed-in profile remains private. [Research ledger](RESEARCH.md#resolved-implementation-entries)
+
+## NC-11 — Operator-visible native approval trial
+
+The operator authorized one follow-up read-only directive with the official Codex CLI attached by `--remote unix://… resume <thread-id>`. The trial used the same four Harness tools and retained native user-owned on-request approvals. The Harness observer only classified requests. It returned no approval responses.
+
+1. The first terminal launch stopped before dispatch after discovering the four tools on reviewer `01a25c8e-aedb-7a91-a6bb-b9b9b15d5f88`. An anonymous pseudoconsole reproduction captured `Error: stdin is not a terminal`. The test launcher now binds Windows console device handles explicitly and cleans up its own helper and Codex process using an isolated job object.
+2. The updated anonymous `anonymous-tui` preflight verified a live official TUI process for reviewer `01a25c93-edbf-74c3-8689-3b60c72816e5`. It admitted no task, sent no directive, and used no account or inference. That preflight verifies process readiness only.
+3. The subsequent signed-in launch recorded two disposable native sessions `01a25c94-4fca-70f2-bc1f-81fc31343eba` and `01a25c94-50e4-71c0-be23-7113fdc1ccc0`. The available structured native session metadata contained Goal and settings events only. The command transcript became unavailable at the tool context boundary. The operator reported that no terminal appeared. No correlated queue receipt, actual prompt, user decision, turn outcome, or SQLite handoff is available for verification. No resend was attempted. The disposable processes and workspace ended. Operator visibility failed, and execution remains inconclusive.
+
+For another authorized trial, keep the sanitized test transcript outside the transient project until review. Verify that the operator can reach the exact official client before admitting a directive. The anonymous readiness preflight and NC-09 direct turn do not establish native MCP approval or authenticated delivery. [Research ledger](RESEARCH.md#resolved-implementation-entries)
+
+## NC-12 — Windows Terminal visibility and isolated connection failure
+
+1. With separate operator permission, `wt.exe -w new new-tab` opened a titled Windows Terminal in the interactive Windows session. The empty-profile `codex --version` command exited 0. The operator confirmed seeing the window. The diagnostic closed on its bounded timer. [Windows Terminal options](https://learn.microsoft.com/en-us/windows/terminal/command-line-arguments) · [Visibility trace](../../lab/codex-native-validation-20261209/visibility-1cdbb019f4b04606b6a353b51d19c725/visibility.jsonl)
+2. The operator separately authorized one signed-in read-only task in that terminal. Its fresh binary used the same private profile and on-request approval policy. Exact reviewer `01a25ca2-310e-76d1-b7f1-03913b95346c` confirmed `agent_harness` startup, initialization and the four approved tools. The official client exited 1 after 0.23 seconds in the attached terminal, before the test established readiness. The probe exited 1 after 2.03 seconds. The test records readiness before invoking Harness dispatch, so no directive was sent in this trial. The native error detail was visible only in the terminal output if presented. [Probe trace](../../lab/codex-native-validation-20261209/terminal-approval-b97c171bf4f74bdc97f920e421b77474/terminal-trial.log) · [Exit record](../../lab/codex-native-validation-20261209/terminal-approval-b97c171bf4f74bdc97f920e421b77474/terminal-trial-exit.json)
+
+The signed-in workflow still requires an official client that can stay attached to the private App Server through tool approval. The default managed socket was previously unreachable. The operator visibility check passed and the exact private MCP catalog was confirmed, but neither establishes native approval, worker handoff or productive Harness completion. No second signed-in task was sent under the terminal-trial grant. The signed-in profile remains under its separate local permissions.
+
+The terminal trial used Go 1.27.4 and Windows Codex 0.174.0-alpha.17. Build commands were `go build -trimpath -o <lab>/agent-harness.exe ./cmd/agent-harness` and `go test -c -trimpath -o <lab>/activation.test.exe ./internal/activation`. The exact test filter was `-test.run=^TestProductiveHarnessTask$ -test.v -test.timeout=195s`. The SHA-256 values were `38dc3d8829edbb0b12e00297615be5d85ce083cde75aaa2e8fe1c3071a4d87c1` for the Harness and `73ae17ee027f71dded4df8659f2d380841911fa78f9130d58f640a2748dac4ea` for the test binary. The same binary passed the unsigned pseudoconsole preflight in 5.20 seconds, with the exact four-tool catalog and zero admitted tasks or model turns.
+
+The signed-in diagnostic recorded these lines before the dispatch stage.
+
+```text
+HARNESS_TERMINAL_WRAPPER_STARTED
+observed disposable reviewer 01a25ca2-310e-76d1-b7f1-03913b95346c and the exact project Harness MCP server (server=agent_harness startup=connected initialized=true catalogError=false tools=4 inventory=1 empty built-ins=0 unexpected surfaces=0)
+official native Codex exited before console readiness (code 1)
+native console helper exited before readiness (exit 1)
+isolated Queue/MCP test ended unsuccessfully: exit status 1
+--- FAIL: TestProductiveHarnessTask (2.03s)
+```

@@ -1,0 +1,1246 @@
+//go:build windows
+
+package activation
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+	"unsafe"
+
+	"agent-harness/internal/core"
+	"agent-harness/internal/nativecontrol"
+	"agent-harness/internal/nativequeue"
+	"agent-harness/internal/store"
+	"github.com/coder/websocket"
+	"golang.org/x/sys/windows"
+)
+
+const productiveTaskSentinel = "AGENT_HARNESS_MCP_OK"
+const productiveTaskProcess = "AGENT_HARNESS_PRODUCTIVE_MCP_TEST_CHILD"
+const productiveTaskPreflight = "AGENT_HARNESS_PRODUCTIVE_MCP_PREFLIGHT"
+const productiveTaskApprovalTrial = "AGENT_HARNESS_PRODUCTIVE_MCP_APPROVAL_TRIAL"
+const productiveTaskConsoleHelper = "AGENT_HARNESS_PRODUCTIVE_MCP_CONSOLE_HELPER"
+
+// TestProductiveHarnessTask requires separate authorization for one reviewer
+// turn and trust for its one disposable generated project MCP registration.
+func TestProductiveHarnessTask(t *testing.T) {
+	if mode := os.Getenv(productiveTaskConsoleHelper); mode == "anonymous" || mode == "visible" {
+		productiveReviewerConsoleHelper(t, mode)
+		return
+	}
+	if os.Getenv("AGENT_HARNESS_PRODUCTIVE_MCP_TEST") != "1" {
+		t.Skip("signed-in Harness Queue/MCP test requires explicit opt-in and a disposable authenticated profile")
+	}
+	preflight := os.Getenv(productiveTaskPreflight)
+	if preflight != "" && preflight != "anonymous" && preflight != "anonymous-tui" && preflight != "signed-in" {
+		t.Fatal("MCP preflight must be anonymous, anonymous-tui or signed-in")
+	}
+	trialSetting := os.Getenv(productiveTaskApprovalTrial)
+	if trialSetting != "" && (trialSetting != "1" || preflight != "") {
+		t.Fatal("native approval trial requires value 1 and a productive run without preflight-only mode")
+	}
+	approvalTrial := trialSetting == "1"
+	if os.Getenv(productiveTaskProcess) != "1" {
+		if approvalTrial && os.Getenv("WT_SESSION") == "" {
+			t.Fatal("run the native approval trial inside the operator-visible Windows Terminal session")
+		}
+		// QueueAtSocket intentionally inherits its caller's environment. Start
+		// the test itself with an allowlist so the native queue child inherits
+		// only OS essentials and this lab's settings.
+		profile := ""
+		if !productiveTaskAnonymous(preflight) {
+			home, err := os.UserHomeDir()
+			if err != nil {
+				t.Fatal("cannot establish the ordinary profile path for comparison")
+			}
+			profile = os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE")
+			ordinary := filepath.Join(home, ".codex")
+			if requireDirectCoordinatorPath(profile) != nil || containsPath(ordinary, profile) || containsPath(profile, ordinary) {
+				t.Fatal("a direct local signed-in profile separate from the ordinary profile is required")
+			}
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		timeout := 90 * time.Second
+		if approvalTrial {
+			timeout = 190 * time.Second
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestProductiveHarnessTask$", "-test.v", "-test.count=1")
+		cmd.Env = append(productiveTaskOSEnv(), productiveTaskProcess+"=1", "AGENT_HARNESS_PRODUCTIVE_MCP_TEST=1",
+			"TEMP="+os.TempDir(), "TMP="+os.TempDir(),
+			productiveTaskPreflight+"="+preflight,
+			productiveTaskApprovalTrial+"="+trialSetting,
+			"AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE="+profile,
+			"AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX="+os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX"),
+			"AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS="+os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"))
+		if approvalTrial {
+			// The test's diagnostics are redirected by the launcher. The TUI
+			// uses explicit input and display handles on the attached terminal.
+			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
+			err = cmd.Run()
+		} else {
+			var output []byte
+			output, err = cmd.CombinedOutput()
+			t.Logf("%s", bytes.TrimSpace(output))
+		}
+		if err != nil {
+			t.Fatalf("isolated Queue/MCP test ended unsuccessfully: %v", err)
+		}
+		return
+	}
+	productiveTaskRun(t, preflight, approvalTrial)
+}
+
+func productiveTaskAnonymous(preflight string) bool {
+	return preflight == "anonymous" || preflight == "anonymous-tui"
+}
+
+func productiveTaskOSEnv() []string {
+	env := []string{}
+	for _, name := range []string{"SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT"} {
+		if value, ok := os.LookupEnv(name); ok {
+			env = append(env, name+"="+value)
+		}
+	}
+	return env
+}
+
+func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
+	t.Helper()
+	profile := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE")
+	codex := os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX")
+	harness := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS")
+	if nativecontrol.ValidateExecutable(codex) != nil || nativecontrol.ValidateExecutable(harness) != nil || samePath(codex, harness) {
+		t.Fatal("the bounded probe requires explicit distinct Codex and freshly built Harness executables")
+	}
+	lab, err := os.MkdirTemp("", "ahp-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if samePath(filepath.Dir(lab), os.TempDir()) && strings.HasPrefix(filepath.Base(lab), "ahp-") {
+			if err := os.RemoveAll(lab); err != nil {
+				t.Error("disposable Queue/MCP lab cleanup failed")
+			}
+		}
+	})
+	workspace, socketDir, appData := filepath.Join(lab, "repo"), filepath.Join(lab, "s"), filepath.Join(lab, "appdata")
+	for _, dir := range []string{workspace, socketDir, appData} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := productiveTaskPrivateDirectory(socketDir); err != nil {
+		t.Fatal(err)
+	}
+	if productiveTaskAnonymous(preflight) {
+		profile = filepath.Join(lab, "empty-profile")
+		if err := os.Mkdir(profile, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Chdir(workspace)
+	for key, value := range map[string]string{"LOCALAPPDATA": appData, "APPDATA": appData, "CODEX_HOME": profile, "TEMP": lab, "TMP": lab} {
+		old, present := os.LookupEnv(key)
+		if err := os.Setenv(key, value); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() {
+			if present {
+				_ = os.Setenv(key, old)
+			} else {
+				_ = os.Unsetenv(key)
+			}
+		})
+	}
+	timeout := 82 * time.Second
+	if approvalTrial {
+		timeout = 180 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	bootstrap := exec.CommandContext(ctx, harness, "bootstrap", "--project-root", workspace, "--profile", "disposable")
+	bootstrap.Dir = workspace
+	if err := bootstrap.Run(); err != nil {
+		t.Fatal("fresh Harness executable did not bootstrap the disposable MCP project")
+	}
+	manifest, err := Load(workspace)
+	if err != nil || manifest.ProjectID == "" || !samePath(manifest.ProjectRoot, workspace) {
+		t.Fatal("bootstrap did not create the exact disposable project")
+	}
+	tools, _ := json.Marshal(productiveTaskAllowedTools)
+	config, err := os.OpenFile(filepath.Join(workspace, ".codex", "config.toml"), os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
+		t.Fatal("generated disposable MCP config unavailable")
+	}
+	_, err = fmt.Fprintf(config, "enabled_tools = %s\n", tools)
+	if errors.Join(err, config.Close()) != nil {
+		t.Fatal("could not restrict the disposable MCP catalog to the four authorized tools")
+	}
+	socket := filepath.Join(socketDir, "a.sock")
+	args := []string{"app-server", "--listen", "unix://" + socket,
+		"--disable", "apps", "--disable", "plugins", "--disable", "hooks", "-c", `cli_auth_credentials_store="file"`,
+		"-c", `forced_login_method="chatgpt"`, "-c", `model_provider="openai"`, "-c", `model_reasoning_effort="low"`,
+		"-c", `web_search="disabled"`, "-c", `project_doc_max_bytes=0`,
+		// A TOML inline table preserves the exact Windows path as one key. The
+		// CLI's dotted key handling can split or retain quotes in path segments.
+		"-c", fmt.Sprintf(`projects={%q={trust_level="trusted"}}`, workspace)}
+	if productiveTaskAnonymous(preflight) {
+		args = append(args, "-c", `openai_base_url="http://127.0.0.1:0/v1"`, "-c", `chatgpt_base_url="http://127.0.0.1:0/backend-api/"`)
+	}
+	server := exec.CommandContext(ctx, codex, args...)
+	server.Dir = workspace
+	server.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	var startup productiveTaskStartupLog
+	server.Stderr = &startup
+	if err := server.Start(); err != nil {
+		t.Fatal("disposable signed-in App Server did not start")
+	}
+	serverExit := make(chan error, 1)
+	go func() { serverExit <- server.Wait() }()
+	serverReaped := false
+	defer func() {
+		_ = server.Process.Kill()
+		if !serverReaped {
+			<-serverExit
+		}
+	}()
+	for ready := time.Now().Add(5 * time.Second); nativecontrol.ValidateControlSocket(socket) != nil; {
+		select {
+		case <-serverExit:
+			serverReaped = true
+			t.Fatalf("disposable App Server exited before listening (%s)", startup.classification())
+		default:
+		}
+		if time.Now().After(ready) {
+			t.Fatal("disposable App Server did not open its private socket")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	observer, err := connectProductiveTaskObserver(ctx, socket, profile, productiveTaskAnonymous(preflight))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.conn.CloseNow()
+	coordinator, err := nativecontrol.ProvisionPaused(ctx, socket, workspace)
+	if err != nil || coordinator.State != nativecontrol.Observed {
+		t.Fatalf("disposable native coordinator provision was not confirmed (%s)", coordinator.Reason)
+	}
+	enrollment, err := SelfEnroll(manifest, coordinator.ThreadID, core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Approve(manifest, enrollment.Code); err != nil {
+		t.Fatal(err)
+	}
+	binding, err := BindCoordinator(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	plan, err := db.IssueCoordinatorInitializationGrant(binding.Manifest.ProjectID, coordinator.ThreadID, 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CoordinatorInitializeMission(plan, "lab-plan", "Verify one disposable signed-in reviewer receipt and handoff"); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorRuntimeGrant(plan.ProjectID, plan.MissionID, plan.SessionID, plan.Version, 1, codex, socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewer, err := ProvisionDelegatedReviewer(binding, grant, "lab-reviewer")
+	if err != nil || reviewer.State != store.NativeWorkerObserved || reviewer.NativeSessionID == coordinator.ThreadID {
+		t.Fatal("bound read-only reviewer provision not observed")
+	}
+	observer.threadID = reviewer.NativeSessionID
+	if err := observer.attach(ctx, workspace); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("observed disposable reviewer %s and the exact project Harness MCP server (%s)", reviewer.NativeSessionID, observer.discovery)
+	if preflight == "anonymous-tui" {
+		probeProductiveReviewerTUI(t, codex, socket, workspace, profile, appData, lab, reviewer.NativeSessionID)
+	}
+	if preflight != "" {
+		t.Log("preflight stopped before admitting or dispatching any model turn; this generated workspace is cleaned up")
+		return
+	}
+	digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("Agent Harness signed-in reviewer fixture receipt")))
+	objective := "Use only agent_harness MCP. Parse directive IDs as strings. Call task_delivery_status then task_delivery_ack with returned queued_message_id, request_id=lab-ack and receipt_digest=" + digest +
+		". Call task_checkpoint payload=lab-handoff, then evidence_submit kind=TEST assurance=CLAIM outcome=PASS digest=same receipt_digest. Never accept, run shell or edit files. Reply exactly " + productiveTaskSentinel + "."
+	if len(objective) > 500 {
+		t.Fatal("reviewer objective exceeds the product dispatch limit")
+	}
+	task, err := db.CoordinatorAdmitTask(grant, "lab-admit", objective, "TEST", core.RoleReviewer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if approvalTrial {
+		terminal, pid, closeTerminal, err := startProductiveReviewerTUI(ctx, codex, socket, workspace, profile, appData, lab, reviewer.NativeSessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer closeTerminal()
+		observer.approval = &productiveTaskApproval{terminal: terminal, pending: map[string]string{}, observed: map[string]bool{}}
+		fmt.Printf("HARNESS_MCP_TUI_STARTED pid=%d reviewer=%s console=Agent Harness reviewer approval\n", pid, reviewer.NativeSessionID)
+	}
+	// Exercise dispatch through the production selector, durable outbox, and
+	// QueueAtSocket. These manifest fields are in-memory test prerequisites.
+	// The test neither configures a scheduler nor verifies activation canaries.
+	fixture := binding.Manifest
+	fixture.DispatchMode, fixture.RollbackOwner = "ACTIVE", "fixture operator;procedure=stop the disposable server"
+	fixture.CanaryVerified, fixture.TaskCanaryVerified = true, true
+	fixture.NativeDelivery, fixture.Scheduler = "PASS", "PASS"
+	t.Log("dispatch uses an in-memory activation-gate fixture; scheduler and canaries are outside this probe")
+	delivery, err := ContinueDelegatedMission(fixture, grant, "lab-send-once")
+	if err != nil {
+		t.Fatalf("one bounded product dispatch did not return a disposition: %v", err)
+	}
+	assignment, outbox, queuedID := productiveTaskDispatch(t, delivery, task.ID, reviewer.NativeSessionID)
+	t.Logf("observed native queue acknowledgement %s for outbox %s, awaiting actual reviewer execution", queuedID, outbox)
+	for observer.completed.ID == "" {
+		if _, err := observer.receive(ctx); err != nil {
+			t.Fatalf("exact reviewer terminal read unavailable after the one dispatch: %v", err)
+		}
+	}
+	if observer.started.ID != observer.completed.ID || observer.started.Status != "inProgress" || observer.completed.Status != "completed" {
+		t.Fatal("native notification sequence did not confirm a single successfully completed reviewer turn")
+	}
+	if approvalTrial && (observer.approval.resolved == 0 || len(observer.approval.pending) != 0) {
+		t.Fatal("reviewer completed without observing a resolved native MCP approval in the trial")
+	}
+	status, err := db.StatusForProject(task.ID, grant.ProjectID)
+	if err != nil || status["state"] != core.Verifying {
+		t.Fatal("store did not observe VERIFYING handoff without acceptance")
+	}
+	var generationOK bool
+	assignment.Generation, generationOK = status["generation"].(int)
+	if !generationOK || assignment.Generation < 1 {
+		t.Fatal("stored generation unavailable for exact assignment readback")
+	}
+	if err := observer.readback(ctx, workspace, grant.ProjectID, assignment, outbox); err != nil {
+		t.Fatal(err)
+	}
+	receipt, err := db.HistoricalDirectiveStatus(grant.ProjectID, assignment, outbox)
+	if err != nil || receipt["state"] != "DELIVERED" || receipt["queued_message_id"] != queuedID {
+		t.Fatal("MCP delivery acknowledgment did not match the native queue ID and durable directive")
+	}
+	evidenceID := productiveTaskStoreEvidence(t, ctx, binding.Database, grant.ProjectID, assignment, outbox, queuedID, digest)
+	t.Logf("observed one exact completed reviewer turn %s, native directive, persisted DELIVERED receipt, VERIFYING handoff and TEST/CLAIM/PASS worker report %s",
+		observer.completed.ID, evidenceID)
+	if observer.usage != nil {
+		t.Logf("observed exact-turn model usage totalTokens=%d inputTokens=%d outputTokens=%d", *observer.usage.Total, *observer.usage.Input, *observer.usage.Output)
+	}
+}
+
+func startProductiveReviewerTUI(ctx context.Context, codex, socket, workspace, profile, appData, lab, threadID string) (windows.Handle, uint32, func(), error) {
+	if nativecontrol.ValidateExecutable(codex) != nil || nativecontrol.ValidateControlSocket(socket) != nil ||
+		requireDirectCoordinatorPath(workspace) != nil || !nativequeue.ValidThreadID(threadID) {
+		return 0, 0, nil, errors.New("native terminal requires the exact authorized executable, socket, workspace and reviewer")
+	}
+	executable, command, block, err := productiveReviewerBootstrapConfig(codex, socket, profile, appData, lab, threadID, "visible")
+	if err != nil {
+		return 0, 0, nil, errors.New("native terminal launch configuration rejected")
+	}
+	cwd, err := windows.UTF16PtrFromString(workspace)
+	if err != nil {
+		return 0, 0, nil, err
+	}
+	var startup windows.StartupInfo
+	startup.Cb = uint32(unsafe.Sizeof(startup))
+	var process windows.ProcessInformation
+	if err := windows.CreateProcess(executable, &command[0], nil, nil, false,
+		windows.CREATE_SUSPENDED|windows.CREATE_UNICODE_ENVIRONMENT, &block[0], cwd, &startup, &process); err != nil {
+		return 0, 0, nil, errors.New("could not prepare the official native TUI in the attached terminal")
+	}
+	defer windows.CloseHandle(process.Thread)
+	job, err := productiveReviewerTerminalJob(process.Process)
+	if err != nil {
+		_ = windows.TerminateProcess(process.Process, 1)
+		_ = windows.CloseHandle(process.Process)
+		return 0, 0, nil, err
+	}
+	var terminal windows.Handle
+	cleanup := func() {
+		_ = windows.CloseHandle(job)
+		if terminal != 0 {
+			_, _ = windows.WaitForSingleObject(terminal, 3000)
+			_ = windows.CloseHandle(terminal)
+		}
+		_, _ = windows.WaitForSingleObject(process.Process, 3000)
+		_ = windows.CloseHandle(process.Process)
+	}
+	if _, err := windows.ResumeThread(process.Thread); err != nil {
+		cleanup()
+		return 0, 0, nil, errors.New("could not resume the native console helper")
+	}
+	var pid uint32
+	terminal, pid, err = awaitProductiveReviewerTUI(ctx, process, job, codex, lab, threadID)
+	if err != nil {
+		cleanup()
+		return 0, 0, nil, err
+	}
+	return terminal, pid, cleanup, nil
+}
+
+func productiveReviewerBootstrapConfig(codex, socket, profile, appData, lab, reviewer, mode string) (*uint16, []uint16, []uint16, error) {
+	testExe, err := os.Executable()
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	executable, err := windows.UTF16PtrFromString(testExe)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	command, err := windows.UTF16FromString(windows.ComposeCommandLine([]string{testExe, "-test.run=^TestProductiveHarnessTask$"}))
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	env, err := productiveTaskEnvironmentBlock(append(productiveReviewerEnvironment(profile, appData, lab),
+		productiveTaskConsoleHelper+"="+mode, "AGENT_HARNESS_TUI_CODEX="+codex, "AGENT_HARNESS_TUI_SOCKET="+socket, "AGENT_HARNESS_TUI_REVIEWER="+reviewer))
+	return executable, command, env, err
+}
+
+type productiveTUIReadiness struct {
+	HelperPID, TerminalPID uint32
+	Reviewer               string
+	Created                windows.Filetime
+}
+
+func productiveReviewerReadinessPath(lab string) string {
+	return filepath.Join(lab, "s", "tui-ready.json")
+}
+
+func awaitProductiveReviewerTUI(ctx context.Context, helper windows.ProcessInformation, job windows.Handle, codex, lab, reviewer string) (windows.Handle, uint32, error) {
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	path := productiveReviewerReadinessPath(lab)
+	poll := time.NewTicker(25 * time.Millisecond)
+	defer poll.Stop()
+	for {
+		file, err := os.Open(path)
+		if err == nil {
+			data, readErr := io.ReadAll(io.LimitReader(file, 513))
+			_ = file.Close()
+			var ready productiveTUIReadiness
+			if readErr != nil || len(data) > 512 || json.Unmarshal(data, &ready) != nil || ready.HelperPID != helper.ProcessId ||
+				ready.TerminalPID == 0 || ready.TerminalPID == helper.ProcessId || ready.Reviewer != reviewer {
+				return 0, 0, errors.New("native console readiness record did not match its exact helper and reviewer")
+			}
+			handle, err := verifyProductiveReviewerTUI(ready, job, codex)
+			return handle, ready.TerminalPID, err
+		}
+		if !errors.Is(err, os.ErrNotExist) {
+			return 0, 0, errors.New("native console readiness record unavailable")
+		}
+		if state, err := windows.WaitForSingleObject(helper.Process, 0); err != nil || state != uint32(windows.WAIT_TIMEOUT) {
+			var exit uint32
+			_ = windows.GetExitCodeProcess(helper.Process, &exit)
+			return 0, 0, fmt.Errorf("native console helper exited before readiness (exit %d)", exit)
+		}
+		select {
+		case <-ctx.Done():
+			return 0, 0, errors.New("native console readiness deadline elapsed before dispatch")
+		case <-poll.C:
+		}
+	}
+}
+
+func verifyProductiveReviewerTUI(ready productiveTUIReadiness, job windows.Handle, codex string) (windows.Handle, error) {
+	var members struct {
+		Assigned, Listed uint32
+		ProcessIDs       [32]uintptr
+	}
+	if err := windows.QueryInformationJobObject(job, windows.JobObjectBasicProcessIdList, uintptr(unsafe.Pointer(&members)), uint32(unsafe.Sizeof(members)), nil); err != nil ||
+		members.Listed != members.Assigned || members.Listed > uint32(len(members.ProcessIDs)) {
+		return 0, errors.New("native console job process list unavailable")
+	}
+	found := false
+	for _, pid := range members.ProcessIDs[:members.Listed] {
+		if pid == uintptr(ready.TerminalPID) {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return 0, errors.New("official TUI is outside the isolated native console job")
+	}
+	process, err := windows.OpenProcess(windows.SYNCHRONIZE|windows.PROCESS_QUERY_LIMITED_INFORMATION, false, ready.TerminalPID)
+	if err != nil {
+		return 0, errors.New("could not open the exact official TUI process for verification")
+	}
+	var created, exited, kernel, user windows.Filetime
+	var path [4096]uint16
+	size := uint32(len(path))
+	state, waitErr := windows.WaitForSingleObject(process, 0)
+	if waitErr != nil || state != uint32(windows.WAIT_TIMEOUT) || windows.GetProcessTimes(process, &created, &exited, &kernel, &user) != nil ||
+		created != ready.Created || windows.QueryFullProcessImageName(process, 0, &path[0], &size) != nil ||
+		!samePath(windows.UTF16ToString(path[:size]), codex) {
+		_ = windows.CloseHandle(process)
+		return 0, errors.New("official TUI process image, creation time or liveness did not match its readiness record")
+	}
+	return process, nil
+}
+
+func productiveReviewerTerminalConfig(codex, socket, workspace, profile, appData, lab, threadID string, anonymous bool) ([]uint16, []uint16, error) {
+	args := []string{codex, "--remote", "unix://" + socket,
+		"-c", fmt.Sprintf(`projects={%q={trust_level="trusted"}}`, workspace),
+		"-c", `forced_login_method="chatgpt"`, "-c", `cli_auth_credentials_store="file"`,
+		"-c", `sandbox_mode="read-only"`, "-c", `approval_policy="on-request"`, "-c", `approvals_reviewer="user"`,
+		"-c", `features.apps=false`, "-c", `features.plugins=false`, "-c", `features.hooks=false`, "-c", `web_search="disabled"`}
+	if anonymous {
+		args = append(args, "-c", `openai_base_url="http://127.0.0.1:0/v1"`, "-c", `chatgpt_base_url="http://127.0.0.1:0/backend-api/"`)
+	}
+	args = append(args, "resume", threadID)
+	command, err := windows.UTF16FromString(windows.ComposeCommandLine(args))
+	if err != nil {
+		return nil, nil, err
+	}
+	block, err := productiveTaskEnvironmentBlock(productiveReviewerEnvironment(profile, appData, lab))
+	return command, block, err
+}
+
+func productiveReviewerEnvironment(profile, appData, lab string) []string {
+	return append(productiveTaskOSEnv(), "CODEX_HOME="+profile, "LOCALAPPDATA="+appData, "APPDATA="+appData, "TEMP="+lab, "TMP="+lab)
+}
+
+func productiveTaskEnvironmentBlock(env []string) ([]uint16, error) {
+	sort.Slice(env, func(i, j int) bool { return strings.ToUpper(env[i]) < strings.ToUpper(env[j]) })
+	var block []uint16
+	for _, entry := range env {
+		encoded, err := windows.UTF16FromString(entry)
+		if err != nil {
+			return nil, err
+		}
+		block = append(block, encoded...)
+	}
+	return append(block, 0), nil
+}
+
+func probeProductiveReviewerTUI(t *testing.T, codex, socket, workspace, profile, appData, lab, threadID string) {
+	t.Helper()
+	executable, command, env, err := productiveReviewerBootstrapConfig(codex, socket, profile, appData, lab, threadID, "anonymous")
+	if err != nil {
+		t.Fatal(err)
+	}
+	cwd, err := windows.UTF16PtrFromString(workspace)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var inputRead, inputWrite, outputRead, outputWrite windows.Handle
+	if err := windows.CreatePipe(&inputRead, &inputWrite, nil, 0); err != nil {
+		t.Fatal("could not open anonymous pseudoconsole input pipe")
+	}
+	defer windows.CloseHandle(inputWrite)
+	if err := windows.CreatePipe(&outputRead, &outputWrite, nil, 0); err != nil {
+		_ = windows.CloseHandle(inputRead)
+		t.Fatal("could not open anonymous pseudoconsole output pipe")
+	}
+	reader := os.NewFile(uintptr(outputRead), "anonymous-native-tui")
+	defer reader.Close()
+	var console windows.Handle
+	err = windows.CreatePseudoConsole(windows.Coord{X: 120, Y: 40}, inputRead, outputWrite, 0, &console)
+	_ = windows.CloseHandle(inputRead)
+	_ = windows.CloseHandle(outputWrite)
+	if err != nil {
+		t.Fatal("could not create anonymous Windows pseudoconsole")
+	}
+	var log productiveTaskStartupLog
+	readComplete := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(&log, reader)
+		close(readComplete)
+	}()
+	defer func() {
+		if console != 0 {
+			windows.ClosePseudoConsole(console)
+		}
+	}()
+	attributes, err := windows.NewProcThreadAttributeList(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer attributes.Delete()
+	// The Win32 attribute takes the opaque HPCON value itself rather than the
+	// address of the HANDLE variable, unlike the list of handles attribute.
+	consoleValue := *(*unsafe.Pointer)(unsafe.Pointer(&console))
+	if err := attributes.Update(windows.PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, consoleValue, unsafe.Sizeof(console)); err != nil {
+		t.Fatal(err)
+	}
+	startup := windows.StartupInfoEx{ProcThreadAttributeList: attributes.List()}
+	startup.Cb = uint32(unsafe.Sizeof(startup))
+	var process windows.ProcessInformation
+	err = windows.CreateProcess(executable, &command[0], nil, nil, false,
+		windows.CREATE_SUSPENDED|windows.EXTENDED_STARTUPINFO_PRESENT|windows.CREATE_UNICODE_ENVIRONMENT, &env[0], cwd, &startup.StartupInfo, &process)
+	if err != nil {
+		t.Fatal("could not start the official Codex TUI inside an anonymous pseudoconsole")
+	}
+	defer windows.CloseHandle(process.Process)
+	defer windows.CloseHandle(process.Thread)
+	job, err := productiveReviewerTerminalJob(process.Process)
+	if err != nil {
+		_ = windows.TerminateProcess(process.Process, 1)
+		t.Fatal(err)
+	}
+	defer windows.CloseHandle(job)
+	if _, err := windows.ResumeThread(process.Thread); err != nil {
+		t.Fatal("could not resume the isolated anonymous console host")
+	}
+	terminal, pid, readyErr := awaitProductiveReviewerTUI(context.Background(), process, job, codex, lab, threadID)
+	if terminal != 0 {
+		defer windows.CloseHandle(terminal)
+	}
+	state, err := windows.WaitForSingleObject(process.Process, 7000)
+	if err != nil {
+		_ = windows.TerminateProcess(process.Process, 1)
+		t.Fatal("could not observe the anonymous Codex TUI process")
+	}
+	var exit uint32
+	if state == uint32(windows.WAIT_TIMEOUT) {
+		_ = windows.TerminateJobObject(job, 1)
+		_, _ = windows.WaitForSingleObject(process.Process, 3000)
+	} else {
+		_ = windows.GetExitCodeProcess(process.Process, &exit)
+	}
+	windows.ClosePseudoConsole(console)
+	console = 0
+	select {
+	case <-readComplete:
+	case <-time.After(time.Second):
+		t.Fatal("anonymous pseudoconsole output did not drain")
+	}
+	output := regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`).ReplaceAllString(log.buffer.String(), "")
+	output = strings.TrimSpace(strings.ReplaceAll(output, lab, "<lab>"))
+	if len(output) > 1500 {
+		output = output[:1500]
+	}
+	if readyErr != nil || state == uint32(windows.WAIT_TIMEOUT) || exit != 0 {
+		t.Fatalf("anonymous native Codex TUI readiness unavailable (%v, exit %d) terminal output %q", readyErr, exit, output)
+	}
+	t.Logf("anonymous native Codex TUI readiness verified for process %d with explicit console-device handles; no TUI input or dispatch", pid)
+}
+
+func productiveReviewerTerminalJob(process windows.Handle) (windows.Handle, error) {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0, errors.New("could not create disposable native console job")
+	}
+	limits := windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION{}
+	limits.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(job, windows.JobObjectExtendedLimitInformation, uintptr(unsafe.Pointer(&limits)), uint32(unsafe.Sizeof(limits))); err != nil {
+		_ = windows.CloseHandle(job)
+		return 0, errors.New("could not bound disposable native console lifetime")
+	}
+	if err := windows.AssignProcessToJobObject(job, process); err != nil {
+		_ = windows.CloseHandle(job)
+		return 0, errors.New("could not bind the exact console helper process to its disposable job")
+	}
+	return job, nil
+}
+
+func productiveReviewerConsoleHelper(t *testing.T, mode string) {
+	t.Helper()
+	workspace, err := os.Getwd()
+	codex, socket, reviewer := os.Getenv("AGENT_HARNESS_TUI_CODEX"), os.Getenv("AGENT_HARNESS_TUI_SOCKET"), os.Getenv("AGENT_HARNESS_TUI_REVIEWER")
+	profile, appData, lab := os.Getenv("CODEX_HOME"), os.Getenv("LOCALAPPDATA"), os.Getenv("TEMP")
+	anonymous := mode == "anonymous"
+	if err != nil || requireDirectCoordinatorPath(profile) != nil || !samePath(workspace, filepath.Join(lab, "repo")) ||
+		!samePath(appData, filepath.Join(lab, "appdata")) || !samePath(socket, filepath.Join(lab, "s", "a.sock")) ||
+		!samePath(profile, filepath.Join(lab, "empty-profile")) && anonymous || nativecontrol.ValidateControlSocket(socket) != nil ||
+		!nativequeue.ValidThreadID(reviewer) || nativecontrol.ValidateExecutable(codex) != nil {
+		t.Fatal("native console helper requires exact disposable bindings")
+	}
+	openConsole := func(name string) windows.Handle {
+		path, _ := windows.UTF16PtrFromString(name)
+		security := windows.SecurityAttributes{InheritHandle: 1}
+		security.Length = uint32(unsafe.Sizeof(security))
+		handle, err := windows.CreateFile(path, windows.GENERIC_READ|windows.GENERIC_WRITE, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+			&security, windows.OPEN_EXISTING, 0, 0)
+		if err != nil {
+			t.Fatalf("attached console device %s is unavailable", name)
+		}
+		var mode uint32
+		if err := windows.GetConsoleMode(handle, &mode); err != nil {
+			_ = windows.CloseHandle(handle)
+			t.Fatalf("attached console device %s is not a console handle", name)
+		}
+		return handle
+	}
+	input := openConsole("CONIN$")
+	defer windows.CloseHandle(input)
+	output := openConsole("CONOUT$")
+	defer windows.CloseHandle(output)
+	executable, _ := windows.UTF16PtrFromString(codex)
+	cwd, _ := windows.UTF16PtrFromString(workspace)
+	command, env, err := productiveReviewerTerminalConfig(codex, socket, workspace, profile, appData, lab, reviewer, anonymous)
+	if err != nil {
+		t.Fatal("official native Codex console arguments could not be encoded")
+	}
+	startup := windows.StartupInfo{Flags: windows.STARTF_USESTDHANDLES, StdInput: input, StdOutput: output, StdErr: output}
+	startup.Cb = uint32(unsafe.Sizeof(startup))
+	var process windows.ProcessInformation
+	if err := windows.CreateProcess(executable, &command[0], nil, nil, true,
+		windows.CREATE_UNICODE_ENVIRONMENT, &env[0], cwd, &startup, &process); err != nil {
+		t.Fatal("could not start official native Codex with attached console device handles")
+	}
+	_ = windows.CloseHandle(process.Thread)
+	defer windows.CloseHandle(process.Process)
+	state, err := windows.WaitForSingleObject(process.Process, 900)
+	if err != nil || state != uint32(windows.WAIT_TIMEOUT) {
+		var exit uint32
+		_ = windows.GetExitCodeProcess(process.Process, &exit)
+		t.Fatalf("official native Codex exited before console readiness (code %d)", exit)
+	}
+	pid, err := windows.GetProcessId(process.Process)
+	var created, exited, kernel, user windows.Filetime
+	if err != nil || pid != process.ProcessId || windows.GetProcessTimes(process.Process, &created, &exited, &kernel, &user) != nil {
+		t.Fatal("official native Codex process identity unavailable")
+	}
+	ready := productiveTUIReadiness{HelperPID: uint32(os.Getpid()), TerminalPID: pid, Reviewer: reviewer, Created: created}
+	path := productiveReviewerReadinessPath(lab)
+	encoded, _ := json.Marshal(ready)
+	if err := os.WriteFile(path+".tmp", encoded, 0600); err != nil || os.Rename(path+".tmp", path) != nil {
+		t.Fatal("could not publish exact native console process readiness")
+	}
+	if anonymous {
+		state, err = windows.WaitForSingleObject(process.Process, 3000)
+		if err != nil || state != uint32(windows.WAIT_TIMEOUT) {
+			t.Fatal("official native Codex exited during its bounded anonymous observation")
+		}
+		_ = windows.TerminateProcess(process.Process, 1)
+		_, _ = windows.WaitForSingleObject(process.Process, 2000)
+		return
+	}
+	_, _ = windows.WaitForSingleObject(process.Process, 180000)
+}
+
+type productiveTaskStartupLog struct{ buffer bytes.Buffer }
+
+func (log *productiveTaskStartupLog) Write(data []byte) (int, error) {
+	remaining := 8192 - log.buffer.Len()
+	if remaining > 0 {
+		_, _ = log.buffer.Write(data[:min(remaining, len(data))])
+	}
+	return len(data), nil
+}
+
+func (log *productiveTaskStartupLog) classification() string {
+	message := strings.ToLower(log.buffer.String())
+	switch {
+	case strings.Contains(message, "config") && (strings.Contains(message, "toml") || strings.Contains(message, "missing") || strings.Contains(message, "invalid")):
+		return "configuration rejected"
+	case strings.Contains(message, "address") || strings.Contains(message, "socket"):
+		return "local endpoint startup failed"
+	default:
+		return "startup cause unavailable"
+	}
+}
+
+func productiveTaskPrivateDirectory(path string) error {
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return err
+	}
+	sid := user.User.Sid
+	descriptor, err := windows.SecurityDescriptorFromString("O:" + sid.String() + "D:P(A;OICI;FA;;;" + sid.String() + ")")
+	if err != nil {
+		return err
+	}
+	dacl, _, err := descriptor.DACL()
+	if err != nil {
+		return err
+	}
+	return windows.SetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+		windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+		sid, nil, dacl, nil)
+}
+
+func productiveTaskDispatch(t *testing.T, result map[string]any, taskID, threadID string) (core.Assignment, string, string) {
+	t.Helper()
+	decision, _ := result["decision"].(map[string]any)
+	dispatch, _ := decision["dispatch"].(map[string]any)
+	// FinalizeMissionContinuation can return results loaded from its JSON record.
+	var entries []struct {
+		Task       string `json:"task_id"`
+		Assignment string `json:"assignment_id"`
+		Outbox     string `json:"outbox_id"`
+		Queued     string `json:"queued_message_id"`
+		Session    string `json:"session_id"`
+		State      string `json:"state"`
+	}
+	encoded, _ := json.Marshal(dispatch["results"])
+	if decision["action"] != "DISPATCH" || json.Unmarshal(encoded, &entries) != nil || len(entries) != 1 {
+		t.Fatal("expected one product dispatch result")
+	}
+	item := entries[0]
+	if item.Task != taskID || item.Session != threadID || item.Assignment == "" || item.Outbox == "" || item.Queued == "" || item.State != "SUBMITTED_UNKNOWN" {
+		t.Fatalf("one queued directive acknowledgement was not confirmed (state=%q)", item.State)
+	}
+	return core.Assignment{ID: item.Assignment, TaskID: taskID, SessionID: threadID}, item.Outbox, item.Queued
+}
+
+func productiveTaskStoreEvidence(t *testing.T, ctx context.Context, database, project string, a core.Assignment, outbox, queued, digest string) string {
+	t.Helper()
+	uri := url.URL{Scheme: "file", Path: "/" + filepath.ToSlash(database), RawQuery: "mode=ro&_pragma=query_only(1)"}
+	read, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	var evidenceID string
+	var matches, receipts, handoffs int
+	err = read.QueryRowContext(ctx, `SELECT count(*),coalesce(max(id),'') FROM evidence WHERE task_id=? AND assignment_id=? AND generation=?
+		AND kind='TEST' AND assurance='CLAIM' AND outcome='PASS' AND digest=?`, a.TaskID, a.ID, a.Generation, digest).Scan(&matches, &evidenceID)
+	if err != nil || matches != 1 {
+		t.Fatal("missing exact bounded fixture evidence")
+	}
+	err = read.QueryRowContext(ctx, `SELECT count(*) FROM events WHERE kind='DIRECTIVE_DELIVERY_OBSERVED' AND task_id=? AND assignment_id=? AND generation=?
+		AND json_extract(payload,'$.project_id')=? AND json_extract(payload,'$.session_id')=? AND json_extract(payload,'$.outbox_id')=?
+		AND json_extract(payload,'$.queued_message_id')=? AND json_extract(payload,'$.receipt_digest')=?`,
+		a.TaskID, a.ID, a.Generation, project, a.SessionID, outbox, queued, digest).Scan(&receipts)
+	if err != nil || receipts != 1 {
+		t.Fatal("expected one exact cooperative receipt event")
+	}
+	err = read.QueryRowContext(ctx, `SELECT count(*) FROM checkpoints WHERE task_id=? AND assignment_id=? AND generation=? AND payload='lab-handoff'`,
+		a.TaskID, a.ID, a.Generation).Scan(&handoffs)
+	if err != nil || handoffs != 1 {
+		t.Fatal("expected one exact checkpoint handoff")
+	}
+	return evidenceID
+}
+
+type productiveTaskItem struct {
+	Type, Server, Tool, Status, Text, Phase string
+	Content                                 []struct{ Type, Text string }
+}
+
+type productiveTaskTurn struct {
+	ID, Status string
+	Items      []productiveTaskItem
+}
+
+type productiveTaskThread struct {
+	ID, CWD   string
+	Ephemeral *bool
+	Status    struct{ Type string }
+	Turns     []productiveTaskTurn
+}
+
+type productiveTaskUsage struct {
+	Total  *int64 `json:"totalTokens"`
+	Input  *int64 `json:"inputTokens"`
+	Output *int64 `json:"outputTokens"`
+}
+
+type productiveTaskRPCFrame struct {
+	ID     json.RawMessage
+	Method string
+	Params json.RawMessage
+	Result json.RawMessage
+	Error  json.RawMessage
+}
+
+type productiveTaskObserver struct {
+	conn               *websocket.Conn
+	request, frames    int
+	threadID, turnID   string
+	started, completed productiveTaskTurn
+	toolCompletions    map[string]int
+	usage              *productiveTaskUsage
+	discovery          string
+	approval           *productiveTaskApproval
+}
+
+type productiveTaskApproval struct {
+	terminal               windows.Handle
+	classificationDeadline time.Time
+	pending                map[string]string
+	observed               map[string]bool
+	resolved               int
+}
+
+var productiveTaskAllowedTools = []string{"task_delivery_status", "task_delivery_ack", "task_checkpoint", "evidence_submit"}
+
+func connectProductiveTaskObserver(ctx context.Context, socket, profile string, anonymous bool) (*productiveTaskObserver, error) {
+	transport := &http.Transport{DisableKeepAlives: true, MaxResponseHeaderBytes: 16 << 10,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+		}}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport, CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+		return errors.New("disposable socket redirects are disabled")
+	}}
+	conn, _, err := websocket.Dial(ctx, "ws://localhost/", &websocket.DialOptions{HTTPClient: client, CompressionMode: websocket.CompressionDisabled})
+	if err != nil {
+		return nil, errors.New("disposable AF_UNIX observer did not connect")
+	}
+	conn.SetReadLimit(128 << 10)
+	observer := &productiveTaskObserver{conn: conn, toolCompletions: map[string]int{}}
+	var hello struct{ CodexHome string }
+	err = observer.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "agent_harness_task_probe", "version": "1"},
+		"capabilities": map[string]bool{"experimentalApi": false}}, &hello)
+	if err != nil || !samePath(hello.CodexHome, profile) {
+		conn.CloseNow()
+		return nil, errors.New("native observer could not confirm the disposable Codex profile")
+	}
+	if err := conn.Write(ctx, websocket.MessageText, []byte(`{"method":"initialized"}`)); err != nil {
+		conn.CloseNow()
+		return nil, errors.New("native observer initialization notification failed")
+	}
+	var account struct {
+		Account            *struct{ Type string }
+		RequiresOpenaiAuth bool
+	}
+	if err := observer.call(ctx, "account/read", map[string]bool{"refreshToken": false}, &account); err != nil {
+		conn.CloseNow()
+		return nil, errors.New("disposable runtime account type not observed")
+	}
+	if anonymous && (account.Account != nil || !account.RequiresOpenaiAuth) {
+		conn.CloseNow()
+		return nil, errors.New("disposable anonymous runtime unexpectedly reported account access")
+	}
+	if !anonymous && (account.Account == nil || account.Account.Type != "chatgpt") {
+		conn.CloseNow()
+		return nil, errors.New("disposable runtime did not report native ChatGPT account type")
+	}
+	return observer, nil
+}
+
+func (o *productiveTaskObserver) attach(ctx context.Context, workspace string) error {
+	var resumed struct {
+		Thread                            productiveTaskThread
+		ApprovalPolicy, ApprovalsReviewer string
+		Sandbox                           struct {
+			Type          string
+			NetworkAccess bool
+		}
+	}
+	err := o.call(ctx, "thread/resume", map[string]any{"threadId": o.threadID, "cwd": workspace, "sandbox": "read-only",
+		"approvalPolicy": "on-request", "approvalsReviewer": "user"}, &resumed)
+	if err != nil || resumed.Thread.ID != o.threadID || !samePath(resumed.Thread.CWD, workspace) || resumed.Thread.Status.Type != "idle" ||
+		resumed.Thread.Ephemeral == nil || *resumed.Thread.Ephemeral || len(resumed.Thread.Turns) != 0 ||
+		resumed.ApprovalPolicy != "on-request" || resumed.ApprovalsReviewer != "user" || resumed.Sandbox.Type != "readOnly" || resumed.Sandbox.NetworkAccess {
+		return errors.New("native observer could not attach to the exact idle read-only reviewer with on-request user approval")
+	}
+	return o.discover(ctx)
+}
+
+type productiveTaskCatalog struct {
+	Data []struct {
+		Name               string
+		RuntimeStatus      string
+		Tools              map[string]json.RawMessage
+		ServerCapabilities json.RawMessage
+		ToolsError         *string
+	}
+	NextCursor *string
+}
+
+func (o *productiveTaskObserver) discover(ctx context.Context) error {
+	params := map[string]any{"threadId": o.threadID, "detail": "toolsAndAuthOnly", "limit": 10}
+	var inventory productiveTaskCatalog
+	if err := o.call(ctx, "mcpServerStatus/list", params, &inventory); err != nil || inventory.NextCursor != nil {
+		return errors.New("disposable reviewer MCP inventory unavailable or truncated")
+	}
+	var emptyBuiltins, unexpected int
+	for _, entry := range inventory.Data {
+		switch {
+		case entry.Name == "agent_harness":
+		case entry.Name == "codex_apps" && len(entry.Tools) == 0:
+			emptyBuiltins++
+		default:
+			unexpected++
+		}
+	}
+	params["serverName"] = "agent_harness"
+	var exact productiveTaskCatalog
+	if err := o.call(ctx, "mcpServerStatus/list", params, &exact); err != nil || exact.NextCursor != nil {
+		return fmt.Errorf("exact agent_harness lookup unavailable (inventory count=%d empty built-ins=%d unexpected surfaces=%d)", len(inventory.Data), emptyBuiltins, unexpected)
+	}
+	if len(exact.Data) != 1 || exact.Data[0].Name != "agent_harness" {
+		return fmt.Errorf("exact agent_harness lookup count=%d (inventory count=%d empty built-ins=%d unexpected surfaces=%d)", len(exact.Data), len(inventory.Data), emptyBuiltins, unexpected)
+	}
+	entry := exact.Data[0]
+	startup := "unknown"
+	switch entry.RuntimeStatus {
+	case "notStarted", "starting", "connected", "authenticationRequired", "failed", "cancelled", "disabled":
+		startup = entry.RuntimeStatus
+	}
+	initialized := len(entry.ServerCapabilities) != 0 && string(entry.ServerCapabilities) != "null"
+	o.discovery = fmt.Sprintf("server=agent_harness startup=%s initialized=%t catalogError=%t tools=%d inventory=%d empty built-ins=%d unexpected surfaces=%d",
+		startup, initialized, entry.ToolsError != nil, len(entry.Tools), len(inventory.Data), emptyBuiltins, unexpected)
+	if unexpected != 0 || !initialized || entry.ToolsError != nil || len(entry.Tools) != len(productiveTaskAllowedTools) {
+		return fmt.Errorf("authorized Harness catalog unavailable (%s)", o.discovery)
+	}
+	for _, tool := range productiveTaskAllowedTools {
+		if _, ok := entry.Tools[tool]; !ok {
+			return fmt.Errorf("the generated Harness MCP server did not expose %s (%s)", tool, o.discovery)
+		}
+	}
+	return nil
+}
+
+func (o *productiveTaskObserver) call(ctx context.Context, method string, params any, target any) error {
+	o.request++
+	data, err := json.Marshal(map[string]any{"id": o.request, "method": method, "params": params})
+	if err != nil {
+		return err
+	}
+	if err := o.conn.Write(ctx, websocket.MessageText, data); err != nil {
+		return fmt.Errorf("native %s send unconfirmed", method)
+	}
+	for {
+		frame, err := o.receive(ctx)
+		if err != nil {
+			return err
+		}
+		if frame.Method != "" {
+			continue
+		}
+		if string(frame.ID) != strconv.Itoa(o.request) || frame.Error != nil || frame.Result == nil || json.Unmarshal(frame.Result, target) != nil {
+			return fmt.Errorf("native %s exact response unconfirmed", method)
+		}
+		return nil
+	}
+}
+
+func (o *productiveTaskObserver) receive(ctx context.Context) (productiveTaskRPCFrame, error) {
+	if o.frames >= 512 {
+		return productiveTaskRPCFrame{}, errors.New("native observer frame limit reached")
+	}
+	readCtx := ctx
+	if o.approval != nil && !o.approval.classificationDeadline.IsZero() {
+		var cancel context.CancelFunc
+		readCtx, cancel = context.WithDeadline(ctx, o.approval.classificationDeadline)
+		defer cancel()
+	}
+	kind, data, err := o.conn.Read(readCtx)
+	var frame productiveTaskRPCFrame
+	if err != nil || kind != websocket.MessageText || json.Unmarshal(data, &frame) != nil {
+		if o.approval != nil && !o.approval.classificationDeadline.IsZero() && readCtx.Err() != nil {
+			return frame, errors.New("native approval wait lacked matching authorized Harness metadata within four seconds")
+		}
+		return frame, errors.New("bounded native observer read failed")
+	}
+	o.frames++
+	if frame.Method != "" && frame.ID != nil {
+		if o.approval == nil {
+			return frame, errors.New("native server requested authorization or interaction; no response was sent")
+		}
+		return frame, o.observeProductiveApproval(frame)
+	}
+	switch frame.Method {
+	case "thread/status/changed", "turn/started", "turn/completed", "item/started", "item/completed", "thread/tokenUsage/updated", "serverRequest/resolved":
+	case "item/autoApprovalReview/started", "item/autoApprovalReview/completed":
+		if o.approval != nil {
+			return frame, errors.New("native terminal trial observed unexpected automatic approval activity")
+		}
+		return frame, nil
+	default:
+		return frame, nil
+	}
+	var event struct {
+		ThreadID, TurnID string
+		RequestID        json.RawMessage
+		Turn             productiveTaskTurn
+		Item             productiveTaskItem
+		Status           struct{ ActiveFlags []string }
+		TokenUsage       struct{ Total *productiveTaskUsage }
+	}
+	if json.Unmarshal(frame.Params, &event) != nil {
+		return frame, errors.New("native notification metadata invalid")
+	}
+	if frame.Method == "thread/status/changed" {
+		if event.ThreadID == o.threadID && len(event.Status.ActiveFlags) != 0 {
+			return frame, o.observeProductiveApprovalWait(event.Status.ActiveFlags)
+		}
+		return frame, nil
+	}
+	if frame.Method == "serverRequest/resolved" {
+		if o.approval != nil && event.ThreadID == o.threadID {
+			if tool, ok := o.approval.pending[string(event.RequestID)]; ok {
+				delete(o.approval.pending, string(event.RequestID))
+				o.approval.resolved++
+				fmt.Printf("HARNESS_MCP_APPROVAL_CLOSED tool=%s reviewer=%s\n", tool, o.threadID)
+			}
+		}
+		return frame, nil
+	}
+	turn := event.TurnID
+	if event.Turn.ID != "" {
+		turn = event.Turn.ID
+	}
+	if event.ThreadID != o.threadID || !nativequeue.ValidThreadID(turn) || (o.turnID != "" && o.turnID != turn) {
+		return frame, errors.New("native notification observed a foreign or additional thread or turn")
+	}
+	o.turnID = turn
+	switch frame.Method {
+	case "turn/started":
+		if o.started.ID != "" {
+			return frame, errors.New("native observer saw an additional turn start")
+		}
+		o.started = event.Turn
+	case "turn/completed":
+		if o.completed.ID != "" {
+			return frame, errors.New("native observer saw an additional turn completion")
+		}
+		o.completed = event.Turn
+	case "item/started", "item/completed":
+		if !productiveTaskAllowedItem(event.Item) {
+			return frame, errors.New("native observer saw a tool or item outside the authorized Harness task")
+		}
+		if frame.Method == "item/completed" && event.Item.Type == "mcpToolCall" {
+			if event.Item.Status != "completed" {
+				return frame, fmt.Errorf("authorized Harness tool %s did not complete successfully", event.Item.Tool)
+			}
+			o.toolCompletions[event.Item.Tool]++
+		}
+	case "thread/tokenUsage/updated":
+		usage := event.TokenUsage.Total
+		if usage != nil && usage.Total != nil && *usage.Total > 0 && usage.Input != nil && *usage.Input >= 0 && usage.Output != nil && *usage.Output >= 0 {
+			o.usage = usage
+		}
+	}
+	return frame, nil
+}
+
+func (o *productiveTaskObserver) observeProductiveApprovalWait(flags []string) error {
+	if o.approval == nil {
+		return errors.New("native reviewer is waiting on approval or other input")
+	}
+	for _, flag := range flags {
+		if flag != "waitingOnApproval" && flag != "waitingOnUserInput" {
+			return errors.New("native reviewer reported an unclassified wait")
+		}
+	}
+	if state, err := windows.WaitForSingleObject(o.approval.terminal, 0); err != nil || state != uint32(windows.WAIT_TIMEOUT) {
+		return errors.New("native TUI exited while reviewer approval was pending")
+	}
+	if len(o.approval.pending) == 0 && o.approval.classificationDeadline.IsZero() {
+		o.approval.classificationDeadline = time.Now().Add(4 * time.Second)
+		fmt.Printf("HARNESS_MCP_WAIT_CLASSIFYING reviewer=%s\n", o.threadID)
+	}
+	return nil
+}
+
+func (o *productiveTaskObserver) observeProductiveApproval(frame productiveTaskRPCFrame) error {
+	if frame.Method != "mcpServer/elicitation/request" {
+		return errors.New("native trial received a request outside scoped Harness MCP approval; no response was sent")
+	}
+	var request struct {
+		ThreadID, TurnID, ServerName, Mode string
+		Meta                               struct {
+			Kind string `json:"codex_approval_kind"`
+			Tool string `json:"tool_name"`
+		} `json:"_meta"`
+	}
+	if json.Unmarshal(frame.Params, &request) != nil || request.ThreadID != o.threadID ||
+		!nativequeue.ValidThreadID(request.TurnID) || (o.turnID != "" && o.turnID != request.TurnID) ||
+		request.ServerName != "agent_harness" || request.Mode != "form" || request.Meta.Kind != "mcp_tool_call" {
+		return errors.New("native elicitation did not identify an authorized Harness tool approval; no response was sent")
+	}
+	tool := strings.TrimPrefix(request.Meta.Tool, "mcp__agent_harness__")
+	if !productiveTaskAllowedItem(productiveTaskItem{Type: "mcpToolCall", Server: request.ServerName, Tool: tool}) {
+		return errors.New("native approval was for a tool outside the four authorized Harness operations")
+	}
+	if state, err := windows.WaitForSingleObject(o.approval.terminal, 0); err != nil || state != uint32(windows.WAIT_TIMEOUT) {
+		return errors.New("native approval trial had no live official TUI to accept operator input")
+	}
+	if o.approval.observed[tool] || len(o.approval.pending) != 0 {
+		return errors.New("native approval trial observed repeated or overlapping tool approval requests")
+	}
+	o.turnID = request.TurnID
+	o.approval.observed[tool] = true
+	o.approval.pending[string(frame.ID)] = tool
+	o.approval.classificationDeadline = time.Time{}
+	fmt.Printf("HARNESS_MCP_APPROVAL_REQUIRED tool=%s reviewer=%s turn=%s action=operator-allow-once-in-native-TUI\n", tool, o.threadID, o.turnID)
+	return nil
+}
+
+func productiveTaskAllowedItem(item productiveTaskItem) bool {
+	switch item.Type {
+	case "userMessage", "agentMessage", "reasoning":
+		return true
+	case "mcpToolCall":
+		if item.Server == "agent_harness" {
+			for _, tool := range productiveTaskAllowedTools {
+				if item.Tool == tool {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func (o *productiveTaskObserver) readback(ctx context.Context, workspace, project string, assignment core.Assignment, outbox string) error {
+	var response struct{ Thread productiveTaskThread }
+	err := o.call(ctx, "thread/read", map[string]any{"threadId": o.threadID, "includeTurns": true}, &response)
+	thread := response.Thread
+	if err != nil || thread.ID != o.threadID || !samePath(thread.CWD, workspace) || thread.Ephemeral == nil || *thread.Ephemeral ||
+		len(thread.Turns) != 1 || thread.Turns[0].ID != o.completed.ID || thread.Turns[0].Status != "completed" {
+		return errors.New("native history did not confirm exactly one completed turn for the persistent reviewer")
+	}
+	for _, tool := range productiveTaskAllowedTools {
+		if o.toolCompletions[tool] != 1 {
+			return fmt.Errorf("native notifications did not confirm exactly one completed %s", tool)
+		}
+	}
+	directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;task=%s;assignment=%s;generation=%d;session=%s;outbox=%s;objective=",
+		project, assignment.TaskID, assignment.ID, assignment.Generation, assignment.SessionID, outbox)
+	var directives, finals int
+	for _, item := range thread.Turns[0].Items {
+		if !productiveTaskAllowedItem(item) {
+			return errors.New("native history included activity outside the permitted Harness task")
+		}
+		if item.Type == "userMessage" {
+			if len(item.Content) != 1 || item.Content[0].Type != "text" || !strings.HasPrefix(item.Content[0].Text, directive) {
+				return errors.New("native user message was not the exact scoped Harness directive")
+			}
+			directives++
+		}
+		if item.Type == "agentMessage" && item.Phase != "commentary" {
+			if item.Text != productiveTaskSentinel {
+				return errors.New("native final response did not exactly match the synthetic sentinel")
+			}
+			finals++
+		}
+	}
+	if directives != 1 || finals != 1 {
+		return errors.New("native history did not contain exactly one directive and sentinel")
+	}
+	var goal struct {
+		Goal struct{ ThreadID, Status string }
+	}
+	if err := o.call(ctx, "thread/goal/get", map[string]string{"threadId": o.threadID}, &goal); err != nil || goal.Goal.ThreadID != o.threadID || goal.Goal.Status != "paused" {
+		return errors.New("native Goal readback did not remain paused after the exact worker turn")
+	}
+	return nil
+}
