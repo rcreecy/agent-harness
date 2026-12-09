@@ -3,9 +3,25 @@ package activation
 import (
 	"context"
 	"testing"
+	"time"
 
 	"agent-harness/internal/nativecontrol"
 )
+
+func TestRuntimePoolDeadlinePreservesAnIndependentObservation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	observed, err := inspectMissionRuntimePools(ctx, [][]string{{"stalled"}, {"ready"}, {"ready"}}, func(ctx context.Context, id string) string {
+		if id == "stalled" {
+			<-ctx.Done()
+			return "NATIVE_TARGET_UNCONFIRMED"
+		}
+		return ""
+	})
+	if err != nil || len(observed) != 2 || observed["ready"] != "" || observed["stalled"] != "NATIVE_TARGET_UNCONFIRMED" {
+		t.Fatalf("independent observation was lost after deadline: %+v, %v", observed, err)
+	}
+}
 
 func TestWorkerExecutionClassificationUsesThreadActivity(t *testing.T) {
 	for _, test := range []struct {

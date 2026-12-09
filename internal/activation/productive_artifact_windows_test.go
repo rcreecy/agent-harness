@@ -23,6 +23,63 @@ import (
 
 const productiveArtifactPath = "review-fixture.txt"
 
+func checkNativeIndependentRoute(t *testing.T, ctx context.Context, socket string, binding CoordinatorBinding, grant store.CoordinatorGrant,
+	control, observer *productiveTaskObserver, reviewer store.NativeWorkerReservation,
+) {
+	t.Helper()
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	// Only the store fixture enrolls another role. Production provisioning
+	// still confines the coordinator to read-only reviewers.
+	peer, err := nativecontrol.ProvisionPaused(ctx, socket, binding.Manifest.ProjectRoot)
+	if err != nil || peer.State != nativecontrol.Observed {
+		t.Fatalf("could not provision the disposable read-only peer: %+v, %v", peer, err)
+	}
+	reservation, err := db.ReserveNativeWorker(grant, "peer-fixture", core.RoleImplementation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.FinishNativeWorker(grant, reservation.ID, store.NativeWorkerObserved, peer.ThreadID); err != nil {
+		t.Fatal(err)
+	}
+	var goal struct{ Goal struct{ Status string } }
+	if err := observer.call(ctx, "thread/goal/set", map[string]string{"threadId": reviewer.NativeSessionID, "status": "budgetLimited"}, &goal); err != nil || goal.Goal.Status != "budgetLimited" {
+		t.Fatalf("could not inject an inert budget state: %+v, %v", goal, err)
+	}
+	high, err := db.CoordinatorAdmitTask(grant, "blocked-lane", "Higher-priority read-only review fixture", "TEST", core.RoleReviewer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CoordinatorSetTaskPriority(grant, high.ID, high.Version, 10); err != nil {
+		t.Fatal(err)
+	}
+	lower, err := db.CoordinatorAdmitTask(grant, "independent-lane", "Independent read-only queue fixture", "TEST", core.RoleImplementation, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var replay map[string]any
+	if err := callProductiveCoordinator(ctx, control, "coordinator_reconcile", map[string]string{"request_id": "route-probe"}, &replay); err != nil {
+		t.Fatal(err)
+	}
+	_, _, queueID := productiveTaskDispatch(t, replay, lower.ID, peer.ThreadID)
+	encoded := store.Marshal(replay)
+	if !strings.Contains(encoded, high.ID) || !strings.Contains(encoded, "NATIVE_GOAL_LIMIT_REACHED") {
+		t.Fatal("continuation did not preserve the skipped role's reason")
+	}
+	status, err := db.StatusForProject(high.ID, grant.ProjectID)
+	if err != nil || status["state"] != core.Ready {
+		t.Fatalf("runtime-blocked task changed durable state: %v, %v", status, err)
+	}
+	view, err := db.ProjectSnapshot(grant.ProjectID)
+	if err != nil || view.AssignmentCapacity["live_assignments"] != 1 || view.NativeDelivery.States["SUBMITTED_UNKNOWN"] != 1 {
+		t.Fatal("one bounded continuation did not preserve assignment and delivery cardinality")
+	}
+	t.Logf("anonymous native dispatch skipped budget-limited task %s and queued independent task %s to peer %s as %s", high.ID, lower.ID, peer.ThreadID, queueID)
+}
+
 func checkNativeContinuationRestart(t *testing.T, ctx context.Context, socket, profile, codex string, binding CoordinatorBinding,
 	grant store.CoordinatorGrant, reviewer store.NativeWorkerReservation,
 ) {

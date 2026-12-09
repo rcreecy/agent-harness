@@ -74,8 +74,8 @@ func (s *Store) ClaimAndQueueMissionDispatch(projectID, taskID, sessionID string
 }
 
 type missionDispatchDecision struct {
-	TaskID, Coordinator        string
-	TaskVersion, DispatchEpoch int
+	TaskID, Coordinator, Target string
+	TaskVersion, DispatchEpoch  int
 }
 
 func readMissionDispatchDecision(tx *sql.Tx, projectID, missionID, requestID string) (missionDispatchDecision, error) {
@@ -89,6 +89,7 @@ func readMissionDispatchDecision(tx *sql.Tx, projectID, missionID, requestID str
 		MissionID     string `json:"mission_id"`
 		TaskID        string `json:"task_id"`
 		Coordinator   string `json:"coordinator_session"`
+		Target        string `json:"target_session"`
 		TaskVersion   int    `json:"task_version"`
 		DispatchEpoch int    `json:"dispatch_epoch"`
 		Action        string `json:"action"`
@@ -98,7 +99,7 @@ func readMissionDispatchDecision(tx *sql.Tx, projectID, missionID, requestID str
 		value.Action != "DISPATCH" || value.Coordinator == "" || value.TaskID == "" || value.TaskVersion < 1 || value.DispatchEpoch < 0 || len(value.Dispatch) != 0 {
 		return missionDispatchDecision{}, errors.New("continuation has no unfinished dispatch decision")
 	}
-	return missionDispatchDecision{TaskID: value.TaskID, Coordinator: value.Coordinator, TaskVersion: value.TaskVersion, DispatchEpoch: value.DispatchEpoch}, nil
+	return missionDispatchDecision{TaskID: value.TaskID, Coordinator: value.Coordinator, Target: value.Target, TaskVersion: value.TaskVersion, DispatchEpoch: value.DispatchEpoch}, nil
 }
 
 func linkMissionDispatch(tx *sql.Tx, projectID, missionID string, version int, scope MissionDispatch, a core.Assignment, outboxID string) error {
@@ -113,7 +114,8 @@ func linkMissionDispatch(tx *sql.Tx, projectID, missionID string, version int, s
 	if err := tx.QueryRow(`SELECT dispatch_epoch FROM missions WHERE id=? AND project_id=?`, missionID, projectID).Scan(&epoch); err != nil {
 		return err
 	}
-	if decision.TaskID != a.TaskID || decision.TaskVersion != version || decision.DispatchEpoch != epoch || decision.Coordinator != scope.Coordinator {
+	if decision.TaskID != a.TaskID || decision.TaskVersion != version || decision.DispatchEpoch != epoch || decision.Coordinator != scope.Coordinator ||
+		(decision.Target != "" && decision.Target != a.SessionID) {
 		return errors.New("continuation decision does not match the current claim")
 	}
 	_, err = tx.Exec(`INSERT INTO mission_dispatch_links(mission_id,request_id,assignment_id,outbox_id) VALUES(?,?,?,?)`,
@@ -148,7 +150,8 @@ func (s *Store) RecoverMissionDispatch(projectID string, scope MissionDispatch) 
 		return nil, err
 	}
 	directive, state, err := readDirectiveBinding(tx, outbox)
-	if err != nil || !directive.matches(projectID, a) || a.TaskID != decision.TaskID || decision.Coordinator != scope.Coordinator {
+	if err != nil || !directive.matches(projectID, a) || a.TaskID != decision.TaskID || decision.Coordinator != scope.Coordinator ||
+		(decision.Target != "" && decision.Target != a.SessionID) {
 		return nil, errors.New("continuation delivery link could not be verified")
 	}
 	result := map[string]any{"task_id": a.TaskID, "assignment_id": a.ID, "outbox_id": outbox, "session_id": a.SessionID,

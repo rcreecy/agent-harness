@@ -969,21 +969,31 @@ func admitTask(tx *sql.Tx, m core.Mission, t *core.Task, nativeRequired bool) er
 // retries unknown delivery and never creates a task. The request ID makes a
 // lost response replayable.
 func (s *Store) ContinueMission(projectID, missionID, requestID string) (map[string]any, error) {
-	return s.continueMission(projectID, missionID, requestID, "", nil)
+	return s.continueMission(projectID, missionID, requestID, "", nil, nil)
 }
 
 func (s *Store) ContinueNativeMission(projectID, missionID, requestID, coordinator string) (map[string]any, error) {
 	if coordinator == "" {
 		return nil, errors.New("native continuation requires an enrolled coordinator")
 	}
-	return s.continueMission(projectID, missionID, requestID, coordinator, nil)
+	return s.continueMission(projectID, missionID, requestID, coordinator, nil, nil)
 }
 
 func (s *Store) ContinueDelegatedNativeMission(grant CoordinatorGrant, requestID string) (map[string]any, error) {
-	return s.continueMission(grant.ProjectID, grant.MissionID, requestID, grant.SessionID, &grant)
+	return s.continueMission(grant.ProjectID, grant.MissionID, requestID, grant.SessionID, &grant, nil)
 }
 
-func (s *Store) continueMission(projectID, missionID, requestID, coordinator string, grant *CoordinatorGrant) (map[string]any, error) {
+// ContinueDelegatedNativeMissionWithProbe chooses one task after checking the
+// distinct runtime routes. The selector uses pre-read observations only. It
+// runs inside a transaction and must not access the runtime or the store.
+func (s *Store) ContinueDelegatedNativeMissionWithProbe(grant CoordinatorGrant, requestID string, probe func([]string) (string, string, error)) (map[string]any, error) {
+	if grant.NativeSocket == "" || probe == nil {
+		return nil, errors.New("runtime-aware continuation requires a private runtime and worker probe")
+	}
+	return s.continueMission(grant.ProjectID, grant.MissionID, requestID, grant.SessionID, &grant, probe)
+}
+
+func (s *Store) continueMission(projectID, missionID, requestID, coordinator string, grant *CoordinatorGrant, probe func([]string) (string, string, error)) (map[string]any, error) {
 	if err := validateBoundedIdentifier("project", projectID); err != nil {
 		return nil, err
 	}
@@ -1093,13 +1103,22 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 			result["action"] = "WAIT"
 			result["reason"] = "assignment capacity is exhausted"
 		case ready > 0:
-			candidates, err := readyDispatchTasks(tx, projectID, missionID, "", coordinator, 1, nativeGrantVersion(grant))
+			var candidates []core.Task
+			var target string
+			if probe == nil {
+				candidates, err = readyDispatchTasks(tx, projectID, missionID, "", coordinator, 1, nativeGrantVersion(grant), false)
+			} else {
+				candidates, target, err = probeMissionRoutes(tx, *grant, probe, result)
+			}
 			if err != nil {
 				return nil, err
 			}
 			if len(candidates) == 0 {
 				result["action"] = "WAIT"
 				result["reason"] = "no ready task has an enrolled target without a live assignment"
+				if result["runtime_waits"] != nil {
+					result["reason"] = "no eligible native route was confirmed in this pass"
+				}
 				break
 			}
 			if missionState == core.MissionBlocked {
@@ -1118,6 +1137,9 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 			result["dispatch_epoch"] = dispatchEpoch
 			result["required_gate"] = task.RequiredGate
 			result["required_role"] = task.RequiredRole
+			if target != "" {
+				result["target_session"] = target
+			}
 		case active > 0:
 			result["action"] = "WAIT"
 			result["reason"] = "task execution or verification is still in progress"
@@ -1504,7 +1526,7 @@ func (s *Store) ReadyNativeTasks(projectID, missionID, taskID, coordinator strin
 	if coordinator == "" || limit < 1 || limit > 10 {
 		return nil, errors.New("native dispatch requires a coordinator and a limit from 1 through 10")
 	}
-	return readyDispatchTasks(s.db, projectID, missionID, taskID, coordinator, limit, 0)
+	return readyDispatchTasks(s.db, projectID, missionID, taskID, coordinator, limit, 0, false)
 }
 
 func (s *Store) ReadyDelegatedNativeTasks(grant CoordinatorGrant, taskID string, limit int) ([]core.Task, error) {
@@ -1519,31 +1541,35 @@ func (s *Store) ReadyDelegatedNativeTasks(grant CoordinatorGrant, taskID string,
 	if err := requireCoordinatorDispatch(tx, grant, taskID); err != nil {
 		return nil, err
 	}
-	return readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, taskID, grant.SessionID, limit, nativeGrantVersion(&grant))
+	return readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, taskID, grant.SessionID, limit, nativeGrantVersion(&grant), false)
 }
 
 func readyDispatchTasks(db interface {
 	Query(string, ...any) (*sql.Rows, error)
-}, projectID, missionID, taskID, coordinator string, limit, boundGrantVersion int) ([]core.Task, error) {
-	rows, err := db.Query(`
-		SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority,t.native_required
+}, projectID, missionID, taskID, coordinator string, limit, boundGrantVersion int, perRole bool) ([]core.Task, error) {
+	query := `SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority,t.native_required,t.created_at
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
 		WHERE m.project_id=?1 AND m.status IN ('ACTIVE','BLOCKED') AND t.state='READY'
 		  AND (?2='' OR t.mission_id=?2) AND (?3='' OR t.id=?3)
 		  AND (t.native_required=0 OR ?6>0)
-		  AND `+noQuarantinedNativeDirective+`
+		  AND ` + noQuarantinedNativeDirective + `
 		  AND (?4='' OR EXISTS (
 		    SELECT 1 FROM sessions s WHERE s.project_id=m.project_id AND s.status='ENROLLED' AND s.role=t.required_role
 		      AND (t.required_role<>'coordinator' OR s.id=?4)
-		      AND ((?6=0 AND `+noSocketNativeWorker+`) OR (?6>0 AND EXISTS (
-		        SELECT 1 FROM native_worker_provisions p WHERE `+observedNativeWorkerBinding+`
+		      AND ((?6=0 AND ` + noSocketNativeWorker + `) OR (?6>0 AND EXISTS (
+		        SELECT 1 FROM native_worker_provisions p WHERE ` + observedNativeWorkerBinding + `
 		        AND p.mission_id=m.id AND p.grant_version=?6 AND p.coordinator_session_id=?4)))
-		      AND `+noUnresolvedNativeGoalForRoute+`
-		      AND `+noUnresolvedNativeInterruptForRoute+`
-		      AND `+noWorkerDispatchHold+`
+		      AND ` + noUnresolvedNativeGoalForRoute + `
+		      AND ` + noUnresolvedNativeInterruptForRoute + `
+		      AND ` + noWorkerDispatchHold + `
 		      AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.session_id=s.id AND a.state IN ('CLAIMED','ACTIVE','HANDOFF'))
 		  ))
-		ORDER BY t.priority DESC,t.created_at,t.id LIMIT ?5`, projectID, missionID, taskID, coordinator, limit, boundGrantVersion)
+	`
+	if perRole {
+		query = `SELECT * FROM (SELECT ready.*,row_number() OVER(PARTITION BY required_role ORDER BY priority DESC,created_at,id) AS role_rank FROM (` + query + `) ready) WHERE role_rank=1`
+	}
+	rows, err := db.Query(`SELECT id,mission_id,objective,state,version,required_gate,required_role,priority,native_required FROM (`+query+`) ORDER BY priority DESC,created_at,id LIMIT ?5`,
+		projectID, missionID, taskID, coordinator, limit, boundGrantVersion)
 	if err != nil {
 		return nil, err
 	}

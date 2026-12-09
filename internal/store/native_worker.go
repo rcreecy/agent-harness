@@ -61,7 +61,13 @@ func nativeGrantVersion(grant *CoordinatorGrant) int {
 // UnassignedBoundNativeWorkers returns the bounded pool observed by the runtime
 // delegated in this grant. Current activity is checked by the actuator.
 func (s *Store) UnassignedBoundNativeWorkers(grant CoordinatorGrant, role string) ([]string, error) {
-	rows, err := s.db.Query(`SELECT s.id FROM sessions s JOIN native_worker_provisions p ON `+observedNativeWorkerBinding+`
+	return unassignedBoundNativeWorkers(s.db, grant, role)
+}
+
+func unassignedBoundNativeWorkers(db interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, grant CoordinatorGrant, role string) ([]string, error) {
+	rows, err := db.Query(`SELECT s.id FROM sessions s JOIN native_worker_provisions p ON `+observedNativeWorkerBinding+`
 		WHERE s.project_id=? AND s.role=? AND s.status='ENROLLED' AND p.mission_id=? AND p.grant_version=? AND p.coordinator_session_id=?
 		AND `+noUnresolvedNativeGoalForRoute+`
 		AND `+noUnresolvedNativeInterruptForRoute+`

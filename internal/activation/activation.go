@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -879,14 +880,14 @@ func taskCanaryAssignment(m Manifest) core.Assignment {
 }
 
 func Reconcile(m Manifest, codexPath string, limit int, confirm bool) (map[string]any, error) {
-	return reconcileWithQueueForMissionTask(m, "", "", 0, 0, codexPath, limit, confirm, true, nil, nativequeue.Queue, nil, "")
+	return reconcileWithQueueForMissionTask(m, "", "", 0, 0, codexPath, limit, confirm, true, nil, nativequeue.Queue, nil, "", "")
 }
 
 func reconcileWithQueue(m Manifest, codexPath string, limit int, confirm bool, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
-	return reconcileWithQueueForMissionTask(m, "", "", 0, 0, codexPath, limit, confirm, false, nil, queue, nil, "")
+	return reconcileWithQueueForMissionTask(m, "", "", 0, 0, codexPath, limit, confirm, false, nil, queue, nil, "", "")
 }
 
-func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID string, selectedVersion, dispatchEpoch int, codexPath string, limit int, confirm, requireNativeID bool, grant *store.CoordinatorGrant, queue func(context.Context, string, string, string) (nativequeue.Result, error), continuationDB *store.Store, continuationRequest string) (map[string]any, error) {
+func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID string, selectedVersion, dispatchEpoch int, codexPath string, limit int, confirm, requireNativeID bool, grant *store.CoordinatorGrant, queue func(context.Context, string, string, string) (nativequeue.Result, error), continuationDB *store.Store, continuationRequest, selectedSession string) (map[string]any, error) {
 	if !confirm {
 		return nil, errors.New("explicit confirmation is required")
 	}
@@ -952,6 +953,13 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 		if task.RequiredRole != "" && task.RequiredRole != core.RoleCoordinator {
 			if grant != nil && grant.NativeSocket != "" {
 				pool, err = db.UnassignedBoundNativeWorkers(*grant, task.RequiredRole)
+				if err == nil && selectedSession != "" {
+					if slices.Contains(pool, selectedSession) {
+						pool = []string{selectedSession}
+					} else {
+						pool = nil
+					}
+				}
 			} else {
 				targetSession, err = db.UnassignedNativeDispatchSessionForRole(m.ProjectID, task.RequiredRole)
 			}
@@ -1136,6 +1144,8 @@ func continueMissionLocked(db *store.Store, m Manifest, missionID, requestID, co
 	var decision map[string]any
 	if grant == nil {
 		decision, err = db.ContinueNativeMission(m.ProjectID, missionID, requestID, coordinatorSession)
+	} else if grant.NativeSocket != "" {
+		decision, err = continueWithNativeRoutes(db, m, *grant, requestID)
 	} else {
 		decision, err = db.ContinueDelegatedNativeMission(*grant, requestID)
 	}
@@ -1173,7 +1183,8 @@ func continueMissionLocked(db *store.Store, m Manifest, missionID, requestID, co
 			return nil, errors.New("continuation has no valid dispatch fence")
 		}
 	}
-	dispatch, err := reconcileWithQueueForMissionTask(m, missionID, taskID, taskVersion, dispatchEpoch, codexPath, 1, true, true, grant, queue, db, requestID)
+	target, _ := decision["target_session"].(string)
+	dispatch, err := reconcileWithQueueForMissionTask(m, missionID, taskID, taskVersion, dispatchEpoch, codexPath, 1, true, true, grant, queue, db, requestID, target)
 	if err != nil {
 		return nil, err
 	}

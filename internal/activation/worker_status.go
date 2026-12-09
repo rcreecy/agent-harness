@@ -126,6 +126,7 @@ func selectNativeDispatchTarget(socketPath, workspace string, pool []string,
 	checked := nativeDispatchTargetCheck{Reason: "NO_BOUND_NATIVE_WORKER_AVAILABLE"}
 	for _, session := range pool {
 		if ctx.Err() != nil {
+			checked.Reason = "NATIVE_INSPECTION_BUDGET_EXHAUSTED"
 			break
 		}
 		observation, err := inspect(ctx, socketPath, workspace, session)

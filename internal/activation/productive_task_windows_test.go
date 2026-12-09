@@ -66,8 +66,8 @@ func TestProductiveHarnessTask(t *testing.T) {
 	if os.Getenv(productiveTaskArtifactGit) != "" && !directTrial && preflight != "anonymous" {
 		t.Fatal("artifact continuation requires anonymous preflight or the direct native approval trial")
 	}
-	if os.Getenv(productiveTaskRecovery) != "" && (os.Getenv(productiveTaskRecovery) != "1" || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
-		t.Fatal("restart recovery probe requires the anonymous artifact preflight")
+	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes") || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
+		t.Fatal("restart and runtime routing probes require the anonymous artifact preflight")
 	}
 	if os.Getenv(productiveTaskProcess) != "1" {
 		if approvalTrial && !directTrial && os.Getenv("WT_SESSION") == "" {
@@ -349,6 +349,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 			checkProductiveMissionPause(t, ctx, control)
 			if os.Getenv(productiveTaskRecovery) == "1" {
 				checkNativeContinuationRestart(t, ctx, socket, profile, codex, binding, grant, reviewer)
+				return
+			}
+			if os.Getenv(productiveTaskRecovery) == "runtime-routes" {
+				checkNativeIndependentRoute(t, ctx, socket, binding, grant, control, observer, reviewer)
 				return
 			}
 			checkProductiveReviewerRetirement(t, ctx, control, reviewer)
