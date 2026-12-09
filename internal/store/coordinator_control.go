@@ -34,6 +34,7 @@ type CoordinatorGrant struct {
 	InitializeMission       bool   `json:"initialize_mission,omitempty"`
 	AllowObjectiveAmendment bool   `json:"allow_objective_amendment,omitempty"`
 	ArtifactGitExecutable   string `json:"artifact_git_executable,omitempty"`
+	AllowReviewerInterrupt  bool   `json:"allow_reviewer_interrupt,omitempty"`
 }
 
 // CoordinatorGrant returns the persisted grant. A project without a grant has
@@ -62,6 +63,7 @@ func readCoordinatorGrant(db interface {
 		grant.ProjectID != projectID || grant.Version < 1 || grant.MaxConcurrency < 1 || grant.MaxConcurrency > instanceConcurrencyLimit ||
 		validateCoordinatorIdentifier("mission", grant.MissionID) != nil || validateCoordinatorIdentifier("session", grant.SessionID) != nil ||
 		(grant.InitializeMission && grant.AllowObjectiveAmendment) ||
+		(grant.AllowReviewerInterrupt && grant.NativeSocket == "") ||
 		(grant.CodexExecutable != "" && (grant.InitializeMission || len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) ||
 		(grant.NativeSocket != "" && (grant.InitializeMission || len(grant.NativeSocket) > 4096 || !filepath.IsAbs(grant.NativeSocket))) ||
 		(grant.ArtifactGitExecutable != "" && (grant.InitializeMission || len(grant.ArtifactGitExecutable) > 4096 || !filepath.IsAbs(grant.ArtifactGitExecutable))) {
@@ -104,6 +106,16 @@ func (s *Store) IssueCoordinatorArtifactGrant(projectID, missionID, sessionID st
 	return s.issueCoordinatorGrant(CoordinatorGrant{ProjectID: projectID, MissionID: missionID,
 		SessionID: sessionID, MaxConcurrency: maxConcurrency, CodexExecutable: codexExecutable, NativeSocket: socketPath,
 		ArtifactGitExecutable: artifactGitExecutable, AllowObjectiveAmendment: allowObjectiveAmendment}, expectedVersion)
+}
+
+// IssueCoordinatorReviewerInterruptGrant explicitly delegates exact-turn
+// interruption for reviewers provisioned under this private runtime grant.
+func (s *Store) IssueCoordinatorReviewerInterruptGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
+	if grant.InitializeMission || grant.NativeSocket == "" {
+		return CoordinatorGrant{}, errors.New("reviewer interruption requires an existing mission and an explicitly selected local socket")
+	}
+	grant.AllowReviewerInterrupt = true
+	return s.issueCoordinatorGrant(grant, expectedVersion)
 }
 
 func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
@@ -242,6 +254,7 @@ func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason stri
 		"mission_initialization_delegated": grant.Active && grant.InitializeMission,
 		"objective_amendment_delegated":    grant.Active && grant.AllowObjectiveAmendment,
 		"artifact_verification_delegated":  grant.Active && grant.ArtifactGitExecutable != "",
+		"reviewer_interruption_delegated":  grant.Active && grant.AllowReviewerInterrupt,
 	})
 }
 

@@ -39,6 +39,8 @@ When both private reviewer provisioning and native dispatch are granted, newly a
 
 A grant combining private reviewer provisioning and native dispatch can also hold or release future Harness assignments to one reviewer. `coordinator_worker_dispatch_hold` supplies the current hold version. `coordinator_set_worker_dispatch_hold` requires that version. Read back the policy after a lost response. Running turns, pending native approvals and Goal state are controlled separately by Codex.
 
+To delegate exact-turn interruption during setup, add `--allow-reviewer-interruption` together with `--worker-socket` and an existing mission. It applies to reviewers provisioned under that grant. The coordinator reads the current native turn through `coordinator_worker_status`. The turn must be in progress with a paused or absent Goal. After `coordinator_interrupt_reviewer`, the task retains its assignment and the coordinator must reconcile the writer separately. An uncertain write requires operator disposition. [Recovery procedures](OPERATIONS.md#reconcile-and-resume-an-activated-instance)
+
 For an existing mission with operator-admitted `COMMITTED_ARTIFACT` tasks, add `--artifact-git <approved-absolute-git-path>` when enabling its grant. `coordinator_context` reports pending handoffs with their task IDs and current versions. `coordinator_verify_artifact` checks the current handoff against its pinned policy. It records the current Git HEAD, or checks an exact revision if supplied. The tool has no inputs for changing Git, the artifact path, or the expected digest.
 
 Run `coordinator status --project-root <project-root>` during maintenance to read the current grant version. Revoke that version before replacing the approved native coordinator. Replacing a grant generates a separate workspace and the previous connection loses its mutation rights. The project and enrollment identifiers in the grant are local delegation records.
@@ -75,6 +77,9 @@ and recent provisioning attempts before asking for another native reviewer.
 Use worker reservation IDs from the current grant internally. Check the
 reviewer's current dispatch hold version before holding or releasing future
 assignments. Read native execution separately through coordinator_worker_status.
+For an operator-requested interruption, check reviewer_interruption_delegated.
+Use the exact in-progress turn from worker status and a stable request ID.
+Report the confirmed native disposition and retain the assignment for recovery.
 When the operator requests a mission pause or resume, use the current version
 from coordinator_context with coordinator_set_mission_paused. Confirm by reading
 mission_dispatch_paused. After resuming, use a fresh reconciliation request for
@@ -101,6 +106,7 @@ requires intervention and what evidence would resolve the gap.
 - “Retire the idle reviewer once its work and delivery are settled, and confirm its Harness enrollment.” This requires the current private runtime grant. The native chat remains available in Codex.
 - “Summarize what’s blocked, what would unblock it, and which recent tasks have a recorded acceptance decision.” Read the recent entries in `project_status` and use `task_get` for a specific task. Show the accepted revision and the decision’s assurance when they’re recorded.
 - “Let this reviewer finish its current work, then hold its next assignment. Keep the other reviewers eligible.” This requires private runtime provisioning and native dispatch on the current grant.
+- “Interrupt the reviewer working on build verification. Tell me whether Codex stopped the turn and who still owns the assignment.” This requires the interruption opt-in and a paused or absent native Goal.
 - “Verify the handed-off committed artifact against its pinned policy. Report the observed revision and whether dependent work is ready.” This requires the artifact verification grant for the current mission.
 - “Reconcile the mission once and tell me which eligible task was submitted, if any.”
 - “Check the failed submission and retry it once if Codex never started the queue process.” The same-assignment retry requires the exact recorded pre-launch failure and a current bound native dispatch grant.

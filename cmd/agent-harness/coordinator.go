@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 
 	"agent-harness/internal/activation"
 	"agent-harness/internal/mcp"
+	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/store"
 )
 
@@ -28,6 +30,7 @@ func runCoordinator() error {
 	dispatchCodex := f.String("dispatch-codex", "", "explicitly delegate native dispatch via this approved absolute Codex executable")
 	workerSocket := f.String("worker-socket", "", "explicitly authorize read-only reviewer provisioning via this local runtime socket")
 	amendObjective := f.Bool("allow-objective-amendment", false, "explicitly authorize objective amendments in the selected existing mission")
+	interruptReviewer := f.Bool("allow-reviewer-interruption", false, "explicitly delegate interruption of exact in-progress turns for reviewers provisioned under this private runtime grant")
 	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
 	confirm := f.Bool("confirm", false, "explicitly authorize this delegation change")
 	if err := f.Parse(os.Args[3:]); err != nil {
@@ -80,12 +83,21 @@ func runCoordinator() error {
 		if *artifactGit != "" && *mission == "" {
 			return errors.New("committed artifact verification requires an initialized mission")
 		}
+		if *interruptReviewer && (*mission == "" || *workerSocket == "") {
+			return errors.New("reviewer interruption requires an initialized mission and --worker-socket")
+		}
 		workspace, err = binding.PrepareWorkspace(current.Version + 1)
 		if err != nil {
 			return err
 		}
 		var grant store.CoordinatorGrant
-		if *artifactGit != "" {
+		if *interruptReviewer {
+			grant, err = db.IssueCoordinatorReviewerInterruptGrant(store.CoordinatorGrant{
+				ProjectID: project, MissionID: *mission, SessionID: session, MaxConcurrency: *ceiling,
+				CodexExecutable: *dispatchCodex, NativeSocket: *workerSocket, ArtifactGitExecutable: *artifactGit,
+				AllowObjectiveAmendment: *amendObjective,
+			}, *expected)
+		} else if *artifactGit != "" {
 			grant, err = db.IssueCoordinatorArtifactGrant(project, *mission, session, *expected, *ceiling, *dispatchCodex, *workerSocket, *artifactGit, *amendObjective)
 		} else if *amendObjective {
 			grant, err = db.IssueCoordinatorObjectiveGrant(project, *mission, session, *expected, *ceiling, *dispatchCodex, *workerSocket)
@@ -186,6 +198,25 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		}
 	}
 	if grant.NativeSocket != "" {
+		if grant.AllowReviewerInterrupt {
+			server.InterruptReviewer = func(reservationID, turnID, requestID string) (store.NativeInterruptAttempt, error) {
+				checkEnrollment := func() error {
+					current, err := activation.BindCoordinator(root)
+					if err != nil {
+						return err
+					}
+					approved, err := current.ApprovedSession()
+					if err != nil || approved != grant.SessionID || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID {
+						return errors.New("reviewer interruption requires the bound coordinator")
+					}
+					return nil
+				}
+				return db.CoordinatorInterruptReviewer(grant, reservationID, turnID, requestID, checkEnrollment,
+					func(socket, thread, turn string) (nativecontrol.InterruptResult, error) {
+						return nativecontrol.InterruptTurn(context.Background(), socket, binding.Manifest.ProjectRoot, thread, turn)
+					})
+			}
+		}
 		if grant.CodexExecutable != "" {
 			server.RetryDirective = func(outboxID, requestID string) (map[string]any, error) {
 				current, err := activation.BindCoordinator(root)

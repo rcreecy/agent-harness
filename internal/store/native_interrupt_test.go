@@ -12,6 +12,58 @@ import (
 const fixtureInterruptTurn = "a2345678-abcd-7abc-8abc-123456789abc"
 const fixtureSecondInterruptTurn = "b2345678-abcd-7abc-8abc-123456789abc"
 
+func TestCoordinatorInterruptReviewerRequiresExactCurrentOptIn(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	ordinary := f.grant
+	old := f.provision(t, "old-reviewer", workerFixtureUUID, core.RoleReviewer)
+	approved := func() error { return nil }
+	calls := 0
+	interrupt := func(_, thread, turn string) (nativecontrol.InterruptResult, error) {
+		calls++
+		return nativecontrol.InterruptResult{State: nativecontrol.Unknown, Attempted: true, ThreadID: thread, TurnID: turn}, nil
+	}
+	forged := ordinary
+	forged.AllowReviewerInterrupt = true
+	for _, grant := range []CoordinatorGrant{ordinary, forged} {
+		if _, err := f.db.CoordinatorInterruptReviewer(grant, old.ID, fixtureInterruptTurn, "denied", approved, interrupt); err == nil || calls != 0 {
+			t.Fatalf("unapproved grant reached the native adapter: %v", err)
+		}
+	}
+	grant := issueNativeWorkerFixture(t, f.db, forged)
+	f.grant = grant
+	reviewer := f.provision(t, "reviewer", "c2345678-abcd-7abc-8abc-123456789abc", core.RoleReviewer)
+	peer := f.provision(t, "implementation", "d2345678-abcd-7abc-8abc-123456789abc", core.RoleImplementation)
+	for _, id := range []string{old.ID, peer.ID, reviewer.NativeSessionID} {
+		if _, err := f.db.CoordinatorInterruptReviewer(grant, id, fixtureInterruptTurn, "denied", approved, interrupt); err == nil || calls != 0 {
+			t.Fatalf("out-of-scope reservation reached the native adapter: %v", err)
+		}
+	}
+	displaced := errors.New("coordinator enrollment changed")
+	if _, err := f.db.CoordinatorInterruptReviewer(grant, reviewer.ID, fixtureInterruptTurn, "selected",
+		func() error { return displaced }, interrupt); !errors.Is(err, displaced) || calls != 0 {
+		t.Fatalf("displaced enrollment reached the native adapter: %v", err)
+	}
+	first, err := f.db.CoordinatorInterruptReviewer(grant, reviewer.ID, fixtureInterruptTurn, "selected", approved, interrupt)
+	if err != nil || first.State != "UNKNOWN" || first.ProvisionID != reviewer.ID || first.SessionID != reviewer.NativeSessionID ||
+		first.AuthoritySource != "operator_delegated_workspace" || calls != 1 {
+		t.Fatalf("unexpected scoped result: %+v, %v, calls=%d", first, err, calls)
+	}
+	f.reopen(t)
+	replay, err := f.db.CoordinatorInterruptReviewer(grant, reviewer.ID, fixtureInterruptTurn, "selected", approved, interrupt)
+	if err != nil || !replay.Replayed || replay.State != first.State || replay.AuthoritySource != first.AuthoritySource || calls != 1 {
+		t.Fatalf("unexpected replay: %+v, %v, calls=%d", replay, err, calls)
+	}
+	if _, err := f.db.CoordinatorInterruptReviewer(grant, reviewer.ID, fixtureSecondInterruptTurn, "new-turn", approved, interrupt); err == nil || calls != 1 {
+		t.Fatalf("unresolved effect allowed another interruption: %v, calls=%d", err, calls)
+	}
+	if _, err := f.db.RevokeCoordinatorGrant(grant.ProjectID, grant.Version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.CoordinatorInterruptReviewer(grant, reviewer.ID, fixtureInterruptTurn, "selected", approved, interrupt); !errors.Is(err, core.ErrStaleVersion) || calls != 1 {
+		t.Fatalf("revoked grant retained access: %v, calls=%d", err, calls)
+	}
+}
+
 func TestNativeInterruptReservesExactTurnAndNeverReleasesAssignment(t *testing.T) {
 	f := newWorkerHoldFixture(t)
 	grant, project := f.grant, f.grant.ProjectID

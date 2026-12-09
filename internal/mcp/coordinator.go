@@ -43,6 +43,14 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
 		})
 	}
+	if mission.MutationsAvailable && s.Coordinator.AllowReviewerInterrupt && s.InterruptReviewer != nil {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_interrupt_reviewer",
+			"description": "Interrupt one reviewer's exact in-progress native turn from coordinator_worker_status. Requires a paused or absent native Goal and explicit grant. Existing assignment ownership remains. Reuse the same request ID after a lost result. UNKNOWN requires operator disposition.",
+			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string", "turn_id": "string", "request_id": "string"},
+				"reservation_id", "turn_id", "request_id"),
+		})
+	}
 	workerDispatchDelegated := s.Coordinator.NativeSocket != "" && s.Coordinator.CodexExecutable != ""
 	if workerDispatchDelegated {
 		available = append(available, map[string]interface{}{
@@ -193,6 +201,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"reviewer_provisioning_delegated": available && mission.MutationsAvailable && grant.NativeSocket != "" && s.ProvisionReviewer != nil,
 			"worker_status_available":         available && grant.NativeSocket != "" && s.InspectWorker != nil,
 			"reviewer_retirement_delegated":   available && grant.NativeSocket != "" && s.RetireReviewer != nil,
+			"reviewer_interruption_delegated": available && mission.MutationsAvailable && grant.AllowReviewerInterrupt && s.InterruptReviewer != nil,
 			"worker_dispatch_hold_delegated":  available && mission.MutationsAvailable && grant.NativeSocket != "" && grant.CodexExecutable != "",
 			"objective_amendment_delegated":   available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
 			"artifact_verification_delegated": artifactVerificationDelegated,
@@ -259,6 +268,23 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = status
+	case "coordinator_interrupt_reviewer":
+		if !grant.AllowReviewerInterrupt || s.InterruptReviewer == nil {
+			return nil, errors.New("reviewer interruption is unavailable on this coordinator connection")
+		}
+		var args struct {
+			ReservationID string `json:"reservation_id"`
+			TurnID        string `json:"turn_id"`
+			RequestID     string `json:"request_id"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.ReservationID == "" || args.TurnID == "" || args.RequestID == "" {
+			return nil, errors.New("reviewer interruption requires the reservation ID, exact native turn ID and request ID")
+		}
+		attempt, err := s.InterruptReviewer(args.ReservationID, args.TurnID, args.RequestID)
+		if err != nil && attempt.RequestID == "" {
+			return nil, err
+		}
+		result = attempt
 	case "coordinator_worker_dispatch_hold":
 		if grant.NativeSocket == "" || grant.CodexExecutable == "" {
 			return nil, errors.New("reviewer dispatch hold requires a delegated private native dispatch runtime")

@@ -7,6 +7,36 @@ import (
 	"agent-harness/internal/store"
 )
 
+func TestCoordinatorReviewerInterruptRejectsUnboundOrIncompleteCalls(t *testing.T) {
+	const name = "coordinator_interrupt_reviewer"
+	args := map[string]any{"reservation_id": "reservation", "turn_id": "turn", "request_id": "request"}
+	calls := 0
+	interrupt := func(reservation, turn, request string) (store.NativeInterruptAttempt, error) {
+		calls++
+		return store.NativeInterruptAttempt{ProvisionID: reservation, TurnID: turn, RequestID: request}, nil
+	}
+	ordinary := store.CoordinatorGrant{ProjectID: "lab", NativeSocket: "fixture.sock"}
+	for _, srv := range []Server{{Project: "lab"}, {Project: "lab", Coordinator: &ordinary, InterruptReviewer: interrupt}} {
+		if _, err := callCoordinatorTaskFixture(t, &srv, name, args); err == nil || calls != 0 {
+			t.Fatalf("unbound request reached the callback: %v", err)
+		}
+	}
+	delegated := ordinary
+	delegated.AllowReviewerInterrupt = true
+	srv := &Server{Project: "lab", Coordinator: &delegated, InterruptReviewer: interrupt}
+	for _, invalid := range []map[string]any{
+		{"reservation_id": "reservation", "request_id": "request"},
+		{"reservation_id": "reservation", "turn_id": "turn", "request_id": "request", "session_id": "arbitrary"},
+	} {
+		if _, err := callCoordinatorTaskFixture(t, srv, name, invalid); err == nil || calls != 0 {
+			t.Fatalf("invalid input reached the callback: %v", err)
+		}
+	}
+	if _, err := callCoordinatorTaskFixture(t, srv, name, args); err != nil || calls != 1 {
+		t.Fatalf("valid delegated request did not reach its callback: %v", err)
+	}
+}
+
 func TestCoordinatorWorkerDispatchHoldRequiresBoundGrantAndCompleteInput(t *testing.T) {
 	db := newTestStore(t)
 	defer db.Close()

@@ -23,6 +23,69 @@ import (
 
 const productiveArtifactPath = "review-fixture.txt"
 
+func checkNativeCoordinatorReviewerInterrupt(t *testing.T, ctx context.Context, socket string, binding CoordinatorBinding, grant store.CoordinatorGrant,
+	control, observer *productiveTaskObserver, reviewer store.NativeWorkerReservation,
+) {
+	t.Helper()
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	task, err := db.CoordinatorAdmitTask(grant, "interruption-admit", "Observe exact native interruption in a disposable workspace", "TEST", core.RoleReviewer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignment, _, _, err := db.ClaimAndQueueDelegatedTaskDirective(grant, task.ID, reviewer.NativeSessionID, task.Version, "interruption-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The anonymous App Server is pointed at port zero. Activating this
+	// disposable Goal creates a native turn without productive model work.
+	var goal struct{ Goal struct{ Status string } }
+	if err := observer.call(ctx, "thread/goal/set", map[string]string{"threadId": reviewer.NativeSessionID, "status": "active"}, &goal); err != nil || goal.Goal.Status != "active" {
+		t.Fatalf("could not start the inert turn: %+v, %v", goal, err)
+	}
+	var live WorkerStatus
+	statusArgs := map[string]string{"reservation_id": reviewer.ID}
+	for range 6 {
+		if err := callProductiveCoordinator(ctx, control, "coordinator_worker_status", statusArgs, &live); err != nil {
+			t.Fatal(err)
+		}
+		if live.Observation != nil && live.Observation.Turn != nil && live.Observation.Turn.Status == "inProgress" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if live.Observation == nil || live.Observation.Turn == nil || live.Observation.Turn.Status != "inProgress" {
+		t.Fatal("coordinator did not observe an exact in-progress turn")
+	}
+	turn := live.Observation.Turn.ID
+	if paused, err := nativecontrol.SetPausedGoal(ctx, socket, binding.Manifest.ProjectRoot, reviewer.NativeSessionID, "", 0); err != nil || paused.State != nativecontrol.Observed {
+		t.Fatalf("could not pause the isolated Goal: %+v, %v", paused, err)
+	}
+	const method = "coordinator_interrupt_reviewer"
+	args := map[string]string{"reservation_id": reviewer.ID, "turn_id": turn, "request_id": "interrupt-exact-fixture"}
+	var result, replay store.NativeInterruptAttempt
+	if err := callProductiveCoordinator(ctx, control, method, args, &result); err != nil || result.Replayed || result.State != "OBSERVED" ||
+		result.Observation == nil || result.Observation.TurnStatus != "interrupted" {
+		t.Fatalf("unexpected coordinator interruption: %+v, %v", result, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, method, args, &replay); err != nil || !replay.Replayed || replay.TurnID != turn || replay.State != result.State {
+		t.Fatalf("unexpected coordinator interruption replay: %+v, %v", replay, err)
+	}
+	native, err := nativecontrol.InspectWithTurn(ctx, socket, binding.Manifest.ProjectRoot, reviewer.NativeSessionID)
+	if err != nil || native.State != nativecontrol.Observed || native.Turn == nil || native.Turn.ID != turn || native.Turn.Status != "interrupted" ||
+		native.Goal == nil || native.Goal.Status != "paused" || native.Goal.TokensUsed != 0 {
+		t.Fatalf("independent native readback diverged: %+v, %v", native, err)
+	}
+	if state, err := db.AssignmentTaskState(grant.ProjectID, assignment); err != nil || state != core.Assigned {
+		t.Fatalf("interruption changed the assignment: %s, %v", state, err)
+	}
+	t.Logf("native coordinator interrupted exact reviewer %s turn %s, replay preserved the result and assignment %s remained owned; paused Goal reported zero tokens",
+		reviewer.NativeSessionID, turn, assignment.ID)
+}
+
 func checkNativeIndependentRoute(t *testing.T, ctx context.Context, socket string, binding CoordinatorBinding, grant store.CoordinatorGrant,
 	control, observer *productiveTaskObserver, reviewer store.NativeWorkerReservation,
 ) {
@@ -189,9 +252,14 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if err := writeManifest(filepath.Join(manifest.StateRoot, "manifest.json"), manifest); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.CommandContext(ctx, harness, "coordinator", "enable", "--project-root", manifest.ProjectRoot,
+	args := []string{"coordinator", "enable", "--project-root", manifest.ProjectRoot,
 		"--mission", plan.MissionID, "--expected-version", fmt.Sprint(plan.Version), "--max-concurrency", "1", "--dispatch-codex", codex,
-		"--worker-socket", socket, "--artifact-git", git, "--confirm")
+		"--worker-socket", socket, "--artifact-git", git, "--confirm"}
+	interrupt := os.Getenv(productiveTaskRecovery) == "reviewer-interrupt"
+	if interrupt {
+		args = append(args, "--allow-reviewer-interruption")
+	}
+	cmd := exec.CommandContext(ctx, harness, args...)
 	cmd.Dir = manifest.ProjectRoot
 	output, err := cmd.Output()
 	var response struct {
@@ -199,7 +267,8 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	}
 	if err != nil || json.Unmarshal(output, &response) != nil || !response.Grant.Active || response.Grant.MissionID != plan.MissionID ||
 		response.Grant.ProjectID != plan.ProjectID || response.Grant.Version != plan.Version+1 || response.Grant.SessionID != plan.SessionID ||
-		response.Grant.NativeSocket != socket || response.Grant.CodexExecutable != codex || response.Grant.ArtifactGitExecutable != git {
+		response.Grant.NativeSocket != socket || response.Grant.CodexExecutable != codex || response.Grant.ArtifactGitExecutable != git ||
+		response.Grant.AllowReviewerInterrupt != interrupt {
 		t.Fatalf("disposable artifact grant was not confirmed: %v", err)
 	}
 	return response.Grant
