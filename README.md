@@ -13,21 +13,24 @@ The harness does not replace the standalone scheduler and must not be connected 
 ## Requirements
 
 - Windows 10/11 amd64.
-- Go 1.27 or compatible. The validated host uses `C:\dev\adguard-classifier\.tools\go\bin\go.exe`.
-- Native Codex CLI for optional MCP, hook, scheduler, and iOS Remote tests.
+- Go 1.27 or compatible on `PATH`. The lab verified `go1.27.4 windows/amd64`.
+- Codex Desktop signed in through its native flow for the coordinator chat. The disposable App Server probes used `codex-cli 0.174.0-alpha.17`.
 - No SQLite CLI is required; the application uses the pinned pure-Go `modernc.org/sqlite` driver.
 
 ## Build
 
-From `C:\dev\agent-harness`:
+From the Agent Harness checkout, build and check the local executable.
 
 ```powershell
-$go = 'C:\dev\adguard-classifier\.tools\go\bin\go.exe'
-& $go fmt ./...
-& $go test ./...
-& $go vet ./...
-& $go build -trimpath -o .\bin\agent-harness.exe .\cmd\agent-harness
+go version
+go mod verify
+go test ./...
+go vet ./...
+go build -trimpath -o .\bin\agent-harness.exe .\cmd\agent-harness
+.\bin\agent-harness.exe doctor
 ```
+
+`doctor` reports `mode` as `manual` and `network_listener` as `false`. Follow the coordinator quickstart to connect one disposable chat. [Setup, initialization prompt and operator examples](docs/COORDINATOR.md)
 
 For a side-effect-free manual reconciliation view, run:
 
@@ -259,10 +262,9 @@ Use `-Profile production-like` for an isolated production-shaped rehearsal; it s
 The standard local gate is:
 
 ```powershell
-$go = 'C:\dev\adguard-classifier\.tools\go\bin\go.exe'
-& $go test ./... -count=1
-& $go vet ./...
-& $go build -trimpath -o .\bin\agent-harness.exe .\cmd\agent-harness
+go test ./... -count=1
+go vet ./...
+go build -trimpath -o .\bin\agent-harness.exe .\cmd\agent-harness
 ```
 
 Current lab evidence also covers corruption rejection, foreign-database rejection, destination overwrite protection, artifact hash/copy bounds, paused restore fencing, unknown outbox inspection, orphan reporting, and a 1,000-event inert hook sample. The Go race detector is unavailable on the validated host because CGO is disabled.
@@ -277,6 +279,8 @@ Current lab evidence also covers corruption rejection, foreign-database rejectio
 - [Scheduler](docs/SCHEDULER.md) — reuse and safety rules
 - [Security](docs/SECURITY.md) — trust boundaries and limitations
 - [Verification](docs/VERIFICATION.md) — acceptance matrix
+- [Current acceptance and evidence](docs/development/CONTROL-PLANE-ACCEPTANCE.md) — capability domains and end-to-end scenarios
+- [Emergency recovery](docs/OPERATIONS.md#reconcile-and-resume-an-activated-instance) — pause, inspect, reconcile and resume
 - [Roadmap](docs/ROADMAP.md) — milestone exit gates
 - [State](docs/development/STATE.md) — factual execution state and evidence
 - [Research ledger](docs/development/RESEARCH.md) — capability findings and unknowns

@@ -25,7 +25,7 @@ The [control plane acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md) m
 | AH-015 | V-26 | Exact revision/CI semantics and independence distinction |
 | AH-016 | V-14, V-16, V-27 | IPC/path/project scope, no claim of same-user hostile isolation |
 | AH-017 | V-06, V-10, V-28 | Restart, backup/restore, storage/degraded mode |
-| AH-018 | V-02, V-29 | Actual iPhone supervision, concise status |
+| AH-018 | V-02, V-29 | Connected Desktop supervision, concise status |
 | AH-019 | V-18, V-24, V-30 | Stop on sufficiency and measurable progress |
 | AH-020 | V-03, V-31 | Build/check commands, dependency review, independent review, regression ledger |
 
@@ -34,7 +34,7 @@ The [control plane acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md) m
 | ID | Scenario and pass criterion |
 |---|---|
 | V-01 | Documented `codex login status` shows ChatGPT sign-in on target host; no token access, API key or fallback. Native subscription usage observed where available; if unobservable, do not certify accounting. |
-| V-02 | Human initiates/continues disposable thread from iOS Remote; matching hook/MCP status visible. Native UI still works; actual device test required, not screenshot simulation. |
+| V-02 | A disposable connected Codex Desktop chat starts or continues and shows matching scoped MCP or hook status. Preserve actual iPhone Remote observations as supplemental evidence. |
 | V-03 | Reproducible Go build/test/vet on Windows, pinned dependencies/checksums; verify no WSL required. Record compiler/OS version; optional Linux portability not gate. |
 | V-04 | One local runtime, second instance refused, unauthorized OS user/remote pipe rejected where feasible; no TCP listener; stdio MCP framing works; process cleanup limited to owned children. |
 | V-05 | Create project/mission/task/assignment/evidence; restart and recover same records/generations; unknown fields/versions and invalid IDs rejected. |
@@ -61,7 +61,7 @@ The [control plane acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md) m
 | V-26 | Test fixture PR exact base/head, actual run/job identity; stale approval invalidated on either change, skipped/missing jobs not PASS, same-account role marker not authenticated independent authority; actual read-only external probe only if authorized. |
 | V-27 | Windows path traversal, case/drive-relative/UNC/device/ADS/reparse point cases, explicit root checks, permissions, no arbitrary commands or raw secret collection. Review same-user limitations. |
 | V-28 | DB/IPC restart, corruption/disk-full fixture, backup restore, orphan artifact and stale outbox reconciliation; no destructive repair or loss of referenced evidence. |
-| V-29 | Compact mobile status accurately reflects blockers, coverage, scheduler, delivery and evidence; unknown values displayed as unknown. No PWA requirement. |
+| V-29 | A compact report in connected Codex Desktop accurately reflects blockers, coverage, scheduler, delivery and evidence. Unknown values are shown as unknown. |
 | V-30 | Collect actual metrics for matched lab work; compare baseline where available. Demonstrate no additional remediation for nonblocking issue after acceptance; report sample and confounders. |
 | V-31 | Independent code review of exact source; build/test/vet, dependency/license and secret scan as available; regression for each confirmed blocking defect; no false assurance from unavailable scanners or self-review. |
 

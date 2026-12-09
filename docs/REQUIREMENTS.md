@@ -23,7 +23,7 @@ Normative terms MUST/MUST NOT are requirements; SHOULD is a default requiring a 
 | AH-015 | Support exact-revision engineering verification and local/read-only external CI observations where authorized. Distinguish role convention from authenticated independent reviewer identity. Invalidate stale approvals. No automatic remote merge/push in v1. |
 | AH-016 | Restrict local state, artifacts and IPC to the enrolled user/environment, prevent inadvertent cross-project access, and minimize credentials/raw logs. No claims of security against another arbitrary process with the same OS identity. |
 | AH-017 | Support observable failure modes, documented backup/restore, restart reconciliation, bounded retention, safe rollback and opt-out. No silent data loss or automatic destructive repair. |
-| AH-018 | Demonstrate practical mobile supervision using the existing native Remote session with compact status, blocker and acceptance reports. Validate on actual iPhone or mark unverified. No PWA or external dashboard in v1. |
+| AH-018 | Demonstrate practical supervision using the connected native Codex Desktop coordinator, with compact status, blocker and acceptance reports suitable for Remote. Retain actual iPhone observations as optional coverage. No PWA or external dashboard in v1. |
 | AH-019 | Preserve engineering sufficiency: use risk-based evidence, explicit iteration budgets, stop once criteria met, and defer speculative improvements. Quantify actual progress where data exists; do not use utilization as a success metric. |
 | AH-020 | Establish repeatable build/test instructions, Windows CI-ready validation, locked dependencies, independent source review and a defect/escape ledger. No global hooks or privileged runtime installation by default. |
 

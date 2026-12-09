@@ -3,16 +3,16 @@
 ## Install and operate in controlled phases
 
 1. Work in `C:\dev\agent-harness` only; do not create a remote or modify existing source trees. Build/test locally, using pinned toolchain and dependencies. Use a disposable project and a separate private runtime instance named `lab`.
-2. Run read-only `doctor`, review host compatibility and scheduler discovery report. Start the foreground service under the existing interactive user. Verify instance lock, private state, no listener, IPC access scope and rollback instructions.
+2. Run `doctor` and review the manual mode and scheduler status. Open the disposable project under the existing interactive user. Codex starts the project-local Harness subprocess over stdio when it loads the MCP declaration. Verify the project status and private state before proceeding.
 3. Register a disposable repository and enroll only disposable native Desktop threads. Generate project-scoped hook and MCP configuration as preview; install/trust only within authorized disposable project, and require the user to approve native trust/permission prompts. Do not merge into global `~/.codex` configuration or disrupt other projects.
-4. Use a synthetic mission with small deterministic feature and local tests. Start/inspect/handoff from native Desktop, then repeat using actual iPhone Remote. Record evidence and limitations. Do not require a separate PWA; Tailscale is existing infrastructure but not needed by v1 Agent Harness, and no endpoint is exposed.
+4. Use a synthetic mission with a small deterministic feature and local tests. Start, inspect and hand off through connected Codex Desktop. Record the observed operations, approvals and limitations. Agent Harness uses project-local stdio for this workflow.
 5. Enable native dispatch and scheduler adapter only after their capability gates pass. Use namespace isolation, bounded test trigger, observe actual delivery, verify cleanup. No active winbin-mcp threads or scheduler jobs.
 6. Run bounded failure-injection and endurance test with inert workloads first. Real unattended Codex runs require explicit usage budget and permission; no unlimited overnight loop. Stop at missing user approval or plan limit.
 7. Consider optional user-session startup only after validation and explicit authorization. Do not assume Windows Service Session 0 has Desktop access. Existing scheduler may already have suitable process supervision; review without altering it. Do not add a competing timer; a startup launcher (if separately approved) is not a task scheduler. Document manual startup/recovery before persistence.
 
 ## Status contract for iOS
 
-Native session can invoke `status_get` or local CLI; output compact and mobile-readable. Example (synthetic):
+Ask the coordinator to call `project_status` with no arguments and summarize the result. Use `task_get` for a particular task. When the recent task has a recorded hold, the snapshot supplies the cause and release condition. Accepted tasks can include the exact evidence ID and recorded decision assurance. The following example illustrates a mobile summary.
 
 ```
 Agent Harness | lab | mission M-1 | ACTIVE | observation age 12s
