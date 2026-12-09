@@ -237,9 +237,36 @@ func SetRollbackAuthority(m Manifest, owner, procedure string) (Manifest, error)
 		return m, errors.New("rollback owner and procedure are required")
 	}
 	m.RollbackOwner = strings.TrimSpace(owner) + ";procedure=" + strings.TrimSpace(procedure)
-	m.Revision++
-	m.UpdatedAt = now()
-	return m, writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m)
+	return persistActivationEdit(m)
+}
+
+func persistActivationEdit(m Manifest) (Manifest, error) {
+	path := filepath.Join(m.StateRoot, "manifest.json")
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		return m, err
+	}
+	defer db.Close()
+	err = db.WithDispatchLock(func() error {
+		if _, err := currentActivationManifest(path, m); err != nil {
+			return err
+		}
+		m.Revision++
+		m.UpdatedAt = now()
+		return writeManifest(path, m)
+	})
+	return m, err
+}
+
+func currentActivationManifest(path string, expected Manifest) (Manifest, error) {
+	current, err := readManifest(path)
+	if err != nil {
+		return Manifest{}, err
+	}
+	if current.ProjectID != expected.ProjectID || current.Revision != expected.Revision || current.CoordinatorSession != expected.CoordinatorSession {
+		return Manifest{}, errors.New("activation manifest changed; reload its current state")
+	}
+	return current, nil
 }
 
 func SelfEnroll(m Manifest, sessionID, role string) (Enrollment, error) {
@@ -262,6 +289,12 @@ func SelfEnroll(m Manifest, sessionID, role string) (Enrollment, error) {
 }
 
 func Approve(m Manifest, code string) (Manifest, Enrollment, error) {
+	return approveEnrollment(m, code, func(ctx context.Context, coordinator, id string) (scheduler.Result, error) {
+		return scheduler.NewVerifiedAdapter(coordinator).InspectWake(ctx, id)
+	})
+}
+
+func approveEnrollment(m Manifest, code string, inspectWake func(context.Context, string, string) (scheduler.Result, error)) (Manifest, Enrollment, error) {
 	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
 	if err != nil {
 		return m, Enrollment{}, err
@@ -294,14 +327,50 @@ func Approve(m Manifest, code string) (Manifest, Enrollment, error) {
 		if time.Now().UTC().After(parseTime(e.ExpiresAt)) {
 			return errors.New("enrollment code has expired")
 		}
+		var replacedCoordinator string
 		if e.Role == core.RoleCoordinator {
 			if current.CoordinatorSession != e.SessionID && current.LoopScheduleID != "" {
 				return errors.New("stop the recorded mission wake before replacing its coordinator")
 			}
+			if current.CoordinatorSession != e.SessionID {
+				replacedCoordinator = current.CoordinatorSession
+			}
+			if replacedCoordinator != "" {
+				if current.CanaryScheduleID != "" && !current.CanaryVerified {
+					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+					wake, err := inspectWake(ctx, replacedCoordinator, current.CanaryScheduleID)
+					cancel()
+					if err != nil || wake.ID != current.CanaryScheduleID ||
+						!slices.Contains([]string{"failed", "canceled", "expired", "completed_unknown"}, wake.Status) {
+						return errors.New("verify the recorded wake canary or confirm its terminal scheduler status before replacing its coordinator")
+					}
+				}
+				if current.TaskCanaryOutboxID != "" {
+					status, err := db.HistoricalDirectiveStatus(current.ProjectID, taskCanaryAssignment(current), current.TaskCanaryOutboxID)
+					if err != nil || (status["state"] != "DELIVERED" && status["state"] != "RECONCILED_UNKNOWN") {
+						return errors.New("reconcile the recorded task canary before replacing its coordinator")
+					}
+				}
+				current.CanaryVerified, current.TaskCanaryVerified = false, false
+				current.CanaryScheduleID, current.CanaryEvidence = "", ""
+				current.TaskCanaryTaskID, current.TaskCanaryAssignID, current.TaskCanaryOutboxID = "", "", ""
+				current.TaskCanaryQueueID, current.TaskCanaryWakeID = "", ""
+				if current.DispatchMode == "ACTIVE" || current.DispatchMode == "CANARY" {
+					current.DispatchMode = "PAUSED"
+				}
+			}
 			current.CoordinatorSession = e.SessionID
 		}
-		if err := db.EnrollSessionForProjectRoleWithLockHeld(e.SessionID, current.ProjectID, e.Role); err != nil {
+		if e.Role == core.RoleCoordinator {
+			err = db.ApproveProjectCoordinatorWithLockHeld(e.SessionID, current.ProjectID)
+		} else {
+			err = db.EnrollSessionForProjectRoleWithLockHeld(e.SessionID, current.ProjectID, e.Role)
+		}
+		if err != nil {
 			return err
+		}
+		if replacedCoordinator != "" {
+			current.ApprovedSessions = slices.DeleteFunc(current.ApprovedSessions, func(id string) bool { return id == replacedCoordinator })
 		}
 		current.ApprovedSessions = appendUnique(current.ApprovedSessions, e.SessionID)
 		current.Revision++
@@ -415,9 +484,7 @@ func RecordEvidence(m Manifest) (Manifest, error) {
 	}
 	m.NativeDelivery = "PASS"
 	m.Scheduler = "PASS"
-	m.Revision++
-	m.UpdatedAt = now()
-	return m, writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m)
+	return persistActivationEdit(m)
 }
 
 func validNativeObservationEvidence(observation map[string]any) bool {
@@ -455,16 +522,18 @@ func Activate(m Manifest, mode string, confirm bool) (Manifest, error) {
 		return m, err
 	}
 	manifestPath := filepath.Join(m.StateRoot, "manifest.json")
-	previousManifest, readErr := os.ReadFile(manifestPath)
-	if readErr != nil {
-		_ = db.Close()
-		return m, readErr
-	}
 	transitionErr := db.SetDispatchModeWithManifest("ACTIVE", func() (func() error, error) {
+		if _, err := currentActivationManifest(manifestPath, m); err != nil {
+			return nil, err
+		}
+		previousManifest, err := os.ReadFile(manifestPath)
+		if err != nil {
+			return nil, err
+		}
 		m.DispatchMode = "ACTIVE"
 		m.Revision++
 		m.UpdatedAt = now()
-		err := writeManifest(manifestPath, m)
+		err = writeManifest(manifestPath, m)
 		return func() error { return os.WriteFile(manifestPath, previousManifest, 0600) }, err
 	})
 	closeErr := db.Close()
@@ -486,6 +555,31 @@ func StartCanary(m Manifest, confirm bool) (Manifest, scheduler.Result, error) {
 	if !confirm {
 		return m, scheduler.Result{}, errors.New("explicit confirmation is required")
 	}
+	return updateWakeCanary(m, startCanary)
+}
+
+func updateWakeCanary(m Manifest, update func(Manifest) (Manifest, scheduler.Result, error)) (Manifest, scheduler.Result, error) {
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		return m, scheduler.Result{}, err
+	}
+	defer db.Close()
+	var result scheduler.Result
+	err = db.WithDispatchLock(func() error {
+		current, err := currentActivationManifest(filepath.Join(m.StateRoot, "manifest.json"), m)
+		if err != nil {
+			return err
+		}
+		if err := db.RequireEnrolledRole(current.ProjectID, current.CoordinatorSession, core.RoleCoordinator); err != nil {
+			return err
+		}
+		m, result, err = update(current)
+		return err
+	})
+	return m, result, err
+}
+
+func startCanary(m Manifest) (Manifest, scheduler.Result, error) {
 	if m.NativeDelivery != "PASS" || m.Scheduler != "PASS" {
 		return m, scheduler.Result{}, errors.New("canary blocked: capability evidence is incomplete")
 	}
@@ -718,6 +812,12 @@ func VerifyCanary(m Manifest, evidence string, confirm bool) (Manifest, schedule
 	if !confirm {
 		return m, scheduler.Result{}, errors.New("explicit confirmation is required")
 	}
+	return updateWakeCanary(m, func(current Manifest) (Manifest, scheduler.Result, error) {
+		return verifyCanary(current, evidence)
+	})
+}
+
+func verifyCanary(m Manifest, evidence string) (Manifest, scheduler.Result, error) {
 	if m.CanaryScheduleID == "" {
 		return m, scheduler.Result{}, errors.New("no canary registration is pending")
 	}

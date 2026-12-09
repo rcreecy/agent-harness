@@ -17,6 +17,17 @@ func (s *Store) enrollProjectSessionRole(id, projectID, role string) error {
 // EnrollSessionForProjectRoleWithLockHeld is for activation code that must
 // serialize its enrollment projection and database update in the same lock.
 func (s *Store) EnrollSessionForProjectRoleWithLockHeld(id, projectID, role string) error {
+	return s.enrollSessionWithLockHeld(id, projectID, role, false)
+}
+
+// ApproveProjectCoordinatorWithLockHeld establishes one enrolled coordinator
+// for an installed project. The caller holds the lock through the manifest
+// update. SQLite also fences any coordinator left by an incomplete update.
+func (s *Store) ApproveProjectCoordinatorWithLockHeld(id, projectID string) error {
+	return s.enrollSessionWithLockHeld(id, projectID, core.RoleCoordinator, true)
+}
+
+func (s *Store) enrollSessionWithLockHeld(id, projectID, role string, exclusiveCoordinator bool) error {
 	if id == "" || projectID == "" {
 		return errors.New("session and project are required")
 	}
@@ -39,8 +50,23 @@ func (s *Store) EnrollSessionForProjectRoleWithLockHeld(id, projectID, role stri
 	if previousProject.Valid && previousProject.String != projectID {
 		return errors.New("session is already bound to another project")
 	}
+	if exclusiveCoordinator {
+		grant, err := readCoordinatorGrant(tx, projectID)
+		if err != nil {
+			return err
+		}
+		if grant.Active && grant.SessionID != id {
+			if _, err := revokeCoordinatorGrant(tx, grant, "coordinator replaced"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec(`UPDATE sessions SET status=? WHERE project_id=? AND id<>? AND role=? AND status IN ('ENROLLED','PROVISIONAL')`,
+			core.SessionRetired, projectID, id, core.RoleCoordinator); err != nil {
+			return err
+		}
+	}
 	if previousProject.Valid && previousStatus == core.SessionEnrolled && previousRole == role {
-		return nil
+		return tx.Commit()
 	}
 	if previousRole == core.RoleCoordinator || role == core.RoleCoordinator {
 		// Revocation also covers re-enrolling a legacy retired coordinator

@@ -33,6 +33,8 @@ Start a bounded recurring wake only after both activation canaries pass and the 
 
 The existing scheduler calls the default `codex queue` route. Keep a project in manual reconciliation if the intended coordinator is reachable only through a private socket or the approved target lacks the delegated MCP workspace. Check delivery in the actual coordinator chat. The scheduler's `completed_unknown` and `turn_start_unknown` statuses leave chat activity and reconciliation unconfirmed. Use `activate mission-loop-stop --project-root <root> --confirm` to retire the exact recorded registration before replacing the coordinator or rotating a grant. Immediate grant revocation fences Harness mutations. Cancel the external wake separately because it can still reach its original session until cancellation or expiry.
 
+Coordinator replacement checks unanswered wake canaries against the old binding. Exact terminal scheduler status lets replacement proceed without crediting the old wake as successful delivery. A pending or unavailable readback keeps the replacement blocked while that effect is unresolved. Reconcile old task-canary delivery separately. A one-shot wake can remain registered if the scheduler accepted it and the manifest write failed. Preserve the returned registration details for exact readback before enabling another wake.
+
 ## Restart and failure runbook
 
 | Condition | Response |

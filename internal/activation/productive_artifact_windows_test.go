@@ -23,6 +23,76 @@ import (
 
 const productiveArtifactPath = "review-fixture.txt"
 
+func checkNativeCoordinatorReplacement(t *testing.T, ctx context.Context, socket, profile, harness string, binding CoordinatorBinding,
+	grant store.CoordinatorGrant, prior *productiveTaskObserver, reviewer store.NativeWorkerReservation,
+) {
+	t.Helper()
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	const objective = "Recover the existing assignment after coordinator replacement"
+	args := map[string]any{"request_id": "replacement-work", "objective": objective, "required_gate": "TEST", "role": core.RoleReviewer}
+	var task struct {
+		ID      string `json:"task_id"`
+		Version int    `json:"admitted_version"`
+	}
+	if err := callProductiveCoordinator(ctx, prior, "coordinator_task_admit", args, &task); err != nil {
+		t.Fatal(err)
+	}
+	assignment, _, _, err := db.ClaimAndQueueDelegatedTaskDirective(grant, task.ID, reviewer.NativeSessionID, task.Version, "replacement-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	native, err := nativecontrol.ProvisionPaused(ctx, socket, binding.Manifest.ProjectRoot)
+	if err != nil || native.State != nativecontrol.Observed || native.ThreadID == grant.SessionID || native.ThreadID == reviewer.NativeSessionID {
+		t.Fatalf("could not observe the replacement thread: %+v, %v", native, err)
+	}
+	enrollment, err := SelfEnroll(binding.Manifest, native.ThreadID, core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Approve(binding.Manifest, enrollment.Code); err != nil {
+		t.Fatal(err)
+	}
+	var oldContext map[string]any
+	if err := callProductiveCoordinator(ctx, prior, "coordinator_context", map[string]any{}, &oldContext); err != nil || oldContext["available"] != false {
+		t.Fatalf("old coordinator MCP still reported authority: %+v, %v", oldContext, err)
+	}
+	args["request_id"] = "must-not-admit"
+	if err := callProductiveCoordinator(ctx, prior, "coordinator_task_admit", args, &task); err == nil {
+		t.Fatal("previous MCP process admitted a task after replacement")
+	}
+	cmd := exec.CommandContext(ctx, harness, "coordinator", "enable", "--project-root", binding.Manifest.ProjectRoot, "--mission", grant.MissionID,
+		"--expected-version", fmt.Sprint(grant.Version+1), "--max-concurrency", "1", "--confirm")
+	cmd.Dir = binding.Manifest.ProjectRoot
+	output, err := cmd.Output()
+	var issued struct {
+		Grant     store.CoordinatorGrant
+		Workspace string `json:"coordinator_workspace"`
+	}
+	if err != nil || json.Unmarshal(output, &issued) != nil || issued.Grant.SessionID != native.ThreadID ||
+		issued.Grant.Version != grant.Version+2 || issued.Workspace != binding.Workspace(issued.Grant.Version) {
+		t.Fatalf("replacement grant did not match the observed coordinator: %+v, %v", issued, err)
+	}
+	fresh := connectProductiveArtifactCoordinator(t, ctx, socket, profile, issued.Workspace, true)
+	var view map[string]any
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_context", map[string]any{}, &view); err != nil || view["mission_id"] != grant.MissionID || view["available"] != true {
+		t.Fatalf("replacement failed to discover the existing mission: %+v, %v", view, err)
+	}
+	var status map[string]any
+	if err := callProductiveCoordinator(ctx, fresh, "project_status", map[string]any{}, &status); err != nil ||
+		!strings.Contains(store.Marshal(status), objective) {
+		t.Fatalf("replacement failed to discover outstanding work: %+v, %v", status, err)
+	}
+	if state, err := db.AssignmentTaskState(grant.ProjectID, assignment); err != nil || state != core.Assigned {
+		t.Fatalf("replacement changed assignment ownership: %s, %v", state, err)
+	}
+	t.Logf("native replacement %s recovered mission %s and outstanding assignment %s after previous coordinator %s lost MCP mutations",
+		native.ThreadID, grant.MissionID, assignment.ID, grant.SessionID)
+}
+
 func checkNativeCoordinatorReviewerInterrupt(t *testing.T, ctx context.Context, socket string, binding CoordinatorBinding, grant store.CoordinatorGrant,
 	control, observer *productiveTaskObserver, reviewer store.NativeWorkerReservation,
 ) {

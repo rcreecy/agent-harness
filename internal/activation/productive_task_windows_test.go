@@ -66,7 +66,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 	if os.Getenv(productiveTaskArtifactGit) != "" && !directTrial && preflight != "anonymous" {
 		t.Fatal("artifact continuation requires anonymous preflight or the direct native approval trial")
 	}
-	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt") || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
+	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt" && mode != "coordinator-replacement") || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("recovery probes require the anonymous artifact preflight")
 	}
 	if os.Getenv(productiveTaskProcess) != "1" {
@@ -226,6 +226,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		artifactRevision, artifactDigest = prepareProductiveArtifact(t, ctx, artifactGit, workspace)
 		coordinatorWorkspace := filepath.Join(manifest.StateRoot, "coordinator-2")
 		trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, coordinatorWorkspace)
+		if os.Getenv(productiveTaskRecovery) == "coordinator-replacement" {
+			replacementWorkspace := filepath.Join(manifest.StateRoot, "coordinator-4")
+			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, replacementWorkspace)
+		}
 	}
 	socket := filepath.Join(socketDir, "a.sock")
 	args := []string{"app-server", "--listen", "unix://" + socket,
@@ -357,6 +361,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 			}
 			if os.Getenv(productiveTaskRecovery) == "reviewer-interrupt" {
 				checkNativeCoordinatorReviewerInterrupt(t, ctx, socket, binding, grant, control, observer, reviewer)
+				return
+			}
+			if os.Getenv(productiveTaskRecovery) == "coordinator-replacement" {
+				checkNativeCoordinatorReplacement(t, ctx, socket, profile, harness, binding, grant, control, reviewer)
 				return
 			}
 			checkProductiveReviewerRetirement(t, ctx, control, reviewer)

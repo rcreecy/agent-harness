@@ -1081,6 +1081,112 @@ func TestEnrollmentApprovalReadsCurrentManifestBeforeUpdatingCoordinator(t *test
 	}
 }
 
+func TestCoordinatorReplacementRevokesOldAuthority(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	m, err := Setup(t.TempDir(), "disposable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := SelfEnroll(m, "old-coordinator", core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _, err = Approve(m, old.Code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mission, _, err := db.AdmitProjectTask(m.ProjectID, "Keep outstanding decisions recoverable", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldGrant, err := db.IssueCoordinatorGrant(m.ProjectID, mission.MissionID, old.SessionID, 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.DispatchMode, m.CanaryVerified, m.TaskCanaryVerified = "ACTIVE", true, true
+	m.CanaryScheduleID, m.CanaryEvidence = "verified-old-wake", "old-coordinator evidence"
+	if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m); err != nil {
+		t.Fatal(err)
+	}
+	intermediate, err := SelfEnroll(m, "interrupted-replacement", core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifestTemp := filepath.Join(m.StateRoot, "manifest.json.tmp")
+	if err := os.Mkdir(manifestTemp, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Approve(m, intermediate.Code); err == nil {
+		t.Fatal("injected manifest write failure was not reported")
+	}
+	if err := os.Remove(manifestTemp); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RequireEnrolledRole(m.ProjectID, intermediate.SessionID, core.RoleCoordinator); err != nil {
+		t.Fatalf("fixture did not reach the interrupted projection boundary: %v", err)
+	}
+	m.CanaryVerified = false
+	if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := SelfEnroll(m, "replacement-coordinator", core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wakeState := "submitted_unknown"
+	inspectWake := func(_ context.Context, session, id string) (scheduler.Result, error) {
+		if session != old.SessionID || id != m.CanaryScheduleID {
+			t.Fatalf("wake inspection used wrong binding: %q, %q", session, id)
+		}
+		return scheduler.Result{ID: id, Status: wakeState}, nil
+	}
+	if _, _, err := approveEnrollment(m, replacement.Code, inspectWake); err == nil {
+		t.Fatal("an unconfirmed wake did not fence replacement")
+	}
+	wakeState = "completed_unknown"
+	updated, _, err := approveEnrollment(m, replacement.Code, inspectWake)
+	if err != nil || updated.CoordinatorSession != replacement.SessionID || len(updated.ApprovedSessions) != 1 ||
+		updated.ApprovedSessions[0] != replacement.SessionID || updated.DispatchMode != "PAUSED" || updated.CanaryVerified ||
+		updated.TaskCanaryVerified || updated.CanaryScheduleID != "" || updated.CanaryEvidence != "" {
+		t.Fatalf("unexpected replacement authority: %+v, %v", updated, err)
+	}
+	if err := db.RequireEnrolledRole(m.ProjectID, old.SessionID, core.RoleCoordinator); err == nil {
+		t.Fatal("old coordinator remained enrolled")
+	}
+	if err := db.RequireEnrolledRole(m.ProjectID, intermediate.SessionID, core.RoleCoordinator); err == nil {
+		t.Fatal("superseded coordinator from the interrupted approval remained enrolled")
+	}
+	if _, err := db.CoordinatorAdmitTask(oldGrant, "stale", "Stale admission", "TEST", core.RoleReviewer, nil); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("old coordinator grant retained mutation authority: %v", err)
+	}
+	revoked, err := db.CoordinatorGrant(m.ProjectID)
+	if err != nil || revoked.Active || revoked.Version != oldGrant.Version+1 {
+		t.Fatalf("old grant was not revoked exactly once: %+v, %v", revoked, err)
+	}
+	newGrant, err := db.IssueCoordinatorGrant(m.ProjectID, mission.MissionID, replacement.SessionID, revoked.Version, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resumed, err := db.CoordinatorMissionAvailability(newGrant)
+	if err != nil || !resumed.MutationsAvailable || resumed.Objective != "Keep outstanding decisions recoverable" {
+		t.Fatalf("replacement did not recover the existing mission: %+v, %v", resumed, err)
+	}
+	if _, _, err := Approve(updated, replacement.Code); err != nil {
+		t.Fatalf("replacement approval could not be replayed: %v", err)
+	}
+	if _, _, err := updateWakeCanary(m, func(Manifest) (Manifest, scheduler.Result, error) {
+		t.Fatal("stale coordinator reached wake registration")
+		return Manifest{}, scheduler.Result{}, nil
+	}); err == nil {
+		t.Fatal("stale coordinator wake registration was not rejected")
+	}
+}
+
 func TestCanaryEvidenceRequiresExactBinding(t *testing.T) {
 	m := Manifest{CoordinatorSession: "session", CanaryScheduleID: "schedule"}
 	if validCanaryEvidence(m, "native-session:;marker=AGENT_HARNESS_CANARY_OK;schedule:schedule") {

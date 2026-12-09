@@ -43,7 +43,7 @@ To delegate exact-turn interruption during setup, add `--allow-reviewer-interrup
 
 For an existing mission with operator-admitted `COMMITTED_ARTIFACT` tasks, add `--artifact-git <approved-absolute-git-path>` when enabling its grant. `coordinator_context` reports pending handoffs with their task IDs and current versions. `coordinator_verify_artifact` checks the current handoff against its pinned policy. It records the current Git HEAD, or checks an exact revision if supplied. The tool has no inputs for changing Git, the artifact path, or the expected digest.
 
-Run `coordinator status --project-root <project-root>` during maintenance to read the current grant version. Revoke that version before replacing the approved native coordinator. Replacing a grant generates a separate workspace and the previous connection loses its mutation rights. The project and enrollment identifiers in the grant are local delegation records.
+Run `coordinator status --project-root <project-root>` during maintenance to read the current grant version. Approving a replacement retires the old coordinator's enrollment and revokes its grant. Stop any recurring wake and reconcile recorded canaries before replacement. Read the new grant version after approval and grant the replacement access to the existing mission. Use its returned workspace for a fresh chat. Repeat native activation checks for the replacement before enabling dispatch.
 
 ## Initialization prompt
 
