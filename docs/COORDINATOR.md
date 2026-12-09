@@ -69,6 +69,10 @@ and recent provisioning attempts before asking for another native reviewer.
 Use worker reservation IDs from the current grant internally. Check the
 reviewer's current dispatch hold version before holding or releasing future
 assignments. Read native execution separately through coordinator_worker_status.
+When the operator requests a mission pause or resume, use the current version
+from coordinator_context with coordinator_set_mission_paused. Confirm by reading
+mission_dispatch_paused. After resuming, use a fresh reconciliation request for
+any eligible work. Treat active turns and the instance dispatch fence separately.
 For delegated committed-artifact verification, read artifact_handoffs from
 coordinator_context. Use the listed task version and any required exact revision
 to verify work. Read back acceptance and successor eligibility before reporting.
@@ -94,7 +98,8 @@ requires intervention and what evidence would resolve the gap.
 - “Reconcile the mission once and tell me which eligible task was submitted, if any.”
 - “Check the failed submission and retry it once if Codex never started the queue process.” The same-assignment retry requires the exact recorded pre-launch failure and a current bound native dispatch grant.
 - “I’m replacing the coordinator. Reconstruct our progress from Agent Harness and tell me what you can confirm.”
-- “Pause new dispatch and tell me which writers or native turns still need reconciliation.” Pause is an authorized operator action. Use the native Codex control for a running turn and the harness pause procedure for future dispatch. [Pause and recovery](OPERATIONS.md)
+- “Pause this mission after the current assignments and show which workers are still active.” This requires the native dispatch grant. Use the emergency instance pause for a project-wide stop. [Pause and recovery](OPERATIONS.md)
+- “Resume this mission and reconcile once. Report the first eligible assignment and any remaining holds.” Resume and fresh reconciliation use the current mission version and dispatch authority.
 
 `project_status` supports project discovery and a bounded view of local state without internal IDs in the prompt. `activation_mode` reports the installed native dispatch configuration. `dispatch_mode` reports the separate database fence. The shared view omits native session and assignment identifiers. Connected Desktop project discovery and disposable planning tests passed. Private runtime probes confirmed reviewer provisioning and queue acceptance. Productive worker execution and unattended project execution remain open gates. [Acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md)
 

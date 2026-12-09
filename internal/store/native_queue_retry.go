@@ -100,11 +100,11 @@ func readDefiniteDirectiveRetry(tx *sql.Tx, grant CoordinatorGrant, outboxID, re
 		return NativeDirectiveRetry{}, errors.New("native directive is not available in the granted mission")
 	}
 	var result NativeDirectiveRetry
-	var taskState string
+	var taskState, missionState string
 	var taskGeneration int
 	var unresolvedEffect bool
 	a := &result.Assignment
-	err = tx.QueryRow(`SELECT a.id,a.task_id,a.session_id,a.generation,a.state,t.state,t.generation,t.objective,
+	err = tx.QueryRow(`SELECT a.id,a.task_id,a.session_id,a.generation,a.state,t.state,t.generation,t.objective,m.status,
 		NOT (`+noUnresolvedNativeGoalForRoute+` AND `+noUnresolvedNativeInterruptForRoute+`)
 		FROM assignments a JOIN tasks t ON t.id=a.task_id JOIN missions m ON m.id=t.mission_id
 		JOIN sessions s ON s.id=a.session_id AND s.project_id=m.project_id AND s.role=t.required_role AND s.status='ENROLLED'
@@ -116,7 +116,7 @@ func readDefiniteDirectiveRetry(tx *sql.Tx, grant CoordinatorGrant, outboxID, re
 			AND p.mission_id=m.id AND p.grant_version=?8 AND p.coordinator_session_id=?7)))`,
 		directive.AssignmentID, directive.TaskID, directive.Generation, directive.SessionID,
 		grant.ProjectID, grant.MissionID, grant.SessionID, nativeGrantVersion(&grant)).
-		Scan(&a.ID, &a.TaskID, &a.SessionID, &a.Generation, &a.State, &taskState, &taskGeneration, &result.Objective, &unresolvedEffect)
+		Scan(&a.ID, &a.TaskID, &a.SessionID, &a.Generation, &a.State, &taskState, &taskGeneration, &result.Objective, &missionState, &unresolvedEffect)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !directive.matches(grant.ProjectID, *a)) {
 		return NativeDirectiveRetry{}, errors.New("native directive is not bound to an enrolled target in the granted mission")
 	}
@@ -139,6 +139,9 @@ func readDefiniteDirectiveRetry(tx *sql.Tx, grant CoordinatorGrant, outboxID, re
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return NativeDirectiveRetry{}, err
+	}
+	if missionState == core.MissionPaused {
+		return NativeDirectiveRetry{}, errMissionPaused
 	}
 	if state != "FAILED_DEFINITE" || directive.QueuedMessageID != "" {
 		return NativeDirectiveRetry{}, errors.New("native directive has no current definite prelaunch failure")

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	"agent-harness/internal/core"
 	"agent-harness/internal/store"
 )
 
@@ -115,11 +116,18 @@ func (s *Server) coordinatorTools() []interface{} {
 		},
 	)
 	if s.Coordinator.CodexExecutable != "" && s.DispatchMission != nil {
-		available = append(available, map[string]interface{}{
-			"name":        "coordinator_reconcile",
-			"description": "Reconcile the delegated mission and submit at most one eligible native directive when current activation and policy permit. Use the same request ID to recover an uncertain result.",
-			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string"}, "request_id"),
-		})
+		available = append(available,
+			map[string]interface{}{
+				"name":        "coordinator_reconcile",
+				"description": "Reconcile the delegated mission and submit at most one eligible native directive when current activation and policy permit. Use the same request ID to recover an uncertain result.",
+				"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string"}, "request_id"),
+			},
+			map[string]interface{}{
+				"name":        "coordinator_set_mission_paused",
+				"description": "Pause or resume new assignments for the delegated mission at its current version. Active native turns and existing owners keep their state. Read coordinator_context after an uncertain result.",
+				"inputSchema": objectSchemaRequired(map[string]string{"expected_version": "integer", "paused": "boolean"}, "expected_version", "paused"),
+			},
+		)
 	}
 	if s.Coordinator.CodexExecutable != "" && s.Coordinator.NativeSocket != "" && s.RetryDirective != nil {
 		available = append(available, map[string]interface{}{
@@ -167,12 +175,15 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		mission, err := s.Store.CoordinatorMissionAvailability(grant)
 		available := err == nil
 		artifactVerificationDelegated := available && mission.MutationsAvailable && grant.ArtifactGitExecutable != "" && s.VerifyArtifact != nil
+		dispatchDelegated := available && mission.MutationsAvailable && grant.CodexExecutable != "" && s.DispatchMission != nil
 		context := map[string]any{
 			"project_id": grant.ProjectID, "mission_id": grant.MissionID, "grant_version": grant.Version,
 			"available": available, "max_concurrency": grant.MaxConcurrency, "authority_source": "operator_delegated_workspace",
 			"initialization_pending":          available && mission.InitializationPending,
 			"mutations_available":             available && mission.MutationsAvailable,
-			"dispatch_delegated":              available && mission.MutationsAvailable && grant.CodexExecutable != "" && s.DispatchMission != nil,
+			"dispatch_delegated":              dispatchDelegated,
+			"mission_pause_delegated":         dispatchDelegated,
+			"mission_dispatch_paused":         available && mission.State == core.MissionPaused,
 			"reviewer_provisioning_delegated": available && mission.MutationsAvailable && grant.NativeSocket != "" && s.ProvisionReviewer != nil,
 			"worker_status_available":         available && grant.NativeSocket != "" && s.InspectWorker != nil,
 			"worker_dispatch_hold_delegated":  available && mission.MutationsAvailable && grant.NativeSocket != "" && grant.CodexExecutable != "",
@@ -421,6 +432,22 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, errors.New("coordinator_reconcile requires a request ID")
 		}
 		outcome, err := s.DispatchMission(args.RequestID)
+		if err != nil {
+			return nil, err
+		}
+		result = outcome
+	case "coordinator_set_mission_paused":
+		if grant.CodexExecutable == "" || s.DispatchMission == nil {
+			return nil, errors.New("mission pause and resume are unavailable on this coordinator connection")
+		}
+		var args struct {
+			ExpectedVersion int   `json:"expected_version"`
+			Paused          *bool `json:"paused"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.ExpectedVersion < 1 || args.Paused == nil {
+			return nil, errors.New("mission pause and resume require the current mission version and paused state")
+		}
+		outcome, err := s.Store.CoordinatorSetMissionPaused(grant, args.ExpectedVersion, *args.Paused)
 		if err != nil {
 			return nil, err
 		}

@@ -61,7 +61,7 @@ func (s *Store) CoordinatorAmendObjective(grant CoordinatorGrant, requestID stri
 		var replay coordinatorMissionObjective
 		if json.Unmarshal([]byte(response.String), &replay) != nil || Marshal(replay) != response.String ||
 			replay.ProjectID != mission.ProjectID || replay.MissionID != mission.MissionID || replay.Objective != objective ||
-			(replay.State != core.MissionActive && replay.State != core.MissionBlocked) || replay.Version != expectedVersion+1 {
+			(replay.State != core.MissionActive && replay.State != core.MissionBlocked && replay.State != core.MissionPaused) || replay.Version != expectedVersion+1 {
 			return nil, errors.New("stored mission amendment response is invalid")
 		}
 		return replay.values(), nil

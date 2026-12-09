@@ -750,10 +750,34 @@ func TestDelegatedNativeContinuationSubmitsOnceAndHonorsRevocation(t *testing.T)
 		}
 		return nativequeue.Result{QueuedID: "fixture-queue"}, nil
 	}
+	if decision, err := db.ContinueDelegatedNativeMission(grant, "pre-pause-wake"); err != nil || decision["action"] != "DISPATCH" {
+		t.Fatalf("pre-pause continuation did not select work: %+v, %v", decision, err)
+	}
+	if _, err := db.CoordinatorSetMissionPaused(grant, 1, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CoordinatorSetMissionPaused(grant, 2, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := continueDelegatedMission(m, grant, "pre-pause-wake", queue); err != nil || sends != 0 {
+		t.Fatalf("pre-pause decision replayed a send after resume: sends=%d, %v", sends, err)
+	}
+	if decision, err := db.ContinueDelegatedNativeMission(grant, "interrupted-wake"); err != nil || decision["action"] != "DISPATCH" {
+		t.Fatalf("could not prepare interrupted continuation fixture: %+v, %v", decision, err)
+	}
 	for range 2 {
 		if _, err := continueDelegatedMission(m, grant, "logical-wake", queue); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if _, err := db.CoordinatorSetMissionPaused(grant, 3, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := continueDelegatedMission(m, grant, "interrupted-wake", queue); err == nil || sends != 1 {
+		t.Fatalf("a changed assignment finalized as a skipped send: sends=%d, %v", sends, err)
+	}
+	if decision, err := db.ContinueDelegatedNativeMission(grant, "interrupted-wake"); err != nil || decision["dispatch"] != nil {
+		t.Fatalf("the interrupted continuation falsely acquired a dispatch outcome: %+v, %v", decision, err)
 	}
 	if _, err := db.RevokeCoordinatorGrant(m.ProjectID, grant.Version); err != nil {
 		t.Fatal(err)

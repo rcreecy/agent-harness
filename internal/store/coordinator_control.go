@@ -330,7 +330,7 @@ type coordinatorMissionRecord struct {
 }
 
 func (m coordinatorMissionRecord) isOpen(allowPending bool) bool {
-	return m.status == core.MissionActive || m.status == core.MissionBlocked || (allowPending && m.status == missionPendingInitialization)
+	return m.status == core.MissionActive || m.status == core.MissionBlocked || m.status == core.MissionPaused || (allowPending && m.status == missionPendingInitialization)
 }
 
 func readCoordinatorMission(tx *sql.Tx, grant CoordinatorGrant) (coordinatorMissionRecord, error) {

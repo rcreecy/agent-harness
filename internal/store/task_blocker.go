@@ -182,7 +182,7 @@ func readUnassignedBlockerTask(tx *sql.Tx, projectID, missionID, taskID string, 
 			SELECT 1 FROM assignments a WHERE a.task_id=t.id AND a.state IN ('CLAIMED','ACTIVE','HANDOFF')
 		)
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
-		WHERE t.id=?1 AND m.project_id=?2 AND (?3='' OR m.id=?3) AND m.status IN ('ACTIVE','BLOCKED')`, taskID, projectID, missionID).
+		WHERE t.id=?1 AND m.project_id=?2 AND (?3='' OR m.id=?3) AND m.status IN ('ACTIVE','BLOCKED','PAUSED')`, taskID, projectID, missionID).
 		Scan(&task.missionID, &task.state, &task.version, &task.generation, &occupied)
 	if errors.Is(err, sql.ErrNoRows) {
 		if missionID != "" {

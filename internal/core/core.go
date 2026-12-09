@@ -23,6 +23,7 @@ const (
 	MissionActive    = "ACTIVE"
 	MissionCompleted = "COMPLETED"
 	MissionBlocked   = "BLOCKED"
+	MissionPaused    = "PAUSED"
 )
 
 const (

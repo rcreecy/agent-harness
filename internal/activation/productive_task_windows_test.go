@@ -340,6 +340,9 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		}
 	}
 	if preflight != "" {
+		if control != nil && preflight == "anonymous" {
+			checkProductiveMissionPause(t, ctx, control)
+		}
 		t.Log("preflight stopped before admitting or dispatching any model turn; this generated workspace is cleaned up")
 		return
 	}

@@ -845,6 +845,7 @@ CREATE TABLE IF NOT EXISTS idempotency (scope TEXT NOT NULL, request_id TEXT NOT
 		return err
 	}
 	for _, column := range []struct{ table, name, definition string }{
+		{"missions", "dispatch_epoch", "INTEGER NOT NULL DEFAULT 0 CHECK(dispatch_epoch>=0)"},
 		{"sessions", "role", "TEXT NOT NULL DEFAULT 'coordinator'"},
 		{"tasks", "required_role", "TEXT NOT NULL DEFAULT 'coordinator'"},
 		{"tasks", "priority", "INTEGER NOT NULL DEFAULT 0"},
@@ -1020,8 +1021,8 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 		return nil, err
 	}
 	var missionProject, missionState string
-	var missionVersion int
-	if err := tx.QueryRow(`SELECT project_id,status,version FROM missions WHERE id=?`, missionID).Scan(&missionProject, &missionState, &missionVersion); err != nil {
+	var missionVersion, dispatchEpoch int
+	if err := tx.QueryRow(`SELECT project_id,status,version,dispatch_epoch FROM missions WHERE id=?`, missionID).Scan(&missionProject, &missionState, &missionVersion, &dispatchEpoch); err != nil {
 		return nil, errors.New("mission not found")
 	}
 	if missionProject != projectID {
@@ -1030,6 +1031,9 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 	result := map[string]any{"project_id": projectID, "mission_id": missionID, "mission_state": missionState, "mission_version": missionVersion, "action": "NO_ACTION", "reason": "mission is not active"}
 	if coordinator != "" {
 		result["coordinator_session"] = coordinator
+	}
+	if missionState == core.MissionPaused {
+		result["action"], result["reason"] = "WAIT", errMissionPaused.Error()
 	}
 	if missionState == core.MissionActive || missionState == core.MissionBlocked {
 		var ready, accepted, active, blocked, pending, unknown, total int
@@ -1107,6 +1111,7 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 			result["reason"] = "ready successor selected"
 			result["task_id"] = task.ID
 			result["task_version"] = task.Version
+			result["dispatch_epoch"] = dispatchEpoch
 			result["required_gate"] = task.RequiredGate
 			result["required_role"] = task.RequiredRole
 		case active > 0:
@@ -1420,13 +1425,16 @@ func (s *Store) QueueTaskDirectiveWithPayload(a core.Assignment, projectID strin
 	if err = ensureDispatchEnabled(tx); err != nil {
 		return "", "", err
 	}
-	var taskProject, objective, state string
+	var taskProject, objective, state, missionState string
 	var nativeRequired bool
-	if err = tx.QueryRow(`SELECT m.project_id,t.objective,a.state,t.native_required FROM assignments a JOIN tasks t ON t.id=a.task_id JOIN missions m ON m.id=t.mission_id WHERE a.id=? AND a.task_id=? AND a.generation=? AND a.session_id=?`, a.ID, a.TaskID, a.Generation, a.SessionID).Scan(&taskProject, &objective, &state, &nativeRequired); err != nil {
+	if err = tx.QueryRow(`SELECT m.project_id,t.objective,a.state,t.native_required,m.status FROM assignments a JOIN tasks t ON t.id=a.task_id JOIN missions m ON m.id=t.mission_id WHERE a.id=? AND a.task_id=? AND a.generation=? AND a.session_id=?`, a.ID, a.TaskID, a.Generation, a.SessionID).Scan(&taskProject, &objective, &state, &nativeRequired, &missionState); err != nil {
 		return "", "", err
 	}
 	if taskProject != projectID || state != "CLAIMED" {
 		return "", "", errors.New("assignment is not eligible for task directive")
+	}
+	if missionState == core.MissionPaused {
+		return "", "", errMissionPaused
 	}
 	if nativeRequired {
 		return "", "", errTaskRequiresNativeDispatch
@@ -1452,7 +1460,7 @@ func (s *Store) ReadyTasks(projectID string, limit int) ([]core.Task, error) {
 	if limit < 1 || limit > 10 {
 		return nil, errors.New("limit must be between 1 and 10")
 	}
-	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.state='READY' AND t.native_required=0 AND `+noQuarantinedNativeDirective+` ORDER BY t.priority DESC,t.created_at,t.id LIMIT ?`, projectID, limit)
+	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND m.status IN ('ACTIVE','BLOCKED') AND t.state='READY' AND t.native_required=0 AND `+noQuarantinedNativeDirective+` ORDER BY t.priority DESC,t.created_at,t.id LIMIT ?`, projectID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1472,7 +1480,7 @@ func (s *Store) ReadyTasksForMission(projectID, missionID string, limit int) ([]
 	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(missionID) == "" || limit < 1 || limit > 10 {
 		return nil, errors.New("invalid project, mission or limit")
 	}
-	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.mission_id=? AND t.state='READY' AND t.native_required=0 AND `+noQuarantinedNativeDirective+` ORDER BY t.priority DESC,t.created_at,t.id LIMIT ?`, projectID, missionID, limit)
+	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.mission_id=? AND m.status IN ('ACTIVE','BLOCKED') AND t.state='READY' AND t.native_required=0 AND `+noQuarantinedNativeDirective+` ORDER BY t.priority DESC,t.created_at,t.id LIMIT ?`, projectID, missionID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1516,7 +1524,7 @@ func readyDispatchTasks(db interface {
 	rows, err := db.Query(`
 		SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority,t.native_required
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
-		WHERE m.project_id=?1 AND t.state='READY'
+		WHERE m.project_id=?1 AND m.status IN ('ACTIVE','BLOCKED') AND t.state='READY'
 		  AND (?2='' OR t.mission_id=?2) AND (?3='' OR t.id=?3)
 		  AND (t.native_required=0 OR ?6>0)
 		  AND `+noQuarantinedNativeDirective+`
@@ -1555,7 +1563,7 @@ func (s *Store) ReadyTasksForSession(projectID, sessionID string, limit int) ([]
 	if strings.TrimSpace(projectID) == "" || limit < 1 || limit > 10 {
 		return nil, errors.New("invalid project or limit")
 	}
-	query := `SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.state='READY' AND t.native_required=0 AND ` + noQuarantinedNativeDirective + `
+	query := `SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND m.status IN ('ACTIVE','BLOCKED') AND t.state='READY' AND t.native_required=0 AND ` + noQuarantinedNativeDirective + `
 		AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=? AND s.project_id=m.project_id AND ` + noSocketNativeWorker + ` AND ` + noWorkerDispatchHold + `)`
 	args := []any{projectID, sessionID}
 	if role != core.RoleCoordinator {
@@ -2232,14 +2240,17 @@ func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 			return core.Assignment{}, "", "", err
 		}
 	}
-	var state, objective, taskProject, requiredRole string
+	var state, objective, taskProject, requiredRole, missionState string
 	var version, generation int
 	var nativeRequired bool
-	if err = tx.QueryRow(`SELECT t.state,t.version,t.generation,t.objective,t.required_role,m.project_id,t.native_required FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=?`, taskID).Scan(&state, &version, &generation, &objective, &requiredRole, &taskProject, &nativeRequired); err != nil {
+	if err = tx.QueryRow(`SELECT t.state,t.version,t.generation,t.objective,t.required_role,m.project_id,t.native_required,m.status FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=?`, taskID).Scan(&state, &version, &generation, &objective, &requiredRole, &taskProject, &nativeRequired, &missionState); err != nil {
 		return core.Assignment{}, "", "", err
 	}
 	if taskProject != projectID {
 		return core.Assignment{}, "", "", errors.New("task is not in project")
+	}
+	if missionState == core.MissionPaused {
+		return core.Assignment{}, "", "", errMissionPaused
 	}
 	if err = ensureDispatchEnabled(tx); err != nil {
 		return core.Assignment{}, "", "", err
@@ -2369,8 +2380,8 @@ func claimTask(tx *sql.Tx, taskID, sessionID string, expectedVersion int, reques
 	if sessionState != core.SessionEnrolled && sessionState != core.SessionProvisional {
 		return core.Assignment{}, errors.New("session is unavailable")
 	}
-	var taskProject string
-	if err = tx.QueryRow(`SELECT m.project_id FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=?`, taskID).Scan(&taskProject); err != nil || !sessionProject.Valid || sessionProject.String != taskProject {
+	var taskProject, missionState string
+	if err = tx.QueryRow(`SELECT m.project_id,m.status FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=?`, taskID).Scan(&taskProject, &missionState); err != nil || !sessionProject.Valid || sessionProject.String != taskProject {
 		return core.Assignment{}, errors.New("session is not enrolled for task project")
 	}
 	if configuredProject != "" && taskProject != configuredProject {
@@ -2395,6 +2406,9 @@ func claimTask(tx *sql.Tx, taskID, sessionID string, expectedVersion int, reques
 		return replay, nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return core.Assignment{}, err
+	}
+	if missionState == core.MissionPaused {
+		return core.Assignment{}, errMissionPaused
 	}
 	if version != expectedVersion {
 		return core.Assignment{}, core.ErrStaleVersion

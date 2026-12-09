@@ -112,6 +112,51 @@ func callProductiveCoordinator(ctx context.Context, control *productiveTaskObser
 	return nil
 }
 
+func checkProductiveMissionPause(t *testing.T, ctx context.Context, control *productiveTaskObserver) {
+	t.Helper()
+	var before struct {
+		Version   int  `json:"mission_version"`
+		Delegated bool `json:"mission_pause_delegated"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &before); err != nil || !before.Delegated || before.Version < 1 {
+		t.Fatalf("mission pause capability unavailable: %+v, %v", before, err)
+	}
+	var pause struct {
+		State   string
+		Version int
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_set_mission_paused", map[string]any{"expected_version": before.Version, "paused": true}, &pause); err != nil ||
+		pause.State != core.MissionPaused || pause.Version != before.Version+1 {
+		t.Fatalf("native coordinator did not pause the fixture mission: %+v, %v", pause, err)
+	}
+	var pausedContext struct {
+		Paused  bool `json:"mission_dispatch_paused"`
+		Version int  `json:"mission_version"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &pausedContext); err != nil || !pausedContext.Paused || pausedContext.Version != pause.Version {
+		t.Fatalf("native coordinator did not read back the paused mission: %+v, %v", pausedContext, err)
+	}
+	var wait struct {
+		Decision struct {
+			Action string
+			State  string `json:"mission_state"`
+		}
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_reconcile", map[string]string{"request_id": "probe-paused-reconcile"}, &wait); err != nil ||
+		wait.Decision.Action != "WAIT" || wait.Decision.State != core.MissionPaused {
+		t.Fatalf("native coordinator did not observe a paused continuation: %+v, %v", wait, err)
+	}
+	var resumed struct {
+		State   string
+		Version int
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_set_mission_paused", map[string]any{"expected_version": pause.Version, "paused": false}, &resumed); err != nil ||
+		resumed.State != core.MissionActive || resumed.Version != pause.Version+1 {
+		t.Fatalf("native coordinator did not resume the fixture mission: %+v, %v", resumed, err)
+	}
+	t.Logf("native coordinator MCP confirmed mission ACTIVE v%d, PAUSED v%d with continuation WAIT, then ACTIVE v%d without dispatch", before.Version, pause.Version, resumed.Version)
+}
+
 func readProductiveArtifactApproval(t *testing.T, ctx context.Context, db *store.Store, control *productiveTaskObserver,
 	grant store.CoordinatorGrant, reservationID string, assignment core.Assignment, outbox, queuedID, turnID string,
 ) {

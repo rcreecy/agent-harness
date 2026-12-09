@@ -611,7 +611,7 @@ func startMissionLoop(db *store.Store, m Manifest, missionID string, everyMinute
 	if err != nil {
 		return m, scheduler.Result{}, err
 	}
-	if !mission.MutationsAvailable {
+	if !mission.MutationsAvailable || mission.State == core.MissionPaused {
 		return m, scheduler.Result{}, errors.New("mission loop requires an initialized open mission")
 	}
 	nowUTC := time.Now().UTC()
@@ -879,14 +879,14 @@ func taskCanaryAssignment(m Manifest) core.Assignment {
 }
 
 func Reconcile(m Manifest, codexPath string, limit int, confirm bool) (map[string]any, error) {
-	return reconcileWithQueueForMissionTask(m, "", "", 0, codexPath, limit, confirm, true, nil, nativequeue.Queue)
+	return reconcileWithQueueForMissionTask(m, "", "", 0, 0, codexPath, limit, confirm, true, nil, nativequeue.Queue, nil)
 }
 
 func reconcileWithQueue(m Manifest, codexPath string, limit int, confirm bool, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
-	return reconcileWithQueueForMissionTask(m, "", "", 0, codexPath, limit, confirm, false, nil, queue)
+	return reconcileWithQueueForMissionTask(m, "", "", 0, 0, codexPath, limit, confirm, false, nil, queue, nil)
 }
 
-func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID string, selectedVersion int, codexPath string, limit int, confirm, requireNativeID bool, grant *store.CoordinatorGrant, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
+func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID string, selectedVersion, dispatchEpoch int, codexPath string, limit int, confirm, requireNativeID bool, grant *store.CoordinatorGrant, queue func(context.Context, string, string, string) (nativequeue.Result, error), continuationDB *store.Store) (map[string]any, error) {
 	if !confirm {
 		return nil, errors.New("explicit confirmation is required")
 	}
@@ -902,11 +902,20 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 	if strings.TrimSpace(codexPath) == "" {
 		return nil, errors.New("codex path is required")
 	}
-	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
-	if err != nil {
-		return nil, err
+	db := continuationDB
+	if db == nil {
+		var err error
+		db, err = store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+		if err != nil {
+			return nil, err
+		}
+		defer db.Close()
 	}
-	defer db.Close()
+	withDispatchLock := db.WithDispatchLock
+	if continuationDB != nil {
+		// The continuation holds the fence through durable finalization.
+		withDispatchLock = func(fn func() error) error { return fn() }
+	}
 	coordinatorSession, err := dispatchCoordinator(db, m)
 	if err != nil {
 		return nil, err
@@ -921,10 +930,22 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 		return nil, err
 	}
 	results := []map[string]any{}
+	if selectedTaskID != "" && len(tasks) == 0 {
+		status, err := db.StatusForProject(selectedTaskID, m.ProjectID)
+		if err != nil {
+			return nil, err
+		}
+		// A claim may have persisted before a crash or a lost finalization.
+		// Leave its delivery unresolved until the exact directive is reconciled.
+		if status["state"] == core.Ready && status["version"] == selectedVersion {
+			if err := db.CheckMissionDispatchEpoch(m.ProjectID, missionID, dispatchEpoch); err != nil {
+				results = append(results, map[string]any{"task_id": selectedTaskID, "state": "SKIPPED", "error": err.Error()})
+			}
+		}
+	}
 	for _, task := range tasks {
 		if selectedTaskID != "" && task.Version != selectedVersion {
-			results = append(results, map[string]any{"task_id": task.ID, "state": "SKIPPED", "error": core.ErrStaleVersion.Error()})
-			continue
+			return nil, errors.New("continuation task changed after selection; reconcile its prior dispatch before retrying")
 		}
 		targetSession := coordinatorSession
 		var pool []string
@@ -946,7 +967,13 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 		requestID := "reconcile/" + fmt.Sprint(m.Revision) + "/" + task.ID + "/" + fmt.Sprint(task.Version)
 		var result map[string]any
 		stopAfter := false
-		if err := db.WithDispatchLock(func() error {
+		if err := withDispatchLock(func() error {
+			if selectedTaskID != "" {
+				if err := db.CheckMissionDispatchEpoch(m.ProjectID, missionID, dispatchEpoch); err != nil {
+					result = map[string]any{"task_id": selectedTaskID, "state": "SKIPPED", "error": err.Error()}
+					return nil
+				}
+			}
 			if err := db.RequireEnrolledRole(m.ProjectID, coordinatorSession, core.RoleCoordinator); err != nil {
 				return err
 			}
@@ -1088,9 +1115,19 @@ func continueMission(m Manifest, missionID, requestID, codexPath string, confirm
 	if err != nil {
 		return nil, err
 	}
+	defer db.Close()
+	var result map[string]any
+	err = db.WithDispatchLock(func() error {
+		var err error
+		result, err = continueMissionLocked(db, m, missionID, requestID, codexPath, grant, queue)
+		return err
+	})
+	return result, err
+}
+
+func continueMissionLocked(db *store.Store, m Manifest, missionID, requestID, codexPath string, grant *store.CoordinatorGrant, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
 	coordinatorSession, err := dispatchCoordinator(db, m)
 	if err != nil {
-		_ = db.Close()
 		return nil, err
 	}
 	var decision map[string]any
@@ -1100,10 +1137,6 @@ func continueMission(m Manifest, missionID, requestID, codexPath string, confirm
 		decision, err = db.ContinueDelegatedNativeMission(*grant, requestID)
 	}
 	if err != nil {
-		_ = db.Close()
-		return nil, err
-	}
-	if err := db.Close(); err != nil {
 		return nil, err
 	}
 	if decision["action"] != "DISPATCH" {
@@ -1117,27 +1150,25 @@ func continueMission(m Manifest, missionID, requestID, codexPath string, confirm
 	if err != nil || taskVersion < 1 || taskID == "" {
 		return nil, errors.New("continuation has no valid selected task version")
 	}
-	dispatch, err := reconcileWithQueueForMissionTask(m, missionID, taskID, taskVersion, codexPath, 1, confirm, true, grant, queue)
+	dispatchEpoch := 0 // Existing decisions precede the first mission dispatch fence.
+	if value, ok := decision["dispatch_epoch"]; ok {
+		dispatchEpoch, err = strconv.Atoi(fmt.Sprint(value))
+		if err != nil || dispatchEpoch < 0 {
+			return nil, errors.New("continuation has no valid dispatch fence")
+		}
+	}
+	dispatch, err := reconcileWithQueueForMissionTask(m, missionID, taskID, taskVersion, dispatchEpoch, codexPath, 1, true, true, grant, queue, db)
 	if err != nil {
 		return nil, err
 	}
 	if results, ok := dispatch["results"].([]map[string]any); !ok || len(results) == 0 {
 		return nil, errors.New("continuation dispatch produced no task outcome; manual reconciliation is required")
 	}
-	result, err := dbFinalizeMissionContinuation(m, missionID, requestID, dispatch)
+	result, err := db.FinalizeMissionContinuation(m.ProjectID, missionID, requestID, dispatch)
 	if err != nil {
 		return nil, err
 	}
 	return map[string]any{"ok": true, "operation": "mission_continue", "decision": result}, nil
-}
-
-func dbFinalizeMissionContinuation(m Manifest, missionID, requestID string, dispatch map[string]any) (map[string]any, error) {
-	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
-	if err != nil {
-		return nil, err
-	}
-	defer db.Close()
-	return db.FinalizeMissionContinuation(m.ProjectID, missionID, requestID, dispatch)
 }
 
 func validTaskCanaryEvidence(m Manifest, evidence string) bool {
