@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"agent-harness/internal/core"
 	"agent-harness/internal/nativecontrol"
@@ -109,6 +110,30 @@ func callProductiveCoordinator(ctx context.Context, control *productiveTaskObser
 		return fmt.Errorf("native coordinator %s returned no valid result", tool)
 	}
 	return nil
+}
+
+func readProductiveArtifactApproval(t *testing.T, ctx context.Context, db *store.Store, control *productiveTaskObserver,
+	grant store.CoordinatorGrant, reservationID string, assignment core.Assignment, outbox, queuedID, turnID string,
+) {
+	t.Helper()
+	status, err := db.StatusForProject(assignment.TaskID, grant.ProjectID)
+	assignment.Generation, _ = status["generation"].(int)
+	receipt, receiptErr := db.HistoricalDirectiveStatus(grant.ProjectID, assignment, outbox)
+	if err != nil || receiptErr != nil || receipt["queued_message_id"] != queuedID {
+		t.Logf("approval readback could not confirm the current durable receipt: %v", errors.Join(err, receiptErr))
+		return
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 6*time.Second)
+	defer cancel()
+	var worker WorkerStatus
+	err = callProductiveCoordinator(readCtx, control, "coordinator_worker_status", map[string]string{"reservation_id": reservationID}, &worker)
+	if err != nil || worker.Provision.ID != reservationID || worker.Provision.NativeSessionID != assignment.SessionID ||
+		worker.Observation == nil || worker.Observation.Turn == nil || worker.Observation.Turn.ID != turnID {
+		t.Logf("approval readback could not correlate the exact native turn: %v", err)
+		return
+	}
+	t.Logf("coordinator observed native execution %s and turn %s/%s while stored delivery was %s",
+		worker.Execution, turnID, worker.Observation.Turn.Status, receipt["state"])
 }
 
 func verifyProductiveArtifactAndDependency(t *testing.T, ctx context.Context, db *store.Store, database string, control *productiveTaskObserver,

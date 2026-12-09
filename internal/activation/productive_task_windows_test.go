@@ -302,12 +302,16 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	// entry point. Only its disposable activation prerequisites are fixtures.
 	var grant store.CoordinatorGrant
 	var control *productiveTaskObserver
+	var statusControl *productiveTaskObserver
 	if artifactGit == "" {
 		grant, err = db.IssueCoordinatorRuntimeGrant(plan.ProjectID, plan.MissionID, plan.SessionID, plan.Version, 1, codex, socket)
 	} else {
 		grant = prepareProductiveArtifactGrant(t, ctx, harness, codex, socket, artifactGit, fixture, plan)
 		control = connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), productiveTaskAnonymous(preflight))
 		t.Logf("native MCP caller %s accessed the workspace delegated to coordinator %s", control.threadID, grant.SessionID)
+		if approvalTrial {
+			statusControl = connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), false)
+		}
 	}
 	if err != nil {
 		t.Fatal(err)
@@ -402,9 +406,14 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	}
 	assignment, outbox, queuedID := productiveTaskDispatch(t, delivery, task.ID, reviewer.NativeSessionID)
 	t.Logf("observed native queue acknowledgement %s for outbox %s, awaiting actual reviewer execution", queuedID, outbox)
+	approvalReadback := false
 	for observer.completed.ID == "" {
 		if _, err := observer.receive(ctx); err != nil {
 			t.Fatalf("exact reviewer terminal read unavailable after the one dispatch: %v", err)
+		}
+		if statusControl != nil && !approvalReadback && len(observer.approval.pending) == 1 {
+			approvalReadback = true
+			readProductiveArtifactApproval(t, ctx, db, statusControl, grant, reviewer.ID, assignment, outbox, queuedID, observer.turnID)
 		}
 	}
 	if observer.started.ID != observer.completed.ID || observer.started.Status != "inProgress" || observer.completed.Status != "completed" {
