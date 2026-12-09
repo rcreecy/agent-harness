@@ -27,6 +27,12 @@ Coverage: hooks partial; independent test required for acceptance
 
 When values unknown, report `unknown`; no invented percentages, token cost or uptime. Show exact next action, elapsed/remaining budget where measured, blocked prerequisites, unresolved delivery and capability status. Prefer summary under 2 KiB, details on demand. Native Desktop/mobile remains sole interaction UI in initial scope. User can request pause, status, plan or approve native prompts; any grant change uses an explicit human-controlled procedure, not automatic interpretation of agent text.
 
+## Recurring wake prerequisite
+
+Start a bounded recurring wake only after both activation canaries pass and the current native dispatch grant names the same mission and approved coordinator. Use `activate mission-loop-start --project-root <root> --mission <id> --every-minutes <interval> --duration-hours <lease> --confirm`. New registrations ask the coordinator to check the current grant and reconcile once. Verification and native approvals remain separate operations under their existing authority.
+
+The existing scheduler calls the default `codex queue` route. Keep a project in manual reconciliation if the intended coordinator is reachable only through a private socket or the approved target lacks the delegated MCP workspace. Check delivery in the actual coordinator chat. The scheduler's `completed_unknown` and `turn_start_unknown` statuses leave chat activity and reconciliation unconfirmed. Use `activate mission-loop-stop --project-root <root> --confirm` to retire the exact recorded registration before replacing the coordinator or rotating a grant. Immediate grant revocation fences Harness mutations. Cancel the external wake separately because it can still reach its original session until cancellation or expiry.
+
 ## Restart and failure runbook
 
 | Condition | Response |

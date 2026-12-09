@@ -35,7 +35,9 @@ func TestAdapterEmitsBoundedRecurringInterval(t *testing.T) {
 		t.Fatal(err)
 	}
 	joined := strings.Join(got, " ")
-	if !strings.Contains(joined, "-EveryMinutes 5") || !strings.Contains(joined, "run one bounded mission continuation") || !strings.Contains(joined, "do not dispatch from this message") {
+	if !strings.Contains(joined, "-EveryMinutes 5") || !strings.Contains(joined, "run one bounded mission continuation") ||
+		!strings.Contains(joined, "confirm this project and mission match the current grant") ||
+		!strings.Contains(joined, "coordinator_reconcile at most once") || !strings.Contains(joined, "do not dispatch from this message") {
 		t.Fatalf("recurring directive was not bounded: %s", joined)
 	}
 }

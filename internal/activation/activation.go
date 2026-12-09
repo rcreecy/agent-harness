@@ -252,58 +252,67 @@ func SelfEnroll(m Manifest, sessionID, role string) (Enrollment, error) {
 	}
 	code := randomCode()
 	e := Enrollment{SchemaVersion: 1, Code: code, ProjectID: m.ProjectID, SessionID: sessionID, Role: role, Status: "PENDING", ExpiresAt: time.Now().UTC().Add(10 * time.Minute).Format(time.RFC3339Nano), CreatedAt: now()}
-	return e, writeEnrollment(m, e)
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		return Enrollment{}, err
+	}
+	defer db.Close()
+	return e, db.WithDispatchLock(func() error { return writeEnrollment(m, e) })
 }
 
 func Approve(m Manifest, code string) (Manifest, Enrollment, error) {
-	e, err := readEnrollment(m)
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
 	if err != nil {
 		return m, Enrollment{}, err
 	}
-	if e.Role, err = core.NormalizeRole(e.Role); err != nil {
-		return m, e, err
-	}
-	if e.Status == "APPROVED" && e.Code == code {
-		if err := syncEnrollment(m, e); err != nil {
-			return m, e, err
+	defer db.Close()
+	var e Enrollment
+	err = db.WithDispatchLock(func() error {
+		path := filepath.Join(m.StateRoot, "manifest.json")
+		current, err := readManifest(path)
+		if err != nil {
+			return err
 		}
-		return m, e, nil
-	}
-	if e.Status != "PENDING" || e.Code != code {
-		return m, e, errors.New("enrollment code is invalid or already used")
-	}
-	if time.Now().UTC().After(parseTime(e.ExpiresAt)) {
-		return m, e, errors.New("enrollment code has expired")
-	}
-	e.Status = "APPROVED"
-	if err := syncEnrollment(m, e); err != nil {
-		return m, e, err
-	}
-	if e.Role == core.RoleCoordinator {
-		m.CoordinatorSession = e.SessionID
-	}
-	m.ApprovedSessions = appendUnique(m.ApprovedSessions, e.SessionID)
-	m.Revision++
-	m.UpdatedAt = now()
-	if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m); err != nil {
-		return m, e, err
-	}
-	return m, e, writeEnrollment(m, e)
-}
-
-func syncEnrollment(m Manifest, e Enrollment) error {
-	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
-	if err != nil {
-		return fmt.Errorf("open Agent Harness database for enrollment sync: %w", err)
-	}
-	if err := db.EnrollSessionForProjectRole(e.SessionID, m.ProjectID, e.Role); err != nil {
-		_ = db.Close()
-		return fmt.Errorf("sync approved enrollment to Agent Harness database: %w", err)
-	}
-	if err := db.Close(); err != nil {
-		return fmt.Errorf("close Agent Harness database after enrollment sync: %w", err)
-	}
-	return nil
+		if current.ProjectID != m.ProjectID || !samePath(current.StateRoot, m.StateRoot) {
+			return errors.New("enrollment manifest changed project")
+		}
+		e, err = readEnrollment(current)
+		if err != nil {
+			return err
+		}
+		if e.Code != code || e.ProjectID != current.ProjectID || (e.Status != "PENDING" && e.Status != "APPROVED") {
+			return errors.New("enrollment code is invalid or already used")
+		}
+		if e.Role, err = core.NormalizeRole(e.Role); err != nil {
+			return err
+		}
+		if e.Status == "APPROVED" {
+			m = current
+			return db.RequireEnrolledRole(current.ProjectID, e.SessionID, e.Role)
+		}
+		if time.Now().UTC().After(parseTime(e.ExpiresAt)) {
+			return errors.New("enrollment code has expired")
+		}
+		if e.Role == core.RoleCoordinator {
+			if current.CoordinatorSession != e.SessionID && current.LoopScheduleID != "" {
+				return errors.New("stop the recorded mission wake before replacing its coordinator")
+			}
+			current.CoordinatorSession = e.SessionID
+		}
+		if err := db.EnrollSessionForProjectRoleWithLockHeld(e.SessionID, current.ProjectID, e.Role); err != nil {
+			return err
+		}
+		current.ApprovedSessions = appendUnique(current.ApprovedSessions, e.SessionID)
+		current.Revision++
+		current.UpdatedAt = now()
+		if err := writeManifest(path, current); err != nil {
+			return err
+		}
+		m = current
+		e.Status = "APPROVED"
+		return writeEnrollment(m, e)
+	})
+	return m, e, err
 }
 
 func PreflightReport(m Manifest) Preflight {
@@ -553,14 +562,18 @@ func StartMissionLoop(m Manifest, missionID string, everyMinutes, durationHours 
 		if mode != "ENABLED" {
 			return errors.New("mission wake registration requires enabled runtime dispatch")
 		}
-		updated, result, err = startMissionLoop(current, missionID, everyMinutes, durationHours)
+		adapter := scheduler.NewVerifiedAdapter(current.CoordinatorSession)
+		updated, result, err = startMissionLoop(db, current, missionID, everyMinutes, durationHours, adapter.EnsureWake, adapter.Cancel)
 		return err
 	})
 	return updated, result, err
 }
 
-func startMissionLoop(m Manifest, missionID string, everyMinutes, durationHours int) (Manifest, scheduler.Result, error) {
-	if m.DispatchMode != "ACTIVE" || !m.CanaryVerified || m.NativeDelivery != "PASS" || m.Scheduler != "PASS" {
+func startMissionLoop(db *store.Store, m Manifest, missionID string, everyMinutes, durationHours int,
+	ensureWake func(context.Context, scheduler.TriggerSpec) (scheduler.Result, error),
+	cancelWake func(context.Context, string, int) (scheduler.Result, error),
+) (Manifest, scheduler.Result, error) {
+	if m.DispatchMode != "ACTIVE" || !m.CanaryVerified || !m.TaskCanaryVerified || m.NativeDelivery != "PASS" || m.Scheduler != "PASS" {
 		return m, scheduler.Result{}, errors.New("mission loop requires ACTIVE dispatch and verified native/scheduler evidence")
 	}
 	if !rollbackAuthorityValid(m.RollbackOwner) {
@@ -569,21 +582,43 @@ func startMissionLoop(m Manifest, missionID string, everyMinutes, durationHours 
 	if strings.TrimSpace(missionID) == "" || everyMinutes < 1 || everyMinutes > 1440 || durationHours < 1 || durationHours > 168 {
 		return m, scheduler.Result{}, errors.New("mission, interval and bounded duration are invalid")
 	}
-	if m.CoordinatorSession == "" || len(m.ApprovedSessions) == 0 {
-		return m, scheduler.Result{}, errors.New("mission loop requires an approved coordinator session")
-	}
 	if m.LoopScheduleID != "" {
 		return m, scheduler.Result{}, errors.New("mission loop is already registered; stop it before replacing it")
 	}
-	coordinatorSession, err := discoverCoordinatorSession(m)
+	coordinatorSession, err := (CoordinatorBinding{Manifest: m}).ApprovedSession()
 	if err != nil {
-		return m, scheduler.Result{}, errors.New("mission loop coordinator is missing")
+		return m, scheduler.Result{}, err
+	}
+	if m.CanaryScheduleID == "" || m.TaskCanaryWakeID != m.CanaryScheduleID || !validCanaryEvidence(m, m.CanaryEvidence) ||
+		m.TaskCanaryOutboxID == "" || m.TaskCanaryQueueID == "" {
+		return m, scheduler.Result{}, errors.New("mission loop requires both canaries for the current coordinator")
+	}
+	status, err := db.HistoricalDirectiveStatus(m.ProjectID, taskCanaryAssignment(m), m.TaskCanaryOutboxID)
+	if err != nil || status["queued_message_id"] != m.TaskCanaryQueueID {
+		return m, scheduler.Result{}, errors.New("mission loop task canary does not match the current coordinator and queue receipt")
+	}
+	grant, err := db.CoordinatorGrant(m.ProjectID)
+	if err != nil {
+		return m, scheduler.Result{}, err
+	}
+	if !grant.Active || grant.MissionID != missionID || grant.SessionID != coordinatorSession || grant.CodexExecutable == "" {
+		return m, scheduler.Result{}, errors.New("mission loop requires a current native dispatch grant for this mission and coordinator")
+	}
+	if err := nativecontrol.ValidateExecutable(grant.CodexExecutable); err != nil {
+		return m, scheduler.Result{}, err
+	}
+	mission, err := db.CoordinatorMissionAvailability(grant)
+	if err != nil {
+		return m, scheduler.Result{}, err
+	}
+	if !mission.MutationsAvailable {
+		return m, scheduler.Result{}, errors.New("mission loop requires an initialized open mission")
 	}
 	nowUTC := time.Now().UTC()
 	spec := scheduler.TriggerSpec{Instance: filepath.Base(m.ProjectRoot), Project: m.ProjectID, Mission: missionID, TriggerID: "mission-loop-" + missionID, Generation: m.Revision + 1, Thread: coordinatorSession, Earliest: nowUTC.Add(10 * time.Second), Expires: nowUTC.Add(time.Duration(durationHours) * time.Hour), EveryMinutes: everyMinutes}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	result, err := scheduler.NewVerifiedAdapter(coordinatorSession).EnsureWake(ctx, spec)
+	result, err := ensureWake(ctx, spec)
 	if err != nil {
 		return m, result, err
 	}
@@ -594,10 +629,18 @@ func startMissionLoop(m Manifest, missionID string, everyMinutes, durationHours 
 	m.LoopExpiresAt = spec.Expires.Format(time.RFC3339Nano)
 	m.Revision++
 	m.UpdatedAt = now()
-	if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m); err != nil {
+	manifestPath := filepath.Join(m.StateRoot, "manifest.json")
+	current, err := readManifest(manifestPath)
+	if err == nil && (current.ProjectID != m.ProjectID || current.Revision != m.Revision-1 || current.CoordinatorSession != coordinatorSession) {
+		err = errors.New("activation manifest changed during mission wake registration")
+	}
+	if err == nil {
+		err = writeManifest(manifestPath, m)
+	}
+	if err != nil {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cleanupCancel()
-		if _, cleanupErr := scheduler.NewVerifiedAdapter(coordinatorSession).Cancel(cleanupCtx, result.ID, result.Revision); cleanupErr != nil {
+		if _, cleanupErr := cancelWake(cleanupCtx, result.ID, result.Revision); cleanupErr != nil {
 			return m, result, fmt.Errorf("manifest persistence failed and loop cancellation is unresolved: %w; cleanup: %v", err, cleanupErr)
 		}
 		return m, result, fmt.Errorf("manifest persistence failed; recurring loop was canceled: %w", err)

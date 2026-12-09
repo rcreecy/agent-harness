@@ -839,6 +839,151 @@ func TestTaskCanaryReplaysWithoutAnotherNativeSend(t *testing.T) {
 	}
 }
 
+func TestMissionLoopRegistersOnlyForCurrentNativeDispatchGrant(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	m, err := Setup(t.TempDir(), "disposable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.DispatchMode, m.RollbackOwner = "ACTIVE", "fixture operator;procedure=stop disposable wake"
+	m.NativeDelivery, m.Scheduler = "PASS", "PASS"
+	m.CanaryVerified, m.TaskCanaryVerified = true, true
+	m.CoordinatorSession = "fixture-coordinator"
+	m.ApprovedSessions = []string{m.CoordinatorSession}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.EnrollSessionForProject(m.CoordinatorSession, m.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	mission, _, err := db.AdmitProjectTask(m.ProjectID, "Fixture work", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.CanaryScheduleID = "fixture-canary"
+	m.CanaryEvidence = "native-session:fixture-coordinator;marker=AGENT_HARNESS_CANARY_OK;schedule:fixture-canary"
+	canary, err := db.ReserveTaskCanary(m.ProjectID, m.CoordinatorSession, m.CanaryScheduleID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.TaskCanaryTaskID, m.TaskCanaryAssignID, m.TaskCanaryOutboxID = canary.TaskID, canary.AssignmentID, canary.OutboxID
+	m.TaskCanaryWakeID, m.TaskCanaryQueueID = m.CanaryScheduleID, "fixture-canary-queue"
+	if err := db.SetOutboxSubmittedUnknown(canary.OutboxID, m.TaskCanaryQueueID); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), m); err != nil {
+		t.Fatal(err)
+	}
+	ensure := func(context.Context, scheduler.TriggerSpec) (scheduler.Result, error) {
+		t.Fatal("scheduler called before the current authority checks passed")
+		return scheduler.Result{}, nil
+	}
+	cancel := func(context.Context, string, int) (scheduler.Result, error) {
+		t.Fatal("unexpected scheduler cancellation")
+		return scheduler.Result{}, nil
+	}
+	if _, _, err := startMissionLoop(db, m, mission.MissionID, 5, 1, ensure, cancel); err == nil {
+		t.Fatal("ungranted mission reached the scheduler")
+	}
+	planning, err := db.IssueCoordinatorGrant(m.ProjectID, mission.MissionID, m.CoordinatorSession, 0, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := startMissionLoop(db, m, mission.MissionID, 5, 1, ensure, cancel); err == nil {
+		t.Fatal("planning-only grant reached the scheduler")
+	}
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorDispatchGrant(m.ProjectID, mission.MissionID, m.CoordinatorSession, planning.Version, 2, executable)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := startMissionLoop(db, m, "other-mission", 5, 1, ensure, cancel); err == nil {
+		t.Fatal("a different mission reached the scheduler")
+	}
+	missingCanary := m
+	missingCanary.TaskCanaryVerified = false
+	if _, _, err := startMissionLoop(db, missingCanary, mission.MissionID, 5, 1, ensure, cancel); err == nil {
+		t.Fatal("missing task canary allowed a recurring wake")
+	}
+	staleCanary := m
+	staleCanary.CanaryEvidence = strings.ReplaceAll(m.CanaryEvidence, "fixture-coordinator", "old-coordinator")
+	if _, _, err := startMissionLoop(db, staleCanary, mission.MissionID, 5, 1, ensure, cancel); err == nil {
+		t.Fatal("a different coordinator's canary allowed a recurring wake")
+	}
+	staleCanary = m
+	staleCanary.TaskCanaryQueueID = "wrong-queue"
+	if _, _, err := startMissionLoop(db, staleCanary, mission.MissionID, 5, 1, ensure, cancel); err == nil {
+		t.Fatal("a different task canary queue receipt allowed a recurring wake")
+	}
+	result, _, err := startMissionLoop(db, m, mission.MissionID, 5, 1, func(_ context.Context, spec scheduler.TriggerSpec) (scheduler.Result, error) {
+		if spec.Thread != grant.SessionID || spec.Mission != grant.MissionID || spec.EveryMinutes != 5 {
+			t.Fatalf("unexpected wake scope: %+v", spec)
+		}
+		return scheduler.Result{ID: "fixture-schedule", Revision: 1}, nil
+	}, cancel)
+	if err != nil || result.LoopScheduleID != "fixture-schedule" || result.LoopMissionID != grant.MissionID {
+		t.Fatalf("authorized wake was not recorded: %+v, %v", result, err)
+	}
+	if _, err := db.RevokeCoordinatorGrant(m.ProjectID, grant.Version); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := startMissionLoop(db, m, mission.MissionID, 5, 1, ensure, cancel); err == nil {
+		t.Fatal("revoked grant reached the scheduler")
+	}
+}
+
+func TestEnrollmentApprovalReadsCurrentManifestBeforeUpdatingCoordinator(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	m, err := Setup(t.TempDir(), "disposable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrollment, err := SelfEnroll(m, "new-coordinator", core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	current := m
+	current.CoordinatorSession = "old-coordinator"
+	current.LoopScheduleID = "recorded-wake"
+	current.Revision++
+	path := filepath.Join(m.StateRoot, "manifest.json")
+	if err := writeManifest(path, current); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Approve(m, enrollment.Code); err == nil || !strings.Contains(err.Error(), "stop the recorded mission wake") {
+		t.Fatalf("coordinator replacement did not honor the latest recorded wake: %v", err)
+	}
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.RequireEnrolledRole(m.ProjectID, enrollment.SessionID, core.RoleCoordinator); err == nil {
+		t.Fatal("rejected replacement obtained coordinator enrollment")
+	}
+	current = clearMissionLoop(current)
+	current.RollbackOwner = "fixture operator;procedure=preserve current manifest"
+	current.Revision++
+	if err := writeManifest(path, current); err != nil {
+		t.Fatal(err)
+	}
+	updated, _, err := Approve(m, enrollment.Code)
+	if err != nil || updated.CoordinatorSession != enrollment.SessionID || updated.RollbackOwner != current.RollbackOwner || updated.Revision != current.Revision+1 {
+		t.Fatalf("replacement did not preserve the latest activation fields: %+v, %v", updated, err)
+	}
+	if err := db.RetireSession(m.ProjectID, enrollment.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Approve(updated, enrollment.Code); err == nil {
+		t.Fatal("replaying an approval code restored a retired coordinator")
+	}
+}
+
 func TestCanaryEvidenceRequiresExactBinding(t *testing.T) {
 	m := Manifest{CoordinatorSession: "session", CanaryScheduleID: "schedule"}
 	if validCanaryEvidence(m, "native-session:;marker=AGENT_HARNESS_CANARY_OK;schedule:schedule") {

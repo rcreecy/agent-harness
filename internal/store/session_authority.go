@@ -9,6 +9,14 @@ import (
 )
 
 func (s *Store) enrollProjectSessionRole(id, projectID, role string) error {
+	return s.WithDispatchLock(func() error {
+		return s.EnrollSessionForProjectRoleWithLockHeld(id, projectID, role)
+	})
+}
+
+// EnrollSessionForProjectRoleWithLockHeld is for activation code that must
+// serialize its enrollment projection and database update in the same lock.
+func (s *Store) EnrollSessionForProjectRoleWithLockHeld(id, projectID, role string) error {
 	if id == "" || projectID == "" {
 		return errors.New("session and project are required")
 	}
@@ -16,39 +24,37 @@ func (s *Store) enrollProjectSessionRole(id, projectID, role string) error {
 	if err != nil {
 		return err
 	}
-	return s.WithDispatchLock(func() error {
-		tx, err := s.db.Begin()
-		if err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var previousProject sql.NullString
+	var previousStatus, previousRole string
+	err = tx.QueryRow(`SELECT project_id,status,role FROM sessions WHERE id=?`, id).
+		Scan(&previousProject, &previousStatus, &previousRole)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if previousProject.Valid && previousProject.String != projectID {
+		return errors.New("session is already bound to another project")
+	}
+	if previousProject.Valid && previousStatus == core.SessionEnrolled && previousRole == role {
+		return nil
+	}
+	if previousRole == core.RoleCoordinator || role == core.RoleCoordinator {
+		// Revocation also covers re-enrolling a legacy retired coordinator
+		// whose older retirement may have left a grant active on disk.
+		if err := revokeGrantForSession(tx, projectID, id, "coordinator enrollment changed"); err != nil {
 			return err
 		}
-		defer tx.Rollback()
-		var previousProject sql.NullString
-		var previousStatus, previousRole string
-		err = tx.QueryRow(`SELECT project_id,status,role FROM sessions WHERE id=?`, id).
-			Scan(&previousProject, &previousStatus, &previousRole)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
-			return err
-		}
-		if previousProject.Valid && previousProject.String != projectID {
-			return errors.New("session is already bound to another project")
-		}
-		if previousProject.Valid && previousStatus == core.SessionEnrolled && previousRole == role {
-			return nil
-		}
-		if previousRole == core.RoleCoordinator || role == core.RoleCoordinator {
-			// Revocation also covers re-enrolling a legacy retired coordinator
-			// whose older retirement may have left a grant active on disk.
-			if err := revokeGrantForSession(tx, projectID, id, "coordinator enrollment changed"); err != nil {
-				return err
-			}
-		}
-		if _, err := tx.Exec(`INSERT INTO sessions(id,project_id,status,role,created_at) VALUES(?,?,'ENROLLED',?,?)
+	}
+	if _, err := tx.Exec(`INSERT INTO sessions(id,project_id,status,role,created_at) VALUES(?,?,'ENROLLED',?,?)
 			ON CONFLICT(id) DO UPDATE SET project_id=excluded.project_id,status='ENROLLED',role=excluded.role`,
-			id, projectID, role, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-			return err
-		}
-		return tx.Commit()
-	})
+		id, projectID, role, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) retireProjectSession(projectID, sessionID string) error {
