@@ -71,15 +71,16 @@ type Mission struct {
 }
 
 type Task struct {
-	ID           string
-	MissionID    string
-	Objective    string
-	State        string
-	Version      int
-	Priority     int
-	Dependencies []string
-	RequiredGate string
-	RequiredRole string
+	ID             string
+	MissionID      string
+	Objective      string
+	State          string
+	Version        int
+	Priority       int
+	Dependencies   []string
+	RequiredGate   string
+	RequiredRole   string
+	NativeRequired bool `json:"native_required,omitempty"`
 }
 
 type Assignment struct {

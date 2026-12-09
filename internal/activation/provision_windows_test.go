@@ -224,6 +224,13 @@ func probeReviewerPrelaunchRetry(t *testing.T, ctx context.Context, db *store.St
 	if err != nil {
 		t.Fatal(err)
 	}
+	const cooperative = "anonymous-probe-cooperative-reviewer"
+	if _, _, err := db.RegisterProvisionalSession(cooperative, grant.ProjectID, core.RoleReviewer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ClaimIdempotentForProject(task.ID, grant.ProjectID, cooperative, task.Version, "retry-probe-other-route"); err == nil {
+		t.Fatal("a provisional reviewer claimed work from the bound native route")
+	}
 	assignment, outbox, objective, err := db.ClaimAndQueueDelegatedTaskDirective(grant, task.ID, reviewer, task.Version, "retry-probe-first")
 	if err != nil {
 		t.Fatal(err)

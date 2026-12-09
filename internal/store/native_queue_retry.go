@@ -110,6 +110,7 @@ func readDefiniteDirectiveRetry(tx *sql.Tx, grant CoordinatorGrant, outboxID, re
 		JOIN sessions s ON s.id=a.session_id AND s.project_id=m.project_id AND s.role=t.required_role AND s.status='ENROLLED'
 		WHERE a.id=?1 AND a.task_id=?2 AND a.generation=?3 AND a.session_id=?4
 		AND m.project_id=?5 AND m.id=?6 AND (t.required_role<>'coordinator' OR s.id=?7)
+		AND (t.native_required=0 OR ?8>0)
 		AND ((?8=0 AND `+noSocketNativeWorker+`) OR (?8>0 AND EXISTS (
 			SELECT 1 FROM native_worker_provisions p WHERE `+observedNativeWorkerBinding+`
 			AND p.mission_id=m.id AND p.grant_version=?8 AND p.coordinator_session_id=?7)))`,

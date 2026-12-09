@@ -20,6 +20,8 @@ Add `--allow-objective-amendment` when delegating changes to an existing mission
 
 For isolated native reviewer provisioning, an initialized mission can receive a grant with `--worker-socket <absolute-private-app-server-socket>`. `coordinator_provision_reviewer` reserves a read-only worker with a paused Goal and enrolls it only after native readback. The grant allows up to four attempts. An unresolved allocation requires operator reconciliation before another starts. Use a socket dedicated to the project and keep its operating-system permissions private. A grant with a worker socket sends delegated native directives to that same runtime.
 
+When both private reviewer provisioning and native dispatch are granted, newly admitted reviewer tasks require that delegated route. The task keeps its route across restart and grant replacement. A replacement coordinator needs a current bound runtime grant with an eligible reviewer before sending the task.
+
 A grant combining private reviewer provisioning and native dispatch can also hold or release future Harness assignments to one reviewer. `coordinator_worker_dispatch_hold` supplies the current hold version. `coordinator_set_worker_dispatch_hold` requires that version. Read back the policy after a lost response. Running turns, pending native approvals and Goal state are controlled separately by Codex.
 
 Run `coordinator status --project-root <project-root>` during maintenance to read the current grant version. Revoke that version before replacing the approved native coordinator. Replacing a grant generates a separate workspace and the previous connection loses its mutation rights. The project and enrollment identifiers in the grant are local delegation records.

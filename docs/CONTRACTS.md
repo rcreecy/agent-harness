@@ -63,7 +63,7 @@ Use protocol-compatible names such as `mission_get` (not arbitrary punctuation) 
 | `mission_get` | Read | project/mission ID -> versioned contract, constraints, concise state |
 | `task_get` | Read | task ID -> gates, ownership, checkpoint, blockers |
 | `status_get` | Read | project ID -> compact status and confidence |
-| `task_claim` | Mutate | task + expected version + observed session binding -> assignment/generation, or conflict |
+| `task_claim` | Mutate | task + expected version + cooperative session binding -> assignment/generation, or conflict. Private-native reviewer tasks and provisioned native reviewer identities require delegated dispatch for fresh claims. |
 | `task_delivery_status` | Read | Exact live assignment, session, generation and outbox binding → delivery state and queued ID when available. |
 | `task_delivery_ack` | Mutate | Exact project/task/assignment/generation/session/outbox/queued-message IDs, bounded receipt digest, and request ID → `DELIVERED` from `SUBMITTED_UNKNOWN` or legacy `DELIVERED_UNKNOWN`. Identical requests replay. |
 | `task_writer_heartbeat` | Mutate | assignment/generation/session + local MCP runtime identity -> bounded last-seen writer record; never grants takeover or proves another writer stopped |

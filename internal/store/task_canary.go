@@ -68,7 +68,7 @@ func (s *Store) ReserveTaskCanary(projectID, sessionID, key string) (TaskCanaryR
 	task := core.Task{ID: core.NewID(), MissionID: mission.MissionID,
 		Objective: "Perform one read-only Agent Harness task canary and report AGENT_HARNESS_TASK_CANARY_OK",
 		Version:   1, RequiredGate: "CANARY", RequiredRole: core.RoleCoordinator}
-	if err := admitTask(tx, mission, &task); err != nil {
+	if err := admitTask(tx, mission, &task, false); err != nil {
 		return TaskCanaryReservation{}, err
 	}
 	assignment, err := claimTask(tx, task.ID, sessionID, 1, core.NewID(), projectID, nil)

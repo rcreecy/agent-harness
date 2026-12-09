@@ -417,7 +417,8 @@ func (s *Store) CoordinatorAdmitTaskInWorkstream(grant CoordinatorGrant, request
 			return core.Task{}, errors.New("workstream is not in the granted mission")
 		}
 	}
-	if err := admitTask(tx, mission, &task); err != nil {
+	nativeRequired := role == core.RoleReviewer && grant.NativeSocket != "" && grant.CodexExecutable != ""
+	if err := admitTask(tx, mission, &task, nativeRequired); err != nil {
 		return core.Task{}, err
 	}
 	if workstreamID != "" {
