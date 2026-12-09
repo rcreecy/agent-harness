@@ -20,7 +20,9 @@ func withDispatchProjectionLock(path string, fn func() error) (err error) {
 		return err
 	}
 	h, err := windows.CreateMutex(nil, false, namePtr)
-	if err != nil {
+	// CreateMutex returns a usable handle with ERROR_ALREADY_EXISTS when a
+	// competing operation already opened the named mutex.
+	if err != nil && (h == 0 || !errors.Is(err, windows.ERROR_ALREADY_EXISTS)) {
 		return err
 	}
 	defer windows.CloseHandle(h)

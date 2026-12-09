@@ -32,3 +32,14 @@ func TestDispatchLockKeepsWindowsMutexOwnerThread(t *testing.T) {
 		t.Fatalf("dispatch mutex could not be reacquired: %v", err)
 	}
 }
+
+func TestDispatchLockOpensExistingMutex(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	// A Windows mutex permits reentry by its owner. The outer callback keeps
+	// the named mutex alive so the inner call exercises ERROR_ALREADY_EXISTS.
+	if err := withDispatchProjectionLock(path, func() error {
+		return withDispatchProjectionLock(path, func() error { return nil })
+	}); err != nil {
+		t.Fatalf("existing dispatch mutex was unavailable: %v", err)
+	}
+}
