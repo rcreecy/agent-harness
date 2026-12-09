@@ -791,7 +791,7 @@ CREATE TABLE IF NOT EXISTS worker_dispatch_holds (reservation_id TEXT PRIMARY KE
 CREATE TABLE IF NOT EXISTS assignments (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id), session_id TEXT NOT NULL, generation INTEGER NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(task_id, generation));
 CREATE TABLE IF NOT EXISTS assignment_writers (assignment_id TEXT PRIMARY KEY REFERENCES assignments(id), task_id TEXT NOT NULL, generation INTEGER NOT NULL, session_id TEXT NOT NULL, runtime_id TEXT NOT NULL, process_id INTEGER NOT NULL, process_started_at TEXT NOT NULL, state TEXT NOT NULL, last_seen_at TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS checkpoints (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
-CREATE TABLE IF NOT EXISTS evidence (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, kind TEXT NOT NULL, assurance TEXT NOT NULL, outcome TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS evidence (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, kind TEXT NOT NULL, assurance TEXT NOT NULL, outcome TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'LEGACY' CHECK(source IN ('LEGACY','WORKER','LOCAL')));
 CREATE TABLE IF NOT EXISTS findings (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT, source_revision TEXT NOT NULL, invariant TEXT NOT NULL, impact TEXT NOT NULL, confidence TEXT NOT NULL, status TEXT NOT NULL, disposition TEXT, evidence TEXT, version INTEGER NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS knowledge (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, kind TEXT NOT NULL, scope TEXT NOT NULL, source TEXT NOT NULL, confidence TEXT NOT NULL, proposition TEXT NOT NULL, status TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -824,6 +824,7 @@ CREATE TABLE IF NOT EXISTS idempotency (scope TEXT NOT NULL, request_id TEXT NOT
 		{"sessions", "role", "TEXT NOT NULL DEFAULT 'coordinator'"},
 		{"tasks", "required_role", "TEXT NOT NULL DEFAULT 'coordinator'"},
 		{"tasks", "priority", "INTEGER NOT NULL DEFAULT 0"},
+		{"evidence", "source", "TEXT NOT NULL DEFAULT 'LEGACY' CHECK(source IN ('LEGACY','WORKER','LOCAL'))"},
 	} {
 		var count int
 		if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, column.table, column.name).Scan(&count); err != nil {
@@ -1561,7 +1562,8 @@ func (s *Store) CheckpointForSession(projectID string, a core.Assignment, payloa
 }
 
 func (s *Store) SubmitEvidenceForSession(projectID string, a core.Assignment, kind, assurance, outcome, digest string) (string, error) {
-	return s.submitEvidence(&projectID, a, kind, assurance, outcome, digest)
+	id, _, err := s.SubmitWorkerEvidence(projectID, a, kind, assurance, outcome, digest)
+	return id, err
 }
 
 func (s *Store) AcceptForSession(projectID string, a core.Assignment, evidenceID string) error {
@@ -2525,45 +2527,68 @@ func (s *Store) SubmitEvidence(a core.Assignment, kind, assurance, digest string
 }
 
 func (s *Store) SubmitEvidenceResult(a core.Assignment, kind, assurance, outcome, digest string) (string, error) {
-	return s.submitEvidence(nil, a, kind, assurance, outcome, digest)
+	id, _, err := s.submitEvidence(nil, a, kind, assurance, outcome, digest)
+	return id, err
 }
 
-func (s *Store) submitEvidence(projectID *string, a core.Assignment, kind, assurance, outcome, digest string) (string, error) {
+// SubmitWorkerEvidence records the assurance justified by the scoped assignment
+// rather than trusting the caller's requested assurance on native work.
+func (s *Store) SubmitWorkerEvidence(projectID string, a core.Assignment, kind, assurance, outcome, digest string) (evidenceID, effectiveAssurance string, err error) {
+	return s.submitEvidence(&projectID, a, kind, assurance, outcome, digest)
+}
+
+func (s *Store) submitEvidence(projectID *string, a core.Assignment, kind, assurance, outcome, digest string) (string, string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	defer tx.Rollback()
 	if err = ensureDispatchEnabled(tx); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if projectID != nil {
 		if _, err := assignmentTaskState(tx, *projectID, a); err != nil {
-			return "", err
+			return "", "", err
 		}
 	}
 	var gen int
 	if err = tx.QueryRow(`SELECT generation FROM assignments WHERE id=? AND task_id=?`, a.ID, a.TaskID).Scan(&gen); err != nil {
-		return "", err
+		return "", "", err
 	}
 	if gen != a.Generation {
-		return "", core.ErrStaleGeneration
+		return "", "", core.ErrStaleGeneration
 	}
 	id := core.NewID()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if outcome != "PASS" && outcome != "FAIL" && outcome != "UNKNOWN" {
-		return "", errors.New("invalid evidence outcome")
+		return "", "", errors.New("invalid evidence outcome")
 	}
-	if assurance != "OBSERVED" && assurance != "FIXTURE" {
-		return "", errors.New("invalid evidence assurance")
+	if assurance != "OBSERVED" && assurance != "FIXTURE" && !(projectID != nil && assurance == "CLAIM") {
+		return "", "", errors.New("invalid evidence assurance")
 	}
-	if _, err = tx.Exec(`INSERT INTO evidence(id,task_id,assignment_id,generation,kind,assurance,outcome,digest,created_at) VALUES(?,?,?,?,?,?,?,?,?)`, id, a.TaskID, a.ID, a.Generation, kind, assurance, outcome, digest, now); err != nil {
-		return "", err
+	source := "LOCAL"
+	if projectID != nil {
+		source = "WORKER"
+		native, err := hasNativeTaskDirective(tx, a)
+		if err != nil {
+			return "", "", err
+		}
+		if native {
+			assurance = "CLAIM"
+		}
 	}
-	if err = recordEffect(tx, "EVIDENCE_SUBMITTED", a.TaskID, a.ID, a.Generation, `{"assurance":"`+assurance+`"}`, now); err != nil {
-		return "", err
+	if _, err = tx.Exec(`INSERT INTO evidence(id,task_id,assignment_id,generation,kind,assurance,outcome,digest,created_at,source) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+		id, a.TaskID, a.ID, a.Generation, kind, assurance, outcome, digest, now, source); err != nil {
+		return "", "", err
 	}
-	return id, tx.Commit()
+	payload := Marshal(map[string]string{"evidence_id": id, "assurance": assurance, "source": source})
+	if err = recordEffect(tx, "EVIDENCE_SUBMITTED", a.TaskID, a.ID, a.Generation, payload, now); err != nil {
+		return "", "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", "", err
+	}
+	return id, assurance, nil
 }
 
 func (s *Store) Accept(a core.Assignment, evidenceID string) error {
@@ -2657,6 +2682,9 @@ func acceptAssignment(tx *sql.Tx, projectID *string, a core.Assignment, evidence
 	if unresolved > 0 {
 		return errors.New("task has an unresolved native directive")
 	}
+	if err := requireTaskFindingsResolved(tx, a.TaskID); err != nil {
+		return err
+	}
 	if err := requireNativeRepairClearance(tx, a.TaskID); err != nil {
 		return err
 	}
@@ -2665,10 +2693,23 @@ func acceptAssignment(tx *sql.Tx, projectID *string, a core.Assignment, evidence
 	var evidenceAssignment string
 	var evidenceKind string
 	var outcome string
-	if err = tx.QueryRow(`SELECT count(*),COALESCE(max(assurance),''),COALESCE(max(assignment_id),''),COALESCE(max(kind),''),COALESCE(max(outcome),'') FROM evidence WHERE id=? AND task_id=? AND generation=?`, evidenceID, a.TaskID, a.Generation).Scan(&count, &assurance, &evidenceAssignment, &evidenceKind, &outcome); err != nil {
+	var source string
+	if err = tx.QueryRow(`SELECT count(*),COALESCE(max(assurance),''),COALESCE(max(assignment_id),''),COALESCE(max(kind),''),COALESCE(max(outcome),''),COALESCE(max(source),'') FROM evidence WHERE id=? AND task_id=? AND generation=?`, evidenceID, a.TaskID, a.Generation).Scan(&count, &assurance, &evidenceAssignment, &evidenceKind, &outcome, &source); err != nil {
 		return err
 	}
-	if count != 1 || evidenceAssignment != a.ID || evidenceKind != requiredGate || outcome != "PASS" || assurance != "OBSERVED" {
+	if count != 1 || evidenceAssignment != a.ID || evidenceKind != requiredGate || outcome != "PASS" {
+		return errors.New("required evidence not found")
+	}
+	if review == nil && source != "LOCAL" {
+		native, err := hasNativeTaskDirective(tx, a)
+		if err != nil {
+			return err
+		}
+		if native {
+			return errors.New("native worker evidence requires independent verification")
+		}
+	}
+	if assurance != "OBSERVED" && !(review != nil && assurance == "CLAIM") {
 		return errors.New("required evidence not found")
 	}
 	ok, reason := core.EvaluateAcceptance([]core.Gate{{ID: requiredGate, Required: requiredGate != "", Outcome: outcome, EvidenceID: evidenceID}})

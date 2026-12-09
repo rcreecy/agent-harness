@@ -131,8 +131,8 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			map[string]interface{}{"name": "observation_get", "description": "Read the latest metadata-only hook observation for a registered session and project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string"}, "project_id", "session_id")},
 			map[string]interface{}{"name": "knowledge_query", "description": "Read proposed, provenance-bearing knowledge within the explicitly scoped project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "terms": "string"}, "project_id", "terms")},
 			map[string]interface{}{"name": "task_checkpoint", "description": "Record a bounded checkpoint for a registered assignment.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "payload": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "payload")},
-			map[string]interface{}{"name": "evidence_submit", "description": "Submit bounded evidence for a registered assignment.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "kind": "string", "assurance": "string", "outcome": "string", "digest": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "kind", "assurance", "outcome", "digest")},
-			map[string]interface{}{"name": "acceptance_evaluate", "description": "Commit acceptance for a registered assignment and observed evidence.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "evidence_id": "string", "commit": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "evidence_id", "commit")},
+			map[string]interface{}{"name": "evidence_submit", "description": "Submit a bounded report and return its stored assurance. Reports from native-directed workers have CLAIM assurance.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "kind": "string", "assurance": "string", "outcome": "string", "digest": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "kind", "assurance", "outcome", "digest")},
+			map[string]interface{}{"name": "acceptance_evaluate", "description": "Read the assignment state or commit eligible cooperative acceptance. Native-directed work and protected review require separate verification authority.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "evidence_id": "string", "commit": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "evidence_id", "commit")},
 		}
 		if s.Coordinator != nil {
 			readTools := available[:0]
@@ -366,11 +366,11 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			assurance, _ := p.Arguments["assurance"].(string)
 			outcome, _ := p.Arguments["outcome"].(string)
 			digest, _ := p.Arguments["digest"].(string)
-			id, err := s.Store.SubmitEvidenceForSession(project, assignment, kind, assurance, outcome, digest)
+			id, storedAssurance, err := s.Store.SubmitWorkerEvidence(project, assignment, kind, assurance, outcome, digest)
 			if err != nil {
 				return nil, err
 			}
-			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(map[string]string{"evidence_id": id, "task_id": taskID, "assignment_id": assignmentID, "generation": generationText})}}, "isError": false}, nil
+			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(map[string]string{"evidence_id": id, "task_id": taskID, "assignment_id": assignmentID, "generation": generationText, "assurance": storedAssurance})}}, "isError": false}, nil
 		}
 		if p.Name == "knowledge_query" {
 			if strings.TrimSpace(project) == "" || project != s.Project {

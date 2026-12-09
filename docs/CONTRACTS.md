@@ -69,13 +69,13 @@ Use protocol-compatible names such as `mission_get` (not arbitrary punctuation) 
 | `task_writer_heartbeat` | Mutate | assignment/generation/session + local MCP runtime identity -> bounded last-seen writer record; never grants takeover or proves another writer stopped |
 | `task_checkpoint` | Mutate | assignment/generation + snapshot/evidence/remaining gates/next action -> checkpoint ID |
 | `task_handoff` | Mutate | assignment/generation + revision + checkpoint -> transition to verifying, release cooperative writer ownership |
-| `evidence_submit` | Mutate | typed claim/observation metadata, bounded artifact reference -> evidence ID, assurance class; cannot self-assign independent class |
+| `evidence_submit` | Mutate | assignment binding and bounded report -> evidence ID and stored assurance. A native-directed worker submission has `CLAIM` assurance. |
 | `evidence_verify` | Read/verify | evidence ID -> digest/provenance check and limitations; no execution of artifacts |
 | `finding_record` | Mutate | stable source/revision, invariant, impact, confidence, proof -> finding ID |
 | `finding_disposition` | Mutate | expected version, evidence, disposition -> allowed transition, provenance |
 | `knowledge_query` | Read | bounded scoped terms -> validated facts/decisions/hypotheses with evidence IDs; no semantic promotion |
 | `knowledge_propose` | Mutate | type, scope, source and confidence -> proposed record, not established fact |
-| `acceptance_evaluate` | Read/evaluate | task + revision -> per-gate PASS/FAIL/UNKNOWN and recommended disposition; service commits acceptance only with authorized transition |
+| `acceptance_evaluate` | Read/evaluate | Report current assignment state, or request cooperative acceptance. Native-directed work requires a separate verifier. Relevant P0/P1 findings gate acceptance and dependent release. |
 | `blocker_report` | Mutate | missing prerequisite, exact unblock trigger, owner, proposed action -> state/event |
 | `budget_status` | Read | mission/task -> reserved/consumed/remaining and unknown metering |
 | `reconcile_request` | Mutate | valid trigger ID (or explicit manual request) -> bounded pass; never creates new scope |

@@ -184,7 +184,17 @@ func TestSustainedWorkflowSimulatedRuntime(t *testing.T) {
 			t.Fatalf("task %s did not reach verification", task.ID)
 		}
 		handoffs++
-		evidence, err := db.SubmitEvidenceForSession(project, a, task.RequiredGate, "OBSERVED", "PASS", "sha256:simulated-result")
+		digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(fmt.Sprintf("simulated validated result for %s generation %d", task.ID, a.Generation))))
+		if task.RequiredGate == IndependentReviewGate {
+			evidence, assurance, err := db.SubmitWorkerEvidence(project, a, task.RequiredGate, "OBSERVED", "PASS", digest)
+			if err != nil || assurance != "CLAIM" {
+				t.Fatalf("protected review worker evidence = %q/%s, %v", evidence, assurance, err)
+			}
+			return evidence
+		}
+		// The fixture drives a trusted, deterministic local validation result for
+		// ordinary tasks. Worker declarations cannot grant fixture acceptance.
+		evidence, err := db.SubmitEvidence(a, task.RequiredGate, "OBSERVED", digest)
 		if err != nil {
 			t.Fatal(err)
 		}

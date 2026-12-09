@@ -27,16 +27,23 @@ func TestProtectedReviewRequiresOperatorAttestationBeforeAcceptance(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	assignment, err := db.Claim(task.ID, "worker", 1)
+	assignment, outbox, _, err := db.ClaimAndQueueTaskDirective(task.ID, "worker", "lab", 1, "reviewed-native-claim")
 	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetOutboxSubmittedUnknown(outbox, "fixture-queue-id"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AcknowledgeDirectiveDelivery("lab", task.ID, assignment.ID, assignment.Generation, "worker", outbox,
+		"fixture-queue-id", "sha256:fixture-receipt", "fixture-ack"); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := db.CheckpointForSession("lab", assignment, "{}"); err != nil {
 		t.Fatal(err)
 	}
-	evidence, err := db.SubmitEvidenceForSession("lab", assignment, IndependentReviewGate, "OBSERVED", "PASS", "sha256:worker-claim")
-	if err != nil {
-		t.Fatal(err)
+	evidence, assurance, err := db.SubmitWorkerEvidence("lab", assignment, IndependentReviewGate, "OBSERVED", "PASS", "sha256:worker-claim")
+	if err != nil || assurance != "CLAIM" {
+		t.Fatalf("native review evidence = %q/%s, %v", evidence, assurance, err)
 	}
 	if err := db.AcceptForSession("lab", assignment, evidence); err == nil {
 		t.Fatal("worker accepted a protected gate using its own evidence")

@@ -6,6 +6,21 @@ import (
 )
 
 var errUnattributedMissionDirective = errors.New("unresolved native directive scope could not be verified")
+var errBlockingTaskFindings = errors.New("task or project has an unresolved P0 or P1 finding")
+
+func requireTaskFindingsResolved(tx *sql.Tx, taskID string) error {
+	var blocked bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks t JOIN missions m ON m.id=t.mission_id
+		JOIN findings f ON f.project_id=m.project_id WHERE t.id=?
+		AND (f.task_id=t.id OR f.task_id IS NULL OR f.task_id='')
+		AND f.impact IN ('P0','P1') AND f.status<>'DISPOSED')`, taskID).Scan(&blocked); err != nil {
+		return err
+	}
+	if blocked {
+		return errBlockingTaskFindings
+	}
+	return nil
+}
 
 // missionCompletionBlockers evaluates terminal gates in the caller's write
 // transaction. RECONCILED_UNKNOWN records an operator disposition while
