@@ -1499,7 +1499,7 @@ func (s *Store) ReadyTasksForSession(projectID, sessionID string, limit int) ([]
 		return nil, errors.New("invalid project or limit")
 	}
 	query := `SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.state='READY' AND ` + noQuarantinedNativeDirective + `
-		AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=? AND s.project_id=m.project_id AND ` + noWorkerDispatchHold + `)`
+		AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=? AND s.project_id=m.project_id AND ` + noSocketNativeWorker + ` AND ` + noWorkerDispatchHold + `)`
 	args := []any{projectID, sessionID}
 	if role != core.RoleCoordinator {
 		query += ` AND t.required_role=?`
@@ -2331,6 +2331,9 @@ func claimTask(tx *sql.Tx, taskID, sessionID string, expectedVersion int, reques
 	if err := requireWorkerDispatchAvailable(tx, taskProject, sessionID); err != nil {
 		return core.Assignment{}, err
 	}
+	if err := requireCooperativeClaimSession(tx, taskProject, sessionID); err != nil {
+		return core.Assignment{}, err
+	}
 	if err := requireAssignmentCapacity(tx, taskProject, sessionID); err != nil {
 		return core.Assignment{}, err
 	}
@@ -2569,7 +2572,7 @@ func (s *Store) submitEvidence(projectID *string, a core.Assignment, kind, assur
 	source := "LOCAL"
 	if projectID != nil {
 		source = "WORKER"
-		native, err := hasNativeTaskDirective(tx, a)
+		native, err := requiresNativeVerification(tx, a)
 		if err != nil {
 			return "", "", err
 		}
@@ -2701,7 +2704,7 @@ func acceptAssignment(tx *sql.Tx, projectID *string, a core.Assignment, evidence
 		return errors.New("required evidence not found")
 	}
 	if review == nil && source != "LOCAL" {
-		native, err := hasNativeTaskDirective(tx, a)
+		native, err := requiresNativeVerification(tx, a)
 		if err != nil {
 			return err
 		}

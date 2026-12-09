@@ -6,12 +6,15 @@ import (
 	"agent-harness/internal/core"
 )
 
-// Delivery disposition does not change who produced an evidence claim. Include
-// the exact directive whether it is pending, delivered, failed, or reconciled.
-func hasNativeTaskDirective(tx *sql.Tx, a core.Assignment) (bool, error) {
+// Native verification applies to the exact directive in any disposition and
+// to older cooperative assignments acquired by a provisioned worker.
+func requiresNativeVerification(tx *sql.Tx, a core.Assignment) (bool, error) {
 	var native bool
 	err := tx.QueryRow(nativeDirectiveBindings+`
 		SELECT EXISTS(SELECT 1 FROM directive_bindings WHERE project_id IS NOT NULL
-		AND task_id=? AND assignment_id=? AND generation=?)`, a.TaskID, a.ID, a.Generation).Scan(&native)
+		AND task_id=?1 AND assignment_id=?2 AND generation=?3)
+		OR EXISTS(SELECT 1 FROM assignments a JOIN sessions s ON s.id=a.session_id
+		WHERE a.task_id=?1 AND a.id=?2 AND a.generation=?3 AND NOT (`+noSocketNativeWorker+`))`,
+		a.TaskID, a.ID, a.Generation).Scan(&native)
 	return native, err
 }

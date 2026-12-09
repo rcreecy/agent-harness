@@ -37,6 +37,20 @@ const knownSocketNativeWorker = `p.native_session_id=lower(s.id) AND p.state='OB
 const observedNativeWorkerBinding = knownSocketNativeWorker + ` AND p.project_id=s.project_id AND p.native_session_id=s.id AND p.role=s.role`
 const noSocketNativeWorker = `NOT EXISTS(SELECT 1 FROM native_worker_provisions p WHERE ` + knownSocketNativeWorker + `)`
 
+var errNativeWorkerRequiresDispatch = errors.New("provisioned native worker requires a delegated task directive")
+
+func requireCooperativeClaimSession(tx *sql.Tx, projectID, sessionID string) error {
+	var cooperative bool
+	if err := tx.QueryRow(`SELECT `+noSocketNativeWorker+` FROM sessions s WHERE s.id=? AND s.project_id=?`,
+		sessionID, projectID).Scan(&cooperative); err != nil {
+		return err
+	}
+	if !cooperative {
+		return errNativeWorkerRequiresDispatch
+	}
+	return nil
+}
+
 func nativeGrantVersion(grant *CoordinatorGrant) int {
 	if grant != nil && grant.NativeSocket != "" {
 		return grant.Version
