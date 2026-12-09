@@ -156,3 +156,20 @@ The operator authorized one read-only Harness directive. The direct terminal lau
 Harness queued exactly one directive to reviewer `01a25ce2-3639-7220-b4a8-0c9080f78b38`. Queue `01a25ce2-84a1-7700-a6a7-8011e14c4902` mapped to outbox `0de5bd8f-c7e0-4f09-ac8f-68acd57be420`. Turn `01a25ce2-84a4-7563-8f03-5e83412a73c2` emitted four distinct scoped native MCP approval requests for `task_delivery_status`, `task_delivery_ack`, `task_checkpoint` and `evidence_submit`. Each request closed through the official client. The probe sent no approval response. It confirmed a completed exact turn, one completion event for each approved tool, and the task in durable `VERIFYING` after handoff. The trial used a native Goal choice plus four native tool decisions, with no extra task activation.
 
 The test exited 1 after 51 seconds because a final assistant message failed a literal sentinel comparison. The test had already checked the turn and task state. The final-text assertion preceded the structured cross-check of the persisted queue receipt and exact evidence row. Those two records were not independently verified before normal fixture cleanup, and no second directive was submitted. The revised probe logs sentinel equality as diagnostic data and keeps strict exact-target, one-turn, approval, handoff, receipt and evidence checks. [Trial trace](../../lab/codex-native-validation-20261209/direct-review-b505d4db/trial.log)
+
+## NC-26 — Productive native receipt, handoff and claim verified
+
+The corrected isolated `TestProductiveHarnessTask` on Windows Codex `0.174.0-alpha.17` used the official direct Terminal client, Go 1.27.4, source `bd4b621`, and the current disposable worker build `7b4fbfd4b0debe17bc599e3c374a63104e80ae735e51a3b18786f336ed7c158e`. The operator selected **Leave paused** and handled the four exact native MCP approvals. The observer answered no approval or input requests. Activation and scheduler canary inputs were fixtures. The signed-in profile used the existing native account mode.
+
+| Record | Value |
+|---|---|
+| Isolated native reviewer | `01a25ce4-4611-7460-8163-d3fc5ba09de5` |
+| Native turn | `01a25ce4-e9d6-75c0-bf48-3f18d446589d`, `completed` |
+| Queue and outbox | `01a25ce4-e9d2-7ff2-8f83-29821ef23927` and `809ff721-a975-495d-bb47-ef3ececa1453` |
+| Durable result | Exact queue receipt `DELIVERED`, one checkpoint handoff, task `VERIFYING` |
+| Worker evidence | `21d891e4-78b5-412e-a794-e751dd855aba`, `TEST/CLAIM/PASS` |
+| Native turn accounting | 64,054 total tokens, 63,593 input, 461 output |
+
+The probe checked exactly one directive, four tool completions and a final response, and confirmed the Goal was still paused. The final literal sentinel comparison was false and was recorded as diagnostic data. SQLite independently returned exactly one correlated receipt, checkpoint and evidence row. The worker report retained its claim assurance. No acceptance or autonomous continuation occurred in this fixture.
+
+The test command exited 1 after 66.93 seconds because the temporary root retained `LocalLow` after the application workspace and state were cleaned up. Post-run inspection found only that directory at `C:/Users/ryanc/AppData/Local/Temp/ahp-2025250215`. Verified execution stages and the cleanup failure are both preserved in the trace. [Trial trace](../../lab/codex-native-validation-20261209/direct-review-6fe19812/trial.log)
