@@ -37,6 +37,12 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
 		})
 	}
+	if s.Coordinator.NativeSocket != "" && s.RetireReviewer != nil {
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_retire_reviewer", "description": "Retire Harness enrollment for one idle reviewer in this grant with no current assignment or unresolved effects. Keeps the native thread available for inspection.",
+			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
+		})
+	}
 	workerDispatchDelegated := s.Coordinator.NativeSocket != "" && s.Coordinator.CodexExecutable != ""
 	if workerDispatchDelegated {
 		available = append(available, map[string]interface{}{
@@ -186,6 +192,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"mission_dispatch_paused":         available && mission.State == core.MissionPaused,
 			"reviewer_provisioning_delegated": available && mission.MutationsAvailable && grant.NativeSocket != "" && s.ProvisionReviewer != nil,
 			"worker_status_available":         available && grant.NativeSocket != "" && s.InspectWorker != nil,
+			"reviewer_retirement_delegated":   available && grant.NativeSocket != "" && s.RetireReviewer != nil,
 			"worker_dispatch_hold_delegated":  available && mission.MutationsAvailable && grant.NativeSocket != "" && grant.CodexExecutable != "",
 			"objective_amendment_delegated":   available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
 			"artifact_verification_delegated": artifactVerificationDelegated,
@@ -224,17 +231,21 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			}
 		}
 		result = context
-	case "coordinator_worker_status":
-		if grant.NativeSocket == "" || s.InspectWorker == nil {
-			return nil, errors.New("native worker status is unavailable on this coordinator connection")
+	case "coordinator_worker_status", "coordinator_retire_reviewer":
+		operation := s.InspectWorker
+		if name == "coordinator_retire_reviewer" {
+			operation = s.RetireReviewer
+		}
+		if grant.NativeSocket == "" || operation == nil {
+			return nil, errors.New("native worker operation is unavailable on this coordinator connection")
 		}
 		var args struct {
 			ReservationID string `json:"reservation_id"`
 		}
 		if err := decoder.Decode(&args); err != nil || args.ReservationID == "" {
-			return nil, errors.New("native worker status requires the provisioning reservation ID")
+			return nil, errors.New("native worker operation requires the provisioning reservation ID")
 		}
-		status, err := s.InspectWorker(args.ReservationID)
+		status, err := operation(args.ReservationID)
 		if err != nil {
 			return nil, err
 		}

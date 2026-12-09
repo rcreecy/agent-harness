@@ -63,6 +63,7 @@ Use protocol-compatible names such as `mission_get` (not arbitrary punctuation) 
 | `coordinator_set_concurrency` | Mutate, delegated connection | Expected policy version and limit within the current grant ceiling. Applies to future assignments. |
 | `coordinator_reconcile` | Mutate, explicit native delegation | Request ID. With verified ACTIVE activation, select and submit at most one eligible directive within the granted mission. Recheck the native grant before claim and preserve uncertain effects. |
 | `coordinator_set_mission_paused` | Mutate, explicit native delegation | Current mission version and `paused` boolean. Pause fences new claims and prelaunch retries for the granted mission. Active turns and existing assignments retain ownership. Resume allows fresh reconciliation subject to the instance fence. |
+| `coordinator_retire_reviewer` | Mutate, explicit private runtime delegation | Reservation ID from the current grant. Requires the exact idle reviewer, paused or absent Goal, confirmed latest-turn disposition, and settled assignment and native effects. Records Harness enrollment retirement once. Codex retains the native chat. |
 | `mission_get` | Read | project/mission ID -> versioned contract, constraints, concise state |
 | `task_get` | Read | task ID -> gates, ownership, checkpoint, blockers |
 | `status_get` | Read | project ID -> compact status and confidence |

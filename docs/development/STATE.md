@@ -488,3 +488,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 ## 2026-12-09 checkpoint — writable worker capability boundary
 
 - NC-31 confirmed idle workspace-write thread creation and resume with native user approvals in disposable Windows Codex profiles. `unelevated` denied the intended in-scope write through both App Server and the sandbox CLI. MXC returned a command execution error. Both profiles were removed and no inference ran. Writable implementation-worker provisioning remains unavailable on the tested path until an actual in-scope write and out-of-scope denials can be observed. [NC-31](NATIVE-CONTROL-PROBE.md#nc-31--writable-implementation-worker-feasibility)
+
+## 2026-12-09 checkpoint — idle reviewer enrollment retirement
+
+- The current private runtime coordinator can retire an idle reviewer's Harness enrollment using its reservation. The operation checks exact native thread and Goal disposition, current grant, ownership and unresolved effects. A repeated call reads the previously retired enrollment. Native thread inspection remains possible through Codex.
+- NC-32 exercised the real MCP operation, independent status readback and native idle thread read in an anonymous lab. No productive turn occurred. The Go regression covers an existing live assignment, quarantined ownership with unresolved delivery, stale scope, and one retirement event across replay. [NC-32](COORDINATOR-MCP-PROBE.md#nc-32--scoped-reviewer-enrollment-retirement)

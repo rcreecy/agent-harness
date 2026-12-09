@@ -208,6 +208,16 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			}
 			return activation.InspectDelegatedWorker(current, grant, reservationID)
 		}
+		server.RetireReviewer = func(reservationID string) (any, error) {
+			current, err := activation.BindCoordinator(root)
+			if err != nil {
+				return nil, err
+			}
+			if current.Database != binding.Database {
+				return nil, errors.New("coordinator database binding changed")
+			}
+			return activation.RetireDelegatedReviewer(current, grant, reservationID)
+		}
 		server.ProvisionReviewer = func(requestID string) (store.NativeWorkerReservation, error) {
 			current, err := activation.BindCoordinator(root)
 			if err != nil {

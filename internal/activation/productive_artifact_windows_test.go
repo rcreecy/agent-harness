@@ -157,6 +157,27 @@ func checkProductiveMissionPause(t *testing.T, ctx context.Context, control *pro
 	t.Logf("native coordinator MCP confirmed mission ACTIVE v%d, PAUSED v%d with continuation WAIT, then ACTIVE v%d without dispatch", before.Version, pause.Version, resumed.Version)
 }
 
+func checkProductiveReviewerRetirement(t *testing.T, ctx context.Context, control *productiveTaskObserver, reviewer store.NativeWorkerReservation) {
+	t.Helper()
+	args := map[string]string{"reservation_id": reviewer.ID}
+	var retired WorkerStatus
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", args, &retired); err != nil ||
+		retired.Provision.NativeSessionID != reviewer.NativeSessionID || retired.Enrollment != core.SessionRetired || retired.Execution != "OBSERVED_IDLE" {
+		t.Fatalf("exact disposable reviewer enrollment was not retired: %+v, %v", retired, err)
+	}
+	var status WorkerStatus
+	if err := callProductiveCoordinator(ctx, control, "coordinator_worker_status", args, &status); err != nil ||
+		status.Enrollment != core.SessionRetired || status.Observation != nil {
+		t.Fatalf("retired enrollment was not read back: %+v, %v", status, err)
+	}
+	var native struct{ Thread productiveTaskThread }
+	if err := control.call(ctx, "thread/read", map[string]any{"threadId": reviewer.NativeSessionID, "includeTurns": false}, &native); err != nil ||
+		native.Thread.ID != reviewer.NativeSessionID || native.Thread.Status.Type != "idle" {
+		t.Fatalf("native thread could not be read after enrollment retirement: %v", err)
+	}
+	t.Logf("native coordinator MCP retired exact reviewer %s from Harness and confirmed the native thread remains idle", reviewer.NativeSessionID)
+}
+
 func readProductiveArtifactApproval(t *testing.T, ctx context.Context, db *store.Store, control *productiveTaskObserver,
 	grant store.CoordinatorGrant, reservationID string, assignment core.Assignment, outbox, queuedID, turnID string,
 ) {
