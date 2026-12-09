@@ -2,14 +2,23 @@
 
 ## One-time setup
 
-Build Agent Harness on Windows with the Go version in `go.mod`. Bootstrap a disposable project with the native Codex Desktop account already signed in. The setup writes a project-local MCP declaration and initializes a dedicated Agent Harness database. Review that declaration and handle any approval in Codex. [Build and bootstrap instructions](../README.md) · [Activation gates](ACTIVATION.md)
-
-Open a fresh Codex chat in the disposable project. A running MCP process may still expose the previous tool list after a binary upgrade. Use a fresh disposable chat or a supported MCP reload if `project_status` is absent.
-
-To delegate planning operations, explicitly approve a coordinator enrollment. For a fresh mission, reserve one mission slot from the installed instance:
+Build Agent Harness on Windows with the Go version in `go.mod`. Start with an empty project folder and sign in to Codex Desktop through its native flow. Bootstrap the folder from the Agent Harness checkout. This writes a project-local MCP declaration and initializes a dedicated Agent Harness database. [Build instructions](../README.md#build) · [Activation gates](ACTIVATION.md)
 
 ```powershell
-agent-harness coordinator enable --project-root <project-root> --expected-version 0 --max-concurrency 3 --confirm
+$projectRoot = 'C:\dev\agent-harness\lab\coordinator-quickstart'
+New-Item -ItemType Directory -Path $projectRoot
+.\bin\agent-harness.exe bootstrap --project-root $projectRoot --profile disposable
+```
+
+Open a fresh Codex chat in the disposable project and review the project-local MCP declaration if prompted. Ask “Call Agent Harness `project_status` with no arguments. Report the project ID and activation mode.” Expect the bootstrapped project ID, `MANUAL` activation, and zero live assignments. A running MCP process may still expose the previous tool list after a binary upgrade. Use a fresh disposable chat or a supported MCP reload if `project_status` is absent.
+
+To delegate planning, use the exact session ID confirmed for that disposable chat. One-time enrollment and approval are operator actions. The final command reserves a fresh mission slot.
+
+```powershell
+$sessionId = Read-Host 'Observed disposable coordinator session ID'
+$enrollment = .\bin\agent-harness.exe enroll self --project-root $projectRoot --session $sessionId --role coordinator | ConvertFrom-Json
+.\bin\agent-harness.exe activate approve --project-root $projectRoot --code $enrollment.approval_code
+.\bin\agent-harness.exe coordinator enable --project-root $projectRoot --expected-version 0 --max-concurrency 3 --confirm
 ```
 
 Open the returned `coordinator_workspace` in Codex Desktop and review the workspace's MCP declaration. This one-time delegation allows chats opened in that trusted workspace to admit bounded tasks to the selected mission and set the project concurrency policy up to the granted ceiling. Use native Codex approval prompts where presented.
