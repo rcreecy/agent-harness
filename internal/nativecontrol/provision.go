@@ -29,6 +29,20 @@ type ProvisionResult struct {
 // supplied local Codex socket. The caller must authorize and persist the intent
 // before calling. Uncertain results require reconciliation rather than a retry.
 func ProvisionPaused(ctx context.Context, socketPath, workspace string) (ProvisionResult, error) {
+	return provisionPaused(ctx, socketPath, workspace, "")
+}
+
+// ProvisionPausedWritable checks the operator-bound private profile and MXC
+// configuration before requesting a workspace-write thread. Its caller owns
+// workspace isolation and must persist a reservation before the request.
+func ProvisionPausedWritable(ctx context.Context, socketPath, workspace, profile string) (ProvisionResult, error) {
+	if err := validateWritablePaths(socketPath, workspace, profile); err != nil {
+		return ProvisionResult{}, err
+	}
+	return provisionPaused(ctx, socketPath, workspace, profile)
+}
+
+func provisionPaused(ctx context.Context, socketPath, workspace, profile string) (ProvisionResult, error) {
 	if !cleanLocalPath(socketPath) || !cleanLocalPath(workspace) {
 		return ProvisionResult{}, errors.New("paused provisioning requires clean absolute local paths")
 	}
@@ -54,7 +68,7 @@ func ProvisionPaused(ctx context.Context, socketPath, workspace string) (Provisi
 		return ProvisionResult{State: Unknown, Reason: "control_socket_upgrade_unavailable"}, nil
 	}
 	defer conn.CloseNow()
-	return provisionPausedThread(ctx, newSocketRPC(ctx, conn), workspace, false), nil
+	return provisionPausedThread(ctx, newSocketRPC(ctx, conn), workspace, profile), nil
 }
 
 type pausedThreadMetadata struct {
@@ -77,33 +91,29 @@ func (t pausedThreadMetadata) isIdlePersistentThread() bool {
 		len(t.Status.ActiveFlags) == 0 && (t.Turns == nil || bytes.Equal(bytes.TrimSpace(t.Turns), []byte("[]")))
 }
 
-func provisionPausedThread(ctx context.Context, client *rpcClient, workspace string, writable bool) ProvisionResult {
-	if _, err := client.initialize(); err != nil {
+func provisionPausedThread(ctx context.Context, client *rpcClient, workspace, profile string) ProvisionResult {
+	home, err := client.initialize()
+	if err != nil {
 		return ProvisionResult{State: Unknown, Reason: "initialization_unavailable"}
 	}
+	writable := profile != ""
 	if writable {
-		var readiness struct {
-			Status string `json:"status"`
+		if !cleanLocalPath(home) || !sameLocalPath(filepath.Clean(home), profile) {
+			return ProvisionResult{State: Mismatch, Reason: "workspace_write_profile_mismatch"}
 		}
-		if err := client.call("windowsSandbox/readiness", struct{}{}, &readiness); err != nil || readiness.Status != "ready" {
-			return ProvisionResult{State: Unknown, Reason: "workspace_write_sandbox_unconfirmed"}
+		if reason := checkMXCWorkspace(client, workspace); reason != "" {
+			return ProvisionResult{State: Unknown, Reason: reason}
 		}
 	}
 	if ctx.Err() != nil {
 		return ProvisionResult{State: Unknown, Reason: "provisioning_cancelled_before_thread_start"}
 	}
 	var started struct {
-		CWD               string `json:"cwd"`
-		ApprovalPolicy    string `json:"approvalPolicy"`
-		ApprovalsReviewer string `json:"approvalsReviewer"`
-		Sandbox           struct {
-			Type                string   `json:"type"`
-			NetworkAccess       *bool    `json:"networkAccess"`
-			WritableRoots       []string `json:"writableRoots"`
-			ExcludeTmpdirEnvVar bool     `json:"excludeTmpdirEnvVar"`
-			ExcludeSlashTmp     bool     `json:"excludeSlashTmp"`
-		} `json:"sandbox"`
-		Thread pausedThreadMetadata `json:"thread"`
+		CWD               string               `json:"cwd"`
+		ApprovalPolicy    string               `json:"approvalPolicy"`
+		ApprovalsReviewer string               `json:"approvalsReviewer"`
+		Sandbox           threadSandbox        `json:"sandbox"`
+		Thread            pausedThreadMetadata `json:"thread"`
 	}
 	result := ProvisionResult{State: Unknown, Attempted: true}
 	params := map[string]any{
@@ -135,18 +145,9 @@ func provisionPausedThread(ctx context.Context, client *rpcClient, workspace str
 		result.State, result.Reason = Mismatch, "thread_start_policy_or_state_mismatch"
 		return result
 	}
-	if writable {
-		if started.Sandbox.NetworkAccess == nil || !started.Sandbox.ExcludeTmpdirEnvVar ||
-			!started.Sandbox.ExcludeSlashTmp || started.Sandbox.WritableRoots == nil {
-			result.State, result.Reason = Mismatch, "workspace_write_policy_mismatch"
-			return result
-		}
-		for _, root := range started.Sandbox.WritableRoots {
-			if !cleanLocalPath(root) || !sameLocalPath(filepath.Clean(root), workspace) {
-				result.State, result.Reason = Mismatch, "workspace_write_policy_mismatch"
-				return result
-			}
-		}
+	if writable && !started.Sandbox.matchesWorkspaceWrite(workspace) {
+		result.State, result.Reason = Mismatch, "workspace_write_policy_mismatch"
+		return result
 	}
 
 	var goalReply struct {

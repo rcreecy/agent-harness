@@ -1,0 +1,147 @@
+package nativecontrol
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"strings"
+)
+
+type threadSandbox struct {
+	Type                string   `json:"type"`
+	NetworkAccess       *bool    `json:"networkAccess"`
+	WritableRoots       []string `json:"writableRoots"`
+	ExcludeTmpdirEnvVar bool     `json:"excludeTmpdirEnvVar"`
+	ExcludeSlashTmp     bool     `json:"excludeSlashTmp"`
+}
+
+func (sandbox threadSandbox) matchesWorkspaceWrite(workspace string) bool {
+	if sandbox.Type != "workspaceWrite" || sandbox.NetworkAccess == nil || *sandbox.NetworkAccess ||
+		!sandbox.ExcludeTmpdirEnvVar || !sandbox.ExcludeSlashTmp || sandbox.WritableRoots == nil {
+		return false
+	}
+	for _, root := range sandbox.WritableRoots {
+		if !cleanLocalPath(root) || !sameLocalPath(filepath.Clean(root), workspace) {
+			return false
+		}
+	}
+	return true
+}
+
+// A ready backend does not distinguish MXC from the legacy implementations.
+// Read only the effective backend selector and keep raw configuration private.
+func checkMXCWorkspace(client *rpcClient, workspace string) string {
+	var config struct {
+		Config struct {
+			Windows struct {
+				Sandbox string `json:"sandbox"`
+			} `json:"windows"`
+		} `json:"config"`
+	}
+	if err := client.call("config/read", map[string]any{"cwd": workspace, "includeLayers": false}, &config); err != nil ||
+		config.Config.Windows.Sandbox != "mxc" {
+		return "workspace_write_mxc_unconfirmed"
+	}
+	var readiness struct {
+		Status string `json:"status"`
+	}
+	if err := client.call("windowsSandbox/readiness", struct{}{}, &readiness); err != nil || readiness.Status != "ready" {
+		return "workspace_write_sandbox_unconfirmed"
+	}
+	return ""
+}
+
+func validateWritablePaths(socket, workspace, profile string) error {
+	if !cleanLocalPath(socket) || !cleanLocalPath(workspace) || !directDirectory(workspace) ||
+		!cleanLocalPath(profile) || !directDirectory(profile) {
+		return errors.New("writable worker requires exact local workspace, control socket and profile paths")
+	}
+	within := func(root, path string) bool {
+		relative, err := filepath.Rel(root, path)
+		return err == nil && filepath.IsLocal(relative)
+	}
+	if within(workspace, profile) || within(profile, workspace) || within(workspace, socket) {
+		return errors.New("writable workspace must be separate from the native profile and control socket")
+	}
+	return nil
+}
+
+// CheckWritableWorker reopens one idle persistent thread to confirm the
+// effective sandbox before dispatch. It never starts a turn or responds to
+// native approvals. Callers must serialize this with their own dispatch.
+func CheckWritableWorker(ctx context.Context, socket, workspace, profile, threadID string) (Inspection, error) {
+	if err := validateWritablePaths(socket, workspace, profile); err != nil {
+		return Inspection{}, err
+	}
+	if !validTurnIdentifier(threadID) {
+		return Inspection{}, errors.New("writable worker check requires an exact native thread UUID")
+	}
+	if err := ValidateControlSocket(socket); err != nil {
+		return Inspection{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, inspectLimit)
+	defer cancel()
+	conn, err := dialControlSocket(ctx, socket)
+	if err != nil {
+		return Inspection{State: Unknown, Reason: "control_socket_upgrade_unavailable"}, nil
+	}
+	defer conn.CloseNow()
+	return checkWritableWorker(newSocketRPC(ctx, conn), filepath.Clean(workspace), filepath.Clean(profile), threadID), nil
+}
+
+func checkWritableWorker(client *rpcClient, workspace, profile, threadID string) Inspection {
+	home, err := client.initialize()
+	if err != nil {
+		return Inspection{State: Unknown, Reason: "initialization_unavailable"}
+	}
+	if !cleanLocalPath(home) || !sameLocalPath(filepath.Clean(home), profile) {
+		return Inspection{State: Mismatch, Reason: "workspace_write_profile_mismatch"}
+	}
+	if reason := checkMXCWorkspace(client, workspace); reason != "" {
+		return Inspection{State: Unknown, Reason: reason}
+	}
+	before := inspectThread(client, workspace, threadID)
+	if before.State != Observed {
+		return before
+	}
+	if before.Thread.Ephemeral || (before.Thread.Status != "idle" && before.Thread.Status != "notLoaded") ||
+		before.Goal == nil || before.Goal.Status != "paused" {
+		before.State, before.Reason = Mismatch, "workspace_write_worker_not_idle_with_paused_goal"
+		return before
+	}
+	turn, err := readLatestTurn(client, threadID)
+	if err != nil {
+		return Inspection{State: Unknown, Reason: "latest_turn_unconfirmed"}
+	}
+	if turn != nil && turn.Status == "inProgress" {
+		return Inspection{State: Mismatch, Reason: "workspace_write_worker_active_turn"}
+	}
+	var resumed struct {
+		CWD               string               `json:"cwd"`
+		ApprovalPolicy    string               `json:"approvalPolicy"`
+		ApprovalsReviewer string               `json:"approvalsReviewer"`
+		Sandbox           threadSandbox        `json:"sandbox"`
+		Thread            pausedThreadMetadata `json:"thread"`
+	}
+	if err := client.call("thread/resume", map[string]any{"threadId": threadID, "excludeTurns": true}, &resumed); err != nil {
+		return Inspection{State: Unknown, Reason: "workspace_write_resume_unconfirmed"}
+	}
+	if !strings.EqualFold(resumed.Thread.ID, threadID) || !resumed.Thread.matchesWorkspace(workspace) || !cleanLocalPath(resumed.CWD) ||
+		!sameLocalPath(filepath.Clean(resumed.CWD), workspace) || !resumed.Thread.isIdlePersistentThread() ||
+		resumed.ApprovalPolicy != "on-request" || resumed.ApprovalsReviewer != "user" || !resumed.Sandbox.matchesWorkspaceWrite(workspace) {
+		return Inspection{State: Mismatch, Reason: "workspace_write_resume_policy_mismatch"}
+	}
+	after := inspectThread(client, workspace, threadID)
+	if after.State == Observed && (after.Thread.Ephemeral || after.Thread.Status != "idle" || after.Goal == nil || after.Goal.Status != "paused") {
+		after.State, after.Reason = Mismatch, "workspace_write_worker_changed_during_resume"
+	}
+	if after.State == Observed {
+		latest, err := readLatestTurn(client, threadID)
+		if err != nil {
+			after.State, after.Reason = Unknown, "latest_turn_unconfirmed"
+		} else if (turn == nil) != (latest == nil) || (turn != nil && *turn != *latest) {
+			after.State, after.Reason = Mismatch, "workspace_write_worker_changed_during_resume"
+		}
+	}
+	return after
+}

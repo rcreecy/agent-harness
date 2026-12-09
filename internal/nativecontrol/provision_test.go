@@ -19,7 +19,7 @@ func TestProvisionPausedThreadRequiresExactReadback(t *testing.T) {
 	replies := provisionReplies(workspace)
 	var sent bytes.Buffer
 	client := newRPCClient(strings.NewReader(strings.Join(replies, "\n")+"\n"), &sent)
-	result := provisionPausedThread(context.Background(), client, workspace, false)
+	result := provisionPausedThread(context.Background(), client, workspace, "")
 	if result.State != Observed || !result.Attempted || result.ThreadID != testThread ||
 		result.Thread == nil || result.Thread.Status != "idle" || result.Thread.Ephemeral ||
 		result.Goal == nil || result.Goal.Status != "paused" || result.Goal.TokenBudget == nil ||
@@ -96,7 +96,7 @@ func TestProvisionPausedThreadStopsAtUncertainEffectOrMismatch(t *testing.T) {
 			}
 			var sent bytes.Buffer
 			client := newRPCClient(strings.NewReader(strings.Join(replies, "\n")+"\n"), &sent)
-			result := provisionPausedThread(context.Background(), client, workspace, false)
+			result := provisionPausedThread(context.Background(), client, workspace, "")
 			if result.State != tc.state || result.Attempted != tc.attempt || result.ThreadID != tc.id ||
 				result.Goal != nil || result.Reason == "" || strings.Contains(sent.String(), "turn/start") ||
 				strings.Contains(sent.String(), "thread/goal/set") != tc.goalSent ||
@@ -132,31 +132,36 @@ func TestProvisionPausedValidatesExplicitLocalInputs(t *testing.T) {
 
 func TestWorkspaceProvisionRejectsUnconfirmedWritePolicy(t *testing.T) {
 	workspace := t.TempDir()
+	profile := t.TempDir()
 	for _, tc := range []struct {
 		name    string
+		home    string
+		backend string
 		ready   bool
 		patch   string
 		attempt bool
 	}{
-		{"backend unavailable", false, "", false},
-		{"read-only downgrade", true, `"type":"readOnly"`, true},
-		{"unknown roots", true, `"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true`, true},
-		{"temp profile widened", true, `"type":"workspaceWrite","networkAccess":false,"writableRoots":[],"excludeTmpdirEnvVar":true`, true},
-		{"network enabled", true, `"type":"workspaceWrite","writableRoots":[],"excludeTmpdirEnvVar":true,"excludeSlashTmp":true,"networkAccess":true`, true},
-		{"network unreported", true, `"type":"workspaceWrite","writableRoots":[],"excludeTmpdirEnvVar":true,"excludeSlashTmp":true`, true},
-		{"network null", true, `"type":"workspaceWrite","writableRoots":[],"excludeTmpdirEnvVar":true,"excludeSlashTmp":true,"networkAccess":null`, true},
-		{"additional writable root", true, fmt.Sprintf(`"type":"workspaceWrite","networkAccess":false,"writableRoots":[%q],"excludeTmpdirEnvVar":true,"excludeSlashTmp":true`, filepath.Dir(workspace)), true},
+		{"different profile", filepath.Dir(profile), "mxc", true, "", false},
+		{"different backend", profile, "unelevated", true, "", false},
+		{"backend unavailable", profile, "mxc", false, "", false},
+		{"read-only downgrade", profile, "mxc", true, `"type":"readOnly"`, true},
+		{"unknown roots", profile, "mxc", true, `"type":"workspaceWrite","networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true`, true},
+		{"temp profile widened", profile, "mxc", true, `"type":"workspaceWrite","networkAccess":false,"writableRoots":[],"excludeTmpdirEnvVar":true`, true},
+		{"network enabled", profile, "mxc", true, `"type":"workspaceWrite","writableRoots":[],"excludeTmpdirEnvVar":true,"excludeSlashTmp":true,"networkAccess":true`, true},
+		{"network unreported", profile, "mxc", true, `"type":"workspaceWrite","writableRoots":[],"excludeTmpdirEnvVar":true,"excludeSlashTmp":true`, true},
+		{"network null", profile, "mxc", true, `"type":"workspaceWrite","writableRoots":[],"excludeTmpdirEnvVar":true,"excludeSlashTmp":true,"networkAccess":null`, true},
+		{"additional writable root", profile, "mxc", true, fmt.Sprintf(`"type":"workspaceWrite","networkAccess":false,"writableRoots":[%q],"excludeTmpdirEnvVar":true,"excludeSlashTmp":true`, filepath.Dir(workspace)), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			status := "notConfigured"
 			if tc.ready {
 				status = "ready"
 			}
-			start := strings.Replace(provisionStartReply(workspace), `"id":2`, `"id":3`, 1)
+			start := strings.Replace(provisionStartReply(workspace), `"id":2`, `"id":4`, 1)
 			start = strings.Replace(start, `"type":"readOnly"`, tc.patch, 1)
-			replies := strings.Join([]string{initializeReply, fmt.Sprintf(`{"id":2,"result":{"status":%q}}`, status), start}, "\n")
+			replies := strings.Join(append(workspaceProbeReplies(tc.home, tc.backend, status), start), "\n")
 			var sent bytes.Buffer
-			result := provisionPausedThread(context.Background(), newRPCClient(strings.NewReader(replies), &sent), workspace, true)
+			result := provisionPausedThread(context.Background(), newRPCClient(strings.NewReader(replies), &sent), workspace, profile)
 			if result.State == Observed || result.Attempted != tc.attempt || strings.Contains(sent.String(), "thread/goal/set") ||
 				strings.Contains(sent.String(), "thread/start") != tc.attempt {
 				t.Fatalf("unexpected provisioning result %+v with calls %s", result, sent.String())
@@ -167,18 +172,63 @@ func TestWorkspaceProvisionRejectsUnconfirmedWritePolicy(t *testing.T) {
 
 func TestWorkspaceProvisionConfirmsExactPausedThread(t *testing.T) {
 	workspace := t.TempDir()
+	profile := t.TempDir()
 	replies := provisionReplies(workspace)
 	for i := len(replies) - 1; i > 0; i-- {
-		replies[i] = strings.Replace(replies[i], fmt.Sprintf(`"id":%d`, i+1), fmt.Sprintf(`"id":%d`, i+2), 1)
+		replies[i] = strings.Replace(replies[i], fmt.Sprintf(`"id":%d`, i+1), fmt.Sprintf(`"id":%d`, i+3), 1)
 	}
 	replies[1] = strings.Replace(replies[1], `"type":"readOnly"`,
 		`"type":"workspaceWrite","networkAccess":false,"writableRoots":[],"excludeTmpdirEnvVar":true,"excludeSlashTmp":true`, 1)
-	replies = slices.Insert(replies, 1, `{"id":2,"result":{"status":"ready"}}`)
+	replies = append(workspaceProbeReplies(profile, "mxc", "ready"), replies[1:]...)
 	var sent bytes.Buffer
-	result := provisionPausedThread(context.Background(), newRPCClient(strings.NewReader(strings.Join(replies, "\n")), &sent), workspace, true)
+	result := provisionPausedThread(context.Background(), newRPCClient(strings.NewReader(strings.Join(replies, "\n")), &sent), workspace, profile)
 	if result.State != Observed || result.ThreadID != testThread || result.Thread == nil || result.Thread.Status != "idle" ||
 		result.Goal == nil || result.Goal.Status != "paused" || result.Goal.TokensUsed != 0 || !strings.Contains(sent.String(), `"sandbox":"workspace-write"`) {
 		t.Fatalf("unexpected provisioning result %+v with calls %s", result, sent.String())
+	}
+}
+
+func workspaceProbeReplies(home, backend, readiness string) []string {
+	return []string{
+		fmt.Sprintf(`{"id":1,"result":{"userAgent":"fixture","codexHome":%q}}`, home),
+		fmt.Sprintf(`{"id":2,"result":{"config":{"windows":{"sandbox":%q}}}}`, backend),
+		fmt.Sprintf(`{"id":3,"result":{"status":%q}}`, readiness),
+	}
+}
+
+func TestCheckWritableWorkerRequiresStableNativePolicyAndTurn(t *testing.T) {
+	workspace, profile := t.TempDir(), t.TempDir()
+	thread := func(id int) string {
+		return strings.Replace(threadReply(testThread, workspace, `"idle"`, "[]"), `"id":2`, fmt.Sprintf(`"id":%d`, id), 1)
+	}
+	const emptyHistory = `{"id":6,"result":{"data":[]}}`
+	const emptyReadback = `{"id":10,"result":{"data":[]}}`
+	started := strings.Replace(provisionStartReply(workspace), `"id":2`, `"id":7`, 1)
+	workspaceReply := strings.Replace(started, `"type":"readOnly"`,
+		`"type":"workspaceWrite","networkAccess":false,"writableRoots":[],"excludeTmpdirEnvVar":true,"excludeSlashTmp":true`, 1)
+	for _, tc := range []struct {
+		name   string
+		before string
+		resume string
+		after  string
+		want   State
+	}{
+		{"idle with stable paused goal", emptyHistory, workspaceReply, emptyReadback, Observed},
+		{"in progress before resume", fmt.Sprintf(`{"id":6,"result":{"data":[{"id":%q,"status":"inProgress","items":[]}]}}`, testTurn), workspaceReply, emptyReadback, Mismatch},
+		{"different thread resumed", emptyHistory, strings.Replace(workspaceReply, testThread, anotherThread, 1), emptyReadback, Mismatch},
+		{"resumed with different sandbox", emptyHistory, started, emptyReadback, Mismatch},
+		{"turn changed during resume", emptyHistory, workspaceReply, fmt.Sprintf(`{"id":10,"result":{"data":[{"id":%q,"status":"completed","items":[]}]}}`, testTurn), Mismatch},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replies := append(workspaceProbeReplies(profile, "mxc", "ready"), thread(4), provisionGoalReply(5), tc.before,
+				tc.resume, thread(8), provisionGoalReply(9), tc.after)
+			var sent bytes.Buffer
+			found := checkWritableWorker(newRPCClient(strings.NewReader(strings.Join(replies, "\n")), &sent), workspace, profile, testThread)
+			if found.State != tc.want || strings.Contains(sent.String(), "turn/start") || strings.Contains(sent.String(), "thread/goal/set") ||
+				(strings.Contains(sent.String(), "thread/resume") != (tc.before == emptyHistory)) {
+				t.Fatalf("unexpected inspection %+v with calls %s", found, sent.String())
+			}
+		})
 	}
 }
 
@@ -195,6 +245,11 @@ func TestProvisionPausedThroughIsolatedSocket(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	cmd, home := newIsolatedAppServer(t, ctx, root, "unix://"+socketPath)
+	workspaceWrite := os.Getenv("AGENT_HARNESS_NATIVE_MXC_TEST") == "1"
+	if workspaceWrite {
+		cmd.Args = append(cmd.Args, "-c", `windows.sandbox="mxc"`, "-c", "sandbox_workspace_write.network_access=false",
+			"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true")
+	}
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -232,18 +287,37 @@ func TestProvisionPausedThroughIsolatedSocket(t *testing.T) {
 		!isNull(account.Account) || !account.RequiresOpenAIAuth {
 		t.Fatalf("isolated app-server was not confirmed unauthenticated: %v", err)
 	}
-	result, err := ProvisionPaused(ctx, socketPath, root)
+	var result ProvisionResult
+	workspace := root
+	if workspaceWrite {
+		workspace = filepath.Join(root, "worker")
+		if err := os.Mkdir(workspace, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if result, err := ProvisionPausedWritable(ctx, socketPath, root, home); err == nil || result.Attempted {
+			t.Fatalf("writable provisioning accepted a profile/socket below its work directory: %+v, %v", result, err)
+		}
+		result, err = ProvisionPausedWritable(ctx, socketPath, workspace, home)
+	} else {
+		result, err = ProvisionPaused(ctx, socketPath, root)
+	}
 	if err != nil || result.State != Observed || !result.Attempted || !uuidPattern.MatchString(result.ThreadID) ||
 		result.Thread == nil || result.Thread.Status != "idle" || result.Thread.Ephemeral ||
 		result.Goal == nil || result.Goal.Status != "paused" || result.Goal.TokensUsed != 0 {
 		t.Fatalf("unexpected paused provisioning %+v, %v", result, err)
+	}
+	if workspaceWrite {
+		checked, err := CheckWritableWorker(ctx, socketPath, workspace, home, result.ThreadID)
+		if err != nil || checked.State != Observed || checked.Thread.Status != "idle" || checked.Goal.TokensUsed != 0 {
+			t.Fatalf("writable worker readback = %+v, %v", checked, err)
+		}
 	}
 	var list struct {
 		Data []struct {
 			ID string `json:"id"`
 		} `json:"data"`
 	}
-	if err := client.call("thread/list", map[string]any{"cwd": root, "limit": 10}, &list); err != nil ||
+	if err := client.call("thread/list", map[string]any{"cwd": workspace, "limit": 10}, &list); err != nil ||
 		len(list.Data) != 1 || !strings.EqualFold(list.Data[0].ID, result.ThreadID) {
 		t.Fatalf("provisioned thread was not the only materialized workspace thread: %v, %v", list, err)
 	}

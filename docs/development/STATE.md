@@ -519,3 +519,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - NC-37 restored the missing `SystemDrive` variable in the disposable process. MXC then wrote a worker-local fixture and denied writes to the peer, Harness state, and temporary directories. The unelevated backend still denied the in-scope write. MXC denied staging at `.git/index.lock` inside a fresh repository.
 - A signed-in direct worker produced the exact file in one completed turn, with native file-change and independent byte readback. The Goal stayed paused. Writable provisioning remains unavailable from coordinator MCP. The next integration needs a current private runtime and isolated checkout bound to one writer, exact handoff, and independently authorized integration that leaves native Git protection in place. [NC-37](NATIVE-CONTROL-PROBE.md#nc-37--mxc-workspace-writes-and-productive-file-creation)
+
+## 2026-12-09 checkpoint — profile-bound writable worker queue
+
+- The native writable adapter now requires an explicit MXC profile and rejects overlap between the workspace, native profile and control socket. A pre-dispatch check reads the exact idle persistent worker, confirms workspace and approval policy after native resume, and compares the latest turn before and after. The paused Goal remains in effect.
+- NC-38 confirmed this native path using the supported queue command. One submitted prompt produced one exact completed file-change turn and the expected bytes in the worker's disposable directory. No GUI automation or approval response was needed. No Harness assignment, evidence handoff, or successor ran. [NC-38](NATIVE-CONTROL-PROBE.md#nc-38--profile-bound-writable-worker-through-native-queue)

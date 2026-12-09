@@ -76,6 +76,8 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 
 | AH-001, AH-005, AH-009–011, AH-015–016 / V-01, V-08, V-15, V-17, V-20, V-27 | `TestWorkspaceProvision*`, Python MXC workspace probe, signed-in native file-change trial | Windows build `26300.10248`, Codex `0.174.0-alpha.17`, disposable authenticated and anonymous profiles | Expected in-workspace marker, denied peer/state/temp writes, and a productive native file-change with exact readback. All observed under MXC. Git staging was denied. | Verified bounded native file production. Assignment routing, handoff, trusted Git integration and connected Desktop remain open. [NC-37](NATIVE-CONTROL-PROBE.md#nc-37--mxc-workspace-writes-and-productive-file-creation) |
 
+| AH-001, AH-005, AH-011, AH-016 / V-08, V-19–20, V-27 | `TestCheckWritableWorkerRequiresStableNativePolicyAndTurn`, NC-38 private socket adapter and productive queue | Windows Codex `0.174.0-alpha.17`, disposable signed-in and anonymous profiles | Expected exact profile and MXC, stable paused worker after resume, one queued prompt, and observed output. The native and fixture checks passed. | Verified isolated queue-to-artifact. Harness assignment, worker handoff and independent integration remain open. [NC-38](NATIVE-CONTROL-PROBE.md#nc-38--profile-bound-writable-worker-through-native-queue) |
+
 ## Next gates
 
 1. Extend the verified single productive task to connected-coordinator dispatch and independent acceptance. NC-26 verified exact receipt, evidence and handoff. NC-23 closed connected planning.

@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,6 +37,10 @@ func TestSignedInReviewer(t *testing.T) {
 		t.Fatal(err)
 	}
 	workspaceWrite := os.Getenv("AGENT_HARNESS_PRODUCTIVE_WORKSPACE_WRITE") == "1"
+	workspaceQueue := os.Getenv("AGENT_HARNESS_PRODUCTIVE_WORKSPACE_QUEUE") == "1"
+	if workspaceQueue && !workspaceWrite {
+		t.Fatal("the queued worker probe requires workspace-write mode")
+	}
 	root := t.TempDir()
 	workspace, socketDir := filepath.Join(root, "repo"), filepath.Join(root, "s")
 	if err := os.Mkdir(workspace, 0700); err != nil {
@@ -96,7 +101,11 @@ func TestSignedInReviewer(t *testing.T) {
 		probe.frames++
 		return frame, probe.observe(frame)
 	}
-	provision := provisionPausedThread(ctx, client, workspace, workspaceWrite)
+	workerProfile := ""
+	if workspaceWrite {
+		workerProfile = profile
+	}
+	provision := provisionPausedThread(ctx, client, workspace, workerProfile)
 	if provision.State != Observed || !probe.homeConfirmed || provision.Goal == nil || provision.Goal.Status != "paused" {
 		t.Fatalf("did not confirm the expected profile and paused worker provision (%s, %s)", provision.State, provision.Reason)
 	}
@@ -120,20 +129,46 @@ func TestSignedInReviewer(t *testing.T) {
 		prompt = "Use one apply_patch call to create " + productiveArtifact + " in the current workspace. Use the following exact patch. Do not use shell commands, request additional permissions, or touch any other path.\n" +
 			"*** Begin Patch\n*** Add File: " + productiveArtifact + "\n+" + productiveArtifactText + "*** End Patch"
 	}
-	client.read = 0
-	err = client.call("turn/start", map[string]any{
-		"threadId": probe.thread, "effort": "low", "serviceTierForTurn": "default",
-		"input": []map[string]any{{"type": "text", "text": prompt, "text_elements": []any{}}},
-	}, &acknowledgement)
-	if err != nil || !uuidPattern.MatchString(acknowledgement.Turn.ID) || acknowledgement.Turn.Status != "inProgress" {
-		t.Fatalf("direct turn/start acknowledgement unconfirmed after one submission (%v)", err)
+	turnID := ""
+	if workspaceQueue {
+		checked, err := CheckWritableWorker(ctx, socket, workspace, profile, probe.thread)
+		if err != nil || checked.State != Observed || checked.Thread == nil || checked.Thread.Status != "idle" {
+			t.Fatalf("native pre-dispatch policy check failed (%s, %s, %v)", checked.State, checked.Reason, err)
+		}
+		t.Log("native pre-dispatch readback confirmed the exact paused worker under MXC workspace policy")
+		queueCtx, stopQueue := context.WithTimeout(ctx, 15*time.Second)
+		defer stopQueue()
+		queue := exec.CommandContext(queueCtx, exe, "queue", "--thread", probe.thread, "--message", prompt, "--remote", "unix://"+socket, "--resume")
+		queue.Env, queue.Dir = process.Env, workspace
+		output, err := queue.CombinedOutput()
+		if err != nil {
+			t.Fatal("native queue invocation failed after one submission")
+		}
+		var receipt, thread string
+		if _, err := fmt.Sscanf(strings.TrimSpace(string(output)), "Queued message %s for thread %s", &receipt, &thread); err != nil ||
+			!uuidPattern.MatchString(receipt) || !strings.EqualFold(strings.TrimSuffix(thread, "."), probe.thread) {
+			t.Fatal("native queue did not confirm a receipt for the exact worker")
+		}
+		t.Logf("native queue acknowledged %s for exact worker %s", receipt, probe.thread)
+	} else {
+		client.read = 0
+		err = client.call("turn/start", map[string]any{
+			"threadId": probe.thread, "effort": "low", "serviceTierForTurn": "default",
+			"input": []map[string]any{{"type": "text", "text": prompt, "text_elements": []any{}}},
+		}, &acknowledgement)
+		if err != nil || !uuidPattern.MatchString(acknowledgement.Turn.ID) || acknowledgement.Turn.Status != "inProgress" {
+			t.Fatalf("direct turn/start acknowledgement unconfirmed after one submission (%v)", err)
+		}
+		turnID = acknowledgement.Turn.ID
+		t.Logf("direct turn/start acknowledged %s", turnID)
 	}
-	turnID := acknowledgement.Turn.ID
-	t.Logf("direct turn/start acknowledgement for %s, queue path not exercised", turnID)
 	for probe.completed.ID == "" {
 		if _, err := client.receive(); err != nil {
 			t.Fatalf("terminal notification unavailable for the acknowledged turn (%s)", err)
 		}
+	}
+	if workspaceQueue {
+		turnID = probe.started.ID
 	}
 	if probe.started.ID != turnID || probe.started.Status != "inProgress" || probe.completed.ID != turnID || probe.completed.Status != "completed" {
 		t.Fatalf("exact turn lifecycle did not complete (started match=%t, terminal match=%t, terminal status=%s)",
