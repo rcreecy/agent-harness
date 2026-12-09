@@ -31,7 +31,7 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 
 | Scenario | Status | Evidence and observed sequence to date | Outstanding demonstration / intervention |
 |---|---|---|---|
-| A Initialize | Partial | Disposable CLI bootstrap → connected Desktop `project_status` with no shell in the final turn. Isolated MCP initialized a mission and verified the exact grant. | One dedicated coordinator chat → objective → provision or attach → assign → run. |
+| A Initialize | Partial | Disposable CLI bootstrap → connected Desktop scoped status with no shell. NC-20 performed initialization and planning through one isolated native MCP connection. | One dedicated connected Desktop coordinator chat → objective → provision or attach → assign → run. |
 | B Parallel workstreams | Partial | Simulated queue test routed three admitted tasks to distinct enrolled workers, bypassed an unavailable reviewer, and kept a fourth task READY at capacity across repeated reconcile passes. | Three concurrent native workstreams, actual distinct workspace ownership and forward progress. |
 | C Dynamic orchestration | Partial | Coordinator MCP fixture changed priority and task holds with exact versions. In an anonymous private runtime, a reviewer lost and regained Harness dispatch eligibility while its native thread stayed idle and Goal paused. The native probe also amended a paused Goal. | Change priorities, add a lane, change capacity and suspend or resume active work during connected native execution from chat. |
 | D Continue | Partial | Local continuation → dispatch decision or complete; native scheduler → single coordinator wake. | Multiple task and turn boundaries with eligible work and without an operator wake. |

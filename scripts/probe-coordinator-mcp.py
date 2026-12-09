@@ -206,17 +206,37 @@ def run_probe(root, source, report, pending, amend, verify_artifact):
                 and context["available"] and context["initialization_pending"] == pending
             )
             if pending:
-                write_fixture(exe, worker, workspace, lab_env, "coordinator_initialize", {
+                initialized = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_initialize", {
                     "request_id": "native-catalog-fixture", "objective": "Verify coordinator catalog continuity",
                 })
                 report["catalog_stable_after_initialization"] = (
                     discover(client, coordinator_thread, "agent_harness_control") == report["coordinator"]
                 )
                 activated = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_context")
-                report["native_readback_after_fixture_initialization"] = (
+                report["native_readback_after_initialization"] = (
                     activated["mutations_available"] and not activated["initialization_pending"]
-                    and activated["mission_id"] == mission and activated["mission_state"] == "ACTIVE"
+                    and activated["mission_id"] == initialized["mission_id"] == mission and activated["mission_state"] == "ACTIVE"
                 )
+                admitted = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_task_admit", {
+                    "request_id": "native-catalog-task", "objective": "Prepare the disposable planning lane",
+                    "required_gate": "TEST", "role": "implementation",
+                })
+                task_before = read_tool(client, coordinator_thread, "agent_harness_control", "task_get", {
+                    "project_id": manifest["project_id"], "task_id": admitted["task_id"],
+                })
+                read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_task_set_priority", {
+                    "task_id": admitted["task_id"], "expected_version": task_before["version"], "priority": 4,
+                })
+                read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_set_concurrency", {
+                    "expected_version": snapshot["assignment_capacity"]["version"], "limit": 1,
+                })
+                updated = read_tool(client, coordinator_thread, "agent_harness_control", "project_status")
+                task = next(task for task in updated["tasks"]["items"] if task["task_id"] == admitted["task_id"])
+                report["native_planning_readback"] = {
+                    "task_id": task["task_id"], "state": task["state"], "priority": task["priority"],
+                    "effective_limit": updated["assignment_capacity"]["effective_limit"],
+                    "live_assignments": updated["assignment_capacity"]["live_assignments"],
+                }
             if amend:
                 new_objective = "Verify authorized objective amendment readback"
                 write_fixture(exe, worker, workspace, lab_env, "coordinator_amend_objective", {
@@ -319,7 +339,9 @@ def main():
         or report["coordinator_cooperative_negative"] != {"found": False}
         or not report["scoped_readback"]
         or report["workstream_readback"] != {"items": [], "truncated": False}
-        or (pending and not all(report[k] for k in ("catalog_stable_after_initialization", "native_readback_after_fixture_initialization")))
+        or (pending and not all(report[k] for k in ("catalog_stable_after_initialization", "native_readback_after_initialization")))
+        or (pending and any(report["native_planning_readback"][key] != expected for key, expected in
+                            {"state": "READY", "priority": 4, "effective_limit": 1, "live_assignments": 0}.items()))
         or (amend and not report["native_objective_readback"])
         or (args.artifact_verification and ("coordinator_verify_artifact" in worker["tools"] or not report["artifact_readback_confirmed"]))
     ):
