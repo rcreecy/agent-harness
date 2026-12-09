@@ -27,7 +27,7 @@ func main() {
 		_ = os.MkdirAll(filepath.Dir(dbPath), 0700)
 	}
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|bootstrap|setup|enroll|activate|demo|status|task|reconcile|outbox|hook|mcp")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|bootstrap|setup|enroll|activate|demo|status|task|policy|reconcile|outbox|hook|mcp")
 		os.Exit(2)
 	}
 	if os.Args[1] == "doctor" {
@@ -116,6 +116,8 @@ func main() {
 		fmt.Println(store.Marshal(v))
 	case "task":
 		runTask(s)
+	case "policy":
+		runPolicy(s)
 	case "outbox":
 		runOutbox(s)
 	case "reconcile":
@@ -138,6 +140,37 @@ func main() {
 		fmt.Fprintln(os.Stderr, "unsupported command")
 		os.Exit(2)
 	}
+}
+
+func runPolicy(s *store.Store) {
+	if len(os.Args) < 3 || (os.Args[2] != "get" && os.Args[2] != "set-concurrency") {
+		fmt.Fprintln(os.Stderr, "usage: agent-harness policy get|set-concurrency --project <id>")
+		os.Exit(2)
+	}
+	operation := os.Args[2]
+	f := flag.NewFlagSet("policy "+operation, flag.ExitOnError)
+	project := f.String("project", "", "project id")
+	var result map[string]int
+	var err error
+	if operation == "set-concurrency" {
+		version := f.Int("expected-version", 0, "current project policy version")
+		limit := f.Int("limit", 0, "maximum simultaneous assignments, 1 through 4")
+		confirm := f.Bool("confirm", false, "explicit operator authorization")
+		_ = f.Parse(os.Args[3:])
+		if !*confirm {
+			fmt.Fprintln(os.Stderr, "--confirm is required to change project concurrency")
+			os.Exit(2)
+		}
+		result, err = s.SetProjectConcurrency(*project, *version, *limit)
+	} else {
+		_ = f.Parse(os.Args[3:])
+		result, err = s.ProjectConcurrency(*project)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	fmt.Println(store.Marshal(map[string]any{"ok": true, "project_id": *project, "concurrency_policy": result}))
 }
 
 func runOutbox(s *store.Store) {

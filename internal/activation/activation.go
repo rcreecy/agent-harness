@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -720,18 +721,14 @@ func VerifyTaskCanary(m Manifest, evidence string, confirm bool) (Manifest, erro
 }
 
 func Reconcile(m Manifest, codexPath string, limit int, confirm bool) (map[string]any, error) {
-	return reconcileWithQueueForMissionTask(m, "", "", codexPath, limit, confirm, nativequeue.Queue)
+	return reconcileWithQueueForMissionTask(m, "", "", 0, codexPath, limit, confirm, nativequeue.Queue)
 }
 
 func reconcileWithQueue(m Manifest, codexPath string, limit int, confirm bool, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
-	return reconcileWithQueueForMissionTask(m, "", "", codexPath, limit, confirm, queue)
+	return reconcileWithQueueForMissionTask(m, "", "", 0, codexPath, limit, confirm, queue)
 }
 
-func reconcileWithQueueForMission(m Manifest, missionID, codexPath string, limit int, confirm bool, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
-	return reconcileWithQueueForMissionTask(m, missionID, "", codexPath, limit, confirm, queue)
-}
-
-func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID, codexPath string, limit int, confirm bool, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
+func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID string, selectedVersion int, codexPath string, limit int, confirm bool, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
 	if !confirm {
 		return nil, errors.New("explicit confirmation is required")
 	}
@@ -752,32 +749,23 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID, cod
 		return nil, err
 	}
 	defer db.Close()
-	coordinatorSession := m.CoordinatorSession
-	if strings.TrimSpace(coordinatorSession) == "" {
-		coordinatorSession, err = db.NativeDispatchSessionForRole(m.ProjectID, core.RoleCoordinator)
-		if err != nil {
-			return nil, fmt.Errorf("reconcile blocked: coordinator session is not explicitly enrolled: %w", err)
-		}
+	coordinatorSession, err := dispatchCoordinator(db, m)
+	if err != nil {
+		return nil, err
 	}
-	if err := db.RequireEnrolledRole(m.ProjectID, coordinatorSession, core.RoleCoordinator); err != nil {
-		return nil, fmt.Errorf("reconcile blocked: %w", err)
-	}
-	var tasks []core.Task
-	if selectedTaskID != "" {
-		tasks, err = db.ReadyTaskForMission(m.ProjectID, missionID, selectedTaskID)
-	} else if missionID == "" {
-		tasks, err = db.ReadyTasks(m.ProjectID, limit)
-	} else {
-		tasks, err = db.ReadyTasksForMission(m.ProjectID, missionID, limit)
-	}
+	tasks, err := db.ReadyNativeTasks(m.ProjectID, missionID, selectedTaskID, coordinatorSession, limit)
 	if err != nil {
 		return nil, err
 	}
 	results := []map[string]any{}
 	for _, task := range tasks {
+		if selectedTaskID != "" && task.Version != selectedVersion {
+			results = append(results, map[string]any{"task_id": task.ID, "state": "SKIPPED", "error": core.ErrStaleVersion.Error()})
+			continue
+		}
 		targetSession := coordinatorSession
 		if task.RequiredRole != "" && task.RequiredRole != core.RoleCoordinator {
-			targetSession, err = db.NativeDispatchSessionForRole(m.ProjectID, task.RequiredRole)
+			targetSession, err = db.UnassignedNativeDispatchSessionForRole(m.ProjectID, task.RequiredRole)
 			if err != nil {
 				results = append(results, map[string]any{"task_id": task.ID, "required_role": task.RequiredRole, "state": "SKIPPED", "error": err.Error()})
 				continue
@@ -824,6 +812,16 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID, cod
 	return map[string]any{"project_id": m.ProjectID, "mission_id": missionID, "mode": m.DispatchMode, "limit": limit, "considered": len(tasks), "results": results}, nil
 }
 
+func dispatchCoordinator(db *store.Store, m Manifest) (string, error) {
+	if strings.TrimSpace(m.CoordinatorSession) == "" {
+		return db.NativeDispatchSessionForRole(m.ProjectID, core.RoleCoordinator)
+	}
+	if err := db.RequireEnrolledRole(m.ProjectID, m.CoordinatorSession, core.RoleCoordinator); err != nil {
+		return "", fmt.Errorf("native dispatch requires an enrolled coordinator: %w", err)
+	}
+	return m.CoordinatorSession, nil
+}
+
 // ContinueMission performs one durable mission decision and, only when the
 // decision selects a READY successor, performs one bounded native dispatch.
 // Unknown delivery is returned to the operator; it is never retried here.
@@ -847,7 +845,12 @@ func ContinueMission(m Manifest, missionID, requestID, codexPath string, confirm
 	if err != nil {
 		return nil, err
 	}
-	decision, err := db.ContinueMission(m.ProjectID, missionID, requestID)
+	coordinatorSession, err := dispatchCoordinator(db, m)
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	decision, err := db.ContinueNativeMission(m.ProjectID, missionID, requestID, coordinatorSession)
 	if err != nil {
 		_ = db.Close()
 		return nil, err
@@ -862,7 +865,11 @@ func ContinueMission(m Manifest, missionID, requestID, codexPath string, confirm
 		return map[string]any{"ok": true, "operation": "mission_continue", "decision": decision}, nil
 	}
 	taskID, _ := decision["task_id"].(string)
-	dispatch, err := reconcileWithQueueForMissionTask(m, missionID, taskID, codexPath, 1, confirm, nativequeue.Queue)
+	taskVersion, err := strconv.Atoi(fmt.Sprint(decision["task_version"]))
+	if err != nil || taskVersion < 1 || taskID == "" {
+		return nil, errors.New("continuation has no valid selected task version")
+	}
+	dispatch, err := reconcileWithQueueForMissionTask(m, missionID, taskID, taskVersion, codexPath, 1, confirm, nativequeue.Queue)
 	if err != nil {
 		return nil, err
 	}

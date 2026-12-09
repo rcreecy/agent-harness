@@ -30,6 +30,8 @@ Transport supplies its observed caller/session binding separately from payload; 
 | `agent-harness project register --config <file>` | Local operator-controlled registration; verify roots, policy and uniqueness; no global enrollment |
 | `agent-harness mission admit --file <file>` | Validate explicit contract, dependency DAG, finite grants and budgets; no authority inferred from file alone |
 | `agent-harness task admit --project <id> --objective <text> --gate <id> --confirm` | Admit a standalone task or use `--mission <id>` to append to an existing open mission. Repeat `--depends-on <task-id>` for existing tasks in that mission. The task remains PENDING until all prerequisites are accepted. |
+| `agent-harness policy get --project <id>` | Read configured concurrency and policy version. |
+| `agent-harness policy set-concurrency --project <id> --expected-version <version> --limit <1-4> --confirm` | Change the limit for future assignment claims. A lower limit preserves existing owners. |
 | `agent-harness session enroll ...` | Explicit operator enrollment of observed native session and allowed role; reconcile actual runtime identity before use |
 | `session_register` | Cooperative provisional session/role registration; never authenticates identity or grants production trust |
 | `agent-harness reconcile --project <id> --trigger <id>` | Bounded idempotent pass; no new grant; manual or verified scheduler-triggered |

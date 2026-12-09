@@ -386,6 +386,63 @@ func TestReconcileRoutesRoleTaskToEnrolledWorker(t *testing.T) {
 	}
 }
 
+func TestReconcileDistributesWithinProjectCapacity(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	m, err := Setup(t.TempDir(), "dogfood")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.DispatchMode = "ACTIVE"
+	m.RollbackOwner = "operator;procedure=pause"
+	m.CoordinatorSession = "coordinator"
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.EnrollSessionForProject(m.CoordinatorSession, m.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SetProjectConcurrency(m.ProjectID, 1, 3); err != nil {
+		t.Fatal(err)
+	}
+	_, unroutable, err := db.AdmitProjectTaskForRole(m.ProjectID, "reviewer needed", "REVIEW", core.RoleReviewer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, worker := range []string{"worker-a", "worker-b", "worker-c", "worker-d"} {
+		if err := db.EnrollSessionForProjectRole(worker, m.ProjectID, core.RoleImplementation); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := db.AdmitProjectTaskForRole(m.ProjectID, "independent bounded work", "IMPLEMENTATION", core.RoleImplementation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	targets := map[string]bool{}
+	queue := func(_ context.Context, _ string, session, _ string) (nativequeue.Result, error) {
+		if targets[session] {
+			t.Fatalf("worker was assigned a second task: %s", session)
+		}
+		targets[session] = true
+		return nativequeue.Result{QueuedID: "queued-" + session}, nil
+	}
+	if _, err := reconcileWithQueue(m, "codex.exe", 1, true, queue); err != nil || len(targets) != 1 {
+		t.Fatalf("unroutable task prevented the first bounded pass: %v, %v", targets, err)
+	}
+	for range 2 {
+		if _, err := reconcileWithQueue(m, "codex.exe", 4, true, queue); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ready, err := db.ReadyTasks(m.ProjectID, 10)
+	if err != nil || len(targets) != 3 || len(ready) != 2 {
+		t.Fatalf("capacity did not preserve one remaining task: targets=%v ready=%v err=%v", targets, ready, err)
+	}
+	if status, err := db.StatusForProject(unroutable.ID, m.ProjectID); err != nil || status["state"] != core.Ready {
+		t.Fatalf("unroutable task was lost: %v, %v", status, err)
+	}
+}
+
 func TestReconcileRequiresEnrolledCoordinator(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	m, err := Setup(t.TempDir(), "dogfood")

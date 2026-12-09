@@ -22,7 +22,7 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 | 5.6 Dependencies and deadlocks | AH-004, AH-013 / V-07, V-23 | Partial. Existing tasks in one mission form an append-only DAG. Dependencies are enforced before claim. Mission continuation selects independent READY work with a blocked peer in a local fixture. | Add a supported blocker transition and escalation, account for slow active/verification lanes, and demonstrate native concurrent forward progress. |
 | 5.7 State and recovery | AH-003, AH-005, AH-017 / V-06, V-09–10, V-28 | Partial. SQLite, backup/restore, restart-before-receipt fixture, outbox quarantine and operator recovery. | Real interruption during dispatch and coordinator/harness replacement. Reconcile exact writer and native runtime state without duplicate execution. |
 | 5.8 Context continuity | AH-007 / V-13 | Partial. Bounded checkpoints and assignment records. Existing warm-up instructions assume known bindings. | Replacement coordinator and worker reconstruct obligations from project-scoped view. Verify compaction or replacement without preserving raw transcripts in the harness. |
-| 5.9 Resource governance | AH-004, AH-013, AH-019 / V-07, V-24, V-30 | Partial. Pass-size and scheduler-period bounds. Mission dispatch and repair budget fields are unpersisted. | Persist policy, enforce simultaneous assignment and retry budgets transactionally, prioritize work and present observed runtime usage where available. |
+| 5.9 Resource governance | AH-004, AH-013, AH-019 / V-07, V-24, V-30 | Partial. Both claim paths enforce one live assignment per session, a versioned project limit and four per instance. Existing assignments remain fenced when a limit falls. | Move authorized policy changes into coordinator chat. Verify priorities, retry budgets, mission-level budgets and native execution usage. |
 | 5.10 Observability | AH-006, AH-008, AH-009, AH-014 / V-11–16, V-25, V-29 | Partial. Task-oriented status, bounded observation metadata, read-only CLI reconciliation, writer diagnostics and finding ledger. | Project/workstream/session view from chat; distinguish observations from inferred and stale state; expose dependency, approval and recovery causes. |
 | 5.11 Authority | AH-005, AH-009–010, AH-015–016 / V-08, V-14–17, V-26–27 | Defective beyond the verified AH-ESC-001/002/003 repairs. Worker evidence can satisfy its own cooperative acceptance. Provisional role and thread ID remain caller claims; normal native queue requires explicit enrollment. | Separate worker claims from protected acceptance. Fence heartbeat, receipt, revocation, canaries and scheduler effects. Validate all authorization failures in J. |
 | 5.12 Portability | AH-002, AH-012, AH-020 / V-03, V-21, V-31 | Partial. General Go/SQLite core and nativequeue/scheduler packages. Historical bridge and production records are outside this mission. | Repeat installation, operation and recovery against an isolated arbitrary project, with exact revision review. |
@@ -32,7 +32,7 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 | Scenario | Status | Evidence and observed sequence to date | Outstanding demonstration / intervention |
 |---|---|---|---|
 | A Initialize | Partial | Prior disposable CLI bootstrap → native MCP discovery, in STATE. | One coordinator chat → objective → provision or attach → assign → run. Earlier flow required shell bootstrap and session binding. |
-| B Parallel workstreams | Pending | Assignment replay and role routing fixtures. | Three concurrent native workstreams with distinct ownership and forward progress. |
+| B Parallel workstreams | Partial | Simulated queue test routed three admitted tasks to distinct enrolled workers, bypassed an unavailable reviewer, and kept a fourth task READY at capacity across repeated reconcile passes. | Three concurrent native workstreams, actual distinct workspace ownership and forward progress. |
 | C Dynamic orchestration | Pending | CLI pause fencing fixtures. | Change priorities, add a lane, change capacity and suspend/resume during active native execution from chat. |
 | D Continue | Partial | Local continuation → dispatch decision or complete; native scheduler → single coordinator wake. | Multiple task and turn boundaries with eligible work and without an operator wake. |
 | E Blocker isolation | Partial | Fixture BLOCKED branch → independent task admitted → continuation selected only the independent READY task. Dependency state survives restart; task status lists prerequisite states. | Report blocker via supported operation, show unaffected native branches continue, and recover on the precise prerequisite. |
@@ -47,6 +47,6 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 
 ## Next gates
 
-1. Enforce configured capacity and idle worker selection at the claim boundary.
+1. Establish an explicitly delegated coordinator transport and run the connected Desktop recovery probe with native approval.
 2. Add protected review and complete the native dispatch revocation, receipt and recovery gates.
-3. Establish a supported coordinator-specific authority binding and run the connected Desktop recovery probe with native approval.
+3. Add operator-directed priorities and bounded runtime recovery, then exercise integrated native parallel execution.

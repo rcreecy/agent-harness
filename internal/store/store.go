@@ -717,6 +717,18 @@ func (s *Store) Admit(m core.Mission, t core.Task) error {
 }
 
 func (s *Store) admit(m core.Mission, t *core.Task) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := admitTask(tx, m, t); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func admitTask(tx *sql.Tx, m core.Mission, t *core.Task) error {
 	if err := core.ValidateTask(*t); err != nil {
 		return err
 	}
@@ -726,11 +738,6 @@ func (s *Store) admit(m core.Mission, t *core.Task) error {
 	if len(t.Dependencies) > 32 {
 		return errors.New("a task may have at most 32 prerequisites")
 	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	var projectID, objective, authority, missionState string
 	var policyVersion int
@@ -743,7 +750,7 @@ func (s *Store) admit(m core.Mission, t *core.Task) error {
 			return errors.New("completed mission cannot admit tasks")
 		}
 	} else if errors.Is(missionErr, sql.ErrNoRows) {
-		if _, err = tx.Exec(`INSERT INTO missions(id,project_id,objective,authority,policy_version,status,version,created_at) VALUES(?,?,?,?,?,'ACTIVE',1,?)`, m.MissionID, m.ProjectID, m.Objective, m.Authority, m.PolicyVersion, now); err != nil {
+		if _, err := tx.Exec(`INSERT INTO missions(id,project_id,objective,authority,policy_version,status,version,created_at) VALUES(?,?,?,?,?,'ACTIVE',1,?)`, m.MissionID, m.ProjectID, m.Objective, m.Authority, m.PolicyVersion, now); err != nil {
 			return err
 		}
 	} else {
@@ -753,7 +760,7 @@ func (s *Store) admit(m core.Mission, t *core.Task) error {
 	if role == "" {
 		role = core.RoleCoordinator
 	}
-	role, err = core.NormalizeRole(role)
+	role, err := core.NormalizeRole(role)
 	if err != nil {
 		return err
 	}
@@ -775,19 +782,26 @@ func (s *Store) admit(m core.Mission, t *core.Task) error {
 	if err = recordEffect(tx, "TASK_ADMITTED", t.ID, "", 0, Marshal(map[string]any{"state": state, "dependencies": t.Dependencies}), now); err != nil {
 		return err
 	}
-	if err := tx.Commit(); err != nil {
-		return err
-	}
 	t.State = state
 	t.RequiredRole = role
 	return nil
 }
 
 // ContinueMission evaluates one bounded continuation decision. It never
-// retries unknown delivery and never creates a task; it either selects the
-// oldest READY task, waits for in-flight work, or closes the mission based on
-// authoritative task states. The request ID makes a lost response replayable.
+// retries unknown delivery and never creates a task. The request ID makes a
+// lost response replayable.
 func (s *Store) ContinueMission(projectID, missionID, requestID string) (map[string]any, error) {
+	return s.continueMission(projectID, missionID, requestID, "")
+}
+
+func (s *Store) ContinueNativeMission(projectID, missionID, requestID, coordinator string) (map[string]any, error) {
+	if coordinator == "" {
+		return nil, errors.New("native continuation requires an enrolled coordinator")
+	}
+	return s.continueMission(projectID, missionID, requestID, coordinator)
+}
+
+func (s *Store) continueMission(projectID, missionID, requestID, coordinator string) (map[string]any, error) {
 	if err := validateBoundedIdentifier("project", projectID); err != nil {
 		return nil, err
 	}
@@ -803,6 +817,9 @@ func (s *Store) ContinueMission(projectID, missionID, requestID string) (map[str
 	}
 	defer tx.Rollback()
 	scope := "mission_continue/" + missionID
+	if coordinator == "" {
+		scope = "mission_advisory/" + missionID
+	}
 	payloadHash := hashMissionContinuation(projectID, missionID)
 	var storedHash, storedResponse string
 	if err := tx.QueryRow(`SELECT payload_hash,response FROM idempotency WHERE scope=? AND request_id=?`, scope, requestID).Scan(&storedHash, &storedResponse); err == nil {
@@ -812,6 +829,9 @@ func (s *Store) ContinueMission(projectID, missionID, requestID string) (map[str
 		var replay map[string]any
 		if json.Unmarshal([]byte(storedResponse), &replay) != nil {
 			return nil, errors.New("invalid stored continuation response")
+		}
+		if bound, ok := replay["coordinator_session"]; ok && bound != coordinator {
+			return nil, errors.New("continuation request is bound to a different coordinator")
 		}
 		return replay, nil
 	} else if !errors.Is(err, sql.ErrNoRows) {
@@ -826,6 +846,9 @@ func (s *Store) ContinueMission(projectID, missionID, requestID string) (map[str
 		return nil, errors.New("mission is not in project")
 	}
 	result := map[string]any{"project_id": projectID, "mission_id": missionID, "mission_state": missionState, "mission_version": missionVersion, "action": "NO_ACTION", "reason": "mission is not active"}
+	if coordinator != "" {
+		result["coordinator_session"] = coordinator
+	}
 	if missionState == core.MissionActive || missionState == core.MissionBlocked {
 		var ready, accepted, active, blocked, pending, unknown, total int
 		rows, err := tx.Query(`SELECT state,count(*) FROM tasks WHERE mission_id=? GROUP BY state`, missionID)
@@ -863,14 +886,32 @@ func (s *Store) ContinueMission(projectID, missionID, requestID string) (map[str
 			return nil, err
 		}
 		result["task_counts"] = map[string]int{"total": total, "ready": ready, "accepted": accepted, "active": active, "blocked": blocked, "pending": pending, "unknown": unknown}
+		var occupied, capacity int
+		if ready > 0 {
+			occupied, capacity, err = assignmentCapacity(tx, projectID)
+			if err != nil {
+				return nil, err
+			}
+			result["live_project_assignments"] = occupied
+			result["effective_project_capacity"] = capacity
+		}
 		switch {
-		case active > 0:
-			result["action"] = "WAIT"
-			result["reason"] = "task execution or verification is still in progress"
 		case unknown > 0:
 			result["action"] = "WAIT"
 			result["reason"] = "mission contains an unclassified task state"
+		case ready > 0 && occupied >= capacity:
+			result["action"] = "WAIT"
+			result["reason"] = "assignment capacity is exhausted"
 		case ready > 0:
+			candidates, err := readyDispatchTasks(tx, projectID, missionID, "", coordinator, 1)
+			if err != nil {
+				return nil, err
+			}
+			if len(candidates) == 0 {
+				result["action"] = "WAIT"
+				result["reason"] = "no ready task has an enrolled target without a live assignment"
+				break
+			}
 			if missionState == core.MissionBlocked {
 				if _, err := tx.Exec(`UPDATE missions SET status='ACTIVE',version=version+1 WHERE id=? AND status='BLOCKED'`, missionID); err != nil {
 					return nil, err
@@ -879,17 +920,16 @@ func (s *Store) ContinueMission(projectID, missionID, requestID string) (map[str
 				result["mission_state"] = core.MissionActive
 				result["mission_version"] = missionVersion
 			}
-			var taskID, objective, requiredGate, requiredRole string
-			var version int
-			if err := tx.QueryRow(`SELECT id,objective,version,required_gate,required_role FROM tasks WHERE mission_id=? AND state='READY' ORDER BY created_at,id LIMIT 1`, missionID).Scan(&taskID, &objective, &version, &requiredGate, &requiredRole); err != nil {
-				return nil, err
-			}
+			task := candidates[0]
 			result["action"] = "DISPATCH"
 			result["reason"] = "ready successor selected"
-			result["task_id"] = taskID
-			result["task_version"] = version
-			result["required_gate"] = requiredGate
-			result["required_role"] = requiredRole
+			result["task_id"] = task.ID
+			result["task_version"] = task.Version
+			result["required_gate"] = task.RequiredGate
+			result["required_role"] = task.RequiredRole
+		case active > 0:
+			result["action"] = "WAIT"
+			result["reason"] = "task execution or verification is still in progress"
 		case blocked > 0 || total == 0:
 			result["action"] = "BLOCK"
 			result["reason"] = "mission has blocked work and no ready tasks"
@@ -1113,14 +1153,18 @@ func (s *Store) RequireEnrolledRole(projectID, sessionID, requiredRole string) e
 }
 
 func (s *Store) EnrolledSessionForRole(projectID, role string) (string, error) {
-	return s.sessionForRole(projectID, role, true)
+	return s.sessionForRole(projectID, role, true, false)
 }
 
 func (s *Store) NativeDispatchSessionForRole(projectID, role string) (string, error) {
-	return s.sessionForRole(projectID, role, false)
+	return s.sessionForRole(projectID, role, false, false)
 }
 
-func (s *Store) sessionForRole(projectID, role string, allowProvisional bool) (string, error) {
+func (s *Store) UnassignedNativeDispatchSessionForRole(projectID, role string) (string, error) {
+	return s.sessionForRole(projectID, role, false, true)
+}
+
+func (s *Store) sessionForRole(projectID, role string, allowProvisional, requireUnassigned bool) (string, error) {
 	role, err := core.NormalizeRole(role)
 	if err != nil {
 		return "", err
@@ -1130,8 +1174,17 @@ func (s *Store) sessionForRole(projectID, role string, allowProvisional bool) (s
 	// provisional workers, prefer the newest registration so a fresh worker
 	// can replace a stale session without requiring direct database edits.
 	// Retired sessions are excluded by the status predicate.
-	if err := s.db.QueryRow(`SELECT id FROM sessions WHERE project_id=? AND role=? AND (status='ENROLLED' OR (? AND status='PROVISIONAL')) ORDER BY CASE status WHEN 'ENROLLED' THEN 0 ELSE 1 END, CASE WHEN status='ENROLLED' THEN created_at END ASC, CASE WHEN status='PROVISIONAL' THEN created_at END DESC, id DESC LIMIT 1`, projectID, role, allowProvisional).Scan(&sessionID); err != nil {
+	if err := s.db.QueryRow(`
+		SELECT s.id FROM sessions s WHERE s.project_id=? AND s.role=? AND (s.status='ENROLLED' OR (? AND s.status='PROVISIONAL'))
+		  AND (NOT ? OR NOT EXISTS (SELECT 1 FROM assignments a WHERE a.session_id=s.id AND a.state IN ('CLAIMED','ACTIVE','HANDOFF')))
+		ORDER BY CASE s.status WHEN 'ENROLLED' THEN 0 ELSE 1 END,
+		  CASE WHEN s.status='ENROLLED' THEN s.created_at END ASC,
+		  CASE WHEN s.status='PROVISIONAL' THEN s.created_at END DESC, s.id DESC LIMIT 1`,
+		projectID, role, allowProvisional, requireUnassigned).Scan(&sessionID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
+			if requireUnassigned {
+				return "", fmt.Errorf("no enrolled session without a live assignment for role %q", role)
+			}
 			return "", fmt.Errorf("no enrolled session for role %q", role)
 		}
 		return "", err
@@ -1145,11 +1198,19 @@ func (s *Store) CreateCanary(projectID, sessionID string) (core.Mission, core.Ta
 	}
 	m := core.Mission{ProjectID: projectID, MissionID: core.NewID(), Objective: "Agent Harness task canary", Authority: "operator-dogfood", PolicyVersion: 1, MaxDispatches: 1}
 	t := core.Task{ID: core.NewID(), MissionID: m.MissionID, Objective: "Perform one read-only Agent Harness task canary and report AGENT_HARNESS_TASK_CANARY_OK", State: core.Ready, Version: 1, RequiredGate: "CANARY"}
-	if err := s.Admit(m, t); err != nil {
+	tx, err := s.db.Begin()
+	if err != nil {
 		return core.Mission{}, core.Task{}, core.Assignment{}, err
 	}
-	a, err := s.Claim(t.ID, sessionID, 1)
+	defer tx.Rollback()
+	if err := admitTask(tx, m, &t); err != nil {
+		return core.Mission{}, core.Task{}, core.Assignment{}, err
+	}
+	a, err := claimTask(tx, t.ID, sessionID, 1, core.NewID(), projectID, nil)
 	if err != nil {
+		return core.Mission{}, core.Task{}, core.Assignment{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return core.Mission{}, core.Task{}, core.Assignment{}, err
 	}
 	return m, t, a, nil
@@ -1233,11 +1294,27 @@ func (s *Store) ReadyTasksForMission(projectID, missionID string, limit int) ([]
 	return tasks, rows.Err()
 }
 
-func (s *Store) ReadyTaskForMission(projectID, missionID, taskID string) ([]core.Task, error) {
-	if strings.TrimSpace(taskID) == "" {
-		return nil, errors.New("task is required")
+func (s *Store) ReadyNativeTasks(projectID, missionID, taskID, coordinator string, limit int) ([]core.Task, error) {
+	if coordinator == "" || limit < 1 || limit > 10 {
+		return nil, errors.New("native dispatch requires a coordinator and a limit from 1 through 10")
 	}
-	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.mission_id=? AND t.id=? AND t.state='READY'`, projectID, missionID, taskID)
+	return readyDispatchTasks(s.db, projectID, missionID, taskID, coordinator, limit)
+}
+
+func readyDispatchTasks(db interface {
+	Query(string, ...any) (*sql.Rows, error)
+}, projectID, missionID, taskID, coordinator string, limit int) ([]core.Task, error) {
+	rows, err := db.Query(`
+		SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role
+		FROM tasks t JOIN missions m ON m.id=t.mission_id
+		WHERE m.project_id=?1 AND t.state='READY'
+		  AND (?2='' OR t.mission_id=?2) AND (?3='' OR t.id=?3)
+		  AND (?4='' OR EXISTS (
+		    SELECT 1 FROM sessions s WHERE s.project_id=m.project_id AND s.status='ENROLLED' AND s.role=t.required_role
+		      AND (t.required_role<>'coordinator' OR s.id=?4)
+		      AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.session_id=s.id AND a.state IN ('CLAIMED','ACTIVE','HANDOFF'))
+		  ))
+		ORDER BY t.created_at,t.id LIMIT ?5`, projectID, missionID, taskID, coordinator, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1940,6 +2017,9 @@ func (s *Store) ClaimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 	if version != expectedVersion || state != core.Ready {
 		return core.Assignment{}, "", "", core.ErrStaleVersion
 	}
+	if err := requireAssignmentCapacity(tx, projectID, sessionID); err != nil {
+		return core.Assignment{}, "", "", err
+	}
 	generation++
 	a := core.Assignment{ID: core.NewID(), TaskID: taskID, SessionID: sessionID, Generation: generation, State: "CLAIMED"}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -1973,6 +2053,15 @@ func (s *Store) claim(taskID, sessionID string, expectedVersion int, requestID, 
 		return core.Assignment{}, err
 	}
 	defer tx.Rollback()
+	a, err := claimTask(tx, taskID, sessionID, expectedVersion, requestID, configuredProject, writer)
+	if err != nil {
+		return core.Assignment{}, err
+	}
+	return a, tx.Commit()
+}
+
+func claimTask(tx *sql.Tx, taskID, sessionID string, expectedVersion int, requestID, configuredProject string, writer *WriterIdentity) (core.Assignment, error) {
+	var err error
 	var state, requiredRole string
 	var version, generation int
 	if err = tx.QueryRow(`SELECT state,version,generation,required_role FROM tasks WHERE id=?`, taskID).Scan(&state, &version, &generation, &requiredRole); err != nil {
@@ -2019,6 +2108,9 @@ func (s *Store) claim(taskID, sessionID string, expectedVersion int, requestID, 
 	if state != core.Ready {
 		return core.Assignment{}, fmt.Errorf("task not claimable: %s", state)
 	}
+	if err := requireAssignmentCapacity(tx, taskProject, sessionID); err != nil {
+		return core.Assignment{}, err
+	}
 	generation++
 	a := core.Assignment{ID: core.NewID(), TaskID: taskID, SessionID: sessionID, Generation: generation, State: "CLAIMED"}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -2043,7 +2135,7 @@ func (s *Store) claim(taskID, sessionID string, expectedVersion int, requestID, 
 	if _, err = tx.Exec(`INSERT INTO idempotency(scope,request_id,payload_hash,response,created_at) VALUES(?,?,?,?,?)`, sessionID, requestID, payloadHash, string(response), now); err != nil {
 		return core.Assignment{}, err
 	}
-	return a, tx.Commit()
+	return a, nil
 }
 
 func validateWriterIdentity(writer WriterIdentity) error {

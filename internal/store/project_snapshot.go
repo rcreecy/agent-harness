@@ -19,15 +19,17 @@ const projectSnapshotPageBytes = 18 << 10
 // Session status describes registration, and dispatch mode describes the local
 // database fence. Neither field establishes native activity or authority.
 type ProjectSnapshot struct {
-	ProjectID      string                                  `json:"project_id"`
-	DispatchMode   string                                  `json:"dispatch_mode,omitempty"`
-	DetailsOmitted bool                                    `json:"details_omitted,omitempty"`
-	TaskStates     map[string]int                          `json:"task_states"`
-	Missions       projectSnapshotPage[missionSnapshot]    `json:"missions"`
-	Tasks          projectSnapshotPage[taskSnapshot]       `json:"tasks"`
-	Assignments    projectSnapshotPage[assignmentSnapshot] `json:"assignments"`
-	Sessions       projectSnapshotPage[sessionSnapshot]    `json:"sessions"`
-	Events         projectSnapshotPage[taskEventSnapshot]  `json:"events"`
+	ProjectID          string                                  `json:"project_id"`
+	DispatchMode       string                                  `json:"dispatch_mode,omitempty"`
+	DetailsOmitted     bool                                    `json:"details_omitted,omitempty"`
+	TaskStates         map[string]int                          `json:"task_states"`
+	AssignmentCapacity map[string]int                          `json:"assignment_capacity,omitempty"`
+	CapacityStatus     string                                  `json:"capacity_status"`
+	Missions           projectSnapshotPage[missionSnapshot]    `json:"missions"`
+	Tasks              projectSnapshotPage[taskSnapshot]       `json:"tasks"`
+	Assignments        projectSnapshotPage[assignmentSnapshot] `json:"assignments"`
+	Sessions           projectSnapshotPage[sessionSnapshot]    `json:"sessions"`
+	Events             projectSnapshotPage[taskEventSnapshot]  `json:"events"`
 }
 
 type projectSnapshotPage[T any] struct {
@@ -122,6 +124,15 @@ func (s *Store) ProjectSnapshot(projectID string) (ProjectSnapshot, error) {
 	}
 	view.TaskStates = counts
 	view.DetailsOmitted = omitLongSnapshotFields(&view.DispatchMode) || stateDetailsOmitted
+	view.CapacityStatus = "UNKNOWN"
+	if policy, policyErr := readProjectConcurrency(tx, projectID); policyErr == nil {
+		if active, limit, capacityErr := assignmentCapacity(tx, projectID); capacityErr == nil {
+			view.AssignmentCapacity = policy.values()
+			view.AssignmentCapacity["live_assignments"] = active
+			view.AssignmentCapacity["effective_limit"] = limit
+			view.CapacityStatus = "LOCAL_STATE"
+		}
+	}
 	// RFC3339Nano omits trailing fractional zeros. Remove the UTC suffix so
 	// an exact or shorter fractional instant sorts before a later fraction.
 	view.Missions, err = readSnapshotPage(ctx, tx, `
