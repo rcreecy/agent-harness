@@ -85,17 +85,27 @@ func TestCoordinatorInitializesObjectiveBeforeAdmittingWork(t *testing.T) {
 	server := &Server{Store: db, Project: "lab", Coordinator: &grant}
 	tools, err := server.dispatch("tools/list", nil)
 	if err != nil || !strings.Contains(store.Marshal(tools), "coordinator_initialize") ||
-		strings.Contains(store.Marshal(tools), "coordinator_task_admit") {
+		!strings.Contains(store.Marshal(tools), "coordinator_task_admit") ||
+		!strings.Contains(store.Marshal(tools), "coordinator_task_set_priority") ||
+		!strings.Contains(store.Marshal(tools), "coordinator_set_concurrency") {
 		t.Fatalf("unexpected pending tools: %v, %v", tools, err)
 	}
 	admit := json.RawMessage(`{"name":"coordinator_task_admit","arguments":{"request_id":"task","objective":"test plan","required_gate":"TEST","role":"implementation"}}`)
 	if _, err := server.dispatch("tools/call", admit); err == nil {
 		t.Fatal("uninitialized slot admitted work")
 	}
+	concurrency := json.RawMessage(`{"name":"coordinator_set_concurrency","arguments":{"expected_version":1,"limit":1}}`)
+	if _, err := server.dispatch("tools/call", concurrency); err == nil {
+		t.Fatal("uninitialized slot changed its project concurrency")
+	}
 	init := json.RawMessage(`{"name":"coordinator_initialize","arguments":{"request_id":"init","objective":"verify the isolated build"}}`)
 	first, err := server.dispatch("tools/call", init)
 	if err != nil {
 		t.Fatal(err)
+	}
+	activeTools, err := server.dispatch("tools/list", nil)
+	if err != nil || store.Marshal(tools) != store.Marshal(activeTools) {
+		t.Fatalf("initialization changed the startup tool catalog: %v, %v", activeTools, err)
 	}
 	second, err := server.dispatch("tools/call", init)
 	if err != nil || store.Marshal(first) != store.Marshal(second) {
@@ -103,5 +113,8 @@ func TestCoordinatorInitializesObjectiveBeforeAdmittingWork(t *testing.T) {
 	}
 	if _, err := server.dispatch("tools/call", admit); err != nil {
 		t.Fatalf("initialized mission did not permit authorized planning: %v", err)
+	}
+	if _, err := server.dispatch("tools/call", concurrency); err != nil {
+		t.Fatalf("startup catalog's concurrency tool remained unavailable: %v", err)
 	}
 }

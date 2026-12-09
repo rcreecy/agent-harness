@@ -24,14 +24,17 @@ func (s *Server) coordinatorTools() []interface{} {
 	if err != nil {
 		return available
 	}
-	if mission.InitializationPending {
+	if s.Coordinator.InitializeMission && (mission.InitializationPending || mission.MutationsAvailable) {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_initialize",
 			"description": "Establish the objective in the one delegated mission slot. Use the same request ID to replay a lost reply.",
 			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "objective": "string"}, "request_id", "objective"),
 		})
 	}
-	if !mission.MutationsAvailable {
+	// Native clients can keep the startup tool catalog for a whole chat.
+	// Advertise its delegated planning vocabulary before initialization. Each
+	// operation still checks the current mission in its write transaction.
+	if !mission.InitializationPending && !mission.MutationsAvailable {
 		return available
 	}
 	admitSchema := objectSchemaRequired(map[string]string{

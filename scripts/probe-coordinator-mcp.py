@@ -1,5 +1,6 @@
 """Check native MCP discovery and readback in disposable workspaces."""
 
+import argparse
 import hashlib
 import json
 import os
@@ -62,7 +63,28 @@ def read_tool(client, thread, server, tool):
     return json.loads(content[0]["text"])
 
 
-def run_probe(root, source, report):
+def initialize_fixture(exe, worker, workspace, env):
+    requests = (
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
+            "protocolVersion": "2024-11-05", "capabilities": {},
+            "clientInfo": {"name": "lab-fixture", "version": "1"},
+        }},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "coordinator_initialize", "arguments": {
+                "request_id": "native-catalog-fixture", "objective": "Verify coordinator catalog continuity",
+            },
+        }},
+    )
+    command = [str(exe), "mcp", "--coordinator-root", str(worker), "--grant-version", "1"]
+    result = subprocess.run(command, cwd=workspace, env=env, timeout=10, check=True, capture_output=True,
+                            input="\n".join(map(json.dumps, requests)) + "\n", text=True, encoding="utf-8")
+    response = [packet["result"] for packet in map(json.loads, result.stdout.splitlines()) if packet.get("id") == 2]
+    if len(response) != 1 or response[0].get("isError"):
+        raise RuntimeError("isolated stdio fixture did not initialize the mission")
+
+
+def run_probe(root, source, report, pending):
     codex = shutil.which("codex")
     if not codex:
         raise RuntimeError("codex must be on PATH")
@@ -97,10 +119,13 @@ def run_probe(root, source, report):
     state_root = Path(manifest["state_root"])
     workspace = state_root / "coordinator-1"
     lab_env["AGENT_HARNESS_DB"] = str(state_root / "agent-harness.db")
-    mission = lab(
-        "task", "admit", "--project", manifest["project_id"], "--objective",
-        "Inert native tool discovery fixture", "--gate", "TEST", "--confirm",
-    )["mission_id"]
+    mission_args = []
+    if not pending:
+        mission = lab(
+            "task", "admit", "--project", manifest["project_id"], "--objective",
+            "Inert native tool discovery fixture", "--gate", "TEST", "--confirm",
+        )["mission_id"]
+        mission_args = ["--mission", mission]
     # Trust only these two disposable paths in the child process's separate home.
     # Keep request-time approval on-request and never begin a turn.
     config = "\n".join(
@@ -138,11 +163,12 @@ def run_probe(root, source, report):
             enrollment = lab("enroll", "self", "--project-root", str(worker), "--session", enrollment_thread)
             lab("activate", "approve", "--project-root", str(worker), "--code", enrollment["approval_code"])
             grant = lab(
-                "coordinator", "enable", "--project-root", str(worker), "--mission", mission,
+                "coordinator", "enable", "--project-root", str(worker), *mission_args,
                 "--expected-version", "0", "--max-concurrency", "2", "--confirm",
             )
             if Path(grant["coordinator_workspace"]) != workspace or grant["grant"]["session_id"] != enrollment_thread:
                 raise RuntimeError("wiring disagrees with the CLI grant")
+            mission = grant["grant"]["mission_id"]
             coordinator_thread = start_thread(client, workspace)
             report["coordinator_thread"] = coordinator_thread
             report["worker"] = discover(client, worker_thread, "agent_harness")
@@ -154,12 +180,22 @@ def run_probe(root, source, report):
             context = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_context")
             report["scoped_readback"] = (
                 snapshot["project_id"] == worker_snapshot["project_id"] == context["project_id"] == manifest["project_id"]
-                and snapshot["task_states"].get("READY") == 1
+                and snapshot["task_states"].get("READY", 0) == (0 if pending else 1)
                 and snapshot["activation_mode"] == worker_snapshot["activation_mode"] == "MANUAL"
                 and snapshot["dispatch_mode"] == worker_snapshot["dispatch_mode"] == "ENABLED"
                 and context["mission_id"] == mission and context["grant_version"] == 1
-                and context["available"] and not context["initialization_pending"]
+                and context["available"] and context["initialization_pending"] == pending
             )
+            if pending:
+                initialize_fixture(exe, worker, workspace, lab_env)
+                report["catalog_stable_after_initialization"] = (
+                    discover(client, coordinator_thread, "agent_harness_control") == report["coordinator"]
+                )
+                activated = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_context")
+                report["native_readback_after_fixture_initialization"] = (
+                    activated["mutations_available"] and not activated["initialization_pending"]
+                    and activated["mission_id"] == mission and activated["mission_state"] == "ACTIVE"
+                )
             report["turn_started"] = any(event["method"] == "turn/started" for event in client.events)
         finally:
             process.stdin.close()
@@ -172,22 +208,27 @@ def run_probe(root, source, report):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--pending-initialization", action="store_true")
+    pending = parser.parse_args().pending_initialization
     source = Path(__file__).resolve().parent.parent
     report = {}
     with tempfile.TemporaryDirectory(prefix="agent-harness-mcp-discovery-") as disposable:
         root = Path(disposable)
-        run_probe(root, source, report)
+        run_probe(root, source, report, pending)
     report["temporary_root_removed"] = not root.exists()
     print(json.dumps(report, indent=2, sort_keys=True))
     worker, coordinator = report["worker"], report["coordinator"]
+    expected = DELEGATED | READ_TOOLS | ({"coordinator_initialize"} if pending else set())
     if (
         report["server_exit"] != 0 or report["turn_started"] or not report["temporary_root_removed"]
         or not worker.get("initialized") or not coordinator.get("initialized")
         or "task_claim" not in worker["tools"] or DELEGATED.intersection(worker["tools"])
-        or set(coordinator["tools"]) != DELEGATED | READ_TOOLS
+        or set(coordinator["tools"]) != expected
         or report["worker_delegated_negative"] != {"found": False}
         or report["coordinator_cooperative_negative"] != {"found": False}
         or not report["scoped_readback"]
+        or (pending and not all(report[k] for k in ("catalog_stable_after_initialization", "native_readback_after_fixture_initialization")))
     ):
         raise SystemExit("native discovery did not match the expected coordinator/worker separation")
 
