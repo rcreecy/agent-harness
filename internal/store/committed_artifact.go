@@ -46,6 +46,67 @@ type CommittedArtifactObservation struct {
 	Size     int64  `json:"size"`
 }
 
+type CommittedArtifactHandoff struct {
+	TaskID  string `json:"task_id"`
+	Version int    `json:"expected_version"`
+}
+
+const committedArtifactHandoffBinding = `
+	FROM tasks t JOIN missions m ON m.id=t.mission_id
+	JOIN assignments a ON a.task_id=t.id AND a.generation=t.generation
+	JOIN sessions s ON s.id=a.session_id AND s.project_id=m.project_id AND s.role=t.required_role
+	LEFT JOIN committed_artifact_policies p ON p.task_id=t.id
+	WHERE m.project_id=?2 AND t.required_gate=?3 AND t.state='VERIFYING' AND a.state='HANDOFF'
+	AND s.status IN ('ENROLLED','PROVISIONAL')`
+
+const committedArtifactPolicyColumns = `CASE WHEN length(CAST(p.repo_path AS BLOB))<=?1 THEN p.repo_path END,
+	CASE WHEN length(CAST(p.expected_sha256 AS BLOB))=64 THEN p.expected_sha256 END`
+
+// CoordinatorCommittedArtifactHandoffs lists pending verification in the granted
+// mission without opening Git or performing any task transition.
+func (s *Store) CoordinatorCommittedArtifactHandoffs(grant CoordinatorGrant) ([]CommittedArtifactHandoff, bool, error) {
+	const limit = 16
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+	if err := requireCoordinatorArtifactVerification(tx, grant); err != nil {
+		return nil, false, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT t.id,t.version,`+committedArtifactPolicyColumns+committedArtifactHandoffBinding+`
+		AND m.id=?4 AND p.task_id IS NOT NULL AND length(CAST(t.id AS BLOB)) BETWEEN 1 AND 256
+		ORDER BY t.priority DESC,t.created_at,t.id`, committedArtifactPathMaxBytes, grant.ProjectID, CommittedArtifactGate, grant.MissionID)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var handoffs []CommittedArtifactHandoff
+	for rows.Next() {
+		var handoff CommittedArtifactHandoff
+		var path, digest sql.NullString
+		if err := rows.Scan(&handoff.TaskID, &handoff.Version, &path, &digest); err != nil {
+			return nil, false, err
+		}
+		if err := validateCoordinatorIdentifier("task", handoff.TaskID); err != nil || handoff.Version < 1 {
+			continue
+		}
+		if _, err := storedCommittedArtifactPolicy(path, digest); err != nil {
+			continue
+		}
+		if len(handoffs) == limit {
+			return handoffs, true, nil
+		}
+		handoffs = append(handoffs, handoff)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	return handoffs, false, nil
+}
+
 func (s *Store) AdmitCommittedArtifactTask(projectID, missionID, objective, role, path, expectedSHA256 string, dependencies []string) (core.Mission, core.Task, error) {
 	policy := committedArtifactPolicy{Path: path, ExpectedSHA256: expectedSHA256}
 	if err := policy.validate(); err != nil {
@@ -72,15 +133,17 @@ func (p committedArtifactPolicy) validate() error {
 
 func readCommittedArtifactPolicy(tx *sql.Tx, taskID string) (committedArtifactPolicy, error) {
 	var path, digest sql.NullString
-	err := tx.QueryRow(`SELECT CASE WHEN length(CAST(repo_path AS BLOB))<=? THEN repo_path END,
-		CASE WHEN length(CAST(expected_sha256 AS BLOB))=64 THEN expected_sha256 END
-		FROM committed_artifact_policies WHERE task_id=?`, committedArtifactPathMaxBytes, taskID).Scan(&path, &digest)
+	err := tx.QueryRow(`SELECT `+committedArtifactPolicyColumns+` FROM committed_artifact_policies p WHERE p.task_id=?2`, committedArtifactPathMaxBytes, taskID).Scan(&path, &digest)
 	if errors.Is(err, sql.ErrNoRows) {
 		return committedArtifactPolicy{}, errCommittedArtifactPolicyRequired
 	}
 	if err != nil {
 		return committedArtifactPolicy{}, err
 	}
+	return storedCommittedArtifactPolicy(path, digest)
+}
+
+func storedCommittedArtifactPolicy(path, digest sql.NullString) (committedArtifactPolicy, error) {
 	policy := committedArtifactPolicy{Path: path.String, ExpectedSHA256: digest.String}
 	if !path.Valid || !digest.Valid || policy.validate() != nil {
 		return committedArtifactPolicy{}, errInvalidCommittedArtifactPolicy
@@ -123,22 +186,21 @@ func readCommittedArtifactTarget(tx *sql.Tx, projectID, missionID, taskID string
 	target.ProjectID, target.TaskID = projectID, taskID
 	a := &target.Assignment
 	a.TaskID, a.State = taskID, "HANDOFF"
-	err := tx.QueryRow(`SELECT m.id,t.version,a.id,a.session_id,a.generation
-		FROM tasks t JOIN missions m ON m.id=t.mission_id
-		JOIN assignments a ON a.task_id=t.id AND a.generation=t.generation
-		WHERE t.id=?1 AND m.project_id=?2 AND t.required_gate=?3 AND t.state='VERIFYING' AND a.state='HANDOFF'
-		AND (?4='' OR m.id=?4)`, taskID, projectID, CommittedArtifactGate, missionID).
-		Scan(&target.MissionID, &target.Version, &a.ID, &a.SessionID, &a.Generation)
+	var path, digest sql.NullString
+	var policyPresent bool
+	err := tx.QueryRow(`SELECT m.id,t.version,a.id,a.session_id,a.generation,p.task_id IS NOT NULL,`+committedArtifactPolicyColumns+committedArtifactHandoffBinding+`
+		AND t.id=?4 AND (?5='' OR m.id=?5)`, committedArtifactPathMaxBytes, projectID, CommittedArtifactGate, taskID, missionID).
+		Scan(&target.MissionID, &target.Version, &a.ID, &a.SessionID, &a.Generation, &policyPresent, &path, &digest)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CommittedArtifactVerificationTarget{}, errors.New("task has no verifiable committed artifact handoff in this project")
 	}
 	if err != nil {
 		return CommittedArtifactVerificationTarget{}, err
 	}
-	if _, err := assignmentTaskState(tx, projectID, *a); err != nil {
-		return CommittedArtifactVerificationTarget{}, err
+	if !policyPresent {
+		return CommittedArtifactVerificationTarget{}, errCommittedArtifactPolicyRequired
 	}
-	policy, err := readCommittedArtifactPolicy(tx, taskID)
+	policy, err := storedCommittedArtifactPolicy(path, digest)
 	if err != nil {
 		return CommittedArtifactVerificationTarget{}, err
 	}

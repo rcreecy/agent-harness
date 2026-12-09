@@ -280,16 +280,23 @@ def run_probe(root, source, report, pending, amend, verify_artifact):
                 })
                 task_args = {"project_id": manifest["project_id"], "task_id": artifact["task_id"]}
                 handoff = read_tool(client, coordinator_thread, "agent_harness_control", "task_get", task_args)
-                report["artifact_verification"] = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_verify_artifact", {
-                    "task_id": artifact["task_id"], "expected_version": handoff["version"],
-                })
+                pending_handoffs = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_context")
+                expected_handoff = {"task_id": artifact["task_id"], "expected_version": handoff["version"]}
+                if (context["artifact_handoffs_status"] != "NONE" or pending_handoffs["artifact_handoffs_status"] != "PENDING"
+                        or pending_handoffs["artifact_handoffs"] != [expected_handoff] or pending_handoffs["artifact_handoffs_truncated"]):
+                    raise RuntimeError("current verification handoff was not discoverable from the delegated context")
+                report["artifact_handoff_readback"] = pending_handoffs["artifact_handoffs"][0]
+                report["artifact_verification"] = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_verify_artifact",
+                                                            report["artifact_handoff_readback"])
                 result = read_tool(client, coordinator_thread, "agent_harness_control", "task_get", task_args)
                 evidence = report["artifact_verification"]
                 accepted = read_tool(client, coordinator_thread, "agent_harness_control", "project_status")
                 status_task = next(task for task in accepted["tasks"]["items"] if task["task_id"] == artifact["task_id"])
                 report["acceptance_readback"] = status_task["acceptance"]
+                resolved_handoffs = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_context")
                 report["artifact_readback_confirmed"] = (
                     context["artifact_verification_delegated"] and handoff["state"] == "VERIFYING"
+                    and resolved_handoffs["artifact_handoffs_status"] == "NONE" and "artifact_handoffs" not in resolved_handoffs
                     and result["state"] == "ACCEPTED" and evidence["state"] == "ACCEPTED" and evidence["assurance"] == "OBSERVED"
                     and evidence["revision"] == revision and evidence["sha256"] == artifact["sha256"]
                     and accepted["task_states"].get("ACCEPTED") == 1 and "blocker" not in status_task

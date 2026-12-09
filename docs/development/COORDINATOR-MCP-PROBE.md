@@ -101,3 +101,11 @@ A fresh read-only MCP process confirmed objective `Validate connected Desktop pl
 | Recovery rehearsal | 1 | `e365c7f3-0237-4238-8b47-75f97910a4a4` |
 
 The setup used explicit operator authorization and the operator selected the local project. The wrong-surface attempt is recorded as a workspace selection problem. The successful planning operation needed no CLI or direct worker interaction. The grant carries no native worker provisioning, dispatch, or scheduling authority. Productive orchestration and the complete A–M workflow remain open.
+
+## NC-28 — Recoverable artifact handoff discovery
+
+`python scripts/probe-coordinator-mcp.py --artifact-verification` passed on Windows Codex `0.174.0-alpha.17`, Go 1.27.4 and source base `b9e3bf9` with the handoff discovery change. The executable SHA-256 was `d7dc2307c1075aae103d975b499e05a7e8a86830ccafeb5ae1521520084bb95f`. The unauthenticated App Server used real coordinator and worker MCP subprocesses, disposable SQLite, and a pinned Git fixture. No model turn ran. The probe exited 0 and removed its temporary root.
+
+`coordinator_context` returned `NONE` before the fixture checkpoint. After a cooperative handoff, it returned `PENDING` and task `3c662f48-1e3b-48f6-8a3e-1e4605f188a6` at version 5. The probe passed the listed entry directly to `coordinator_verify_artifact`. The verifier accepted exact revision `c84a04ed993aa3d3e26674cbcb2d6fc08260aefb` with evidence `21f5bd27-5e57-4012-a539-23df7bc27bd7`, source `LOCAL` and assurance `OBSERVED`. A fresh status read matched the evidence and context returned `NONE` again. [Probe report](../../lab/codex-native-validation-20261209/artifact-handoff-discovery.json)
+
+Go regression fixtures cover cross-mission exclusion, revoked and planning-only grants, and exclusion of retired and invalid-policy handoffs. This establishes the action discovery and verification contract for a fresh coordinator connection. Desktop replacement during productive work and autonomous execution of the next eligible task remain open.

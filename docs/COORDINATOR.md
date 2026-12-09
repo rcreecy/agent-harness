@@ -33,7 +33,7 @@ When both private reviewer provisioning and native dispatch are granted, newly a
 
 A grant combining private reviewer provisioning and native dispatch can also hold or release future Harness assignments to one reviewer. `coordinator_worker_dispatch_hold` supplies the current hold version. `coordinator_set_worker_dispatch_hold` requires that version. Read back the policy after a lost response. Running turns, pending native approvals and Goal state are controlled separately by Codex.
 
-For an existing mission with operator-admitted `COMMITTED_ARTIFACT` tasks, add `--artifact-git <approved-absolute-git-path>` when enabling its grant. `coordinator_verify_artifact` accepts a handed-off task using its pinned policy. Look up the task version from `task_get`. The verifier records the current Git HEAD, or checks an exact revision if supplied. The tool has no inputs for changing Git, the artifact path, or the expected digest.
+For an existing mission with operator-admitted `COMMITTED_ARTIFACT` tasks, add `--artifact-git <approved-absolute-git-path>` when enabling its grant. `coordinator_context` reports pending handoffs with their task IDs and current versions. `coordinator_verify_artifact` checks the current handoff against its pinned policy. It records the current Git HEAD, or checks an exact revision if supplied. The tool has no inputs for changing Git, the artifact path, or the expected digest.
 
 Run `coordinator status --project-root <project-root>` during maintenance to read the current grant version. Revoke that version before replacing the approved native coordinator. Replacing a grant generates a separate workspace and the previous connection loses its mutation rights. The project and enrollment identifiers in the grant are local delegation records.
 
@@ -67,6 +67,9 @@ and recent provisioning attempts before asking for another native reviewer.
 Use worker reservation IDs from the current grant internally. Check the
 reviewer's current dispatch hold version before holding or releasing future
 assignments. Read native execution separately through coordinator_worker_status.
+For delegated committed-artifact verification, read artifact_handoffs from
+coordinator_context. Use the listed task version and any required exact revision
+to verify work. Read back acceptance and successor eligibility before reporting.
 Begin with a concise status and continue only through supported, authorized
 operations. If a necessary operation is unavailable, report which action
 requires intervention and what evidence would resolve the gap.

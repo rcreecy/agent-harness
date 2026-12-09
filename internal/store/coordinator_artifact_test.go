@@ -99,6 +99,43 @@ func TestCoordinatorArtifactGrantVerifiesOnlyCurrentScopedHandoff(t *testing.T) 
 	}
 }
 
+func TestCoordinatorArtifactHandoffsExcludeUnavailableBindingsAndPolicies(t *testing.T) {
+	s := openCommittedArtifactFixture(t)
+	const project, coordinator = "lab", "coordinator"
+	if err := s.EnrollSessionForProject(coordinator, project); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetProjectConcurrency(project, 1, 4); err != nil {
+		t.Fatal(err)
+	}
+	valid, _ := coordinatorArtifactHandoff(t, s, project, "worker-valid")
+	retired, _ := coordinatorArtifactHandoff(t, s, project, "worker-retired")
+	legacy, _ := coordinatorArtifactHandoff(t, s, project, "worker-legacy")
+	malformed, _ := coordinatorArtifactHandoff(t, s, project, "worker-malformed")
+	for _, taskID := range []string{retired.TaskID, legacy.TaskID, malformed.TaskID} {
+		if _, err := s.db.Exec(`UPDATE tasks SET mission_id=?,priority=100 WHERE id=?`, valid.MissionID, taskID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.RetireSession(project, retired.Assignment.SessionID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`DELETE FROM committed_artifact_policies WHERE task_id=?`, legacy.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE committed_artifact_policies SET repo_path='../invalid.txt' WHERE task_id=?`, malformed.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := s.IssueCoordinatorArtifactGrant(project, valid.MissionID, coordinator, 0, 2, "", "", artifactExecutableFixture(t), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	items, truncated, err := s.CoordinatorCommittedArtifactHandoffs(grant)
+	if err != nil || truncated || len(items) != 1 || items[0] != (CommittedArtifactHandoff{TaskID: valid.TaskID, Version: valid.Version}) {
+		t.Fatalf("handoff discovery returned the wrong work: %+v, truncated=%v, %v", items, truncated, err)
+	}
+}
+
 func TestCoordinatorArtifactGrantValidatesPathAndPreservesLegacyEncoding(t *testing.T) {
 	s, planning, _ := sessionAuthorityFixture(t)
 	var raw string

@@ -463,3 +463,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - The artifact continuation preflight passed through a real coordinator MCP server in a private Codex runtime. The ephemeral RPC caller and enrolled coordinator had distinct native identities. Its generated workspace was read-only and disposable. No productive turn was sent during preflight.
 - A separate signed-in run invoked the real coordinator MCP dispatch, observed exact native queue and turn IDs, and stopped at the first native `task_delivery_status` approval after its bounded deadline. The operator handled the paused Goal choice. No tool approval resolution, productive handoff, independent acceptance or successor was confirmed in this trial. [NC-27](NATIVE-CONTROL-PROBE.md#nc-27--native-coordinator-mcp-dispatch-and-approval-timeout)
+
+## 2026-12-09 checkpoint — discoverable verification after handoff
+
+- `coordinator_context` now lists current committed-artifact handoffs with exact task versions under a current artifact grant. This read shares the verifier's assignment and policy eligibility checks. Independent review identified retired and policy-less handoffs that would have hidden actionable work. The implementation and regressions now exclude them.
+- NC-28 observed the context change `NONE → PENDING → NONE` through the installed App Server, with exact local Git acceptance and separate SQLite-backed readback. The handoff was a cooperative fixture. The test ran no model turns and completed cleanup. [NC-28](COORDINATOR-MCP-PROBE.md#nc-28--recoverable-artifact-handoff-discovery)

@@ -166,6 +166,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		}
 		mission, err := s.Store.CoordinatorMissionAvailability(grant)
 		available := err == nil
+		artifactVerificationDelegated := available && mission.MutationsAvailable && grant.ArtifactGitExecutable != "" && s.VerifyArtifact != nil
 		context := map[string]any{
 			"project_id": grant.ProjectID, "mission_id": grant.MissionID, "grant_version": grant.Version,
 			"available": available, "max_concurrency": grant.MaxConcurrency, "authority_source": "operator_delegated_workspace",
@@ -176,13 +177,26 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"worker_status_available":         available && grant.NativeSocket != "" && s.InspectWorker != nil,
 			"worker_dispatch_hold_delegated":  available && mission.MutationsAvailable && grant.NativeSocket != "" && grant.CodexExecutable != "",
 			"objective_amendment_delegated":   available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
-			"artifact_verification_delegated": available && mission.MutationsAvailable && grant.ArtifactGitExecutable != "" && s.VerifyArtifact != nil,
+			"artifact_verification_delegated": artifactVerificationDelegated,
 		}
 		if available {
 			context["mission_state"] = mission.State
 			context["mission_objective"] = mission.Objective
 			context["mission_version"] = mission.Version
 			context["mission_policy_version"] = mission.PolicyVersion
+			if artifactVerificationDelegated {
+				handoffs, more, err := s.Store.CoordinatorCommittedArtifactHandoffs(grant)
+				switch {
+				case err != nil:
+					context["artifact_handoffs_status"] = "UNKNOWN"
+				case len(handoffs) == 0:
+					context["artifact_handoffs_status"] = "NONE"
+				default:
+					context["artifact_handoffs_status"] = "PENDING"
+					context["artifact_handoffs"] = handoffs
+					context["artifact_handoffs_truncated"] = more
+				}
+			}
 			requests, err := s.Store.CoordinatorNativeWorkerRequests(grant)
 			if err != nil {
 				context["worker_requests_status"] = "UNKNOWN"

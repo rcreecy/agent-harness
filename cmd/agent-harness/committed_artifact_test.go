@@ -170,6 +170,25 @@ func TestCoordinatorVerifiesCommittedArtifactThroughMCP(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	foreignMission := core.Mission{ProjectID: project, MissionID: "fixture-second-mission", Objective: "Separate lane of authority", Authority: "fixture", PolicyVersion: 1}
+	if err := db.Admit(foreignMission, core.Task{ID: "fixture-other-task", MissionID: foreignMission.MissionID, Objective: "Prepare foreign mission", RequiredGate: "TEST", Version: 1}); err != nil {
+		t.Fatal(err)
+	}
+	_, foreignTask, err := db.AdmitCommittedArtifactTask(project, foreignMission.MissionID, "Foreign artifact handoff", core.RoleReviewer,
+		"verified artifact.txt", digest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnrollSessionForProjectRole("fixture-other-reviewer", project, core.RoleReviewer); err != nil {
+		t.Fatal(err)
+	}
+	foreignAssignment, _, _, err := db.ClaimAndQueueTaskDirective(foreignTask.ID, "fixture-other-reviewer", project, foreignTask.Version, "fixture-other-dispatch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CheckpointForSession(project, foreignAssignment, "{}"); err != nil {
+		t.Fatal(err)
+	}
 	planning, err := db.IssueCoordinatorGrant(project, mission.MissionID, coordinator, 0, 2)
 	if err != nil {
 		t.Fatal(err)
@@ -189,6 +208,12 @@ func TestCoordinatorVerifiesCommittedArtifactThroughMCP(t *testing.T) {
 		return server
 	}
 	planningServer := open(planning.Version)
+	readContext := func(server *mcp.Server) string {
+		return coordinatorArtifactMCP(t, server, "tools/call", map[string]any{"name": "coordinator_context", "arguments": map[string]any{}})
+	}
+	if output := readContext(planningServer); strings.Contains(output, "artifact_handoffs") || strings.Contains(output, task.ID) {
+		t.Fatalf("planning-only connection received delegated artifact handoffs: %s", output)
+	}
 	const tool = "coordinator_verify_artifact"
 	args := map[string]any{"task_id": task.ID, "expected_version": target.Version, "revision": revision}
 	if output := coordinatorArtifactMCP(t, planningServer, "tools/list", nil); strings.Contains(output, tool) {
@@ -203,6 +228,10 @@ func TestCoordinatorVerifiesCommittedArtifactThroughMCP(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := open(grant.Version)
+	if output := readContext(server); !strings.Contains(output, `\"artifact_handoffs_status\":\"PENDING\"`) ||
+		!strings.Contains(output, fmt.Sprintf(`\"task_id\":\"%s\",\"expected_version\":%d`, task.ID, target.Version)) || strings.Contains(output, foreignTask.ID) {
+		t.Fatalf("artifact handoff context was missing or exceeded its mission grant: %s", output)
+	}
 	if output := coordinatorArtifactMCP(t, server, "tools/list", nil); !strings.Contains(output, tool) {
 		t.Fatal("explicit artifact grant omitted its tool")
 	}
@@ -217,8 +246,14 @@ func TestCoordinatorVerifiesCommittedArtifactThroughMCP(t *testing.T) {
 	if state, err := db.StatusForProject(next.ID, project); err != nil || state["state"] != core.Ready {
 		t.Fatalf("dependent state = %+v, %v", state, err)
 	}
+	if output := readContext(server); !strings.Contains(output, `\"artifact_handoffs_status\":\"NONE\"`) || strings.Contains(output, task.ID) || strings.Contains(output, foreignTask.ID) {
+		t.Fatalf("accepted or foreign handoff remained in coordinator context: %s", output)
+	}
 	if _, err := db.RevokeCoordinatorGrant(project, grant.Version); err != nil {
 		t.Fatal(err)
+	}
+	if output := readContext(server); strings.Contains(output, "artifact_handoffs") {
+		t.Fatalf("revoked connection retained delegated artifact handoff context: %s", output)
 	}
 	if output := coordinatorArtifactMCP(t, server, "tools/call", request); !strings.Contains(output, `"error":`) {
 		t.Fatalf("revoked coordinator retained verification: %s", output)
