@@ -136,3 +136,7 @@ Each run provisioned three distinct open reviewer threads, then admitted four in
 | `1959f902-4bb8-4183-a470-2161688599f3` | `01a25cd0-7e70-77c3-9345-e8560e05c22b` | `01a25cd0-80a6-7ea0-ab01-9ff9ecc80fce` |
 
 This verifies parallel assignment ownership, scoped native queue acknowledgement and repeat/capacity fences. Actual worker receipts, concurrent artifact progress and writer isolation require productive execution evidence.
+
+## NC-22 — Native resource-limit status injection
+
+The extended `python scripts/probe-native-control.py` passed on Windows Codex `0.174.0-alpha.17`. After restarting the isolated anonymous server and amending the paused Goal, the probe set `budgetLimited`, `usageLimited` and `blocked` on thread `01a25cd2-f632-77a3-98ca-860748ec0ef9`. Each status round-tripped through `thread/goal/get` with the original thread ID and zero tokens. No turn started during the limit checks, and the temporary root was removed. `TestNativeDispatchRequiresConfirmedEligibleRuntime` and `TestNativeDispatchSkipsUnavailableWorkerForEligiblePeer` cover Harness routing for the observed enums. These are explicitly injected native states. Real token consumption and a runtime-triggered budget limit remain open.

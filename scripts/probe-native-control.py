@@ -192,6 +192,12 @@ def verify(report):
             report["interrupt_rpc"], terminal["thread"], terminal["turn"], terminal["status"]
         ) == ({}, thread, turn, "interrupted"),
         "original thread listed after interrupt": report["listed_after_turn"] == [thread],
+        "native limited states are retained without starting a turn": (
+            report["goal_limited_statuses"] == {
+                "budgetLimited": "budgetLimited", "usageLimited": "usageLimited", "blocked": "blocked",
+            }
+            and report["goal_limited_turn_count"] == 0
+        ),
         "Goal was cleared and confirmed absent": (
             report["goal_clear"], report["goal_clear_event"]["thread"], report["goal_read_after_clear"]
         ) == ({"cleared": True}, thread, None),
@@ -329,9 +335,19 @@ def main():
                 "thread/goal/set", threadId=provisioned,
                 objective="Amended inert native control probe", status="paused", tokenBudget=120,
             )["goal"]
+            start = len(client.events)
+            observed_limits = {}
+            for status in ("budgetLimited", "usageLimited", "blocked"):
+                client.rpc("thread/goal/set", threadId=provisioned, status=status)
+                limited = client.rpc("thread/goal/get", threadId=provisioned)["goal"]
+                if limited["threadId"] != provisioned or limited["tokensUsed"] != 0:
+                    raise RuntimeError("limited Goal did not preserve the original thread and zero usage")
+                observed_limits[status] = limited["status"]
+            report["goal_limited_statuses"] = observed_limits
             report["goal_clear"] = client.rpc("thread/goal/clear", threadId=provisioned)
             report["goal_clear_event"] = client.event("thread/goal/cleared", provisioned, 0)
             report["goal_read_after_clear"] = client.rpc("thread/goal/get", threadId=provisioned)["goal"]
+            report["goal_limited_turn_count"] = sum(event["method"] == "turn/started" for event in client.events[start:])
             report["archive"] = client.rpc("thread/archive", threadId=provisioned)
             report["listed_archived"] = [
                 t["id"] for t in client.rpc("thread/list", cwd=str(repo), archived=True, limit=10)["data"]
