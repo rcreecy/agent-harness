@@ -104,6 +104,13 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string"}, "request_id"),
 		})
 	}
+	if s.Coordinator.CodexExecutable != "" && s.Coordinator.NativeSocket != "" && s.RetryDirective != nil {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_retry_prelaunch",
+			"description": "Retry the exact current directive once when its native queue process was confirmed unstarted. Preserve the request ID for readback after uncertainty.",
+			"inputSchema": objectSchemaRequired(map[string]string{"outbox_id": "string", "request_id": "string"}, "outbox_id", "request_id"),
+		})
+	}
 	if s.Coordinator.NativeSocket != "" && s.ProvisionReviewer != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_provision_reviewer",
@@ -153,6 +160,14 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 				context["worker_requests_status"] = "UNKNOWN"
 			} else if len(requests) > 0 {
 				context["recent_worker_requests"] = requests
+			}
+			if mission.MutationsAvailable && grant.CodexExecutable != "" && grant.NativeSocket != "" && s.RetryDirective != nil {
+				failures, err := s.Store.CoordinatorDefiniteDirectiveFailures(grant)
+				if err != nil {
+					context["prelaunch_failure_status"] = "UNKNOWN"
+				} else if len(failures) > 0 {
+					context["prelaunch_failures"] = failures
+				}
 			}
 		}
 		result = context
@@ -330,6 +345,22 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, errors.New("reviewer provisioning requires a request ID")
 		}
 		outcome, err := s.ProvisionReviewer(args.RequestID)
+		if err != nil {
+			return nil, err
+		}
+		result = outcome
+	case "coordinator_retry_prelaunch":
+		if grant.CodexExecutable == "" || grant.NativeSocket == "" || s.RetryDirective == nil {
+			return nil, errors.New("prelaunch retry is unavailable on this coordinator connection")
+		}
+		var args struct {
+			OutboxID  string `json:"outbox_id"`
+			RequestID string `json:"request_id"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.OutboxID == "" || args.RequestID == "" {
+			return nil, errors.New("prelaunch retry requires the directive outbox and request IDs")
+		}
+		outcome, err := s.RetryDirective(args.OutboxID, args.RequestID)
 		if err != nil {
 			return nil, err
 		}

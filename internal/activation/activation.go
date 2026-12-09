@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"agent-harness/internal/core"
 	"agent-harness/internal/nativecontrol"
@@ -932,34 +933,13 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 				result = map[string]any{"task_id": task.ID, "state": "SKIPPED", "error": claimErr.Error()}
 				return nil
 			}
-			safeObjective := strings.NewReplacer(";", " ", "\r", " ", "\n", " ").Replace(strings.TrimSpace(objective))
-			if len(safeObjective) > 500 {
-				safeObjective = safeObjective[:500]
+			var err error
+			result, err = submitTaskDirective(db, m.ProjectID, assignment, outboxID, objective, codexPath, queue)
+			if err != nil {
+				return err
 			}
-			directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;task=%s;assignment=%s;generation=%d;session=%s;outbox=%s;objective=%s;next=check task_delivery_status and acknowledge matching receipt when available, perform the bounded assigned work, report through Agent Harness MCP, and do not dispatch additional work", m.ProjectID, task.ID, assignment.ID, assignment.Generation, assignment.SessionID, outboxID, safeObjective)
-			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-			queueResult, queueErr := queue(ctx, codexPath, targetSession, directive)
-			cancel()
-			if queueErr != nil {
-				state := "UNKNOWN"
-				var stateErr error
-				if nativequeue.NotStarted(queueErr) {
-					state = "FAILED_DEFINITE"
-					stateErr = db.RecordDefiniteDirectiveFailure(m.ProjectID, assignment, outboxID, queueErr)
-				} else {
-					stateErr = db.SetOutboxState(outboxID, state)
-				}
-				if stateErr != nil {
-					return fmt.Errorf("queue outcome and outbox state are unresolved: %w", stateErr)
-				}
-				result = map[string]any{"task_id": task.ID, "assignment_id": assignment.ID, "outbox_id": outboxID, "state": state, "error": queueErr.Error()}
-				stopAfter = true
-				return nil
-			}
-			if err := db.SetOutboxSubmittedUnknown(outboxID, queueResult.QueuedID); err != nil {
-				return fmt.Errorf("queue succeeded but outbox state is unresolved: %w", err)
-			}
-			result = map[string]any{"task_id": task.ID, "assignment_id": assignment.ID, "outbox_id": outboxID, "queued_message_id": queueResult.QueuedID, "session_id": targetSession, "required_role": task.RequiredRole, "state": "SUBMITTED_UNKNOWN"}
+			result["required_role"] = task.RequiredRole
+			stopAfter = result["state"] != "SUBMITTED_UNKNOWN"
 			return nil
 		}); err != nil {
 			return nil, err
@@ -970,6 +950,44 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 		}
 	}
 	return map[string]any{"project_id": m.ProjectID, "mission_id": missionID, "mode": m.DispatchMode, "limit": limit, "considered": len(tasks), "results": results}, nil
+}
+
+func submitTaskDirective(db *store.Store, projectID string, assignment core.Assignment, outboxID, objective, codexPath string,
+	queue func(context.Context, string, string, string) (nativequeue.Result, error),
+) (map[string]any, error) {
+	safeObjective := strings.NewReplacer(";", " ", "\r", " ", "\n", " ").Replace(strings.TrimSpace(objective))
+	if len(safeObjective) > 500 {
+		end := 500
+		for !utf8.RuneStart(safeObjective[end]) {
+			end--
+		}
+		safeObjective = safeObjective[:end]
+	}
+	directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;task=%s;assignment=%s;generation=%d;session=%s;outbox=%s;objective=%s;next=check task_delivery_status and acknowledge matching receipt when available, perform the bounded assigned work, report through Agent Harness MCP, and do not dispatch additional work", projectID, assignment.TaskID, assignment.ID, assignment.Generation, assignment.SessionID, outboxID, safeObjective)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	queued, queueErr := queue(ctx, codexPath, assignment.SessionID, directive)
+	result := map[string]any{"task_id": assignment.TaskID, "assignment_id": assignment.ID, "outbox_id": outboxID, "session_id": assignment.SessionID}
+	if queueErr != nil {
+		state := "UNKNOWN"
+		var err error
+		if nativequeue.NotStarted(queueErr) {
+			state = "FAILED_DEFINITE"
+			err = db.RecordDefiniteDirectiveFailure(projectID, assignment, outboxID, queueErr)
+		} else {
+			err = db.SetOutboxState(outboxID, state)
+		}
+		if err != nil {
+			return nil, fmt.Errorf("queue outcome and outbox state are unresolved: %w", err)
+		}
+		result["state"], result["error"] = state, queueErr.Error()
+		return result, nil
+	}
+	if err := db.SetOutboxSubmittedUnknown(outboxID, queued.QueuedID); err != nil {
+		return nil, fmt.Errorf("queue succeeded but outbox state is unresolved: %w", err)
+	}
+	result["state"], result["queued_message_id"] = "SUBMITTED_UNKNOWN", queued.QueuedID
+	return result, nil
 }
 
 func dispatchCoordinator(db *store.Store, m Manifest) (string, error) {

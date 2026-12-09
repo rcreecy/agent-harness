@@ -1,12 +1,57 @@
 package store
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"time"
 
 	"agent-harness/internal/core"
 	"agent-harness/internal/nativequeue"
 )
+
+// CoordinatorDefiniteDirectiveFailures lets a replacement coordinator recover
+// pending retry choices from its exact native grant without transcript history.
+func (s *Store) CoordinatorDefiniteDirectiveFailures(grant CoordinatorGrant) ([]map[string]any, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if err := requireCoordinatorDispatch(tx, grant, ""); err != nil {
+		return nil, err
+	}
+	if grant.NativeSocket == "" {
+		return nil, errors.New("prelaunch retry readback requires a bound runtime grant")
+	}
+	rows, err := tx.QueryContext(ctx, nativeDirectiveBindings+`
+		SELECT d.id,d.task_id,d.generation,
+		  EXISTS(SELECT 1 FROM idempotency WHERE scope=?1||d.assignment_id AND request_id='once')
+		FROM directive_bindings d JOIN assignments a ON a.id=d.assignment_id
+		JOIN tasks t ON t.id=d.task_id AND t.generation=d.generation AND t.state='ASSIGNED'
+		JOIN sessions s ON s.id=a.session_id AND s.project_id=d.project_id AND s.status='ENROLLED' AND s.role=t.required_role
+		WHERE d.state='FAILED_DEFINITE' AND d.assignment_state='CLAIMED' AND d.project_id=?2 AND d.mission_id=?3
+		  AND EXISTS(SELECT 1 FROM native_worker_provisions p WHERE `+observedNativeWorkerBinding+`
+		    AND p.mission_id=d.mission_id AND p.grant_version=?4 AND p.coordinator_session_id=?5)
+		ORDER BY d.created_at DESC,d.id LIMIT 10`, nativeDirectiveRetryScope, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []map[string]any{}
+	for rows.Next() {
+		var outbox, task string
+		var generation int
+		var reserved bool
+		if err := rows.Scan(&outbox, &task, &generation, &reserved); err != nil {
+			return nil, err
+		}
+		items = append(items, map[string]any{"outbox_id": outbox, "task_id": task, "generation": generation, "retry_reserved": reserved})
+	}
+	return items, rows.Err()
+}
 
 // RecordDefiniteDirectiveFailure preserves adapter evidence that the queue
 // process never started. Callers hold the dispatch lock across the attempt.

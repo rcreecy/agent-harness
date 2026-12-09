@@ -22,6 +22,7 @@ type Server struct {
 	Project           string
 	Coordinator       *store.CoordinatorGrant
 	DispatchMission   func(requestID string) (map[string]any, error)
+	RetryDirective    func(outboxID, requestID string) (map[string]any, error)
 	ProvisionReviewer func(requestID string) (store.NativeWorkerReservation, error)
 	InspectWorker     func(reservationID string) (any, error)
 	ActivationMode    func() string
@@ -175,7 +176,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		switch p.Name {
 		case "coordinator_context", "coordinator_initialize", "coordinator_amend_objective", "coordinator_task_admit", "coordinator_set_concurrency",
 			"coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock", "coordinator_reconcile", "coordinator_provision_reviewer",
-			"coordinator_workstreams", "coordinator_workstream_create", "coordinator_worker_status":
+			"coordinator_workstreams", "coordinator_workstream_create", "coordinator_worker_status", "coordinator_retry_prelaunch":
 			return s.callCoordinatorTool(p.Name, argsRaw)
 		}
 		if s.Coordinator != nil && !coordinatorReadTool(p.Name) {

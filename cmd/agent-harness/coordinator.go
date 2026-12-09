@@ -155,6 +155,18 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		}
 	}
 	if grant.NativeSocket != "" {
+		if grant.CodexExecutable != "" {
+			server.RetryDirective = func(outboxID, requestID string) (map[string]any, error) {
+				current, err := activation.BindCoordinator(root)
+				if err != nil {
+					return nil, err
+				}
+				if current.Database != binding.Database {
+					return nil, errors.New("coordinator database binding changed")
+				}
+				return activation.RetryDelegatedDirective(current.Manifest, grant, outboxID, requestID)
+			}
+		}
 		server.InspectWorker = func(reservationID string) (any, error) {
 			current, err := activation.BindCoordinator(root)
 			if err != nil {

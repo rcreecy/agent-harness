@@ -66,6 +66,7 @@ requires intervention and what evidence would resolve the gap.
 - “Prepare a read-only reviewer for this mission. Show me the provisioning result and leave its Goal paused.” This requires the private runtime grant.
 - “Check whether the reviewer is active, waiting for approval, or idle. Show the native Goal budget and current usage separately.” This uses an exact allocation in the current private runtime grant.
 - “Reconcile the mission once and tell me which eligible task was submitted, if any.”
+- “Check the failed submission and retry it once if Codex never started the queue process.” The same-assignment retry requires the exact recorded pre-launch failure and a current bound native dispatch grant.
 - “I’m replacing the coordinator. Reconstruct our progress from Agent Harness and tell me what you can confirm.”
 - “Pause new dispatch and tell me which writers or native turns still need reconciliation.” Pause is an authorized operator action. Use the native Codex control for a running turn and the harness pause procedure for future dispatch. [Pause and recovery](OPERATIONS.md)
 

@@ -2488,6 +2488,9 @@ func (s *Store) checkpoint(projectID *string, a core.Assignment, payload string)
 	if state != "CLAIMED" && state != "ACTIVE" {
 		return "", fmt.Errorf("assignment not writable: %s", state)
 	}
+	if err := requireNoPendingDirectiveRetry(tx, a); err != nil {
+		return "", err
+	}
 	id := core.NewID()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err = tx.Exec(`INSERT INTO checkpoints(id,task_id,assignment_id,generation,payload,created_at) VALUES(?,?,?,?,?,?)`, id, a.TaskID, a.ID, a.Generation, payload, now); err != nil {

@@ -117,7 +117,12 @@ func TestProvisionDelegatedReviewerThroughIsolatedSocket(t *testing.T) {
 	if _, err := db.CoordinatorInitializeMission(plan, "lab-objective", "verify native reviewer provisioning"); err != nil {
 		t.Fatal(err)
 	}
-	grant, err := db.IssueCoordinatorRuntimeGrant(plan.ProjectID, plan.MissionID, plan.SessionID, plan.Version, 2, "", socket)
+	retryProbe := os.Getenv("AGENT_HARNESS_NATIVE_RETRY_TEST") == "1"
+	var dispatchExecutable string
+	if retryProbe {
+		dispatchExecutable = codex
+	}
+	grant, err := db.IssueCoordinatorRuntimeGrant(plan.ProjectID, plan.MissionID, plan.SessionID, plan.Version, 2, dispatchExecutable, socket)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -161,7 +166,10 @@ func TestProvisionDelegatedReviewerThroughIsolatedSocket(t *testing.T) {
 	if err != nil || !editReplay.Replayed || editReplay.State != edit.State {
 		t.Fatalf("durable native Goal replay lost its result: %+v, %v", editReplay, err)
 	}
-	if os.Getenv("AGENT_HARNESS_NATIVE_QUEUE_TEST") == "1" {
+	if retryProbe {
+		t.Setenv("CODEX_HOME", home)
+		probeReviewerPrelaunchRetry(t, ctx, db, binding.Manifest, grant, first.NativeSessionID, lab)
+	} else if os.Getenv("AGENT_HARNESS_NATIVE_QUEUE_TEST") == "1" {
 		t.Setenv("CODEX_HOME", home)
 		queued, err := nativequeue.QueueAtSocket(ctx, codex, first.NativeSessionID,
 			"Disposable read-only delivery sentinel. No files should be changed.", socket)
@@ -184,4 +192,42 @@ func TestProvisionDelegatedReviewerThroughIsolatedSocket(t *testing.T) {
 	if err == nil || retiredRead.Observation != nil {
 		t.Fatalf("revoked grant received an in-flight native observation: %+v, %v", retiredRead, err)
 	}
+}
+
+func probeReviewerPrelaunchRetry(t *testing.T, ctx context.Context, db *store.Store, manifest Manifest, grant store.CoordinatorGrant, reviewer, lab string) {
+	t.Helper()
+	task, err := db.CoordinatorAdmitTask(grant, "retry-probe-task", "Disposable retry receipt sentinel", "TEST", core.RoleReviewer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignment, outbox, objective, err := db.ClaimAndQueueDelegatedTaskDirective(grant, task.ID, reviewer, task.Version, "retry-probe-first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, failedSend := nativequeue.Queue(ctx, filepath.Join(lab, "missing.exe"), reviewer, objective)
+	if !nativequeue.NotStarted(failedSend) {
+		t.Fatalf("expected a confirmed prelaunch failure, got %v", failedSend)
+	}
+	if err := db.RecordDefiniteDirectiveFailure(grant.ProjectID, assignment, outbox, failedSend); err != nil {
+		t.Fatal(err)
+	}
+	// Only the activation input is a fixture. The retry issues one actual native
+	// queue request against the empty disposable profile with inference disabled.
+	manifest.DispatchMode, manifest.RollbackOwner = "ACTIVE", "fixture operator;procedure=stop the disposable server"
+	manifest.CanaryVerified, manifest.TaskCanaryVerified = true, true
+	manifest.NativeDelivery, manifest.Scheduler = "PASS", "PASS"
+	const request = "retry-probe-second"
+	first, err := RetryDelegatedDirective(manifest, grant, outbox, request)
+	queuedID, _ := first["queued_message_id"].(string)
+	if err != nil || queuedID == "" || first["outbox_id"] != outbox || first["state"] != "SUBMITTED_UNKNOWN" || first["replayed"] != false {
+		t.Fatalf("native retry did not return the exact queue disposition: %v, %v", first, err)
+	}
+	replay, err := RetryDelegatedDirective(manifest, grant, outbox, request)
+	if err != nil || replay["replayed"] != true || replay["queued_message_id"] != queuedID || replay["task_id"] != task.ID {
+		t.Fatalf("native retry replay changed the effect: %v, %v", replay, err)
+	}
+	if _, err := RetryDelegatedDirective(manifest, grant, outbox, "retry-probe-extra"); err == nil {
+		t.Fatal("second retry was available after native queue acknowledged the reserved retry")
+	}
+	t.Logf("anonymous runtime acknowledged one retry for reviewer %s, outbox %s, queue %s; replay preserved the receipt", reviewer, outbox, queuedID)
 }
