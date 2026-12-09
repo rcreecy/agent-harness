@@ -88,3 +88,56 @@ func classifyNativeExecution(inspection nativecontrol.Inspection) string {
 		return "RUNTIME_UNCONFIRMED"
 	}
 }
+
+func unavailableNativeDispatchTarget(inspection nativecontrol.Inspection) string {
+	if inspection.State != nativecontrol.Observed || inspection.Thread == nil {
+		return "NATIVE_TARGET_UNCONFIRMED"
+	}
+	if inspection.Thread.Ephemeral {
+		return "NATIVE_TARGET_NOT_PERSISTENT"
+	}
+	if inspection.Thread.Status != "idle" && inspection.Thread.Status != "notLoaded" {
+		return classifyNativeExecution(inspection)
+	}
+	if inspection.Goal != nil {
+		switch inspection.Goal.Status {
+		case "active":
+			return "NATIVE_GOAL_ALREADY_ACTIVE"
+		case "usageLimited", "budgetLimited":
+			return "NATIVE_GOAL_LIMIT_REACHED"
+		case "blocked":
+			return "NATIVE_GOAL_BLOCKED"
+		}
+	}
+	return ""
+}
+
+type nativeDispatchTargetCheck struct {
+	SessionID   string
+	Reason      string
+	Observation *nativecontrol.Inspection
+}
+
+func selectNativeDispatchTarget(socketPath, workspace string, pool []string,
+	inspect func(context.Context, string, string, string) (nativecontrol.Inspection, error),
+) (nativeDispatchTargetCheck, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	checked := nativeDispatchTargetCheck{Reason: "NO_BOUND_NATIVE_WORKER_AVAILABLE"}
+	for _, session := range pool {
+		if ctx.Err() != nil {
+			break
+		}
+		observation, err := inspect(ctx, socketPath, workspace, session)
+		if err != nil {
+			return nativeDispatchTargetCheck{}, err
+		}
+		checked.Reason = unavailableNativeDispatchTarget(observation)
+		checked.Observation = &observation
+		if checked.Reason == "" {
+			checked.SessionID = session
+			return checked, nil
+		}
+	}
+	return checked, nil
+}

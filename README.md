@@ -66,7 +66,7 @@ For a bounded active-dispatch pass, admit one task and reconcile it through the 
 
 The pass atomically claims a READY task and creates its directive outbox entry, then queues one bounded native directive. Queue success remains `SUBMITTED_UNKNOWN` until native evidence is observed; queue failure becomes `UNKNOWN` and is not retried automatically.
 
-`task recover` is the only supported stale-assignment repair path. It quarantines the old assignment, marks matching directive effects `UNKNOWN`, records an audit event, and returns the task to `READY` with an incremented task version. It does not reclaim an unknown writer automatically.
+`task recover` requires operator confirmation that the exact prior writer has stopped. It quarantines the assignment and records recovery at a new task version. Cooperative-only work returns to `READY`. Prior native delivery leaves the task `BLOCKED` with the exact directive reference and a native repair requirement. Recording `RECONCILED_UNKNOWN` preserves uncertainty and does not release that hold.
 
 Record rollback authority before production-like activation:
 

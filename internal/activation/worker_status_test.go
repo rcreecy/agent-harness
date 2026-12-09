@@ -1,6 +1,7 @@
 package activation
 
 import (
+	"context"
 	"testing"
 
 	"agent-harness/internal/nativecontrol"
@@ -28,5 +29,39 @@ func TestWorkerExecutionClassificationUsesThreadActivity(t *testing.T) {
 				t.Fatalf("execution = %q; want %q", got, test.want)
 			}
 		})
+	}
+}
+
+func TestNativeDispatchRequiresConfirmedEligibleRuntime(t *testing.T) {
+	for _, test := range []struct{ state, thread, goal, want string }{
+		{"UNKNOWN", "idle", "paused", "NATIVE_TARGET_UNCONFIRMED"},
+		{"OBSERVED", "active", "paused", "OBSERVED_ACTIVE"},
+		{"OBSERVED", "idle", "active", "NATIVE_GOAL_ALREADY_ACTIVE"},
+		{"OBSERVED", "idle", "budgetLimited", "NATIVE_GOAL_LIMIT_REACHED"},
+		{"OBSERVED", "idle", "usageLimited", "NATIVE_GOAL_LIMIT_REACHED"},
+		{"OBSERVED", "idle", "blocked", "NATIVE_GOAL_BLOCKED"},
+		{"OBSERVED", "notLoaded", "paused", ""},
+		{"OBSERVED", "idle", "paused", ""},
+	} {
+		inspection := nativecontrol.Inspection{State: nativecontrol.State(test.state),
+			Thread: &nativecontrol.ThreadState{Status: test.thread}, Goal: &nativecontrol.GoalState{Status: test.goal}}
+		if got := unavailableNativeDispatchTarget(inspection); got != test.want {
+			t.Fatalf("dispatch decision for %+v = %q; want %q", test, got, test.want)
+		}
+	}
+}
+
+func TestNativeDispatchSkipsUnavailableWorkerForEligiblePeer(t *testing.T) {
+	checked, err := selectNativeDispatchTarget("fixture-socket", "fixture-workspace", []string{"limited", "eligible"},
+		func(_ context.Context, _, _, sessionID string) (nativecontrol.Inspection, error) {
+			goal := "paused"
+			if sessionID == "limited" {
+				goal = "budgetLimited"
+			}
+			return nativecontrol.Inspection{State: nativecontrol.Observed,
+				Thread: &nativecontrol.ThreadState{Status: "idle"}, Goal: &nativecontrol.GoalState{Status: goal}}, nil
+		})
+	if err != nil || checked.SessionID != "eligible" {
+		t.Fatalf("unavailable worker prevented unrelated eligible work: %+v, %v", checked, err)
 	}
 }

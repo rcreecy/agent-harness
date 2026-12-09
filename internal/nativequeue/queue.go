@@ -36,6 +36,23 @@ func (b *cappedBuffer) Write(p []byte) (int, error) {
 
 type Runner func(context.Context, string, []string) ([]byte, error)
 
+type notStartedError struct{ cause error }
+
+func (e notStartedError) Error() string { return e.cause.Error() }
+func (e notStartedError) Unwrap() error { return e.cause }
+
+// NotStarted reports whether the queue attempt failed before starting a local
+// command. A failure after launch cannot establish absence of a native effect.
+func NotStarted(err error) bool {
+	for err != nil {
+		if _, ok := err.(notStartedError); ok {
+			return true
+		}
+		err = errors.Unwrap(err)
+	}
+	return false
+}
+
 type Result struct {
 	QueuedID string `json:"queued_message_id,omitempty"`
 	Output   string `json:"output,omitempty"`
@@ -54,7 +71,7 @@ func Queue(ctx context.Context, codexPath, thread, message string) (Result, erro
 
 func QueueAtSocket(ctx context.Context, codexPath, thread, message, socketPath string) (Result, error) {
 	if err := nativecontrol.ValidateControlSocket(socketPath); err != nil {
-		return Result{}, err
+		return Result{}, notStartedError{cause: err}
 	}
 	return queueWithRunner(ctx, codexPath, thread, message, socketPath, runQueueCommand)
 }
@@ -64,7 +81,10 @@ func runQueueCommand(ctx context.Context, path string, args []string) ([]byte, e
 	var output cappedBuffer
 	cmd.Stdout = &output
 	cmd.Stderr = &output
-	err := cmd.Run()
+	if err := cmd.Start(); err != nil {
+		return nil, notStartedError{cause: err}
+	}
+	err := cmd.Wait()
 	if output.overflow {
 		return output.Bytes(), errors.New("native queue output exceeded bound")
 	}
@@ -82,10 +102,10 @@ func queueWithRunner(ctx context.Context, codexPath, thread, message, socketPath
 		defer cancel()
 	}
 	if strings.TrimSpace(codexPath) == "" || strings.TrimSpace(thread) == "" || strings.TrimSpace(message) == "" {
-		return Result{}, errors.New("codex path, thread and message are required")
+		return Result{}, notStartedError{cause: errors.New("codex path, thread and message are required")}
 	}
 	if len(message) > 2000 || !ValidThreadID(thread) {
-		return Result{}, errors.New("native queue requires a thread UUID and a bounded directive")
+		return Result{}, notStartedError{cause: errors.New("native queue requires a thread UUID and a bounded directive")}
 	}
 	args := []string{"queue", "--thread", thread, "--message", message}
 	if socketPath != "" {

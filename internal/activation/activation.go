@@ -883,9 +883,10 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 			continue
 		}
 		targetSession := coordinatorSession
+		var pool []string
 		if task.RequiredRole != "" && task.RequiredRole != core.RoleCoordinator {
 			if grant != nil && grant.NativeSocket != "" {
-				targetSession, err = db.UnassignedBoundNativeWorker(*grant, task.RequiredRole)
+				pool, err = db.UnassignedBoundNativeWorkers(*grant, task.RequiredRole)
 			} else {
 				targetSession, err = db.UnassignedNativeDispatchSessionForRole(m.ProjectID, task.RequiredRole)
 			}
@@ -894,7 +895,7 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 				continue
 			}
 		}
-		if requireNativeID && !nativequeue.ValidThreadID(targetSession) {
+		if requireNativeID && len(pool) == 0 && !nativequeue.ValidThreadID(targetSession) {
 			results = append(results, map[string]any{"task_id": task.ID, "state": "UNAVAILABLE", "error": "target is not enrolled with a native thread UUID"})
 			continue
 		}
@@ -906,9 +907,18 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 				return err
 			}
 			if grant != nil && grant.NativeSocket != "" {
-				if err := nativecontrol.ValidateControlSocket(grant.NativeSocket); err != nil {
+				if err := db.ValidateCoordinatorGrant(*grant); err != nil {
 					return err
 				}
+				checked, err := selectNativeDispatchTarget(grant.NativeSocket, m.ProjectRoot, pool, nativecontrol.Inspect)
+				if err != nil {
+					return err
+				}
+				if checked.SessionID == "" {
+					result = map[string]any{"task_id": task.ID, "state": "WAIT", "reason": checked.Reason, "native_observation": checked.Observation}
+					return nil
+				}
+				targetSession = checked.SessionID
 			}
 			var assignment core.Assignment
 			var outboxID, objective string
@@ -931,10 +941,18 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 			queueResult, queueErr := queue(ctx, codexPath, targetSession, directive)
 			cancel()
 			if queueErr != nil {
-				if stateErr := db.SetOutboxState(outboxID, "UNKNOWN"); stateErr != nil {
+				state := "UNKNOWN"
+				var stateErr error
+				if nativequeue.NotStarted(queueErr) {
+					state = "FAILED_DEFINITE"
+					stateErr = db.RecordDefiniteDirectiveFailure(m.ProjectID, assignment, outboxID, queueErr)
+				} else {
+					stateErr = db.SetOutboxState(outboxID, state)
+				}
+				if stateErr != nil {
 					return fmt.Errorf("queue outcome and outbox state are unresolved: %w", stateErr)
 				}
-				result = map[string]any{"task_id": task.ID, "assignment_id": assignment.ID, "outbox_id": outboxID, "state": "UNKNOWN", "error": queueErr.Error()}
+				result = map[string]any{"task_id": task.ID, "assignment_id": assignment.ID, "outbox_id": outboxID, "state": state, "error": queueErr.Error()}
 				stopAfter = true
 				return nil
 			}

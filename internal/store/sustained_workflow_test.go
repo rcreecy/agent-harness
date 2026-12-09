@@ -114,6 +114,7 @@ func TestSustainedWorkflowSimulatedRuntime(t *testing.T) {
 	}
 
 	decisions, attempts, handoffs := 0, 0, 0
+	interrupted := lanes[0][0]
 	active := map[string]core.Assignment{}
 	outboxIDs := map[string]bool{}
 	decide := func(want string) map[string]any {
@@ -136,15 +137,28 @@ func TestSustainedWorkflowSimulatedRuntime(t *testing.T) {
 		}
 		attempts++
 		worker := workers[task.RequiredRole]
-		a, outbox, _, err := db.ClaimAndQueueTaskDirective(task.ID, worker, project, last[task.ID].version, fmt.Sprintf("fixture-dispatch-%d", attempts))
-		if err != nil || a.SessionID != worker || outbox == "" || outboxIDs[outbox] {
+		request := fmt.Sprintf("fixture-dispatch-%d", attempts)
+		cooperative := taskID == interrupted.ID && last[task.ID].version == 1
+		var a core.Assignment
+		var outbox string
+		var err error
+		if cooperative {
+			a, err = db.ClaimIdempotentForProject(task.ID, project, worker, last[task.ID].version, request)
+		} else {
+			a, outbox, _, err = db.ClaimAndQueueTaskDirective(task.ID, worker, project, last[task.ID].version, request)
+		}
+		if err != nil || a.SessionID != worker || (!cooperative && outbox == "") || outboxIDs[outbox] {
 			t.Fatalf("fixture assignment or outbox conflict: %+v/%q, %v", a, outbox, err)
 		}
-		active[task.ID], outboxIDs[outbox] = a, true
+		active[task.ID] = a
 		observe()
 		if last[task.ID].state != core.Assigned {
 			t.Fatalf("task %s was not assigned", task.ID)
 		}
+		if cooperative {
+			return a
+		}
+		outboxIDs[outbox] = true
 		queued := fmt.Sprintf("fixture-native-message-%d", attempts)
 		if err := db.SetOutboxSubmittedUnknown(outbox, queued); err != nil {
 			t.Fatal(err)
@@ -196,7 +210,6 @@ func TestSustainedWorkflowSimulatedRuntime(t *testing.T) {
 	}
 	decide("WAIT")
 
-	interrupted := lanes[0][0]
 	old := active[interrupted.ID]
 	if err := db.RetireSession(project, old.SessionID); err != nil {
 		t.Fatal(err)
@@ -223,7 +236,7 @@ func TestSustainedWorkflowSimulatedRuntime(t *testing.T) {
 		t.Fatal("independent progress changed interrupted task ownership")
 	}
 	recovery, err := db.RecoverStaleAssignment(project, interrupted.ID, old.Generation, "operator confirms stopped writer in the simulated fixture")
-	if err != nil || recovery["assignment_state"] != "QUARANTINED" || recovery["unknown_outbox"] != 0 {
+	if err != nil || recovery["assignment_state"] != "QUARANTINED" || recovery["state"] != core.Ready || recovery["unknown_outbox"] != 0 {
 		t.Fatalf("fixture recovery = %+v, %v", recovery, err)
 	}
 	delete(active, interrupted.ID)
@@ -288,10 +301,10 @@ func TestSustainedWorkflowSimulatedRuntime(t *testing.T) {
 	wantTransitions := map[string]int{
 		"READY→ASSIGNED": 11, "ASSIGNED→VERIFYING": 10, "VERIFYING→ACCEPTED": 10, "PENDING→READY": 7, "ASSIGNED→READY": 1,
 	}
-	if !reflect.DeepEqual(transitions, wantTransitions) || attempts != 11 || len(outboxIDs) != 11 || decisions != 15 || handoffs != 10 || operatorApprovals != 1 {
+	if !reflect.DeepEqual(transitions, wantTransitions) || attempts != 11 || len(outboxIDs) != 10 || decisions != 15 || handoffs != 10 || operatorApprovals != 1 {
 		t.Fatalf("unexpected measured fixture results: transitions=%+v attempts=%d directives=%d decisions=%d handoffs=%d approvals=%d",
 			transitions, attempts, len(outboxIDs), decisions, handoffs, operatorApprovals)
 	}
-	t.Logf("SIMULATED RUNTIME: 39 observed task state transitions %+v; 15 reconciliation decisions; 11 unique directive intents; 10 handoffs; 1 fixture restart", transitions)
+	t.Logf("SIMULATED RUNTIME: 39 observed task state transitions %+v; 15 reconciliation decisions; 11 assignments (10 unique native directive intents and 1 cooperative interruption); 10 handoffs; 1 fixture restart", transitions)
 	t.Log("After setup, 3 simulated operator-authority actions (retire, recover confirmed-stopped writer, accept attested review); 0 routine human activations; 0 native calls. Scenario L still needs real runtime evidence.")
 }

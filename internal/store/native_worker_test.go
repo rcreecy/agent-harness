@@ -85,10 +85,11 @@ func TestBoundNativeDispatchSkipsOtherRuntimesAndUnresolvedGoals(t *testing.T) {
 	if err := s.ResumeDispatchWithManifest(grant.ProjectID, grant.SessionID, pausedGeneration, nil); err != nil {
 		t.Fatal(err)
 	}
-	selected, err := s.UnassignedBoundNativeWorker(grant, core.RoleReviewer)
-	if err != nil || selected != workerFixtureUUID {
-		t.Fatalf("resolved worker was not routed: %q, %v", selected, err)
+	pool, err := s.UnassignedBoundNativeWorkers(grant, core.RoleReviewer)
+	if err != nil || len(pool) != 1 || pool[0] != workerFixtureUUID {
+		t.Fatalf("resolved worker was not routed: %q, %v", pool, err)
 	}
+	selected := pool[0]
 	if assignment, _, _, err := s.ClaimAndQueueDelegatedTaskDirective(grant, task.ID, selected, task.Version, "resolved-goal"); err != nil || assignment.SessionID != selected {
 		t.Fatalf("could not assign to verified route: %v, %v", assignment, err)
 	}

@@ -44,19 +44,27 @@ func nativeGrantVersion(grant *CoordinatorGrant) int {
 	return 0
 }
 
-// UnassignedBoundNativeWorker matches only a reviewer observed by the native
-// runtime delegated in this grant.
-func (s *Store) UnassignedBoundNativeWorker(grant CoordinatorGrant, role string) (string, error) {
-	var sessionID string
-	err := s.db.QueryRow(`SELECT s.id FROM sessions s JOIN native_worker_provisions p ON `+observedNativeWorkerBinding+`
+// UnassignedBoundNativeWorkers returns the bounded pool observed by the runtime
+// delegated in this grant. Current activity is checked by the actuator.
+func (s *Store) UnassignedBoundNativeWorkers(grant CoordinatorGrant, role string) ([]string, error) {
+	rows, err := s.db.Query(`SELECT s.id FROM sessions s JOIN native_worker_provisions p ON `+observedNativeWorkerBinding+`
 		WHERE s.project_id=? AND s.role=? AND s.status='ENROLLED' AND p.mission_id=? AND p.grant_version=? AND p.coordinator_session_id=?
 		AND `+noUnresolvedNativeGoalForRoute+`
 		AND NOT EXISTS(SELECT 1 FROM assignments a WHERE a.session_id=s.id AND a.state IN ('CLAIMED','ACTIVE','HANDOFF'))
-		ORDER BY s.created_at,s.id LIMIT 1`, grant.ProjectID, role, grant.MissionID, grant.Version, grant.SessionID).Scan(&sessionID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", errors.New("no available worker for the role in the delegated native runtime")
+		ORDER BY s.created_at,s.id LIMIT ?`, grant.ProjectID, role, grant.MissionID, grant.Version, grant.SessionID, nativeWorkerAttemptLimit)
+	if err != nil {
+		return nil, err
 	}
-	return sessionID, err
+	defer rows.Close()
+	var pool []string
+	for rows.Next() {
+		var session string
+		if err := rows.Scan(&session); err != nil {
+			return nil, err
+		}
+		pool = append(pool, session)
+	}
+	return pool, rows.Err()
 }
 
 // NativeWorkerReservation records one authorized provisioning attempt. Fresh

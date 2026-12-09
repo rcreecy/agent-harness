@@ -39,9 +39,9 @@ Transport supplies its observed caller/session binding separately from payload; 
 | `agent-harness session enroll ...` | Explicit operator enrollment of observed native session and allowed role; reconcile actual runtime identity before use |
 | `session_register` | Cooperative provisional session/role registration; never authenticates identity or grants production trust |
 | `agent-harness reconcile --project <id> --trigger <id>` | Bounded idempotent pass; no new grant; manual or verified scheduler-triggered |
-| `agent-harness task recover ... --confirm` | Explicit operator recovery of a confirmed-stopped stale assignment; quarantine, mark external effects unknown, and requeue at a new task version |
+| `agent-harness task recover ... --confirm` | Explicit recovery of a confirmed-stopped stale assignment. Quarantine the current owner and increment the task version. Cooperative-only work becomes READY. Native work with prior delivery remains BLOCKED pending specific repair evidence. |
 | `agent-harness task writer-status ...` | Read-only assignment writer identity/process correlation; missing or stale identity remains UNKNOWN and never authorizes recovery |
-| `agent-harness outbox reconcile ... --confirm` | Explicit operator disposition for an UNKNOWN effect; records `RECONCILED_UNKNOWN` without retrying, marking delivery, or requeueing |
+| `agent-harness outbox reconcile ... --confirm` | Explicit operator disposition for an unresolved effect. Records `RECONCILED_UNKNOWN` and preserves its prior state. The disposition supplies neither a delivery receipt nor native repair clearance. |
 | `agent-harness hook <event>` | Read documented hook input from stdin, bounded parse, validate and emit event; return native documented response shape; no arbitrary command execution |
 | `agent-harness mcp --project <id>` | stdio MCP server with local IPC client; scoped to explicit project, no TCP |
 | `agent-harness backup/restore ...` | Explicit local operator workflow, verify backup and dry-run restore; destructive restore requires authorization |

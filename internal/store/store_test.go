@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -865,7 +866,7 @@ func TestRoleRoutingPrefersEnrolledOverProvisional(t *testing.T) {
 	}
 }
 
-func TestRecoverStaleAssignmentQuarantinesAndRequeues(t *testing.T) {
+func TestRecoverStaleNativeAssignmentQuarantinesAndHolds(t *testing.T) {
 	s, err := Open(t.TempDir() + "\\recovery.db")
 	if err != nil {
 		t.Fatal(err)
@@ -878,7 +879,7 @@ func TestRecoverStaleAssignmentQuarantinesAndRequeues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, _, _, err := s.ClaimAndQueueTaskDirective(task.ID, "worker", "project", 1, "recovery-test")
+	a, outbox, _, err := s.ClaimAndQueueTaskDirective(task.ID, "worker", "project", 1, "recovery-test")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -886,8 +887,18 @@ func TestRecoverStaleAssignmentQuarantinesAndRequeues(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result["state"] != core.Ready || result["assignment_state"] != "QUARANTINED" || result["unknown_outbox"] != 1 {
+	if result["state"] != core.Blocked || result["assignment_state"] != "QUARANTINED" || result["unknown_outbox"] != 1 {
 		t.Fatalf("unexpected recovery: %#v", result)
+	}
+	if got := result["native_effect"]; got != (nativeRecoveryEffect{OutboxID: outbox, State: "UNKNOWN", AssignmentID: a.ID, Generation: a.Generation}) {
+		t.Fatalf("recovery did not identify the exact native effect: %+v", got)
+	}
+	status, err := s.StatusForProject(task.ID, "project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if blocker, ok := status["blocker"].(*TaskBlocker); !ok || blocker.Cause != nativeRecoveryCause || !strings.Contains(blocker.Detail, outbox) {
+		t.Fatalf("readback did not surface the repair hold: %+v", status)
 	}
 	report, err := s.ReconcileReport("project", t.TempDir())
 	if err != nil {
@@ -897,11 +908,14 @@ func TestRecoverStaleAssignmentQuarantinesAndRequeues(t *testing.T) {
 		t.Fatalf("directive was not marked unknown: %#v", report)
 	}
 	ready, err := s.ReadyTasksForSession("project", "worker", 1)
-	if err != nil || len(ready) != 1 || ready[0].Version != 3 {
-		t.Fatalf("requeued task not visible at fenced version: %#v %v", ready, err)
+	if err != nil || len(ready) != 0 {
+		t.Fatalf("repair-held task was visible for claim: %#v %v", ready, err)
 	}
-	if _, err := s.ClaimIdempotentForProject(task.ID, "project", "worker", 3, "recovery-reclaim"); err != nil {
-		t.Fatal(err)
+	if _, err := s.ClaimIdempotentForProject(task.ID, "project", "worker", 3, "recovery-reclaim"); err == nil {
+		t.Fatal("repair-held task was claimed")
+	}
+	if _, err := s.UnblockTask("project", task.ID, 3, "a generic unblock must not authorize repair"); !errors.Is(err, errNativeRepairRequired) {
+		t.Fatalf("generic unblock did not reject native history: %v", err)
 	}
 }
 

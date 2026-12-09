@@ -111,6 +111,9 @@ func (s *Store) unblockTask(projectID, taskID string, expectedVersion int, resol
 	if err != nil {
 		return nil, err
 	}
+	if err := requireNativeRepairClearance(tx, taskID); err != nil {
+		return nil, err
+	}
 	blocker, err := readTaskBlocker(tx, taskID)
 	if err != nil {
 		return nil, err
