@@ -102,3 +102,9 @@ native console helper exited before readiness (exit 1)
 isolated Queue/MCP test ended unsuccessfully: exit status 1
 --- FAIL: TestProductiveHarnessTask (2.03s)
 ```
+
+## NC-14 — Standalone verification command sandbox
+
+`python scripts/probe-native-control.py --verify-command-sandbox` ran against Windows Codex `0.174.0-alpha.17` with an unauthenticated temporary profile over stdio. `windowsSandbox/readiness` returned `notConfigured`. A fixed `cmd.exe /d /c exit 7` command requested a read-only sandbox with network access disabled and returned exit code 7. A second command with the same policy returned 0 and created the disposable workspace marker. No thread event occurred. The app server exited normally, its temporary profile and marker were removed, and the probe exited 1 because read-only enforcement failed.
+
+`command/exec` supplies a direct result without model inference. The tested Windows configuration did not enforce the requested write restriction. A production command collector needs an explicitly authorized, configured sandbox with a passing enforcement probe and an operator-approved verification recipe. The probe made no sandbox or global configuration change. [Codex App Server command execution](https://learn.chatgpt.com/docs/app-server#command-execution)

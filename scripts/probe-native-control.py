@@ -1,5 +1,6 @@
-"""Observe native Codex thread and Goal RPCs in an empty, unauthenticated home."""
+"""Observe native Codex control RPCs in an empty, unauthenticated home."""
 
+import argparse
 import contextlib
 import json
 import os
@@ -88,17 +89,21 @@ class Probe:
 @contextlib.contextmanager
 def connect(codex, root, repo, deadline, account_checks):
     state = root / "codex"
+    app_data = root / "host-local"
+    state.mkdir(exist_ok=True)
+    app_data.mkdir(exist_ok=True)
     # Inherit operating-system essentials only. Codex uses its documented
     # process-local home and file credential store, both empty at startup.
     allowed = {"SYSTEMROOT", "WINDIR", "COMSPEC", "PATH", "PATHEXT"}
     env = {key: value for key, value in os.environ.items() if key.upper() in allowed}
-    env.update(CODEX_HOME=str(state), TEMP=str(root), TMP=str(root))
+    env.update(CODEX_HOME=str(state), LOCALAPPDATA=str(app_data), APPDATA=str(app_data), TEMP=str(root), TMP=str(root))
     command = [
         codex, "app-server", "--listen", "stdio://",
         "--disable", "apps", "--disable", "hooks", "--disable", "plugins",
         "-c", 'cli_auth_credentials_store="file"',
         # Active Goals can initiate turns. TCP port zero cannot serve requests.
         "-c", 'openai_base_url="http://127.0.0.1:0/v1"',
+        "-c", 'chatgpt_base_url="http://127.0.0.1:0/backend-api/"',
     ]
     with subprocess.Popen(
         command, cwd=repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -202,10 +207,53 @@ def verify(report):
         raise RuntimeError("failed probe checks: " + ", ".join(failures))
 
 
+def probe_windows_command_sandbox(codex):
+    if os.name != "nt":
+        raise SystemExit("this probe requires the Windows Codex runtime")
+    cmd = str((Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe").resolve(strict=True))
+    accounts = []
+    with tempfile.TemporaryDirectory(prefix="ah-v-") as temporary:
+        root = Path(temporary).resolve()
+        repo = root / "repo"
+        repo.mkdir()
+        marker = repo / "read-only-fixture.txt"
+        with connect(codex, root, repo, time.monotonic() + 20, accounts) as client:
+            readiness = client.rpc("windowsSandbox/readiness", allow_error=True)
+            policy = {"type": "readOnly", "networkAccess": False}
+            exit_probe = client.rpc("command/exec", allow_error=True, command=[cmd, "/d", "/c", "exit", "7"],
+                                    cwd=str(repo), sandboxPolicy=policy, timeoutMs=4000)
+            write_probe = client.rpc("command/exec", allow_error=True,
+                                     command=[cmd, "/d", "/c", "echo fixture>read-only-fixture.txt"],
+                                     cwd=str(repo), sandboxPolicy=policy, timeoutMs=4000)
+            report = {
+                "windows_sandbox_status": readiness.get("status", "unknown"),
+                "exit_probe_code": exit_probe.get("exitCode"),
+                "exit_probe_rpc_error": exit_probe.get("error"),
+                "write_probe_code": write_probe.get("exitCode"),
+                "write_probe_rpc_error": write_probe.get("error"),
+                "write_observed": marker.is_file(),
+                "account_checks": accounts,
+                "thread_event_count": len(client.events),
+            }
+    report["temporary_root_removed"] = not root.exists()
+    print(json.dumps(report, indent=2, sort_keys=True))
+    if (report["windows_sandbox_status"] != "ready" or report["exit_probe_code"] != 7
+            or report["write_observed"] or report["write_probe_code"] in (None, 0)
+            or report["thread_event_count"] != 0 or not report["temporary_root_removed"]):
+        raise SystemExit("read-only command verification did not pass on this runtime")
+
+
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--verify-command-sandbox", action="store_true",
+                        help="check exit status and read-only enforcement for Windows command/exec")
+    args = parser.parse_args()
     codex = shutil.which("codex")
     if not codex:
         raise RuntimeError("codex must be on PATH")
+    if args.verify_command_sandbox:
+        probe_windows_command_sandbox(codex)
+        return
     report = {
         "version": subprocess.check_output([codex, "--version"], text=True, timeout=5).strip(),
         "account_checks": [],
