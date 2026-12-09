@@ -51,8 +51,8 @@ func TestProductiveHarnessTask(t *testing.T) {
 		t.Skip("signed-in Harness Queue/MCP test requires explicit opt-in and a disposable authenticated profile")
 	}
 	preflight := os.Getenv(productiveTaskPreflight)
-	if preflight != "" && preflight != "anonymous" && preflight != "anonymous-tui" && preflight != "signed-in" {
-		t.Fatal("MCP preflight must be anonymous, anonymous-tui or signed-in")
+	if preflight != "" && preflight != "anonymous" && preflight != "anonymous-tui" && preflight != "signed-in" && preflight != "signed-in-terminal" {
+		t.Fatal("unsupported disposable MCP preflight")
 	}
 	trialSetting := os.Getenv(productiveTaskApprovalTrial)
 	if trialSetting != "" && (trialSetting != "1" || preflight != "") {
@@ -96,7 +96,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			"AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE="+profile,
 			"AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX="+os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX"),
 			"AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS="+os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"))
-		if approvalTrial {
+		if approvalTrial || preflight == "signed-in-terminal" {
 			// The test's diagnostics are redirected by the launcher. The TUI
 			// uses explicit input and display handles on the attached terminal.
 			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
@@ -142,9 +142,15 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	}
 	t.Cleanup(func() {
 		if samePath(filepath.Dir(lab), os.TempDir()) && strings.HasPrefix(filepath.Base(lab), "ahp-") {
-			if err := os.RemoveAll(lab); err != nil {
-				t.Error("disposable Queue/MCP lab cleanup failed")
+			for attempt := range 6 {
+				if err := os.RemoveAll(lab); err == nil {
+					return
+				}
+				if attempt < 5 {
+					time.Sleep(200 * time.Millisecond)
+				}
 			}
+			t.Errorf("disposable Queue/MCP lab cleanup failed for %s", lab)
 		}
 	})
 	workspace, socketDir, appData := filepath.Join(lab, "repo"), filepath.Join(lab, "s"), filepath.Join(lab, "appdata")
@@ -287,6 +293,20 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	t.Logf("observed disposable reviewer %s and the exact project Harness MCP server (%s)", reviewer.NativeSessionID, observer.discovery)
 	if preflight == "anonymous-tui" {
 		probeProductiveReviewerTUI(t, codex, socket, workspace, profile, appData, lab, reviewer.NativeSessionID)
+	}
+	if preflight == "signed-in-terminal" {
+		probeDirectReviewerTerminal(t, ctx, codex, socket, workspace, profile, appData, lab, reviewer.NativeSessionID)
+		var latest struct{ Data []json.RawMessage }
+		if err := observer.call(ctx, "thread/turns/list", map[string]any{
+			"threadId": reviewer.NativeSessionID, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded",
+		}, &latest); err != nil || latest.Data == nil || len(latest.Data) != 0 {
+			t.Fatal("native readiness trial could not confirm an empty reviewer turn history")
+		}
+		inspection, err := nativecontrol.Inspect(ctx, socket, workspace, reviewer.NativeSessionID)
+		if err != nil || inspection.State != nativecontrol.Observed || inspection.Thread == nil || inspection.Thread.Status != "idle" ||
+			inspection.Goal == nil || inspection.Goal.Status != "paused" || inspection.Goal.TokensUsed != 0 {
+			t.Fatalf("native readiness trial could not confirm the paused no-usage reviewer: %+v %v", inspection, err)
+		}
 	}
 	if preflight != "" {
 		t.Log("preflight stopped before admitting or dispatching any model turn; this generated workspace is cleaned up")
@@ -510,6 +530,15 @@ func verifyProductiveReviewerTUI(ready productiveTUIReadiness, job windows.Handl
 }
 
 func productiveReviewerTerminalConfig(codex, socket, workspace, profile, appData, lab, threadID string, anonymous bool) ([]uint16, []uint16, error) {
+	command, err := windows.UTF16FromString(windows.ComposeCommandLine(productiveReviewerTerminalArgs(codex, socket, workspace, threadID, anonymous)))
+	if err != nil {
+		return nil, nil, err
+	}
+	block, err := productiveTaskEnvironmentBlock(productiveReviewerEnvironment(profile, appData, lab))
+	return command, block, err
+}
+
+func productiveReviewerTerminalArgs(codex, socket, workspace, threadID string, anonymous bool) []string {
 	args := []string{codex, "--remote", "unix://" + socket,
 		"-c", fmt.Sprintf(`projects={%q={trust_level="trusted"}}`, workspace),
 		"-c", `forced_login_method="chatgpt"`, "-c", `cli_auth_credentials_store="file"`,
@@ -518,13 +547,7 @@ func productiveReviewerTerminalConfig(codex, socket, workspace, profile, appData
 	if anonymous {
 		args = append(args, "-c", `openai_base_url="http://127.0.0.1:0/v1"`, "-c", `chatgpt_base_url="http://127.0.0.1:0/backend-api/"`)
 	}
-	args = append(args, "resume", threadID)
-	command, err := windows.UTF16FromString(windows.ComposeCommandLine(args))
-	if err != nil {
-		return nil, nil, err
-	}
-	block, err := productiveTaskEnvironmentBlock(productiveReviewerEnvironment(profile, appData, lab))
-	return command, block, err
+	return append(args, "resume", threadID)
 }
 
 func productiveReviewerEnvironment(profile, appData, lab string) []string {
