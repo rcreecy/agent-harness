@@ -40,6 +40,7 @@ const productiveTaskPreflight = "AGENT_HARNESS_PRODUCTIVE_MCP_PREFLIGHT"
 const productiveTaskApprovalTrial = "AGENT_HARNESS_PRODUCTIVE_MCP_APPROVAL_TRIAL"
 const productiveTaskConsoleHelper = "AGENT_HARNESS_PRODUCTIVE_MCP_CONSOLE_HELPER"
 const productiveTaskReadyFile = "AGENT_HARNESS_PRODUCTIVE_MCP_READY_FILE"
+const productiveTaskArtifactGit = "AGENT_HARNESS_PRODUCTIVE_MCP_ARTIFACT_GIT"
 
 // TestProductiveHarnessTask requires separate authorization for one reviewer
 // turn and trust for its one disposable generated project MCP registration.
@@ -61,6 +62,9 @@ func TestProductiveHarnessTask(t *testing.T) {
 	}
 	approvalTrial := trialSetting != ""
 	directTrial := trialSetting == "direct"
+	if os.Getenv(productiveTaskArtifactGit) != "" && !directTrial && preflight != "anonymous" {
+		t.Fatal("artifact continuation requires anonymous preflight or the direct native approval trial")
+	}
 	if os.Getenv(productiveTaskProcess) != "1" {
 		if approvalTrial && !directTrial && os.Getenv("WT_SESSION") == "" {
 			t.Fatal("run the native approval trial inside the operator-visible Windows Terminal session")
@@ -96,6 +100,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			productiveTaskPreflight+"="+preflight,
 			productiveTaskApprovalTrial+"="+trialSetting,
 			productiveTaskReadyFile+"="+os.Getenv(productiveTaskReadyFile),
+			productiveTaskArtifactGit+"="+os.Getenv(productiveTaskArtifactGit),
 			"AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE="+profile,
 			"AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX="+os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX"),
 			"AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS="+os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"))
@@ -209,6 +214,14 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if errors.Join(err, config.Close()) != nil {
 		t.Fatal("could not restrict the disposable MCP catalog to the four authorized tools")
 	}
+	artifactGit := os.Getenv(productiveTaskArtifactGit)
+	var artifactRevision, artifactDigest string
+	trustedProjects := fmt.Sprintf(`%q={trust_level="trusted"}`, workspace)
+	if artifactGit != "" {
+		artifactRevision, artifactDigest = prepareProductiveArtifact(t, ctx, artifactGit, workspace)
+		coordinatorWorkspace := filepath.Join(manifest.StateRoot, "coordinator-2")
+		trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, coordinatorWorkspace)
+	}
 	socket := filepath.Join(socketDir, "a.sock")
 	args := []string{"app-server", "--listen", "unix://" + socket,
 		"--disable", "apps", "--disable", "plugins", "--disable", "hooks", "-c", `cli_auth_credentials_store="file"`,
@@ -216,7 +229,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		"-c", `web_search="disabled"`, "-c", `project_doc_max_bytes=0`,
 		// A TOML inline table preserves the exact Windows path as one key. The
 		// CLI's dotted key handling can split or retain quotes in path segments.
-		"-c", fmt.Sprintf(`projects={%q={trust_level="trusted"}}`, workspace)}
+		"-c", "projects={" + trustedProjects + "}"}
 	if productiveTaskAnonymous(preflight) {
 		args = append(args, "-c", `openai_base_url="http://127.0.0.1:0/v1"`, "-c", `chatgpt_base_url="http://127.0.0.1:0/backend-api/"`)
 	}
@@ -281,11 +294,30 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if _, err := db.CoordinatorInitializeMission(plan, "lab-plan", "Verify one disposable signed-in reviewer receipt and handoff"); err != nil {
 		t.Fatal(err)
 	}
-	grant, err := db.IssueCoordinatorRuntimeGrant(plan.ProjectID, plan.MissionID, plan.SessionID, plan.Version, 1, codex, socket)
+	fixture := binding.Manifest
+	fixture.DispatchMode, fixture.RollbackOwner = "ACTIVE", "fixture operator;procedure=stop the disposable server"
+	fixture.CanaryVerified, fixture.TaskCanaryVerified = true, true
+	fixture.NativeDelivery, fixture.Scheduler = "PASS", "PASS"
+	// The artifact mode exercises the actual coordinator executable and MCP
+	// entry point. Only its disposable activation prerequisites are fixtures.
+	var grant store.CoordinatorGrant
+	var control *productiveTaskObserver
+	if artifactGit == "" {
+		grant, err = db.IssueCoordinatorRuntimeGrant(plan.ProjectID, plan.MissionID, plan.SessionID, plan.Version, 1, codex, socket)
+	} else {
+		grant = prepareProductiveArtifactGrant(t, ctx, harness, codex, socket, artifactGit, fixture, plan)
+		control = connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), productiveTaskAnonymous(preflight))
+		t.Logf("native MCP caller %s accessed the workspace delegated to coordinator %s", control.threadID, grant.SessionID)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
-	reviewer, err := ProvisionDelegatedReviewer(binding, grant, "lab-reviewer")
+	var reviewer store.NativeWorkerReservation
+	if control == nil {
+		reviewer, err = ProvisionDelegatedReviewer(binding, grant, "lab-reviewer")
+	} else {
+		err = callProductiveCoordinator(ctx, control, "coordinator_provision_reviewer", map[string]string{"request_id": "lab-reviewer"}, &reviewer)
+	}
 	if err != nil || reviewer.State != store.NativeWorkerObserved || reviewer.NativeSessionID == coordinator.ThreadID {
 		t.Fatal("bound read-only reviewer provision not observed")
 	}
@@ -313,7 +345,16 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if len(objective) > 500 {
 		t.Fatal("reviewer objective exceeds the product dispatch limit")
 	}
-	task, err := db.CoordinatorAdmitTask(grant, "lab-admit", objective, "TEST", core.RoleReviewer, nil)
+	var task, dependent core.Task
+	if control == nil {
+		task, err = db.CoordinatorAdmitTask(grant, "lab-admit", objective, "TEST", core.RoleReviewer, nil)
+	} else {
+		_, task, err = db.AdmitCommittedArtifactTask(grant.ProjectID, grant.MissionID, objective, core.RoleReviewer,
+			productiveArtifactPath, artifactDigest, nil)
+		if err == nil {
+			_, dependent, err = db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "Dependent verification fixture", "TEST", core.RoleReviewer, []string{task.ID})
+		}
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,14 +388,15 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		observer.approval = &productiveTaskApproval{terminal: terminal, pending: map[string]string{}, observed: map[string]bool{}}
 	}
 	// Exercise dispatch through the production selector, durable outbox, and
-	// QueueAtSocket. These manifest fields are in-memory test prerequisites.
+	// QueueAtSocket. The activation manifest fields are test prerequisites.
 	// The test neither configures a scheduler nor verifies activation canaries.
-	fixture := binding.Manifest
-	fixture.DispatchMode, fixture.RollbackOwner = "ACTIVE", "fixture operator;procedure=stop the disposable server"
-	fixture.CanaryVerified, fixture.TaskCanaryVerified = true, true
-	fixture.NativeDelivery, fixture.Scheduler = "PASS", "PASS"
-	t.Log("dispatch uses an in-memory activation-gate fixture; scheduler and canaries are outside this probe")
-	delivery, err := ContinueDelegatedMission(fixture, grant, "lab-send-once")
+	t.Log("dispatch uses fixture activation gates; scheduler and canaries are outside this probe")
+	var delivery map[string]any
+	if control == nil {
+		delivery, err = ContinueDelegatedMission(fixture, grant, "lab-send-once")
+	} else {
+		err = callProductiveCoordinator(ctx, control, "coordinator_reconcile", map[string]string{"request_id": "lab-send-once"}, &delivery)
+	}
 	if err != nil {
 		t.Fatalf("one bounded product dispatch did not return a disposition: %v", err)
 	}
@@ -393,6 +435,9 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		observer.completed.ID, evidenceID)
 	if observer.usage != nil {
 		t.Logf("observed exact-turn model usage totalTokens=%d inputTokens=%d outputTokens=%d", *observer.usage.Total, *observer.usage.Input, *observer.usage.Output)
+	}
+	if control != nil {
+		verifyProductiveArtifactAndDependency(t, ctx, db, binding.Database, control, grant, task.ID, dependent.ID, status, artifactRevision, artifactDigest, evidenceID)
 	}
 }
 

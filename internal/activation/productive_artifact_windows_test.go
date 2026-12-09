@@ -1,0 +1,159 @@
+//go:build windows
+
+package activation
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"agent-harness/internal/core"
+	"agent-harness/internal/nativecontrol"
+	"agent-harness/internal/store"
+)
+
+const productiveArtifactPath = "review-fixture.txt"
+
+func prepareProductiveArtifact(t *testing.T, ctx context.Context, git, workspace string) (string, string) {
+	t.Helper()
+	if err := nativecontrol.ValidateExecutable(git); err != nil {
+		t.Fatal(err)
+	}
+	gitRun := func(args ...string) string {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, git, args...)
+		cmd.Dir = workspace
+		cmd.Env = append(productiveTaskOSEnv(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull,
+			"GIT_ATTR_NOSYSTEM=1", "GIT_ALLOW_PROTOCOL=", "TEMP="+os.TempDir(), "TMP="+os.TempDir())
+		output, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("disposable Git fixture %s failed: %v (%s)", args[0], err, output)
+		}
+		return strings.TrimSpace(string(output))
+	}
+	gitRun("init", "--quiet", "--template=")
+	content := []byte("Agent Harness independent committed evidence fixture\n")
+	if err := os.WriteFile(filepath.Join(workspace, productiveArtifactPath), content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	gitRun("add", "--", productiveArtifactPath)
+	gitRun("-c", "user.name=Agent Harness Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false", "commit", "--quiet", "-m", "Prepare independent fixture")
+	return gitRun("rev-parse", "HEAD"), fmt.Sprintf("%x", sha256.Sum256(content))
+}
+
+func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, codex, socket, git string, manifest Manifest, plan store.CoordinatorGrant) store.CoordinatorGrant {
+	t.Helper()
+	if err := writeManifest(filepath.Join(manifest.StateRoot, "manifest.json"), manifest); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, harness, "coordinator", "enable", "--project-root", manifest.ProjectRoot,
+		"--mission", plan.MissionID, "--expected-version", fmt.Sprint(plan.Version), "--max-concurrency", "1", "--dispatch-codex", codex,
+		"--worker-socket", socket, "--artifact-git", git, "--confirm")
+	cmd.Dir = manifest.ProjectRoot
+	output, err := cmd.Output()
+	var response struct {
+		Grant store.CoordinatorGrant
+	}
+	if err != nil || json.Unmarshal(output, &response) != nil || !response.Grant.Active || response.Grant.MissionID != plan.MissionID ||
+		response.Grant.ProjectID != plan.ProjectID || response.Grant.Version != plan.Version+1 || response.Grant.SessionID != plan.SessionID ||
+		response.Grant.NativeSocket != socket || response.Grant.CodexExecutable != codex || response.Grant.ArtifactGitExecutable != git {
+		t.Fatalf("disposable artifact grant was not confirmed: %v", err)
+	}
+	return response.Grant
+}
+
+func connectProductiveArtifactCoordinator(t *testing.T, ctx context.Context, socket, profile, workspace string, anonymous bool) *productiveTaskObserver {
+	t.Helper()
+	control, err := connectProductiveTaskObserver(ctx, socket, profile, anonymous)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = control.conn.CloseNow() })
+	var result struct {
+		Thread                            productiveTaskThread
+		ApprovalPolicy, ApprovalsReviewer string
+		Sandbox                           struct {
+			Type          string
+			NetworkAccess bool
+		}
+	}
+	if err := control.call(ctx, "thread/start", map[string]any{
+		"cwd": workspace, "sandbox": "read-only", "approvalPolicy": "on-request", "approvalsReviewer": "user", "ephemeral": true,
+	}, &result); err != nil || result.Thread.ID == "" || !samePath(result.Thread.CWD, workspace) || result.Thread.Status.Type != "idle" ||
+		result.Thread.Ephemeral == nil || !*result.Thread.Ephemeral || len(result.Thread.Turns) != 0 || result.ApprovalPolicy != "on-request" ||
+		result.ApprovalsReviewer != "user" || result.Sandbox.Type != "readOnly" || result.Sandbox.NetworkAccess {
+		t.Fatalf("native coordinator fixture did not start in the delegated workspace: %v", err)
+	}
+	control.threadID = result.Thread.ID
+	return control
+}
+
+func callProductiveCoordinator(ctx context.Context, control *productiveTaskObserver, tool string, args any, target any) error {
+	var result struct {
+		IsError bool
+		Content []struct{ Type, Text string }
+	}
+	if err := control.call(ctx, "mcpServer/tool/call", map[string]any{
+		"threadId": control.threadID, "server": "agent_harness_control", "tool": tool, "arguments": args,
+	}, &result); err != nil {
+		return fmt.Errorf("native coordinator %s: %w", tool, err)
+	}
+	if result.IsError || len(result.Content) != 1 || result.Content[0].Type != "text" || json.Unmarshal([]byte(result.Content[0].Text), target) != nil {
+		return fmt.Errorf("native coordinator %s returned no valid result", tool)
+	}
+	return nil
+}
+
+func verifyProductiveArtifactAndDependency(t *testing.T, ctx context.Context, db *store.Store, database string, control *productiveTaskObserver,
+	grant store.CoordinatorGrant, taskID, dependentID string, handoff map[string]any, revision, digest, claimID string,
+) {
+	t.Helper()
+	if status, err := db.StatusForProject(dependentID, grant.ProjectID); err != nil || status["state"] != core.Pending {
+		t.Fatal("worker claim released its dependent before independent acceptance")
+	}
+	if _, ok := handoff["version"].(int); !ok {
+		t.Fatal("handoff version unavailable")
+	}
+	var verified struct {
+		State, Revision, SHA256, Assurance string
+		EvidenceID                         string `json:"evidence_id"`
+	}
+	err := callProductiveCoordinator(ctx, control, "coordinator_verify_artifact", map[string]any{
+		"task_id": taskID, "expected_version": handoff["version"], "revision": revision,
+	}, &verified)
+	if err != nil || verified.State != core.Accepted || verified.Revision != revision || verified.SHA256 != digest ||
+		verified.Assurance != "OBSERVED" || verified.EvidenceID == "" || verified.EvidenceID == claimID {
+		t.Fatalf("independent Git acceptance was not confirmed: %+v, %v", verified, err)
+	}
+	readOnly, err := store.OpenReadOnly(database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readOnly.Close()
+	after, err := readOnly.StatusForProject(taskID, grant.ProjectID)
+	next, nextErr := readOnly.StatusForProject(dependentID, grant.ProjectID)
+	if err != nil || nextErr != nil || after["state"] != core.Accepted || next["state"] != core.Ready {
+		t.Fatal(errors.Join(err, nextErr, errors.New("durable accepted task and released dependent were not confirmed")))
+	}
+	var acceptance struct {
+		Status, Revision string
+		EvidenceID       string `json:"evidence_id"`
+		Assurance        string `json:"decision_assurance"`
+		Source           string `json:"evidence_source"`
+	}
+	rawAcceptance, err := json.Marshal(after["acceptance"])
+	if err != nil || json.Unmarshal(rawAcceptance, &acceptance) != nil || acceptance.Status != "RECORDED" ||
+		acceptance.EvidenceID != verified.EvidenceID || acceptance.Revision != revision ||
+		acceptance.Assurance != "OBSERVED" || acceptance.Source != "LOCAL" {
+		t.Fatalf("durable acceptance does not match the native verification result: %+v, %v", acceptance, err)
+	}
+	t.Logf("native MCP caller %s in the workspace delegated to coordinator %s verified revision %s with independent evidence %s and released dependent %s",
+		control.threadID, grant.SessionID, revision, verified.EvidenceID, dependentID)
+}
