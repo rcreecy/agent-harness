@@ -92,56 +92,61 @@ func TestInterruptTurnThroughIsolatedSocket(t *testing.T) {
 	defer conn.CloseNow()
 	setup := newSocketRPC(ctx, conn)
 	threadID := provisionTestThread(t, setup, home, root)
-	peerID, err := startInertPeer(setup, root)
+	peerConn, err := dialControlSocket(ctx, socketPath)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result, err := SetPausedGoal(ctx, socketPath, root, threadID, "Disposable interruption probe", 100); err != nil || result.State != Observed {
+	defer peerConn.CloseNow()
+	peerSetup := newSocketRPC(ctx, peerConn)
+	peerID := provisionTestThread(t, peerSetup, home, root)
+	active := startInertTurn(t, ctx, setup, socketPath, root, threadID)
+	peerActive := startInertTurn(t, ctx, peerSetup, socketPath, root, peerID)
+	wrong, err := InterruptTurn(ctx, socketPath, root, threadID, testTurn)
+	if err != nil || wrong.State != Mismatch || wrong.Attempted || wrong.Reason != "expected_turn_is_not_active" {
+		t.Fatalf("unexpected wrong-turn result: %+v %v", wrong, err)
+	}
+	interrupted, err := InterruptTurn(ctx, socketPath, root, threadID, active.ID)
+	if err != nil || interrupted.State != Observed || !interrupted.Attempted || interrupted.TurnStatus != "interrupted" {
+		t.Fatalf("expected native terminal readback: %+v %v", interrupted, err)
+	}
+	duplicate, err := InterruptTurn(ctx, socketPath, root, threadID, active.ID)
+	if err != nil || duplicate.State != Mismatch || duplicate.Attempted {
+		t.Fatalf("unexpected duplicate: %+v %v", duplicate, err)
+	}
+	observation, err := InspectWithTurn(ctx, socketPath, root, threadID)
+	if err != nil || observation.State != Observed || observation.Turn == nil || observation.Turn.ID != active.ID ||
+		observation.Turn.Status != "interrupted" || observation.Goal == nil || observation.Goal.Status != "paused" || observation.Goal.TokensUsed != 0 {
+		t.Fatalf("unexpected fresh native readback: %+v %v", observation, err)
+	}
+	peer, err := InspectWithTurn(ctx, socketPath, root, peerID)
+	if err != nil || peer.State != Observed || peer.Thread.Status != "active" || peer.Turn == nil ||
+		peer.Turn.ID != peerActive.ID || peer.Turn.Status != "inProgress" || peer.Goal == nil || peer.Goal.Status != "paused" || peer.Goal.TokensUsed != 0 {
+		t.Fatalf("unexpected peer state: %+v %v", peer, err)
+	}
+	t.Logf("native thread %s turn %s interrupted, wrong/duplicate suppressed, both Goals paused at zero tokens; peer thread %s turn %s still active",
+		threadID, active.ID, peerID, peerActive.ID)
+	if cleanup, err := InterruptTurn(ctx, socketPath, root, peerID, peerActive.ID); err != nil || cleanup.State != Observed {
+		t.Fatalf("could not interrupt the peer during cleanup: %+v %v", cleanup, err)
+	}
+}
+
+func startInertTurn(t *testing.T, ctx context.Context, setup *rpcClient, socket, root, threadID string) TurnState {
+	t.Helper()
+	if result, err := SetPausedGoal(ctx, socket, root, threadID, "Disposable interruption probe", 100); err != nil || result.State != Observed {
 		t.Fatalf("could not persist disposable Goal: %+v %v", result, err)
 	}
 	var response json.RawMessage
 	if err := setup.call("thread/goal/set", map[string]string{"threadId": threadID, "status": "active"}, &response); err != nil {
 		t.Fatal(err)
 	}
-	active, err := waitForInertTurn(ctx, socketPath, root, threadID)
+	active, err := waitForInertTurn(ctx, socket, root, threadID)
 	if err != nil {
 		t.Fatalf("expected exact live turn from fresh connection: %+v %v", active, err)
 	}
-	if result, err := SetPausedGoal(ctx, socketPath, root, threadID, "", 0); err != nil || result.State != Observed {
+	if result, err := SetPausedGoal(ctx, socket, root, threadID, "", 0); err != nil || result.State != Observed {
 		t.Fatalf("could not pause disposable Goal: %+v %v", result, err)
 	}
-	wrong, err := InterruptTurn(ctx, socketPath, root, threadID, testTurn)
-	if err != nil || wrong.State != Mismatch || wrong.Attempted || wrong.Reason != "expected_turn_is_not_active" {
-		t.Fatalf("unexpected wrong-turn result: %+v %v", wrong, err)
-	}
-	interrupted, err := InterruptTurn(ctx, socketPath, root, threadID, active.Turn.ID)
-	if err != nil || interrupted.State != Observed || !interrupted.Attempted || interrupted.TurnStatus != "interrupted" {
-		t.Fatalf("expected native terminal readback: %+v %v", interrupted, err)
-	}
-	duplicate, err := InterruptTurn(ctx, socketPath, root, threadID, active.Turn.ID)
-	if err != nil || duplicate.State != Mismatch || duplicate.Attempted {
-		t.Fatalf("unexpected duplicate: %+v %v", duplicate, err)
-	}
-	observation, err := InspectWithTurn(ctx, socketPath, root, threadID)
-	if err != nil || observation.State != Observed || observation.Turn == nil || observation.Turn.ID != active.Turn.ID ||
-		observation.Turn.Status != "interrupted" || observation.Goal == nil || observation.Goal.Status != "paused" || observation.Goal.TokensUsed != 0 {
-		t.Fatalf("unexpected fresh native readback: %+v %v", observation, err)
-	}
-	peer, err := Inspect(ctx, socketPath, root, peerID)
-	if err != nil || peer.State != Observed || peer.Thread.Status != "idle" || peer.Goal != nil {
-		t.Fatalf("unexpected peer state: %+v %v", peer, err)
-	}
-	t.Logf("native thread %s turn %s interrupted, wrong/duplicate suppressed, Goal paused at zero tokens; peer %s idle", threadID, active.Turn.ID, peerID)
-}
-
-func startInertPeer(client *rpcClient, root string) (string, error) {
-	var started struct {
-		Thread struct{ ID string } `json:"thread"`
-	}
-	err := client.call("thread/start", map[string]any{
-		"cwd": root, "sandbox": "read-only", "approvalPolicy": "on-request", "ephemeral": false,
-	}, &started)
-	return started.Thread.ID, err
+	return *active.Turn
 }
 
 func waitForInertTurn(ctx context.Context, socketPath, root, threadID string) (Inspection, error) {
