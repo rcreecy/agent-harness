@@ -76,6 +76,46 @@ type NativeWorkerReservation struct {
 	Fresh                bool   `json:"fresh"`
 }
 
+// CoordinatorNativeWorker returns one scoped allocation and its current local
+// registration. It only enables native readback under the original grant.
+func (s *Store) CoordinatorNativeWorker(grant CoordinatorGrant, reservationID string) (NativeWorkerReservation, string, error) {
+	if err := validateCoordinatorIdentifier("reservation", reservationID); err != nil {
+		return NativeWorkerReservation{}, "", err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return NativeWorkerReservation{}, "", err
+	}
+	defer tx.Rollback()
+	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+		return NativeWorkerReservation{}, "", err
+	}
+	if grant.NativeSocket == "" {
+		return NativeWorkerReservation{}, "", errors.New("coordinator grant has no delegated native runtime")
+	}
+	item, err := readNativeWorker(tx.QueryRow(`SELECT `+nativeWorkerColumns+` FROM native_worker_provisions
+		WHERE id=? AND project_id=? AND mission_id=? AND grant_version=? AND coordinator_session_id=?`,
+		reservationID, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return NativeWorkerReservation{}, "", errors.New("worker reservation is outside the current runtime grant")
+	}
+	if err != nil {
+		return NativeWorkerReservation{}, "", err
+	}
+	if item.State != NativeWorkerObserved {
+		return item, "UNCONFIRMED", nil
+	}
+	var status string
+	err = tx.QueryRow(`SELECT status FROM sessions WHERE id=? AND project_id=? AND role=?`,
+		item.NativeSessionID, item.ProjectID, item.Role).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return item, "MISMATCH", nil
+	}
+	return item, status, err
+}
+
 // CoordinatorNativeWorkerRequests recovers recent provisions from the current
 // grant's exact project and mission without authorizing another attempt.
 func (s *Store) CoordinatorNativeWorkerRequests(grant CoordinatorGrant) ([]NativeWorkerReservation, error) {

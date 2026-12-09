@@ -22,15 +22,16 @@ const coordinatorGrantKey = "coordinator_grant/"
 // CoordinatorGrant records operator delegation for the configured local
 // control process. It is a policy record and carries no authentication secret.
 type CoordinatorGrant struct {
-	ProjectID         string `json:"project_id"`
-	MissionID         string `json:"mission_id,omitempty"`
-	SessionID         string `json:"session_id,omitempty"`
-	Version           int    `json:"version"`
-	MaxConcurrency    int    `json:"max_concurrency,omitempty"`
-	Active            bool   `json:"active"`
-	CodexExecutable   string `json:"codex_executable,omitempty"`
-	NativeSocket      string `json:"native_socket,omitempty"`
-	InitializeMission bool   `json:"initialize_mission,omitempty"`
+	ProjectID               string `json:"project_id"`
+	MissionID               string `json:"mission_id,omitempty"`
+	SessionID               string `json:"session_id,omitempty"`
+	Version                 int    `json:"version"`
+	MaxConcurrency          int    `json:"max_concurrency,omitempty"`
+	Active                  bool   `json:"active"`
+	CodexExecutable         string `json:"codex_executable,omitempty"`
+	NativeSocket            string `json:"native_socket,omitempty"`
+	InitializeMission       bool   `json:"initialize_mission,omitempty"`
+	AllowObjectiveAmendment bool   `json:"allow_objective_amendment,omitempty"`
 }
 
 // CoordinatorGrant returns the persisted grant. A project without a grant has
@@ -58,6 +59,7 @@ func readCoordinatorGrant(db interface {
 	if !raw.Valid || json.Unmarshal([]byte(raw.String), &grant) != nil || Marshal(grant) != raw.String ||
 		grant.ProjectID != projectID || grant.Version < 1 || grant.MaxConcurrency < 1 || grant.MaxConcurrency > instanceConcurrencyLimit ||
 		validateCoordinatorIdentifier("mission", grant.MissionID) != nil || validateCoordinatorIdentifier("session", grant.SessionID) != nil ||
+		(grant.InitializeMission && grant.AllowObjectiveAmendment) ||
 		(grant.CodexExecutable != "" && (grant.InitializeMission || len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) ||
 		(grant.NativeSocket != "" && (grant.InitializeMission || len(grant.NativeSocket) > 4096 || !filepath.IsAbs(grant.NativeSocket))) {
 		return CoordinatorGrant{}, errors.New("stored coordinator grant is invalid")
@@ -215,6 +217,7 @@ func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason stri
 		"project_id": grant.ProjectID, "session_id": grant.SessionID, "grant_version": grant.Version, "max_concurrency": grant.MaxConcurrency,
 		"reason": reason, "native_dispatch_enabled": grant.Active && grant.CodexExecutable != "",
 		"mission_initialization_delegated": grant.Active && grant.InitializeMission,
+		"objective_amendment_delegated":    grant.Active && grant.AllowObjectiveAmendment,
 	})
 }
 

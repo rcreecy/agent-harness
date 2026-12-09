@@ -64,28 +64,24 @@ def read_tool(client, thread, server, tool):
     return json.loads(content[0]["text"])
 
 
-def initialize_fixture(exe, worker, workspace, env):
+def write_fixture(exe, worker, workspace, env, tool, arguments):
     requests = (
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {
             "protocolVersion": "2024-11-05", "capabilities": {},
             "clientInfo": {"name": "lab-fixture", "version": "1"},
         }},
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
-        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
-            "name": "coordinator_initialize", "arguments": {
-                "request_id": "native-catalog-fixture", "objective": "Verify coordinator catalog continuity",
-            },
-        }},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": tool, "arguments": arguments}},
     )
     command = [str(exe), "mcp", "--coordinator-root", str(worker), "--grant-version", "1"]
     result = subprocess.run(command, cwd=workspace, env=env, timeout=10, check=True, capture_output=True,
                             input="\n".join(map(json.dumps, requests)) + "\n", text=True, encoding="utf-8")
     response = [packet["result"] for packet in map(json.loads, result.stdout.splitlines()) if packet.get("id") == 2]
     if len(response) != 1 or response[0].get("isError"):
-        raise RuntimeError("isolated stdio fixture did not initialize the mission")
+        raise RuntimeError(f"isolated stdio fixture did not complete {tool}")
 
 
-def run_probe(root, source, report, pending):
+def run_probe(root, source, report, pending, amend):
     codex = shutil.which("codex")
     if not codex:
         raise RuntimeError("codex must be on PATH")
@@ -127,6 +123,8 @@ def run_probe(root, source, report, pending):
             "Inert native tool discovery fixture", "--gate", "TEST", "--confirm",
         )["mission_id"]
         mission_args = ["--mission", mission]
+        if amend:
+            mission_args.append("--allow-objective-amendment")
     # Trust only these two disposable paths in the child process's separate home.
     # Keep request-time approval on-request and never begin a turn.
     config = "\n".join(
@@ -189,7 +187,9 @@ def run_probe(root, source, report, pending):
                 and context["available"] and context["initialization_pending"] == pending
             )
             if pending:
-                initialize_fixture(exe, worker, workspace, lab_env)
+                write_fixture(exe, worker, workspace, lab_env, "coordinator_initialize", {
+                    "request_id": "native-catalog-fixture", "objective": "Verify coordinator catalog continuity",
+                })
                 report["catalog_stable_after_initialization"] = (
                     discover(client, coordinator_thread, "agent_harness_control") == report["coordinator"]
                 )
@@ -197,6 +197,18 @@ def run_probe(root, source, report, pending):
                 report["native_readback_after_fixture_initialization"] = (
                     activated["mutations_available"] and not activated["initialization_pending"]
                     and activated["mission_id"] == mission and activated["mission_state"] == "ACTIVE"
+                )
+            if amend:
+                new_objective = "Verify authorized objective amendment readback"
+                write_fixture(exe, worker, workspace, lab_env, "coordinator_amend_objective", {
+                    "request_id": "amend-fixture", "expected_version": context["mission_version"], "objective": new_objective,
+                })
+                updated = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_context")
+                plan = read_tool(client, coordinator_thread, "agent_harness_control", "project_status")
+                report["native_objective_readback"] = (
+                    updated["objective_amendment_delegated"] and updated["mission_objective"] == new_objective
+                    and updated["mission_version"] == context["mission_version"] + 1
+                    and plan["task_states"].get("READY") == 1
                 )
             report["turn_started"] = any(event["method"] == "turn/started" for event in client.events)
         finally:
@@ -211,17 +223,22 @@ def run_probe(root, source, report, pending):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--pending-initialization", action="store_true")
-    pending = parser.parse_args().pending_initialization
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--pending-initialization", action="store_true")
+    modes.add_argument("--objective-amendment", action="store_true")
+    args = parser.parse_args()
+    pending, amend = args.pending_initialization, args.objective_amendment
     source = Path(__file__).resolve().parent.parent
     report = {}
     with tempfile.TemporaryDirectory(prefix="agent-harness-mcp-discovery-") as disposable:
         root = Path(disposable)
-        run_probe(root, source, report, pending)
+        run_probe(root, source, report, pending, amend)
     report["temporary_root_removed"] = not root.exists()
     print(json.dumps(report, indent=2, sort_keys=True))
     worker, coordinator = report["worker"], report["coordinator"]
     expected = DELEGATED | READ_TOOLS | ({"coordinator_initialize"} if pending else set())
+    if amend:
+        expected.add("coordinator_amend_objective")
     if (
         report["server_exit"] != 0 or report["turn_started"] or not report["temporary_root_removed"]
         or not worker.get("initialized") or not coordinator.get("initialized")
@@ -232,6 +249,7 @@ def main():
         or not report["scoped_readback"]
         or report["workstream_readback"] != {"items": [], "truncated": False}
         or (pending and not all(report[k] for k in ("catalog_stable_after_initialization", "native_readback_after_fixture_initialization")))
+        or (amend and not report["native_objective_readback"])
     ):
         raise SystemExit("native discovery did not match the expected coordinator/worker separation")
 

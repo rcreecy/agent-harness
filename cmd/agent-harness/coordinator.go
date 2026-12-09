@@ -27,6 +27,7 @@ func runCoordinator() error {
 	ceiling := f.Int("max-concurrency", 0, "maximum assignments the coordinator can authorize, 1 through 4")
 	dispatchCodex := f.String("dispatch-codex", "", "explicitly delegate native dispatch via this approved absolute Codex executable")
 	workerSocket := f.String("worker-socket", "", "explicitly authorize read-only reviewer provisioning via this local runtime socket")
+	amendObjective := f.Bool("allow-objective-amendment", false, "explicitly authorize objective amendments in the selected existing mission")
 	confirm := f.Bool("confirm", false, "explicitly authorize this delegation change")
 	if err := f.Parse(os.Args[3:]); err != nil {
 		return err
@@ -72,12 +73,17 @@ func runCoordinator() error {
 		if *workerSocket != "" && *mission == "" {
 			return errors.New("native reviewer provisioning requires an initialized mission")
 		}
+		if *amendObjective && *mission == "" {
+			return errors.New("objective amendment requires an initialized mission")
+		}
 		workspace, err = binding.PrepareWorkspace(current.Version + 1)
 		if err != nil {
 			return err
 		}
 		var grant store.CoordinatorGrant
-		if *mission == "" {
+		if *amendObjective {
+			grant, err = db.IssueCoordinatorObjectiveGrant(project, *mission, session, *expected, *ceiling, *dispatchCodex, *workerSocket)
+		} else if *mission == "" {
 			grant, err = db.IssueCoordinatorInitializationGrant(project, session, *expected, *ceiling)
 		} else if *workerSocket != "" {
 			grant, err = db.IssueCoordinatorRuntimeGrant(project, *mission, session, *expected, *ceiling, *dispatchCodex, *workerSocket)
@@ -149,6 +155,16 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		}
 	}
 	if grant.NativeSocket != "" {
+		server.InspectWorker = func(reservationID string) (any, error) {
+			current, err := activation.BindCoordinator(root)
+			if err != nil {
+				return nil, err
+			}
+			if current.Database != binding.Database {
+				return nil, errors.New("coordinator database binding changed")
+			}
+			return activation.InspectDelegatedWorker(current, grant, reservationID)
+		}
 		server.ProvisionReviewer = func(requestID string) (store.NativeWorkerReservation, error) {
 			current, err := activation.BindCoordinator(root)
 			if err != nil {

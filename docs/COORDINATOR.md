@@ -16,6 +16,8 @@ Open the returned `coordinator_workspace` in Codex Desktop and review the worksp
 
 For an existing mission, specify `--mission <mission-id>`. After verified ACTIVE activation and both canaries, the operator can add `--dispatch-codex <absolute-codex-path>` to that grant. The delegated `coordinator_reconcile` operation submits up to one eligible task in the granted mission per distinct request. Keep the same request ID when a response is lost.
 
+Add `--allow-objective-amendment` when delegating changes to an existing mission's objective. Use the mission version reported by `coordinator_context` and a stable request ID. Existing task scopes and ownership remain in effect through the amendment.
+
 For isolated native reviewer provisioning, an initialized mission can receive a grant with `--worker-socket <absolute-private-app-server-socket>`. `coordinator_provision_reviewer` reserves a read-only worker with a paused Goal and enrolls it only after native readback. The grant allows up to four attempts. An unresolved allocation requires operator reconciliation before another starts. Use a socket dedicated to the project and keep its operating-system permissions private. A grant with a worker socket sends delegated native directives to that same runtime.
 
 Run `coordinator status --project-root <project-root>` during maintenance to read the current grant version. Revoke that version before replacing the approved native coordinator. Replacing a grant generates a separate workspace and the previous connection loses its mutation rights. The project and enrollment identifiers in the grant are local delegation records.
@@ -62,6 +64,7 @@ requires intervention and what evidence would resolve the gap.
 - “Raise the assignment cap to three for the next round. Preserve ownership of running work.”
 - “Prioritize the parser test. Hold the packaging task until the certificate fixture is available. Record that dependency in the hold.”
 - “Prepare a read-only reviewer for this mission. Show me the provisioning result and leave its Goal paused.” This requires the private runtime grant.
+- “Check whether the reviewer is active, waiting for approval, or idle. Show the native Goal budget and current usage separately.” This uses an exact allocation in the current private runtime grant.
 - “Reconcile the mission once and tell me which eligible task was submitted, if any.”
 - “I’m replacing the coordinator. Reconstruct our progress from Agent Harness and tell me what you can confirm.”
 - “Pause new dispatch and tell me which writers or native turns still need reconciliation.” Pause is an authorized operator action. Use the native Codex control for a running turn and the harness pause procedure for future dispatch. [Pause and recovery](OPERATIONS.md)

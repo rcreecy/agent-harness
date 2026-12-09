@@ -65,7 +65,7 @@ func (s *Store) CoordinatorInitializationPending(grant CoordinatorGrant) (bool, 
 	return grant.InitializeMission && mission.status == missionPendingInitialization, nil
 }
 
-type coordinatorMissionInitialization struct {
+type coordinatorMissionObjective struct {
 	ProjectID string `json:"project_id"`
 	MissionID string `json:"mission_id"`
 	Objective string `json:"objective"`
@@ -73,9 +73,17 @@ type coordinatorMissionInitialization struct {
 	Version   int    `json:"version"`
 }
 
-func (r coordinatorMissionInitialization) values() map[string]any {
+func (r coordinatorMissionObjective) values() map[string]any {
 	return map[string]any{"project_id": r.ProjectID, "mission_id": r.MissionID, "objective": r.Objective,
 		"state": r.State, "version": r.Version}
+}
+
+func validateMissionObjective(objective string) error {
+	if !utf8.ValidString(objective) || strings.TrimSpace(objective) == "" || utf8.RuneCountInString(objective) > maxMissionObjectiveCharacters ||
+		strings.IndexFunc(objective, func(r rune) bool { return unicode.IsControl(r) && r != '\n' && r != '\t' }) >= 0 {
+		return errors.New("mission objective must be nonempty valid UTF-8, at most 4000 characters, with only tabs and line feeds as controls")
+	}
+	return nil
 }
 
 // CoordinatorInitializeMission establishes the objective of an explicitly
@@ -85,9 +93,8 @@ func (s *Store) CoordinatorInitializeMission(grant CoordinatorGrant, requestID, 
 	if err := validateCoordinatorIdentifier("request", requestID); err != nil {
 		return nil, err
 	}
-	if !utf8.ValidString(objective) || strings.TrimSpace(objective) == "" || utf8.RuneCountInString(objective) > maxMissionObjectiveCharacters ||
-		strings.IndexFunc(objective, func(r rune) bool { return unicode.IsControl(r) && r != '\n' && r != '\t' }) >= 0 {
-		return nil, errors.New("mission objective must be nonempty valid UTF-8, at most 4000 characters, with only tabs and line feeds as controls")
+	if err := validateMissionObjective(objective); err != nil {
+		return nil, err
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -116,7 +123,7 @@ func (s *Store) CoordinatorInitializeMission(grant CoordinatorGrant, requestID, 
 		if storedHash.String != payloadHash {
 			return nil, errors.New("idempotency key reused with different payload")
 		}
-		var replay coordinatorMissionInitialization
+		var replay coordinatorMissionObjective
 		if json.Unmarshal([]byte(response.String), &replay) != nil || Marshal(replay) != response.String ||
 			replay.ProjectID != mission.ProjectID || replay.MissionID != mission.MissionID || replay.Objective != objective ||
 			replay.State != core.MissionActive || replay.Version < 2 {
@@ -140,7 +147,7 @@ func (s *Store) CoordinatorInitializeMission(grant CoordinatorGrant, requestID, 
 	if count, err := updated.RowsAffected(); err != nil || count != 1 {
 		return nil, errors.New("mission initialization requires the unchanged empty slot")
 	}
-	result := coordinatorMissionInitialization{ProjectID: mission.ProjectID, MissionID: mission.MissionID, Objective: objective,
+	result := coordinatorMissionObjective{ProjectID: mission.ProjectID, MissionID: mission.MissionID, Objective: objective,
 		State: core.MissionActive, Version: mission.version + 1}
 	if err := insertMissionEvent(tx, mission.MissionID, "MISSION_INITIALIZED", map[string]any{"project_id": mission.ProjectID,
 		"mission_version": result.Version, "grant_version": grant.Version, "request_id": requestID}); err != nil {

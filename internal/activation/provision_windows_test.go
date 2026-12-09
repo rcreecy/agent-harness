@@ -136,6 +136,14 @@ func TestProvisionDelegatedReviewerThroughIsolatedSocket(t *testing.T) {
 	if err != nil || observed.State != nativecontrol.Observed || observed.Goal == nil || observed.Goal.Status != "paused" || observed.Goal.TokensUsed != 0 {
 		t.Fatalf("reviewer runtime state diverged: %v, %v", observed, err)
 	}
+	status, err := InspectDelegatedWorker(binding, grant, first.ID)
+	if err != nil || status.Enrollment != core.SessionEnrolled || status.Execution != "OBSERVED_IDLE" ||
+		status.Observation == nil || status.Observation.Goal == nil || status.Observation.Goal.Status != "paused" {
+		t.Fatalf("delegated runtime inspection diverged: %+v, %v", status, err)
+	}
+	if _, err := InspectDelegatedWorker(binding, grant, nativeCoordinator.ThreadID); err == nil {
+		t.Fatal("worker inspection accepted an unrelated native thread UUID")
+	}
 	editGoal := func(path, session, objective string, budget int64) (nativecontrol.GoalEditResult, error) {
 		return nativecontrol.SetPausedGoal(ctx, path, workspace, session, objective, budget)
 	}
@@ -161,5 +169,19 @@ func TestProvisionDelegatedReviewerThroughIsolatedSocket(t *testing.T) {
 			t.Fatalf("native socket queue did not return a correlated message ID: %v", err)
 		}
 		t.Log("Runtime returned a queued message ID for the exact disposable reviewer. Execution remains unconfirmed.")
+	}
+	retiredRead, err := inspectDelegatedWorker(binding, grant, first.ID,
+		func(ctx context.Context, socketPath, cwd, threadID string) (nativecontrol.Inspection, error) {
+			observation, err := nativecontrol.Inspect(ctx, socketPath, cwd, threadID)
+			if err != nil || observation.State != nativecontrol.Observed {
+				t.Fatalf("could not observe the reviewer before revocation: %+v, %v", observation, err)
+			}
+			if _, err := db.RevokeCoordinatorGrant(grant.ProjectID, grant.Version); err != nil {
+				t.Fatal(err)
+			}
+			return observation, nil
+		})
+	if err == nil || retiredRead.Observation != nil {
+		t.Fatalf("revoked grant received an in-flight native observation: %+v, %v", retiredRead, err)
 	}
 }

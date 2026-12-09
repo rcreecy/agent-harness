@@ -29,6 +29,13 @@ func (s *Server) coordinatorTools() []interface{} {
 		"description": "List recent workstreams in the delegated mission with task counts derived from persisted state.",
 		"inputSchema": objectSchemaRequired(map[string]string{}),
 	})
+	if s.Coordinator.NativeSocket != "" && s.InspectWorker != nil {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_worker_status",
+			"description": "Inspect current enrollment, native thread activity, approval flags and Goal budget for one reviewer allocated by this grant.",
+			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
+		})
+	}
 	if s.Coordinator.InitializeMission && (mission.InitializationPending || mission.MutationsAvailable) {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_initialize",
@@ -41,6 +48,13 @@ func (s *Server) coordinatorTools() []interface{} {
 	// operation still checks the current mission in its write transaction.
 	if !mission.InitializationPending && !mission.MutationsAvailable {
 		return available
+	}
+	if s.Coordinator.AllowObjectiveAmendment {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_amend_objective",
+			"description": "Update the delegated mission objective at its current version. Existing task scope and ownership are preserved.",
+			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "expected_version": "integer", "objective": "string"}, "request_id", "expected_version", "objective"),
+		})
 	}
 	admitSchema := objectSchemaRequired(map[string]string{
 		"request_id": "string", "objective": "string", "required_gate": "string", "role": "string", "workstream_id": "string",
@@ -126,6 +140,8 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"mutations_available":             available && mission.MutationsAvailable,
 			"dispatch_delegated":              available && mission.MutationsAvailable && grant.CodexExecutable != "" && s.DispatchMission != nil,
 			"reviewer_provisioning_delegated": available && mission.MutationsAvailable && grant.NativeSocket != "" && s.ProvisionReviewer != nil,
+			"worker_status_available":         available && grant.NativeSocket != "" && s.InspectWorker != nil,
+			"objective_amendment_delegated":   available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
 		}
 		if available {
 			context["mission_state"] = mission.State
@@ -140,6 +156,21 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			}
 		}
 		result = context
+	case "coordinator_worker_status":
+		if grant.NativeSocket == "" || s.InspectWorker == nil {
+			return nil, errors.New("native worker status is unavailable on this coordinator connection")
+		}
+		var args struct {
+			ReservationID string `json:"reservation_id"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.ReservationID == "" {
+			return nil, errors.New("native worker status requires the provisioning reservation ID")
+		}
+		status, err := s.InspectWorker(args.ReservationID)
+		if err != nil {
+			return nil, err
+		}
+		result = status
 	case "coordinator_workstreams":
 		var args struct{}
 		if err := decoder.Decode(&args); err != nil {
@@ -173,6 +204,20 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, errors.New("invalid mission initialization arguments")
 		}
 		mission, err := s.Store.CoordinatorInitializeMission(grant, args.RequestID, args.Objective)
+		if err != nil {
+			return nil, err
+		}
+		result = mission
+	case "coordinator_amend_objective":
+		var args struct {
+			RequestID       string `json:"request_id"`
+			ExpectedVersion int    `json:"expected_version"`
+			Objective       string `json:"objective"`
+		}
+		if err := decoder.Decode(&args); err != nil {
+			return nil, errors.New("invalid mission objective amendment arguments")
+		}
+		mission, err := s.Store.CoordinatorAmendObjective(grant, args.RequestID, args.ExpectedVersion, args.Objective)
 		if err != nil {
 			return nil, err
 		}
