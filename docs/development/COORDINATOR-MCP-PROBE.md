@@ -85,3 +85,19 @@ SQLite coverage exercised a matching hook record behind 51 newer foreign observa
 ## NC-20 — Planning controls through one native MCP connection
 
 The extended `python scripts/probe-coordinator-mcp.py --pending-initialization` used unauthenticated Windows Codex `0.174.0-alpha.17` and source base `79adaaa`. Build SHA-256 was `1fe1987bd79c1aa0854ae42c5752c678a1f9ec81d7329b2fed1ee481973d6679`. The same scoped native coordinator connection initialized the mission, read its unchanged catalog, admitted a task, obtained its version, set priority to 4, reduced capacity from 2 to 1, and read back one `READY` task with zero live assignments. Native coordinator `01a25ccd-e308-70d1-89d0-6b457a91ce38` received task `6648047b-cb4e-46e5-b93d-1f144fbcf26f`. The server exited 0 and removed its disposable root. No model turn or operator intervention occurred after initialization of the probe. Connected Desktop execution of the same planning sequence remains open.
+
+## NC-23 — Connected Desktop planning without a shell fallback
+
+After the operator authorized planning only, the disposable project received grant version 1 with ceiling 3 and pending mission slot `118df2d0-c639-4b7c-a09f-fb5227659515`. The first planning prompt was sent through a ChatGPT chat with no local working directory. It invoked no tool and left the slot pending. The app listed the correct local workspace, and an independent read-only MCP startup check found all 13 tools in the delegated workspace.
+
+The operator retried in the project-scoped Desktop chat `Create desktop planning mission`, native chat `01a25cd8-8ce0-7813-b412-60472cf5ff38`. Turn `01a25cd8-8f05-7172-9c72-86c1ea28ed5d` completed in 23.533 seconds. Its 15 completed Harness tool calls included context, initialization, three admissions, three priority changes, concurrency, individual task reads and project readback. The app also recorded one app-summary callback. It recorded zero shell commands. Key items were initialization `exec-68e97cf8-a321-4d66-bb1a-5df86a3c868d`, concurrency `exec-f08abd74-c673-41f2-a761-cfff2bbb2a38`, and project readback `exec-60a54591-a2a8-40eb-baff-abf426753061`.
+
+A fresh read-only MCP process confirmed objective `Validate connected Desktop planning`, mission `ACTIVE` version 2, policy version 2, effective capacity 3 and zero assignments. All three implementation tasks use `TEST`, state `READY`, version 2 and no prerequisites.
+
+| Task | Priority | Durable task ID |
+|---|---:|---|
+| Build verification | 3 | `a857c1d5-0261-4bf2-b88d-22fd1771f7c9` |
+| Documentation review | 2 | `dcf4e4e2-9723-4354-966e-5cd2a14357a4` |
+| Recovery rehearsal | 1 | `e365c7f3-0237-4238-8b47-75f97910a4a4` |
+
+The setup used explicit operator authorization and the operator selected the local project. The wrong-surface attempt is recorded as a workspace selection problem. The successful planning operation needed no CLI or direct worker interaction. The grant carries no native worker provisioning, dispatch, or scheduling authority. Productive orchestration and the complete A–M workflow remain open.
