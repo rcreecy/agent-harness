@@ -1001,9 +1001,10 @@ func (s *Store) RegisterProvisionalSession(id, projectID, role string) (string, 
 		if status == core.SessionRetired {
 			return "", "", errors.New("session is retired")
 		}
-		if _, err := tx.Exec(`UPDATE sessions SET project_id=?,status=?,role=? WHERE id=?`, projectID, core.SessionProvisional, role, id); err != nil {
-			return "", "", err
+		if status != core.SessionProvisional || !enrolledProject.Valid || storedRole != role {
+			return "", "", errors.New("provisional session binding conflicts with existing registration")
 		}
+		return status, storedRole, nil
 	} else if errors.Is(err, sql.ErrNoRows) {
 		if role == core.RoleCoordinator {
 			var coordinators int
@@ -1069,6 +1070,14 @@ func (s *Store) RequireEnrolledRole(projectID, sessionID, requiredRole string) e
 }
 
 func (s *Store) EnrolledSessionForRole(projectID, role string) (string, error) {
+	return s.sessionForRole(projectID, role, true)
+}
+
+func (s *Store) NativeDispatchSessionForRole(projectID, role string) (string, error) {
+	return s.sessionForRole(projectID, role, false)
+}
+
+func (s *Store) sessionForRole(projectID, role string, allowProvisional bool) (string, error) {
 	role, err := core.NormalizeRole(role)
 	if err != nil {
 		return "", err
@@ -1078,7 +1087,7 @@ func (s *Store) EnrolledSessionForRole(projectID, role string) (string, error) {
 	// provisional workers, prefer the newest registration so a fresh worker
 	// can replace a stale session without requiring direct database edits.
 	// Retired sessions are excluded by the status predicate.
-	if err := s.db.QueryRow(`SELECT id FROM sessions WHERE project_id=? AND status IN ('ENROLLED','PROVISIONAL') AND role=? ORDER BY CASE status WHEN 'ENROLLED' THEN 0 ELSE 1 END, CASE WHEN status='ENROLLED' THEN created_at END ASC, CASE WHEN status='PROVISIONAL' THEN created_at END DESC, id DESC LIMIT 1`, projectID, role).Scan(&sessionID); err != nil {
+	if err := s.db.QueryRow(`SELECT id FROM sessions WHERE project_id=? AND role=? AND (status='ENROLLED' OR (? AND status='PROVISIONAL')) ORDER BY CASE status WHEN 'ENROLLED' THEN 0 ELSE 1 END, CASE WHEN status='ENROLLED' THEN created_at END ASC, CASE WHEN status='PROVISIONAL' THEN created_at END DESC, id DESC LIMIT 1`, projectID, role, allowProvisional).Scan(&sessionID); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", fmt.Errorf("no enrolled session for role %q", role)
 		}
@@ -1854,8 +1863,8 @@ func (s *Store) ClaimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 	}
 	var sessionState, sessionRole string
 	var sessionProject sql.NullString
-	if err = tx.QueryRow(`SELECT status,project_id,role FROM sessions WHERE id=?`, sessionID).Scan(&sessionState, &sessionProject, &sessionRole); err != nil || (sessionState != core.SessionEnrolled && sessionState != core.SessionProvisional) || !sessionProject.Valid || sessionProject.String != projectID {
-		return core.Assignment{}, "", "", errors.New("session is not enrolled for task project")
+	if err = tx.QueryRow(`SELECT status,project_id,role FROM sessions WHERE id=?`, sessionID).Scan(&sessionState, &sessionProject, &sessionRole); err != nil || sessionState != core.SessionEnrolled || !sessionProject.Valid || sessionProject.String != projectID {
+		return core.Assignment{}, "", "", errors.New("native dispatch requires an explicitly enrolled session for the task project")
 	}
 	if sessionRole != requiredRole {
 		return core.Assignment{}, "", "", fmt.Errorf("session role %q cannot claim task requiring %q", sessionRole, requiredRole)

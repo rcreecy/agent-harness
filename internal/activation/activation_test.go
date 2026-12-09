@@ -386,7 +386,7 @@ func TestReconcileRoutesRoleTaskToEnrolledWorker(t *testing.T) {
 	}
 }
 
-func TestReconcileDiscoversSelfRegisteredCoordinator(t *testing.T) {
+func TestReconcileRequiresEnrolledCoordinator(t *testing.T) {
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	m, err := Setup(t.TempDir(), "dogfood")
 	if err != nil {
@@ -405,9 +405,7 @@ func TestReconcileDiscoversSelfRegisteredCoordinator(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := db.Close(); err != nil {
-		t.Fatal(err)
-	}
+	defer db.Close()
 	var target string
 	queue := func(_ context.Context, _ string, session, message string) (nativequeue.Result, error) {
 		target = session
@@ -416,11 +414,20 @@ func TestReconcileDiscoversSelfRegisteredCoordinator(t *testing.T) {
 		}
 		return nativequeue.Result{QueuedID: "coordinator-queued"}, nil
 	}
+	if _, err := reconcileWithQueue(m, "codex.exe", 1, true, queue); err == nil {
+		t.Fatal("provisional coordinator passed the dispatch gate")
+	}
+	if status, err := db.Status(task.ID); err != nil || status["state"] != core.Ready || target != "" {
+		t.Fatalf("rejected dispatch changed state or called the queue: %v, %v, %q", status, err, target)
+	}
+	if err := db.EnrollSessionForProject("self-coordinator", m.ProjectID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := reconcileWithQueue(m, "codex.exe", 1, true, queue); err != nil {
 		t.Fatal(err)
 	}
 	if target != "self-coordinator" {
-		t.Fatalf("self-registered coordinator was not used: %q", target)
+		t.Fatalf("explicitly enrolled coordinator was not used: %q", target)
 	}
 }
 

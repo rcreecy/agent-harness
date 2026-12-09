@@ -754,10 +754,13 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID, cod
 	defer db.Close()
 	coordinatorSession := m.CoordinatorSession
 	if strings.TrimSpace(coordinatorSession) == "" {
-		coordinatorSession, err = db.EnrolledSessionForRole(m.ProjectID, core.RoleCoordinator)
+		coordinatorSession, err = db.NativeDispatchSessionForRole(m.ProjectID, core.RoleCoordinator)
 		if err != nil {
-			return nil, fmt.Errorf("reconcile blocked: coordinator session is not registered: %w", err)
+			return nil, fmt.Errorf("reconcile blocked: coordinator session is not explicitly enrolled: %w", err)
 		}
+	}
+	if err := db.RequireEnrolledRole(m.ProjectID, coordinatorSession, core.RoleCoordinator); err != nil {
+		return nil, fmt.Errorf("reconcile blocked: %w", err)
 	}
 	var tasks []core.Task
 	if selectedTaskID != "" {
@@ -774,7 +777,7 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID, cod
 	for _, task := range tasks {
 		targetSession := coordinatorSession
 		if task.RequiredRole != "" && task.RequiredRole != core.RoleCoordinator {
-			targetSession, err = db.EnrolledSessionForRole(m.ProjectID, task.RequiredRole)
+			targetSession, err = db.NativeDispatchSessionForRole(m.ProjectID, task.RequiredRole)
 			if err != nil {
 				results = append(results, map[string]any{"task_id": task.ID, "required_role": task.RequiredRole, "state": "SKIPPED", "error": err.Error()})
 				continue

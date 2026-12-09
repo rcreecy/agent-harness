@@ -731,6 +731,22 @@ func TestProvisionalSessionCanRouteButDoesNotDowngradeEnrollment(t *testing.T) {
 	if got, err := s.EnrolledSessionForRole("project", core.RoleImplementation); err != nil || got != "fresh-worker" {
 		t.Fatalf("provisional route=%q err=%v", got, err)
 	}
+	if _, _, err := s.RegisterProvisionalSession("fresh-worker", "project", core.RoleCoordinator); err == nil {
+		t.Fatal("provisional role change was accepted")
+	}
+	if _, err := s.NativeDispatchSessionForRole("project", core.RoleImplementation); err == nil {
+		t.Fatal("provisional registration became a native dispatch route")
+	}
+	_, task, err := s.AdmitProjectTaskForRole("project", "bounded task", "IMPLEMENTATION", core.RoleImplementation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := s.ClaimAndQueueTaskDirective(task.ID, "fresh-worker", "project", 1, "native-route"); err == nil {
+		t.Fatal("provisional registration was allowed to create a native directive")
+	}
+	if _, err := s.ClaimIdempotentForProject(task.ID, "project", "fresh-worker", 1, "cooperative-claim"); err != nil {
+		t.Fatalf("cooperative claim was not preserved: %v", err)
+	}
 	if err := s.EnrollSessionForProjectRole("fresh-worker", "project", core.RoleImplementation); err != nil {
 		t.Fatal(err)
 	}
