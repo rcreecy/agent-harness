@@ -1034,3 +1034,14 @@ While the connected setup request awaits direct operator confirmation, validated
 While the connected setup still awaited direct operator confirmation, scoped status showed one live assignment. It was the read-only task canary, not productive work. The original marker verification had left the task ASSIGNED and its directive unresolved. The verification path now closes the exact reserved canary task, claim and receipt in a transaction, retains a dedicated operator-confirmed event, and uses bounded directive binding validation. The general acceptance view does not attribute ordinary acceptance evidence to this specialized event. Review caught a risk of closing a canary mission that later acquired other work. The revised path releases dependents and completes only an isolated canary mission after the existing completion blocker checks.
 
 Replayed the already observed Desktop marker for the exact prior task and queue through the installed disposable binary. The verified task became ACCEPTED and live assignment count fell from one to zero, with activation still ACTIVE. No native send was made. The final build replayed the terminal closeout successfully. Focused canary tests and vet passed. The separate direct operator confirmation in the connected coordinator chat remains pending.
+
+### Connected Desktop provisioned both paused writers
+
+Independently read the operator-authorized setup turn `01a26106-4cee-76b2-a70c-eb65b0c1af20` in coordinator-2. Its scoped MCP calls published and instantiated both lane definitions, prepared both worktrees, provisioned both writers, and queried their status and native assignments. The operator reported both tasks READY at version 1 and both writers idle with paused Goals. Local Git confirmed precisely two new locked detached worktrees at the original baseline and the private socket remained reachable.
+
+| Lane | Task | Native reservation | Native thread | Workspace |
+|---|---|---|---|---|
+| A | 4a19b8d9-e66a-42bc-9284-662d3276e42a | 0d69ff26-75a3-4464-96ec-03c2b09d16ed | 01a26106-ff01-7ee3-bcd6-6f6636f460d2 | c5f4053e-e2fa-4508-8f21-d653337fada3 |
+| B | 6e650521-19ce-436f-a762-0a5639a04598 | 06b578fb-1721-4902-9c14-8a10c5f0be19 | 01a26107-1a04-7fe0-bc1e-e29593b78562 | 810e983b-5a71-4330-bc41-29f5d7818e58 |
+
+Launched the official client with the exact A thread and private socket in Windows Terminal. The title `Agent Harness trial writer A` became visible to the process inventory, but no matching Codex process remained observable. The exact attachment and prompt visibility are unconfirmed. Preserve both paused writers and resolve the terminal attachment before dispatch. No task was queued.
