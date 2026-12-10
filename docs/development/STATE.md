@@ -583,3 +583,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 ## 2026-12-09 checkpoint — private runtime outage and restart
 
 - Native socket loss now reports a runtime-unavailable reason distinct from an unconfirmed thread read. NC-49 killed and reaped a disposable App Server after a real queue acknowledgement. The installed MCP subprocess recovered that receipt and recorded WAIT for a separate eligible task without claiming it. After the exact private runtime restarted, the original WAIT replay stayed stable and one fresh request queued the independent peer. Productive connected Desktop recovery still needs verification. [NC-49](COORDINATOR-MCP-PROBE.md#nc-49--private-app-server-outage-and-restart)
+
+## 2026-12-09 checkpoint — discover accepted work awaiting continuation
+
+- A fresh chat on the same grant can find up to eight verified artifact continuations whose response is unfinished. Discovery supplies the original handoff version, revision and evidence ID for safe replay. Existing continuation markers gain the same deterministic request identity during migration. Standalone acceptances and prior grants cannot supply these actions.
+- NC-50 simulated interruption between acceptance and reconciliation. A fresh installed native MCP connection discovered the handoff and queued exactly one successor. Replay returned the same receipt and the completed operation left the pending list. Final fixture handoff went through real Git verification. [NC-50](COORDINATOR-MCP-PROBE.md#nc-50--discover-pending-artifact-continuation-after-reconnect)

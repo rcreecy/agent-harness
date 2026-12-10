@@ -2,10 +2,8 @@ package mcp
 
 import (
 	"bytes"
-	"crypto/sha256"
 	"encoding/json"
 	"errors"
-	"fmt"
 
 	"agent-harness/internal/core"
 	"agent-harness/internal/store"
@@ -269,6 +267,15 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 					context["artifact_handoffs_status"] = "PENDING"
 					context["artifact_handoffs"] = handoffs
 					context["artifact_handoffs_truncated"] = more
+				}
+			}
+			if context["verify_and_continue_delegated"] == true {
+				pending, more, err := s.Store.CoordinatorPendingArtifactContinuations(grant)
+				if err != nil {
+					context["pending_artifact_continuations_status"] = "UNKNOWN"
+				} else if len(pending) > 0 {
+					context["pending_artifact_continuations"] = pending
+					context["pending_artifact_continuations_truncated"] = more
 				}
 			}
 			requests, err := s.Store.CoordinatorNativeWorkerRequests(grant)
@@ -638,7 +645,7 @@ func (s *Server) verifyAndContinue(grant store.CoordinatorGrant, taskID string, 
 	if evidence == "" {
 		return nil, errors.New("artifact acceptance could not be confirmed")
 	}
-	request := fmt.Sprintf("artifact-accepted-%x", sha256.Sum256([]byte(evidence)))
+	request := store.ArtifactContinuationRequestID(evidence)
 	result := map[string]any{"acceptance": accepted, "continuation_request_id": request}
 	continuation, err := s.Store.CoordinatorCompletedArtifactContinuation(grant, request)
 	if err == nil && continuation == nil {

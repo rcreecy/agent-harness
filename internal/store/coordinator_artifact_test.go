@@ -137,6 +137,17 @@ func TestArtifactContinuationRequiresAtomicAcceptanceIntent(t *testing.T) {
 	if err != nil || got["evidence_id"] != id {
 		t.Fatalf("lost-response readback: %+v, %v", got, err)
 	}
+	if _, err := s.db.Exec(`ALTER TABLE committed_artifact_continuations DROP COLUMN request_id`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.migrate(); err != nil {
+		t.Fatal(err)
+	}
+	pending, more, err := s.CoordinatorPendingArtifactContinuations(grant)
+	want := PendingArtifactContinuation{TaskID: newTarget.TaskID, Version: newTarget.Version, Revision: observation.Revision, EvidenceID: id}
+	if err != nil || more || len(pending) != 1 || pending[0] != want {
+		t.Fatalf("upgrade lost pending continuation: %+v, %v", pending, err)
+	}
 	if _, err := s.CoordinatorAcceptedArtifact(grant, newTarget.TaskID, newTarget.Version, strings.Repeat("c", 40)); err == nil {
 		t.Fatal("accepted a different revision on replay")
 	}
@@ -146,6 +157,9 @@ func TestArtifactContinuationRequiresAtomicAcceptanceIntent(t *testing.T) {
 	}
 	if _, err := s.CoordinatorAcceptedArtifact(replacement, newTarget.TaskID, newTarget.Version, observation.Revision); err == nil {
 		t.Fatal("grant rotation transferred continuation intent")
+	}
+	if pending, _, err := s.CoordinatorPendingArtifactContinuations(replacement); err != nil || len(pending) != 0 {
+		t.Fatalf("grant rotation transferred pending continuation inventory: %+v, %v", pending, err)
 	}
 }
 

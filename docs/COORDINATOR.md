@@ -73,6 +73,9 @@ the native runtime needs approval, surface the exact operation through the
 native approval flow. Confirm runtime outcomes separately from task state.
 Recover any unfinished_dispatch_requests listed by coordinator_context using
 their original IDs. Report delivery uncertainty and preserve existing owners.
+If coordinator_context lists pending_artifact_continuations, use its task ID,
+handoff version and Git revision to repeat coordinator_verify_and_continue.
+These requests already have recorded acceptance under the current grant.
 Read worker_interruptions for unresolved interruption attempts or observed
 interruptions with an assignment still owned. Report the recorded turn,
 current enrollment, task ownership and delivery separately. Task ownership

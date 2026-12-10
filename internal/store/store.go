@@ -870,6 +870,7 @@ CREATE TABLE IF NOT EXISTS mission_dispatch_links (
 		{"tasks", "required_role", "TEXT NOT NULL DEFAULT 'coordinator'"},
 		{"tasks", "priority", "INTEGER NOT NULL DEFAULT 0"},
 		{"tasks", "native_required", "INTEGER NOT NULL DEFAULT 0 CHECK(native_required IN (0,1))"},
+		{"committed_artifact_continuations", "request_id", "TEXT"},
 		{"writable_worker_retirements", "runtime_socket", "TEXT"},
 		{"writable_worker_retirements", "runtime_profile", "TEXT"},
 		{"evidence", "source", "TEXT NOT NULL DEFAULT 'LEGACY' CHECK(source IN ('LEGACY','WORKER','LOCAL'))"},
@@ -881,6 +882,11 @@ CREATE TABLE IF NOT EXISTS mission_dispatch_links (
 		if count == 0 {
 			if _, err := s.db.Exec(`ALTER TABLE ` + column.table + ` ADD COLUMN ` + column.name + ` ` + column.definition); err != nil {
 				return err
+			}
+			if column.table == "committed_artifact_continuations" {
+				if err := s.backfillArtifactContinuationRequests(); err != nil {
+					return err
+				}
 			}
 		}
 	}

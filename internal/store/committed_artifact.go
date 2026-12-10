@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 	"unicode"
@@ -50,6 +52,107 @@ type CommittedArtifactObservation struct {
 type CommittedArtifactHandoff struct {
 	TaskID  string `json:"task_id"`
 	Version int    `json:"expected_version"`
+}
+
+type PendingArtifactContinuation struct {
+	TaskID     string `json:"task_id"`
+	Version    int    `json:"expected_version"`
+	Revision   string `json:"revision"`
+	EvidenceID string `json:"evidence_id"`
+}
+
+func ArtifactContinuationRequestID(evidenceID string) string {
+	return fmt.Sprintf("artifact-accepted-%x", sha256.Sum256([]byte(evidenceID)))
+}
+
+// Existing markers already authorize the deterministic request ID used before
+// it became an indexed discovery field.
+func (s *Store) backfillArtifactContinuationRequests() error {
+	for {
+		rows, err := s.db.Query(`SELECT task_id,evidence_id FROM committed_artifact_continuations
+			WHERE request_id IS NULL ORDER BY task_id LIMIT 128`)
+		if err != nil {
+			return err
+		}
+		type marker struct{ task, evidence string }
+		var batch []marker
+		for rows.Next() {
+			var item marker
+			if err := rows.Scan(&item.task, &item.evidence); err != nil {
+				rows.Close()
+				return err
+			}
+			batch = append(batch, item)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		for _, item := range batch {
+			if _, err := s.db.Exec(`UPDATE committed_artifact_continuations SET request_id=? WHERE task_id=? AND request_id IS NULL`,
+				ArtifactContinuationRequestID(item.evidence), item.task); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+// CoordinatorPendingArtifactContinuations discovers accepted work whose
+// combined operation stopped before the first continuation decision.
+func (s *Store) CoordinatorPendingArtifactContinuations(grant CoordinatorGrant) ([]PendingArtifactContinuation, bool, error) {
+	const limit = 8
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+	if err := requireCoordinatorDispatch(tx, grant, ""); err != nil {
+		return nil, false, err
+	}
+	if grant.ArtifactGitExecutable == "" {
+		return nil, false, errors.New("artifact continuation discovery requires verification authority")
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT c.task_id,t.version-1,v.revision,c.evidence_id FROM committed_artifact_continuations c
+		JOIN committed_artifact_verifications v ON v.task_id=c.task_id AND v.evidence_id=c.evidence_id
+		JOIN tasks t ON t.id=c.task_id JOIN missions m ON m.id=t.mission_id
+		WHERE m.project_id=?1 AND m.id=?2 AND c.coordinator_session_id=?3 AND c.grant_version=?4
+		AND t.state='ACCEPTED' AND t.required_gate=?5 AND t.version>1
+		AND c.request_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM idempotency i
+			WHERE i.scope='mission_continue/'||m.id AND i.request_id=c.request_id AND i.payload_hash=?6
+			AND CASE WHEN length(CAST(i.response AS BLOB))<=16384 AND json_valid(i.response)
+				THEN json_extract(i.response,'$.project_id')=?1 AND json_extract(i.response,'$.mission_id')=?2
+					AND json_extract(i.response,'$.coordinator_session')=?3
+					AND NOT (json_extract(i.response,'$.action')='DISPATCH' AND json_type(i.response,'$.dispatch') IS NULL)
+				ELSE 0 END)
+		ORDER BY v.verified_at,c.task_id LIMIT ?7`, grant.ProjectID, grant.MissionID, grant.SessionID, grant.Version, CommittedArtifactGate,
+		hashMissionContinuation(grant.ProjectID, grant.MissionID), limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var pending []PendingArtifactContinuation
+	for rows.Next() {
+		var item PendingArtifactContinuation
+		if err := rows.Scan(&item.TaskID, &item.Version, &item.Revision, &item.EvidenceID); err != nil {
+			return nil, false, err
+		}
+		if validateCoordinatorIdentifier("task", item.TaskID) != nil || !reviewRevisionPattern.MatchString(item.Revision) ||
+			validateCoordinatorIdentifier("evidence", item.EvidenceID) != nil {
+			return nil, false, errors.New("invalid persisted artifact continuation")
+		}
+		if len(pending) == limit {
+			return pending, true, nil
+		}
+		pending = append(pending, item)
+	}
+	return pending, false, rows.Err()
 }
 
 // CoordinatorAcceptedArtifact reads the exact acceptance after a completed
@@ -391,8 +494,8 @@ func (s *Store) acceptCommittedArtifact(grant *CoordinatorGrant, target Committe
 		return "", err
 	}
 	if continuation {
-		if _, err := tx.Exec(`INSERT INTO committed_artifact_continuations(task_id,evidence_id,coordinator_session_id,grant_version)
-			VALUES(?,?,?,?)`, current.TaskID, evidenceID, grant.SessionID, grant.Version); err != nil {
+		if _, err := tx.Exec(`INSERT INTO committed_artifact_continuations(task_id,evidence_id,coordinator_session_id,grant_version,request_id)
+			VALUES(?,?,?,?,?)`, current.TaskID, evidenceID, grant.SessionID, grant.Version, ArtifactContinuationRequestID(evidenceID)); err != nil {
 			return "", err
 		}
 	}

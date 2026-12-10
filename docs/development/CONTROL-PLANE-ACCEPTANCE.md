@@ -102,6 +102,8 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 
 | AH-005, AH-008, AH-011, AH-013, AH-017 / V-09–10, V-14, V-20, V-23–24, V-28 | Anonymous private App Server outage and restart probe | Installed Windows Codex, real MCP and SQLite, fixture activation and peer role | Expected scoped WAIT and preserved receipt while offline. Observed original receipt, no extra assignments while offline, unchanged WAIT replay and one peer receipt after restart. | Verified process loss and restore through native queue. Productive connected recovery remains open. [NC-49](COORDINATOR-MCP-PROBE.md#nc-49--private-app-server-outage-and-restart) |
 
+| AH-007–008, AH-010–011, AH-013, AH-017 / V-09–10, V-13–14, V-20, V-23–24, V-28 | Artifact continuation gap injection and SQLite migration fixture | Installed Windows Codex, SQLite, fixture activation and handoffs | Expected accepted work to remain discoverable before first continuation and replay to queue once. Observed exact replay inputs, one native receipt, stable replay and cleared inventory. | Verified same-grant reconnect and legacy marker migration. Productive Desktop recovery remains open. [NC-50](COORDINATOR-MCP-PROBE.md#nc-50--discover-pending-artifact-continuation-after-reconnect) |
+
 ## Next gates
 
 1. Extend the verified single productive task to connected-coordinator dispatch and independent acceptance. NC-26 verified exact receipt, evidence and handoff. NC-23 closed connected planning.

@@ -1288,21 +1288,47 @@ func checkNativeArtifactContinuation(t *testing.T, ctx context.Context, socket, 
 		t.Fatal(err)
 	}
 	args := handoff(first, a, outbox, "fixture-initial-queue")
+	// Inject loss after acceptance and before the continuation. The final
+	// handoff below still runs the real Git verification tool.
+	target, err := db.CoordinatorCommittedArtifactTarget(grant, first.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := db.CoordinatorAcceptArtifactForContinuation(grant, target, store.CommittedArtifactObservation{
+		Path: productiveArtifactPath, Revision: revision, SHA256: digest, Size: int64(len("Agent Harness independent committed evidence fixture\n")),
+	}, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), true)
+	var inventory struct {
+		Continuations []store.PendingArtifactContinuation `json:"pending_artifact_continuations"`
+	}
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_context", map[string]string{}, &inventory); err != nil || len(inventory.Continuations) != 1 ||
+		inventory.Continuations[0] != (store.PendingArtifactContinuation{TaskID: first.ID, Version: target.Version, Revision: revision, EvidenceID: id}) {
+		t.Fatalf("reconnected coordinator did not discover the committed continuation: %+v, %v", inventory, err)
+	}
 	const operation = "coordinator_verify_and_continue"
 	var response struct {
 		Acceptance   map[string]any `json:"acceptance"`
 		Continuation map[string]any `json:"continuation"`
 		Status       string         `json:"continuation_status"`
 	}
-	if err := callProductiveCoordinator(ctx, control, operation, args, &response); err != nil ||
+	discovered := inventory.Continuations[0]
+	if err := callProductiveCoordinator(ctx, fresh, operation, map[string]any{
+		"task_id": discovered.TaskID, "expected_version": discovered.Version, "revision": discovered.Revision,
+	}, &response); err != nil ||
 		response.Status != "RECORDED" || response.Acceptance["revision"] != revision || response.Acceptance["state"] != core.Accepted {
 		t.Fatalf("verification and continuation did not reach the successor: %+v, %v", response, err)
 	}
 	b, nextOutbox, queue := productiveTaskDispatch(t, response.Continuation, next.ID, reviewer.NativeSessionID)
-	fresh := connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), true)
 	initial := store.Marshal(response)
 	if err := callProductiveCoordinator(ctx, fresh, operation, args, &response); err != nil || store.Marshal(response) != initial {
 		t.Fatalf("fresh coordinator replay changed verification or queue result: %+v, %v", response, err)
+	}
+	inventory.Continuations = nil
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_context", map[string]string{}, &inventory); err != nil || len(inventory.Continuations) != 0 {
+		t.Fatalf("recorded native continuation remained pending: %+v, %v", inventory, err)
 	}
 	var terminal map[string]any
 	terminalArgs := handoff(next, b, nextOutbox, queue)
@@ -1315,6 +1341,6 @@ func checkNativeArtifactContinuation(t *testing.T, ctx context.Context, socket, 
 		store.Marshal(terminalReplay) != store.Marshal(terminal) {
 		t.Fatalf("completed mission lost exact continuation readback: %+v, %v", terminalReplay, err)
 	}
-	t.Logf("native MCP verified %s and queued one successor %s as %s; fresh connection replayed the same receipt, then final verification reached COMPLETE",
-		first.ID, next.ID, queue)
+	t.Logf("fresh native MCP discovered evidence %s for %s after injected interruption, queued successor %s as %s, replayed it, and cleared pending discovery before final Git verification reached COMPLETE",
+		id, first.ID, next.ID, queue)
 }
