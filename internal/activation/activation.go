@@ -558,6 +558,43 @@ func StartCanary(m Manifest, confirm bool) (Manifest, scheduler.Result, error) {
 	return updateWakeCanary(m, startCanary)
 }
 
+// ReconcileCanceledCanary clears an unverified wake only after the scheduler
+// confirms its exact registration was canceled. It never starts another wake.
+func ReconcileCanceledCanary(m Manifest, confirm bool) (Manifest, scheduler.Result, error) {
+	if !confirm {
+		return m, scheduler.Result{}, errors.New("explicit confirmation is required")
+	}
+	return updateWakeCanary(m, func(current Manifest) (Manifest, scheduler.Result, error) {
+		return reconcileCanceledCanary(current, scheduler.NewVerifiedAdapter(current.CoordinatorSession).InspectWake)
+	})
+}
+
+func reconcileCanceledCanary(m Manifest, inspect func(context.Context, string) (scheduler.Result, error)) (Manifest, scheduler.Result, error) {
+	if m.DispatchMode != "CANARY" || m.CanaryScheduleID == "" || m.CanaryVerified || m.CanaryEvidence != "" ||
+		m.TaskCanaryTaskID != "" || m.TaskCanaryAssignID != "" || m.TaskCanaryOutboxID != "" ||
+		m.TaskCanaryQueueID != "" || m.TaskCanaryWakeID != "" || m.TaskCanaryVerified {
+		return m, scheduler.Result{}, errors.New("recovery requires an unverified wake with no task canary")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	result, err := inspect(ctx, m.CanaryScheduleID)
+	if err != nil {
+		return m, result, err
+	}
+	if result.ID != m.CanaryScheduleID || result.Revision < 1 || result.Status != "canceled" || result.DeliveryState != "canceled" {
+		return m, result, errors.New("scheduler did not confirm cancellation of the exact activation wake")
+	}
+	updated := m
+	updated.CanaryScheduleID = ""
+	updated.DispatchMode = "MANUAL"
+	updated.Revision++
+	updated.UpdatedAt = now()
+	if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), updated); err != nil {
+		return m, result, err
+	}
+	return updated, result, nil
+}
+
 func updateWakeCanary(m Manifest, update func(Manifest) (Manifest, scheduler.Result, error)) (Manifest, scheduler.Result, error) {
 	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
 	if err != nil {

@@ -453,7 +453,7 @@ func runEnroll() {
 
 func runActivate() {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|mission-loop-start|mission-loop-stop|canary|dispatch|pause|resume ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-reconcile-canceled|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|mission-loop-start|mission-loop-stop|canary|dispatch|pause|resume ...")
 		os.Exit(2)
 	}
 	subcommand := os.Args[2]
@@ -508,6 +508,13 @@ func runActivate() {
 			os.Exit(1)
 		}
 		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "canary_start", "manifest": updated, "schedule": result}))
+	case "canary-reconcile-canceled":
+		updated, result, err := activation.ReconcileCanceledCanary(m, *confirm)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "canary_reconcile_canceled", "manifest": updated, "schedule": result}))
 	case "canary-verify":
 		updated, result, err := activation.VerifyCanary(m, *evidence, *confirm)
 		if err != nil {
@@ -591,7 +598,7 @@ func runActivate() {
 		}
 		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "resume", "manifest": updated}))
 	default:
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|mission-loop-start|mission-loop-stop|canary|dispatch|pause ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-reconcile-canceled|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|mission-loop-start|mission-loop-stop|canary|dispatch|pause ...")
 		os.Exit(2)
 	}
 }

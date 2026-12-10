@@ -18,6 +18,38 @@ import (
 	"agent-harness/internal/store"
 )
 
+func TestReconcileCanceledCanaryRequiresExactTerminalReadback(t *testing.T) {
+	m := Manifest{StateRoot: t.TempDir(), DispatchMode: "CANARY", Revision: 5, CanaryScheduleID: "sch_expected", NativeDelivery: "PASS", Scheduler: "PASS"}
+	run := func(result scheduler.Result) (Manifest, error) {
+		updated, _, err := reconcileCanceledCanary(m, func(_ context.Context, id string) (scheduler.Result, error) {
+			if id != m.CanaryScheduleID {
+				t.Fatalf("unexpected canary inspected: %s", id)
+			}
+			return result, nil
+		})
+		return updated, err
+	}
+	for _, result := range []scheduler.Result{
+		{ID: "sch_other", Status: "canceled", DeliveryState: "canceled", Revision: 1},
+		{ID: m.CanaryScheduleID, Status: "canceled", DeliveryState: "cancel_unknown", Revision: 1},
+	} {
+		if _, err := run(result); err == nil {
+			t.Fatalf("accepted invalid terminal readback: %+v", result)
+		}
+	}
+	canceled := scheduler.Result{ID: m.CanaryScheduleID, Status: "canceled", DeliveryState: "canceled", Revision: 1}
+	m.TaskCanaryOutboxID = "pending-task-canary"
+	if _, err := run(canceled); err == nil {
+		t.Fatal("cleared a wake with task canary history")
+	}
+	m.TaskCanaryOutboxID = ""
+	updated, err := run(canceled)
+	if err != nil || updated.DispatchMode != "MANUAL" || updated.CanaryScheduleID != "" || updated.CanaryVerified ||
+		updated.Revision != 6 || updated.NativeDelivery != "PASS" || updated.Scheduler != "PASS" {
+		t.Fatalf("unexpected reconciliation: %+v, %v", updated, err)
+	}
+}
+
 func TestSetupSelfEnrollApproveAndPreflight(t *testing.T) {
 	base := t.TempDir()
 	root := filepath.Join(base, "project")
