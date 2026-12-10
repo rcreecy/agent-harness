@@ -95,6 +95,16 @@ the native runtime needs approval, surface the exact operation through the
 native approval flow. Confirm runtime outcomes separately from task state.
 Recover any unfinished_dispatch_requests listed by coordinator_context using
 their original IDs. Report delivery uncertainty and preserve existing owners.
+For a task verifying a submitted review, read its evidence reference from
+task_get. Call coordinator_review_artifact to recover the exact digest,
+submitting worker and any pinned snapshot revision. Bring pending attestation
+to the operator with this provenance. A native tool approval and independent
+review attestation are separate decisions. Preserve the original review and
+let the operator confirm with a distinct enrolled reviewer.
+For pending_review_continuations under this grant, repeat
+coordinator_continue_approved_review with the evidence ID. For a prior grant,
+report the pending obligation and reconcile its recorded delivery before
+requesting fresh dispatch.
 If coordinator_context lists pending_artifact_continuations, use its task ID,
 handoff version and Git revision to repeat coordinator_verify_and_continue.
 These requests already have recorded acceptance under the current grant.

@@ -186,16 +186,19 @@ func checkAcceptedSnapshotCleanup(t *testing.T, ctx context.Context, harness, gi
 		t.Fatal(err)
 	}
 	evidenceID := handoff["evidence_id"]
-	report, err := db.CoordinatorNativeReviewArtifact(grant, assignment.TaskID, evidenceID)
-	if err != nil {
-		t.Fatal(err)
+	var report store.NativeReviewArtifact
+	if err := callProductiveCoordinator(ctx, control, "coordinator_review_artifact", map[string]string{"task_id": assignment.TaskID, "evidence_id": evidenceID}, &report); err != nil ||
+		report.SnapshotRevision != snapshot.BaseRevision || report.SnapshotWorkspaceID != snapshot.ID || report.WorkerSessionID != reviewer.NativeSessionID ||
+		report.DecisionState != "AWAITING_OPERATOR_ATTESTATION" || report.Text != body {
+		t.Fatalf("coordinator did not recover the exact pending review: %+v, %v", report, err)
 	}
 	approve := exec.CommandContext(ctx, harness, "task", "approve-review", "--project-root", binding.Manifest.ProjectRoot, "--task", assignment.TaskID,
-		"--expected-version", fmt.Sprint(report.Version), "--evidence", evidenceID, "--reviewer", attester.NativeSessionID, "--revision", snapshot.BaseRevision,
+		"--expected-version", fmt.Sprint(report.Version), "--evidence", evidenceID, "--reviewer", attester.NativeSessionID, "--revision", report.SnapshotRevision,
 		"--git", git, "--review-sha256", report.SHA256, "--submitted-artifact", "--explanation", "Disposable fixture approval", "--confirm")
 	if output, err := approve.CombinedOutput(); err != nil {
 		t.Fatalf("fixture operator could not accept the exact snapshot review: %s, %v", output, err)
 	}
+	t.Logf("scoped MCP recovered pending attestation for review %s, submitting native worker %s, snapshot %s and exact revision %s", report.EvidenceID, report.WorkerSessionID, report.SnapshotWorkspaceID, report.SnapshotRevision)
 	if err := callProductiveCoordinator(ctx, control, cleanup, args, &result); err == nil {
 		t.Fatal("accepted review bypassed native archive custody")
 	}

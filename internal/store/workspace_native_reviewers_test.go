@@ -108,8 +108,9 @@ func TestSnapshotReviewerRouteAndCustody(t *testing.T) {
 		t.Fatal(err)
 	}
 	report, err := f.db.CoordinatorNativeReviewArtifact(grant, pinned.ID, handoff["evidence_id"])
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || report.SnapshotWorkspaceID != w.ID || report.SnapshotRevision != revision || report.WorkerSessionID != worker ||
+		report.DecisionState != "AWAITING_OPERATOR_ATTESTATION" {
+		t.Fatalf("unexpected pending review identity: %+v, %v", report, err)
 	}
 	f.reopen(t)
 	if snapshot, found, err := f.db.ReviewHandoffSnapshot(grant.ProjectID, pinned.ID, report.Version); err != nil || !found || snapshot.ID != w.ID {
@@ -128,6 +129,10 @@ func TestSnapshotReviewerRouteAndCustody(t *testing.T) {
 	}
 	if err := approve(revision, generic); err != nil {
 		t.Fatal(err)
+	}
+	if accepted, err := f.db.CoordinatorNativeReviewArtifact(grant, pinned.ID, report.EvidenceID); err != nil ||
+		accepted.DecisionState != "ACCEPTANCE_RECORDED" || accepted.SnapshotRevision != report.SnapshotRevision || accepted.SHA256 != report.SHA256 {
+		t.Fatalf("unexpected accepted review identity: %+v, %v", accepted, err)
 	}
 	if obligation, err := f.db.WorkspaceCleanupObligation(w); err != nil || obligation != "NATIVE_REVIEWER_ARCHIVE_REQUIRED" {
 		t.Fatalf("unarchived custody was lost: %q, %v", obligation, err)

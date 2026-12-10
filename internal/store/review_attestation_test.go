@@ -55,6 +55,19 @@ func TestReviewContinuationRollsBackAndFencesGrantReplacement(t *testing.T) {
 	if err := db.AcceptReviewedForContinuation(grant, task.ID, preview.Version, evidence, preview.SHA256, proof, func() error { return nil }); err != nil {
 		t.Fatal(err)
 	}
+	accepted, err := db.CoordinatorNativeReviewArtifact(grant, task.ID, evidence)
+	if err != nil || accepted.DecisionState != "ACCEPTANCE_RECORDED" || accepted.AttestedRevision != proof.Revision {
+		t.Fatalf("exact report acceptance was not recovered: %+v, %v", accepted, err)
+	}
+	// Old acceptance rows omit the selected evidence ID. Even when the task
+	// remains accepted, do not attribute that decision to this report.
+	if _, err := db.db.Exec(`UPDATE events SET payload='{"state":"ACCEPTED"}' WHERE kind='TASK_ACCEPTED' AND task_id=?`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	legacy, err := db.CoordinatorNativeReviewArtifact(grant, task.ID, evidence)
+	if err != nil || legacy.DecisionState != "ARTIFACT_ATTESTATION_UNCONFIRMED" || legacy.AttestedRevision != "" || legacy.Text != preview.Text {
+		t.Fatalf("legacy acceptance changed the historical report: %+v, %v", legacy, err)
+	}
 	if _, err := db.ReserveDispatchBatch(grant, ReviewCapacityRequestID(evidence), grant.MaxConcurrency); err == nil {
 		t.Fatal("generic dispatch consumed a reserved review request")
 	}
@@ -68,6 +81,18 @@ func TestReviewContinuationRollsBackAndFencesGrantReplacement(t *testing.T) {
 	}
 	if _, err := db.ReserveReviewDispatchBatch(replacement, evidence); err == nil {
 		t.Fatal("replacement inherited a prior grant's dispatch authority")
+	}
+	if _, err := db.db.Exec(`DROP TABLE workspace_native_reviewers`); err != nil {
+		t.Fatal(err)
+	}
+	readOnly, err := OpenReadOnly(db.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer readOnly.Close()
+	report, err := readOnly.CoordinatorNativeReviewArtifact(replacement, task.ID, evidence)
+	if err != nil || report.SnapshotWorkspaceID != "" || report.Text != preview.Text || report.WorkerSessionID != writer {
+		t.Fatalf("older read-only schema lost the submitted report: %+v, %v", report, err)
 	}
 }
 

@@ -35,11 +35,16 @@ func verifyNativeReviewArtifacts(db *sql.DB) error {
 }
 
 type NativeReviewArtifact struct {
-	TaskID     string `json:"task_id"`
-	Version    int    `json:"task_version"`
-	EvidenceID string `json:"evidence_id"`
-	SHA256     string `json:"sha256"`
-	Text       string `json:"text"`
+	TaskID              string `json:"task_id"`
+	Version             int    `json:"task_version"`
+	EvidenceID          string `json:"evidence_id"`
+	SHA256              string `json:"sha256"`
+	Text                string `json:"text"`
+	DecisionState       string `json:"decision_state"`
+	WorkerSessionID     string `json:"worker_session_id"`
+	SnapshotWorkspaceID string `json:"snapshot_workspace_id,omitempty"`
+	SnapshotRevision    string `json:"snapshot_revision,omitempty"`
+	AttestedRevision    string `json:"attested_revision,omitempty"`
 }
 
 func (s *Store) CoordinatorNativeReviewArtifact(grant CoordinatorGrant, task, evidence string) (NativeReviewArtifact, error) {
@@ -54,7 +59,26 @@ func (s *Store) CoordinatorNativeReviewArtifact(grant CoordinatorGrant, task, ev
 	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
 		return NativeReviewArtifact{}, err
 	}
-	return readNativeReviewArtifact(tx, grant.ProjectID, grant.MissionID, task, evidence)
+	artifact, err := readNativeReviewArtifact(tx, grant.ProjectID, grant.MissionID, task, evidence)
+	if err != nil {
+		return NativeReviewArtifact{}, err
+	}
+	if s.readOnlyBeforeSnapshotReviewers {
+		return artifact, nil
+	}
+	err = tx.QueryRow(`SELECT w.id,w.base_revision FROM workspace_native_reviewers r
+		JOIN evidence e ON e.assignment_id=r.assignment_id AND e.task_id=r.task_id
+		JOIN workspaces w ON w.id=r.workspace_id
+		WHERE e.id=? AND r.task_id=? AND w.project_id=? AND w.mission_id=? AND w.strategy='READ_ONLY_SNAPSHOT'`,
+		evidence, task, grant.ProjectID, grant.MissionID).Scan(&artifact.SnapshotWorkspaceID, &artifact.SnapshotRevision)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return NativeReviewArtifact{}, err
+	}
+	if artifact.SnapshotRevision != "" && artifact.AttestedRevision != "" && artifact.SnapshotRevision != artifact.AttestedRevision {
+		artifact.DecisionState = "ARTIFACT_ATTESTATION_UNCONFIRMED"
+		artifact.AttestedRevision = ""
+	}
+	return artifact, nil
 }
 
 func readPendingNativeReviewReference(tx *sql.Tx, task string, generation int) (map[string]string, error) {
@@ -76,7 +100,23 @@ func readPendingNativeReviewReference(tx *sql.Tx, task string, generation int) (
 
 func readNativeReviewArtifact(tx *sql.Tx, project, mission, task, evidence string) (NativeReviewArtifact, error) {
 	artifact := NativeReviewArtifact{TaskID: task, EvidenceID: evidence}
-	err := tx.QueryRow(`SELECT t.version, ar.sha256, ar.body FROM native_review_artifacts ar
+	var taskState string
+	var attestedRevision sql.NullString
+	err := tx.QueryRow(`SELECT t.version, ar.sha256, ar.body, t.state, a.session_id,
+		CASE WHEN t.state='ACCEPTED' THEN (SELECT CASE WHEN json_valid(review.payload) THEN json_extract(review.payload,'$.revision') END
+			FROM events accepted JOIN events review ON review.kind='REVIEW_ATTESTED'
+			AND review.task_id=accepted.task_id AND review.assignment_id=accepted.assignment_id AND review.generation=accepted.generation
+			AND review.created_at=accepted.created_at
+			WHERE accepted.kind='TASK_ACCEPTED' AND accepted.task_id=t.id AND accepted.assignment_id=a.id AND accepted.generation=a.generation
+			AND CASE WHEN json_valid(accepted.payload) AND length(CAST(accepted.payload AS BLOB))<=1024 THEN
+				json_extract(accepted.payload,'$.evidence_id')=e.id END
+			AND CASE WHEN json_valid(review.payload) AND length(CAST(review.payload AS BLOB))<=8192 THEN
+				json_extract(review.payload,'$.evidence_id')=e.id AND json_extract(review.payload,'$.submitted_artifact')=1
+				AND json_extract(review.payload,'$.artifact_id')=e.id AND json_extract(review.payload,'$.artifact_sha256')=ar.sha256
+				AND json_extract(review.payload,'$.assurance')='OPERATOR_ATTESTED'
+				AND json_extract(review.payload,'$.project_id')=m.project_id AND json_extract(review.payload,'$.mission_id')=m.id END
+			ORDER BY accepted.created_at DESC,accepted.id DESC,review.id DESC LIMIT 1) END
+		FROM native_review_artifacts ar
 		JOIN evidence e ON e.id=ar.evidence_id AND e.digest='sha256:'||ar.sha256
 		JOIN assignments a ON a.id=e.assignment_id AND a.task_id=e.task_id AND a.generation=e.generation
 		JOIN tasks t ON t.id=a.task_id AND t.generation=a.generation
@@ -84,7 +124,8 @@ func readNativeReviewArtifact(tx *sql.Tx, project, mission, task, evidence strin
 		WHERE m.project_id=? AND (?='' OR m.id=?) AND t.id=? AND e.id=? AND t.required_gate='INDEPENDENT_REVIEW'
 		AND e.kind=t.required_gate AND e.assurance='CLAIM' AND e.source='WORKER' AND e.outcome='PASS'
 		AND ((t.state='VERIFYING' AND a.state='HANDOFF') OR (t.state='ACCEPTED' AND a.state='RELEASED'))`,
-		project, mission, mission, task, evidence).Scan(&artifact.Version, &artifact.SHA256, &artifact.Text)
+		project, mission, mission, task, evidence).Scan(&artifact.Version, &artifact.SHA256, &artifact.Text, &taskState,
+		&artifact.WorkerSessionID, &attestedRevision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return NativeReviewArtifact{}, errors.New("no submitted review artifact matches this task, evidence and mission")
 	}
@@ -93,6 +134,14 @@ func readNativeReviewArtifact(tx *sql.Tx, project, mission, task, evidence strin
 	}
 	if err := validateReviewText(artifact.Text, artifact.SHA256); err != nil {
 		return NativeReviewArtifact{}, err
+	}
+	artifact.DecisionState = "AWAITING_OPERATOR_ATTESTATION"
+	if taskState == "ACCEPTED" {
+		artifact.DecisionState = "ARTIFACT_ATTESTATION_UNCONFIRMED"
+		if reviewRevisionPattern.MatchString(attestedRevision.String) {
+			artifact.DecisionState = "ACCEPTANCE_RECORDED"
+			artifact.AttestedRevision = attestedRevision.String
+		}
 	}
 	return artifact, nil
 }
