@@ -29,6 +29,10 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		t.Fatal(err)
 	}
 	defer db.Close()
+	if os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE") == "provision-budget" {
+		checkNativeProvisionBudget(t, ctx, db, grant, control)
+		return
+	}
 	if os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" || os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" {
 		checkDirectoryWorkspaceThroughMCP(t, ctx, harness, git, binding, db, control, grant)
 		return
@@ -1295,6 +1299,69 @@ func checkWorkspaceArtifactCapacityContinuation(t *testing.T, ctx context.Contex
 		t.Fatalf("accepted continuation did not retain exactly two assignments and receipts: %+v, %v", readBack.NativeDelivery, err)
 	}
 	t.Logf("accepted artifact %s, replayed %s, and observed two distinct native queue acknowledgements", response.Acceptance["evidence_id"], response.Request)
+}
+
+func checkNativeProvisionBudget(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver) {
+	t.Helper()
+	const operation = "coordinator_provision_reviewer"
+	const limit = 6
+	if grant.MaxProvisionAttempts != limit {
+		t.Fatalf("issued managed grant did not preserve the approved budget: %d", grant.MaxProvisionAttempts)
+	}
+	seen := make(map[string]bool, limit)
+	var firstReviewer, exactWorker store.NativeWorkerReservation
+	var denied store.NativeWorkerReservation
+	for i := 1; i <= limit; i++ {
+		args := map[string]string{"request_id": fmt.Sprintf("disposable-budget-%d", i)}
+		var worker store.NativeWorkerReservation
+		if err := callProductiveCoordinator(ctx, control, operation, args, &worker); err != nil ||
+			worker.State != store.NativeWorkerObserved || worker.NativeSessionID == "" || seen[worker.NativeSessionID] {
+			t.Fatalf("attempt %d did not produce a distinct observed worker: %+v, %v", i, worker, err)
+		}
+		seen[worker.NativeSessionID] = true
+		if i == 1 {
+			firstReviewer = worker
+		}
+		if i == 4 {
+			if err := callProductiveCoordinator(ctx, control, operation, map[string]string{"request_id": "reviewer-pool-full"}, &denied); err == nil {
+				t.Fatal("full general reviewer pool accepted an additional worker")
+			}
+			var retired WorkerStatus
+			if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", map[string]string{"reservation_id": firstReviewer.ID}, &retired); err != nil ||
+				retired.Enrollment != core.SessionRetired {
+				t.Fatalf("could not retire the first idle reviewer: %+v, %v", retired, err)
+			}
+		}
+		if i == 5 {
+			var retired WorkerStatus
+			if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", map[string]string{"reservation_id": worker.ID}, &retired); err != nil ||
+				retired.Enrollment != core.SessionRetired {
+				t.Fatalf("could not retire the fifth idle reviewer: %+v, %v", retired, err)
+			}
+		}
+		exactWorker = worker
+		var view struct {
+			Budget store.NativeWorkerProvisionBudget `json:"worker_provision_budget"`
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &view); err != nil ||
+			view.Budget != (store.NativeWorkerProvisionBudget{Limit: limit, Used: i, Remaining: limit - i}) {
+			t.Fatalf("attempt %d disagreed with coordinator readback: %+v, %v", i, view, err)
+		}
+	}
+	if err := callProductiveCoordinator(ctx, control, operation, map[string]string{"request_id": "disposable-budget-exhausted"}, &denied); err == nil {
+		t.Fatal("exhausted grant provisioned another reviewer")
+	}
+	var exact store.NativeWorkerReservation
+	if err := callProductiveCoordinator(ctx, control, operation, map[string]string{"request_id": "disposable-budget-6"}, &exact); err != nil ||
+		exact.Fresh || exact.NativeSessionID != exactWorker.NativeSessionID || exact.ID != exactWorker.ID {
+		t.Fatalf("exhaustion blocked exact replay: %+v, %v", exact, err)
+	}
+	requests, err := db.CoordinatorNativeWorkerRequests(grant)
+	if err != nil || len(requests) != limit {
+		t.Fatalf("unexpected reservations after exhaustion and replay: %v, %v", requests, err)
+	}
+	t.Logf("managed grant %d observed %d distinct provisioned native reviewers under limit %d, denied a seventh allocation and replayed the sixth",
+		grant.Version, len(seen), limit)
 }
 
 func adoptIdleWorkspaceWriter(t *testing.T, ctx context.Context, control *productiveTaskObserver, writer store.NativeWorkerReservation) {

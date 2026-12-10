@@ -28,6 +28,7 @@ type CoordinatorGrant struct {
 	SessionID                  string `json:"session_id,omitempty"`
 	Version                    int    `json:"version"`
 	MaxConcurrency             int    `json:"max_concurrency,omitempty"`
+	MaxProvisionAttempts       int    `json:"max_provision_attempts,omitempty"`
 	Active                     bool   `json:"active"`
 	CodexExecutable            string `json:"codex_executable,omitempty"`
 	NativeSocket               string `json:"native_socket,omitempty"`
@@ -80,6 +81,7 @@ func readCoordinatorGrant(db interface {
 	var grant CoordinatorGrant
 	if !raw.Valid || json.Unmarshal([]byte(raw.String), &grant) != nil || Marshal(grant) != raw.String ||
 		grant.ProjectID != projectID || grant.Version < 1 || grant.MaxConcurrency < 1 || grant.MaxConcurrency > instanceConcurrencyLimit ||
+		!validNativeWorkerProvisionBudget(grant) ||
 		validateCoordinatorIdentifier("mission", grant.MissionID) != nil || validateCoordinatorIdentifier("session", grant.SessionID) != nil ||
 		(grant.InitializeMission && grant.AllowObjectiveAmendment) ||
 		(grant.AllowReviewerInterrupt && grant.NativeSocket == "") ||
@@ -256,6 +258,9 @@ func (g CoordinatorGrant) WriterArchiveRecoveryOnly() bool {
 }
 
 func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
+	if !validNativeWorkerProvisionBudget(grant) {
+		return CoordinatorGrant{}, fmt.Errorf("provisioning budget requires a managed native writer grant and 1 through %d attempts", MaxNativeWorkerProvisionAttempts)
+	}
 	if grant.AllowSnapshotCleanup && !validSnapshotCleanupGrant(grant) {
 		return CoordinatorGrant{}, errors.New("snapshot cleanup requires explicit scope, custody and approved Git")
 	}
@@ -416,6 +421,7 @@ func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason stri
 	return insertMissionEvent(tx, grant.MissionID, kind, map[string]any{
 		"project_id": grant.ProjectID, "session_id": grant.SessionID, "grant_version": grant.Version, "max_concurrency": grant.MaxConcurrency,
 		"reason": reason, "native_dispatch_enabled": grant.Active && grant.CodexExecutable != "",
+		"max_provision_attempts":           nativeWorkerProvisionLimit(grant),
 		"mission_initialization_delegated": grant.Active && grant.InitializeMission,
 		"objective_amendment_delegated":    grant.Active && grant.AllowObjectiveAmendment,
 		"artifact_verification_delegated":  grant.Active && grant.ArtifactGitExecutable != "" && !grant.WorkspaceCleanupOnly(),

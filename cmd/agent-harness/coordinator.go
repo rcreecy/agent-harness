@@ -30,6 +30,7 @@ func runCoordinator() error {
 	expected := f.Int("expected-version", -1, "current grant version, zero for first setup")
 	mission := f.String("mission", "", "existing mission, omit to authorize one new objective")
 	ceiling := f.Int("max-concurrency", 0, "maximum assignments the coordinator can authorize, 1 through 4")
+	provisionAttempts := f.Int("max-provision-attempts", 0, "managed native worker allocation attempts per grant, defaults to 4")
 	dispatchCodex := f.String("dispatch-codex", "", "explicitly delegate native dispatch via this approved absolute Codex executable")
 	workerSocket := f.String("worker-socket", "", "explicitly authorize read-only reviewer provisioning via this local runtime socket")
 	writableProfile := f.String("writable-worker-profile", "", "delegate one MXC implementation worker using this private Codex profile")
@@ -64,6 +65,13 @@ func runCoordinator() error {
 	}
 	if (*integrationRecipePath != "" || *integrationRecipeCustody) && operation != "enable" {
 		return errors.New("integration recipe delegation requires coordinator enable")
+	}
+	var provisionBudgetSpecified bool
+	f.Visit(func(arg *flag.Flag) {
+		provisionBudgetSpecified = provisionBudgetSpecified || arg.Name == "max-provision-attempts"
+	})
+	if provisionBudgetSpecified && (operation != "enable" || !*workspaceWriters || *provisionAttempts < 1 || *provisionAttempts > store.MaxNativeWorkerProvisionAttempts) {
+		return fmt.Errorf("--max-provision-attempts requires coordinator enable with --workspace-writers and 1 through %d attempts", store.MaxNativeWorkerProvisionAttempts)
 	}
 	if *snapshotProfile != "" && (operation != "enable" || *mission == "" || *workerSocket == "" || *dispatchCodex == "" ||
 		*artifactGit == "" || *recoverWriterProfile != "" || (*cleanupWorkspaces && !*workspaceWriters) ||
@@ -219,6 +227,7 @@ func runCoordinator() error {
 				AllowObjectiveAmendment: *amendObjective, AllowReviewerInterrupt: *interruptReviewer, WritableCodexProfile: *writableProfile,
 				AllowWriterInterrupt:   *interruptWriter,
 				WorkspaceWriters:       *workspaceWriters,
+				MaxProvisionAttempts:   *provisionAttempts,
 				AllowManagedGoalPause:  *pauseManagedGoal,
 				AllowManagedRetirement: *retireManaged,
 				AllowWorkspaceCleanup:  *cleanupWorkspaces,

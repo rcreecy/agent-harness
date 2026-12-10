@@ -266,6 +266,51 @@ func TestNativeWorkerProvisionFencesPauseAndAttempts(t *testing.T) {
 	}
 }
 
+func TestNativeWorkerProvisionHonorsOperatorBudget(t *testing.T) {
+	s, grant, _ := sessionAuthorityFixture(t)
+	planning := grant
+	planning.MaxProvisionAttempts = 2
+	if _, err := s.issueCoordinatorGrant(planning, grant.Version); err == nil {
+		t.Fatal("planning grant accepted a native provisioning budget")
+	}
+	grant.WorkspaceWriters = true
+	grant.CodexExecutable = coordinatorExecutableFixture(t)
+	grant.ArtifactGitExecutable = grant.CodexExecutable
+	grant.WritableCodexProfile = t.TempDir()
+	for _, limit := range []int{-1, MaxNativeWorkerProvisionAttempts + 1} {
+		invalid := grant
+		invalid.MaxProvisionAttempts = limit
+		if _, err := s.issueCoordinatorGrant(invalid, grant.Version); err == nil {
+			t.Fatalf("accepted invalid provisioning budget %d", limit)
+		}
+	}
+	grant.MaxProvisionAttempts = 2
+	grant = issueNativeWorkerFixture(t, s, grant)
+	for _, request := range []string{"first", "second"} {
+		worker, err := s.ReserveNativeWorker(grant, request, core.RoleReviewer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.FinishNativeWorker(grant, worker.ID, NativeWorkerFailedDefinite, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if budget, err := s.CoordinatorNativeWorkerProvisionBudget(grant); err != nil || budget != (NativeWorkerProvisionBudget{Limit: 2, Used: 2}) {
+		t.Fatalf("custom limit readback = %+v, %v", budget, err)
+	}
+	if _, err := s.ReserveNativeWorker(grant, "third", core.RoleReviewer); err == nil || !strings.Contains(err.Error(), "budget exhausted") {
+		t.Fatalf("configured limit allowed another allocation: %v", err)
+	}
+	forged := grant
+	forged.MaxProvisionAttempts++
+	if _, err := s.ReserveNativeWorker(forged, "third", core.RoleReviewer); err == nil {
+		t.Fatal("caller-supplied budget replaced the operator's cap")
+	}
+	if replay, err := s.ReserveNativeWorker(grant, "second", core.RoleReviewer); err != nil || replay.Fresh || replay.State != NativeWorkerFailedDefinite {
+		t.Fatalf("exhaustion blocked exact request replay: %+v, %v", replay, err)
+	}
+}
+
 func TestNativeWorkerScopeAndCurrentGrantFenceFinishing(t *testing.T) {
 	s, planning, _ := sessionAuthorityFixture(t)
 	grant := issueNativeWorkerFixture(t, s, planning)

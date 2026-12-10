@@ -25,6 +25,19 @@ const nativeWorkerColumns = `id, project_id, mission_id, grant_version, coordina
 
 const nativeWorkerReadbackLimit = 10
 const nativeWorkerAttemptLimit = 4
+const MaxNativeWorkerProvisionAttempts = 64
+
+func validNativeWorkerProvisionBudget(grant CoordinatorGrant) bool {
+	return grant.MaxProvisionAttempts == 0 || (grant.MaxProvisionAttempts >= 1 &&
+		grant.MaxProvisionAttempts <= MaxNativeWorkerProvisionAttempts && validWorkspaceWriterGrant(grant) && grant.NativeSocket != "")
+}
+
+func nativeWorkerProvisionLimit(grant CoordinatorGrant) int {
+	if grant.MaxProvisionAttempts == 0 {
+		return nativeWorkerAttemptLimit
+	}
+	return grant.MaxProvisionAttempts
+}
 
 const countNativeWorkerAttempts = `SELECT count(*) FROM native_worker_provisions p
 	LEFT JOIN workspace_writer_runtime_routes r ON r.reservation_id=p.id
@@ -45,7 +58,7 @@ func (s *Store) CoordinatorNativeWorkerProvisionBudget(grant CoordinatorGrant) (
 	if err := requireNativeWorkerGrant(tx, grant); err != nil {
 		return NativeWorkerProvisionBudget{}, err
 	}
-	budget := NativeWorkerProvisionBudget{Limit: nativeWorkerAttemptLimit}
+	budget := NativeWorkerProvisionBudget{Limit: nativeWorkerProvisionLimit(grant)}
 	if err := tx.QueryRow(countNativeWorkerAttempts, grant.ProjectID, grant.MissionID, grant.Version).Scan(&budget.Used); err != nil {
 		return NativeWorkerProvisionBudget{}, err
 	}
@@ -366,8 +379,22 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 	if unresolved && !(role == core.RoleReviewer && workspaceID != "") {
 		return NativeWorkerReservation{}, errors.New("reconcile the outstanding native worker provisioning attempt before requesting another")
 	}
-	if attempts >= nativeWorkerAttemptLimit {
+	if attempts >= nativeWorkerProvisionLimit(grant) {
 		return NativeWorkerReservation{}, errors.New("native worker provisioning attempt budget exhausted for this grant")
+	}
+	if role == core.RoleReviewer && workspaceID == "" && grant.MaxProvisionAttempts > NativeRouteWorkerLimit {
+		var enrolled int
+		err := tx.QueryRow(`SELECT count(*) FROM native_worker_provisions p
+			JOIN sessions s ON s.id=p.native_session_id AND s.project_id=p.project_id AND s.role=p.role AND s.status='ENROLLED'
+			WHERE p.project_id=? AND p.mission_id=? AND p.grant_version=? AND p.role='reviewer' AND p.state='OBSERVED'
+			AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.reservation_id=p.id)`,
+			grant.ProjectID, grant.MissionID, grant.Version).Scan(&enrolled)
+		if err != nil {
+			return NativeWorkerReservation{}, err
+		}
+		if enrolled >= NativeRouteWorkerLimit {
+			return NativeWorkerReservation{}, errors.New("retire an idle general reviewer before allocating another in this grant")
+		}
 	}
 	reservation := NativeWorkerReservation{ID: core.NewID(), ProjectID: grant.ProjectID, MissionID: grant.MissionID,
 		GrantVersion: grant.Version, CoordinatorSessionID: grant.SessionID, RequestID: requestID, Role: role,

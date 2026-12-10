@@ -1098,6 +1098,9 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 				}
 			}
 		}
+		if os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE") == "provision-budget" {
+			args = append(args, "--max-provision-attempts", "6")
+		}
 		if os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE") == "1" || os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" {
 			args = append(args, "--allow-managed-writer-retirement")
 		}
