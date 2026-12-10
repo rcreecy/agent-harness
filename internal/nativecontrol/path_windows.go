@@ -23,6 +23,10 @@ func SnapshotDirectoryIdentity(path string) (string, error) {
 		return "", err
 	}
 	defer windows.CloseHandle(handle)
+	return localDirectoryIdentity(handle)
+}
+
+func localDirectoryIdentity(handle windows.Handle) (string, error) {
 	var info windows.ByHandleFileInformation
 	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
 		return "", err
@@ -33,6 +37,30 @@ func SnapshotDirectoryIdentity(path string) (string, error) {
 	}
 	return fmt.Sprintf("%08x-%08x-%08x-%08x-%08x", info.VolumeSerialNumber, info.FileIndexHigh, info.FileIndexLow,
 		info.CreationTime.HighDateTime, info.CreationTime.LowDateTime), nil
+}
+
+// Remove an exact empty directory through its verified handle. The kernel
+// checks emptiness at disposition and the open excludes other delete handles.
+func RemoveEmptyDirectory(path, expectedIdentity string, inspect func() error) error {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	handle, err := windows.CreateFile(name, windows.FILE_READ_ATTRIBUTES|windows.DELETE, windows.FILE_SHARE_READ,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		return err
+	}
+	defer windows.CloseHandle(handle)
+	identity, err := localDirectoryIdentity(handle)
+	if err != nil || identity != expectedIdentity {
+		return errors.New("empty directory removal requires its exact recorded identity")
+	}
+	if err := inspect(); err != nil {
+		return err
+	}
+	remove := byte(1)
+	return windows.SetFileInformationByHandle(handle, windows.FileDispositionInfo, &remove, 1)
 }
 
 func directLocalPath(path string) bool {

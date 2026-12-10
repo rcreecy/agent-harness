@@ -121,7 +121,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	}
 	if s.Coordinator.AllowWorkspaceCleanup && s.CleanupWorkspace != nil {
 		available = append(available, map[string]interface{}{
-			"name": "coordinator_workspace_cleanup", "description": "Remove one eligible worktree under delegated exclusive custody or reconcile observed absence. Requires its exact preview version and either an archived writer with accepted preserved capture or an explicit unused cleanup grant for the approved preparation pool. A destructive retry requires renewed operator custody confirmation.",
+			"name": "coordinator_workspace_cleanup", "description": "Remove one eligible workspace under delegated exclusive custody or reconcile observed absence. Requires its exact preview version and strategy-specific cleanup authority. A destructive retry requires renewed operator custody confirmation.",
 			"inputSchema": objectSchemaRequired(map[string]string{"workspace_id": "string", "expected_version": "integer"}, "workspace_id", "expected_version"),
 		})
 		available = append(available, map[string]interface{}{
@@ -403,10 +403,16 @@ func (s *Server) coordinatorTools() []interface{} {
 		})
 	}
 	if mission.State == core.MissionActive && s.Coordinator.WorkspacePrepareRoot != "" && s.PrepareWorkspace != nil {
+		strategies := map[string]string{"request_id": "string", "workstream_id": "string"}
+		description := "Prepare a detached worktree from the operator-pinned revision in the approved pool. Repeat the request to recover interrupted preparation."
+		if s.Coordinator.AllowScratchWorkspace {
+			strategies["strategy"] = "string"
+			description += " Pass SCRATCH_DIRECTORY as strategy for an empty directory without a Git checkout. No worker may be assigned to a scratch directory yet."
+		}
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_workspace_prepare",
-			"description": "Prepare a detached worktree from the operator-pinned revision in the approved pool. Supply a stable request ID and optional workstream ID. Repeat the request to recover interrupted preparation.",
-			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "workstream_id": "string"}, "request_id"),
+			"description": description,
+			"inputSchema": objectSchemaRequired(strategies, "request_id"),
 		})
 	}
 	if mission.State == core.MissionActive && s.PrepareCaptureSnapshot != nil {
@@ -828,6 +834,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"writable_worker_delegated":            available && mission.MutationsAvailable && grant.WritableCodexProfile != "" && grant.CodexExecutable != "" && s.ProvisionImplementation != nil,
 			"workspace_writer_delegated":           available && mission.MutationsAvailable && grant.WorkspaceWriters && s.ProvisionWorkspaceWriter != nil,
 			"workspace_preparation_delegated":      available && mission.State == core.MissionActive && grant.WorkspacePrepareRoot != "" && s.PrepareWorkspace != nil,
+			"scratch_workspace_delegated":          available && mission.State == core.MissionActive && grant.AllowScratchWorkspace && s.PrepareWorkspace != nil,
 			"worker_status_available":              available && grant.NativeSocket != "" && s.InspectWorker != nil,
 			"native_assignments_available":         available && s.InspectNativeAssignments != nil,
 			"reviewer_retirement_delegated":        available && grant.NativeSocket != "" && s.RetireReviewer != nil,
@@ -1333,11 +1340,18 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		var args struct {
 			RequestID    string `json:"request_id"`
 			WorkstreamID string `json:"workstream_id"`
+			Strategy     string `json:"strategy"`
 		}
 		if err := decoder.Decode(&args); err != nil || args.RequestID == "" {
 			return nil, errors.New("worktree preparation requires a request ID and optional workstream ID")
 		}
-		workspace, err := s.PrepareWorkspace(args.RequestID, args.WorkstreamID)
+		if args.Strategy == "" {
+			args.Strategy = "GIT_WORKTREE"
+		}
+		if args.Strategy != "GIT_WORKTREE" && (args.Strategy != "SCRATCH_DIRECTORY" || !grant.AllowScratchWorkspace) {
+			return nil, errors.New("workspace strategy is unavailable on this coordinator connection")
+		}
+		workspace, err := s.PrepareWorkspace(args.RequestID, args.WorkstreamID, args.Strategy)
 		if err != nil {
 			return nil, err
 		}

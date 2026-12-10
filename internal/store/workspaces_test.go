@@ -26,18 +26,21 @@ func TestCoordinatorWorktreeReservationIsScopedReplayableAndBounded(t *testing.T
 		t.Fatal(err)
 	}
 	const request = "same-request"
+	reserve := func(db *Store, g CoordinatorGrant, workstream, request string) (Workspace, error) {
+		return db.CoordinatorReserveWorkspace(g, workstream, "repo", request, "GIT_WORKTREE")
+	}
 	operator, err := s.ReserveWorktree(grant.ProjectID, grant.MissionID, lane.ID,
 		"repo", grant.WorkspacePrepareRoot, grant.WorkspacePrepareBase, request)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := s.CoordinatorReserveWorktree(previous, lane.ID, "repo", request); err == nil {
+	if _, err := reserve(s, previous, lane.ID, request); err == nil {
 		t.Fatal("displaced grant reserved a workspace")
 	}
-	if _, err := s.CoordinatorReserveWorktree(grant, "missing-lane", "repo", request); err == nil {
+	if _, err := reserve(s, grant, "missing-lane", request); err == nil {
 		t.Fatal("unknown workstream reserved a workspace")
 	}
-	w, err := s.CoordinatorReserveWorktree(grant, lane.ID, "repo", request)
+	w, err := reserve(s, grant, lane.ID, request)
 	if err != nil || w.ID == operator.ID || w.WorkstreamID != lane.ID || filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot {
 		t.Fatalf("scoped reservation = %+v, %v", w, err)
 	}
@@ -52,23 +55,23 @@ func TestCoordinatorWorktreeReservationIsScopedReplayableAndBounded(t *testing.T
 	if err := s.CoordinatorUnusedWorktreeCleanup(grant, w); err != nil {
 		t.Fatalf("unused delegated workspace cleanup scope failed: %v", err)
 	}
-	if _, err := s.CoordinatorReserveWorktree(grant, "", "repo", request); err == nil {
+	if _, err := reserve(s, grant, "", request); err == nil {
 		t.Fatal("request replay rewrote workstream membership")
 	}
 	for i := 1; i < instanceConcurrencyLimit; i++ {
-		if _, err := s.CoordinatorReserveWorktree(grant, "", "repo", fmt.Sprintf("slot-%d", i)); err != nil {
+		if _, err := reserve(s, grant, "", fmt.Sprintf("slot-%d", i)); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if _, err := s.CoordinatorReserveWorktree(grant, "", "repo", "over-limit"); err == nil {
+	if _, err := reserve(s, grant, "", "over-limit"); err == nil {
 		t.Fatal("delegated worktree limit was bypassed")
 	}
 	f.reopen(t)
 	current := issueNativeWorkerFixture(t, f.db, grant)
-	if _, err := f.db.CoordinatorReserveWorktree(grant, lane.ID, "repo", request); !errors.Is(err, core.ErrStaleVersion) {
+	if _, err := reserve(f.db, grant, lane.ID, request); !errors.Is(err, core.ErrStaleVersion) {
 		t.Fatalf("stale preparation returned %v", err)
 	}
-	if replay, err := f.db.CoordinatorReserveWorktree(current, lane.ID, "repo", request); err != nil || replay != w {
+	if replay, err := reserve(f.db, current, lane.ID, request); err != nil || replay != w {
 		t.Fatalf("replacement replay = %+v, %v", replay, err)
 	}
 	if _, err := f.db.db.Exec(`UPDATE events SET payload=json_remove(payload,'$.result.project_id')

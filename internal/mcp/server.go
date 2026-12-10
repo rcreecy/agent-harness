@@ -39,7 +39,7 @@ type Server struct {
 	ProvisionImplementation       func(requestID string) (store.NativeWorkerReservation, error)
 	ProvisionWorkspaceWriter      func(request, workspaceID, taskID string, version int) (store.NativeWorkerReservation, error)
 	AdoptUnassignedWriter         func(reservationID string) (store.NativeWorkerReservation, error)
-	PrepareWorkspace              func(request, workstreamID string) (store.Workspace, error)
+	PrepareWorkspace              func(request, workstreamID, strategy string) (store.Workspace, error)
 	InspectWorker                 func(reservationID string) (any, error)
 	InspectNativeAssignments      func() (activation.NativeAssignmentInventory, error)
 	RetireReviewer                func(reservationID string) (any, error)

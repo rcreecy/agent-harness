@@ -11,6 +11,10 @@ func SnapshotDirectoryIdentity(string) (string, error) {
 	return "", errors.New("snapshot directory identity is available on Windows")
 }
 
+func RemoveEmptyDirectory(string, string, func() error) error {
+	return errors.New("verified empty directory removal requires Windows")
+}
+
 func directLocalPath(path string) bool {
 	resolved, err := filepath.EvalSymlinks(path)
 	return err == nil && resolved == path

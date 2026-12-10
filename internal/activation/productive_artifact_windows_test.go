@@ -1075,6 +1075,9 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 				t.Fatal(err)
 			}
 			args = append(args, "--workspace-pool", pool, "--workspace-base", base, "--allow-workspace-cleanup", "--allow-unused-worktree-cleanup")
+			if os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" {
+				args = append(args, "--allow-scratch-workspace")
+			}
 			if os.Getenv(snapshotReviewerPolicyProbe) == "capture" {
 				args = append(args, "--allow-snapshot-cleanup")
 			}

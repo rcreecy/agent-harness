@@ -62,18 +62,25 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 	}
 	g := committedArtifactGit{executable: *git, root: m.ProjectRoot}
 	var w store.Workspace
-	if operation == "prepare" || operation == "prepare-snapshot" {
+	if operation == "prepare" || operation == "prepare-snapshot" || operation == "prepare-scratch" {
 		if !*confirm || *id != "" || *request == "" || *mission == "" || !safeWorkspaceParent(m, *parent) {
 			return errors.New("workspace preparation requires confirmation, a request ID, active mission and direct, separate workspace root")
 		}
-		if err := verifyWorkspaceBase(g, *base); err != nil {
-			return err
+		if operation == "prepare-scratch" {
+			if *base != "" {
+				return errors.New("scratch workspace preparation takes no base revision")
+			}
+			w, err = db.ReserveScratchDirectory(m.ProjectID, *mission, *workstream, m.ProjectRoot, *parent, *request)
+		} else {
+			if err := verifyWorkspaceBase(g, *base); err != nil {
+				return err
+			}
+			reserve := db.ReserveWorktree
+			if operation == "prepare-snapshot" {
+				reserve = db.ReserveRevisionSnapshot
+			}
+			w, err = reserve(m.ProjectID, *mission, *workstream, m.ProjectRoot, *parent, *base, *request)
 		}
-		reserve := db.ReserveWorktree
-		if operation == "prepare-snapshot" {
-			reserve = db.ReserveRevisionSnapshot
-		}
-		w, err = reserve(m.ProjectID, *mission, *workstream, m.ProjectRoot, *parent, *base, *request)
 		*id = w.ID
 	} else if operation != "preview" && operation != "reconcile" && operation != "retire" && operation != "preserve-candidate" {
 		return errors.New("unknown workspace operation")
@@ -93,7 +100,7 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if (w.Strategy != "GIT_WORKTREE" && w.Strategy != "READ_ONLY_SNAPSHOT") ||
+		if (w.Strategy != "GIT_WORKTREE" && w.Strategy != "READ_ONLY_SNAPSHOT" && w.Strategy != "SCRATCH_DIRECTORY") ||
 			w.ID != filepath.Base(w.Directory) || !sameArtifactPath(m.ProjectRoot, w.Repository) ||
 			(operation != "preserve-candidate" && !safeWorkspaceParent(m, filepath.Dir(w.Directory))) {
 			return errors.New("workspace is outside its installed project or approved directory boundary")
@@ -118,6 +125,10 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 		}
 		if w.Strategy == "READ_ONLY_SNAPSHOT" {
 			w, err = manageRevisionSnapshot(db, g, w, operation, *confirm)
+			return err
+		}
+		if w.Strategy == "SCRATCH_DIRECTORY" {
+			w, err = manageScratchDirectory(db, m, w, operation, *confirm)
 			return err
 		}
 		switch {
@@ -160,6 +171,9 @@ func previewWorkspaceCleanup(db *store.Store, git committedArtifactGit, w store.
 	}
 	if w.Strategy == "READ_ONLY_SNAPSHOT" {
 		return previewRevisionSnapshot(git, w)
+	}
+	if w.Strategy == "SCRATCH_DIRECTORY" {
+		return previewScratchDirectory(w)
 	}
 	return inspectWorkspaceCleanup(git, w)
 }
@@ -207,8 +221,12 @@ func checkCoordinatorWorktreePool(m activation.Manifest, pool, profile, socket s
 	return nil
 }
 
-func prepareCoordinatorWorktree(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant, request, workstream string) (store.Workspace, error) {
+func prepareCoordinatorWorkspace(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant, request, workstream, strategy string) (store.Workspace, error) {
 	m := binding.Manifest
+	base := grant.WorkspacePrepareBase
+	if strategy == "SCRATCH_DIRECTORY" {
+		base = ""
+	}
 	var w store.Workspace
 	authorize := func() error {
 		current, err := activation.BindCoordinator(m.ProjectRoot)
@@ -233,7 +251,7 @@ func prepareCoordinatorWorktree(db *store.Store, binding activation.CoordinatorB
 			return err
 		}
 		var err error
-		w, err = db.CoordinatorReserveWorktree(grant, workstream, m.ProjectRoot, request)
+		w, err = db.CoordinatorReserveWorkspace(grant, workstream, m.ProjectRoot, request, strategy)
 		return err
 	})
 	if err != nil {
@@ -251,9 +269,13 @@ func prepareCoordinatorWorktree(db *store.Store, binding activation.CoordinatorB
 				return err
 			}
 			if w.Repository != m.ProjectRoot || w.Directory != filepath.Join(grant.WorkspacePrepareRoot, w.ID) ||
-				w.BaseRevision != grant.WorkspacePrepareBase || w.MissionID != grant.MissionID || w.WorkstreamID != workstream ||
-				w.Strategy != "GIT_WORKTREE" || !workspaceIDPattern.MatchString(w.ID) {
-				return errors.New("worktree preparation does not match the durable reservation")
+				w.BaseRevision != base || w.MissionID != grant.MissionID || w.WorkstreamID != workstream ||
+				w.Strategy != strategy || !workspaceIDPattern.MatchString(w.ID) {
+				return errors.New("workspace preparation does not match the durable reservation")
+			}
+			if strategy == "SCRATCH_DIRECTORY" {
+				w, err = manageScratchDirectory(db, m, w, "prepare-scratch", true)
+				return err
 			}
 			return withWorktreePreparationCustody(g, grant.WorkspacePrepareRoot, func() error {
 				if err := authorize(); err != nil {

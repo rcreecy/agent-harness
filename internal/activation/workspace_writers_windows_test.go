@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -318,6 +319,59 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		drifted = false
 		checkRetireAcceptedManagedWriter(t, ctx, harness, git, binding, db, grant, control, target.writer, target.workspace, assignments[0], outboxes[0], queues[0], peer.writer, cleanupProbe)
 	}
+	if os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" {
+		checkScratchWorkspaceThroughMCP(t, ctx, control, grant)
+	}
+}
+
+func checkScratchWorkspaceThroughMCP(t *testing.T, ctx context.Context, control *productiveTaskObserver, grant store.CoordinatorGrant) {
+	t.Helper()
+	prepare := func(request string) store.Workspace {
+		t.Helper()
+		var w store.Workspace
+		args := map[string]string{"request_id": request, "strategy": "SCRATCH_DIRECTORY"}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", args, &w); err != nil ||
+			w.State != "READY" || w.Strategy != "SCRATCH_DIRECTORY" || w.AdminID == "" || filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot {
+			t.Fatalf("scoped scratch preparation failed: %+v, %v", w, err)
+		}
+		return w
+	}
+	clean := prepare("scratch-clean")
+	if replay := prepare("scratch-clean"); replay != clean {
+		t.Fatalf("scratch reservation replay changed identity: %+v", replay)
+	}
+	var wrong store.Workspace
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", map[string]string{"request_id": "scratch-clean"}, &wrong); err == nil {
+		t.Fatal("worktree preparation reused a scratch request")
+	}
+	dirty := prepare("scratch-dirty")
+	marker := filepath.Join(dirty.Directory, "retain.txt")
+	if err := os.WriteFile(marker, []byte("unpreserved"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cleanup := func(w store.Workspace) store.Workspace {
+		t.Helper()
+		var result store.Workspace
+		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup", map[string]any{
+			"workspace_id": w.ID, "expected_version": w.Version,
+		}, &result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	if got := cleanup(dirty); got.State != "QUARANTINED" || got.Attempts != 0 {
+		t.Fatalf("scratch cleanup failed to preserve a populated directory: %+v", got)
+	}
+	if got := cleanup(clean); got.State != "REMOVED" || got.Attempts != 1 {
+		t.Fatalf("scratch peer did not retire: %+v", got)
+	}
+	if _, err := os.Lstat(clean.Directory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("clean scratch directory remains: %v", err)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "unpreserved" {
+		t.Fatalf("scratch quarantine lost bytes: %q, %v", data, err)
+	}
+	t.Logf("scoped MCP provisioned and removed empty scratch %s once, preserving the populated peer %s in quarantine", clean.ID, dirty.ID)
 }
 
 func checkUnusedWorktreeCleanupThroughMCP(t *testing.T, ctx context.Context, control *productiveTaskObserver, db *store.Store, grant store.CoordinatorGrant, git string) {

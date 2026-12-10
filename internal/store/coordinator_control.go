@@ -42,6 +42,7 @@ type CoordinatorGrant struct {
 	AllowManagedRetirement     bool   `json:"allow_managed_retirement,omitempty"`
 	AllowWorkspaceCleanup      bool   `json:"allow_workspace_cleanup,omitempty"`
 	AllowSnapshotCleanup       bool   `json:"allow_snapshot_cleanup,omitempty"`
+	AllowScratchWorkspace      bool   `json:"allow_scratch_workspace,omitempty"`
 	IntegrationTarget          string `json:"integration_target,omitempty"`
 	IntegrationRecipePath      string `json:"integration_recipe_path,omitempty"`
 	IntegrationRecipeSHA256    string `json:"integration_recipe_sha256,omitempty"`
@@ -86,7 +87,7 @@ func readCoordinatorGrant(db interface {
 		((grant.AllowManagedGoalPause || grant.AllowManagedRetirement || grant.AllowWorkspaceCapture) && !validWorkspaceWriterGrant(grant)) ||
 		(grant.AllowWorkspaceCleanup && !validWorkspaceCleanupGrant(grant)) ||
 		(grant.AllowSnapshotCleanup && !validSnapshotCleanupGrant(grant)) ||
-		!validWorkspacePreparationGrant(grant) || !validUnusedWorktreeCleanupGrant(grant) ||
+		!validWorkspacePreparationGrant(grant) || !validUnusedWorktreeCleanupGrant(grant) || !validScratchWorkspaceGrant(grant) ||
 		!validTeamArtifactAdmissionGrant(grant) ||
 		!validIntegrationPreparationGrant(grant) || !validIntegrationCheckGrant(grant) || (grant.AllowIntegrationAccept && grant.IntegrationTarget == "") ||
 		(grant.AllowWriterInterrupt && (grant.WritableCodexProfile == "" || grant.CodexExecutable == "")) ||
@@ -232,6 +233,10 @@ func validWorkspacePreparationGrant(grant CoordinatorGrant) bool {
 			reviewRevisionPattern.MatchString(grant.WorkspacePrepareBase))
 }
 
+func validScratchWorkspaceGrant(grant CoordinatorGrant) bool {
+	return !grant.AllowScratchWorkspace || (grant.WorkspacePrepareRoot != "" && validWorkspacePreparationGrant(grant))
+}
+
 func validUnusedWorktreeCleanupGrant(grant CoordinatorGrant) bool {
 	return !grant.AllowUnusedWorktreeCleanup || (grant.AllowWorkspaceCleanup && grant.WorkspacePrepareRoot != "" && validWorkspacePreparationGrant(grant))
 }
@@ -252,7 +257,7 @@ func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion in
 	if !validTeamArtifactAdmissionGrant(grant) {
 		return CoordinatorGrant{}, errors.New("team artifact admission requires an initialized mission with delegated Git verification")
 	}
-	if !validWorkspacePreparationGrant(grant) {
+	if !validWorkspacePreparationGrant(grant) || !validScratchWorkspaceGrant(grant) {
 		return CoordinatorGrant{}, errors.New("workspace preparation requires a managed writer grant, an approved pool and exact base revision")
 	}
 	if !validUnusedWorktreeCleanupGrant(grant) {

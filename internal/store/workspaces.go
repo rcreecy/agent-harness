@@ -55,6 +55,10 @@ func (s *Store) ReserveRevisionSnapshot(project, mission, workstream, repository
 	return s.reserveWorkspace("READ_ONLY_SNAPSHOT", project, mission, workstream, repository, workspaceRoot, base, request)
 }
 
+func (s *Store) ReserveScratchDirectory(project, mission, workstream, repository, workspaceRoot, request string) (Workspace, error) {
+	return s.reserveWorkspace("SCRATCH_DIRECTORY", project, mission, workstream, repository, workspaceRoot, "", request)
+}
+
 func (s *Store) reserveWorkspace(strategy, project, mission, workstream, repository, workspaceRoot, base, request string) (Workspace, error) {
 	if err := validateBoundedIdentifier("workspace request", request); err != nil {
 		return Workspace{}, err
@@ -71,14 +75,21 @@ func (s *Store) reserveWorkspace(strategy, project, mission, workstream, reposit
 	return w, tx.Commit()
 }
 
-// CoordinatorReserveWorktree is called under the dispatch lock. Its request
+// CoordinatorReserveWorkspace is called under the dispatch lock. Its request
 // namespace is independent of the operator CLI and survives grant replacement.
-func (s *Store) CoordinatorReserveWorktree(grant CoordinatorGrant, workstream, repository, request string) (Workspace, error) {
+func (s *Store) CoordinatorReserveWorkspace(grant CoordinatorGrant, workstream, repository, request, strategy string) (Workspace, error) {
 	if err := validateCoordinatorIdentifier("request", request); err != nil {
 		return Workspace{}, err
 	}
 	if grant.WorkspacePrepareRoot == "" || !validWorkspacePreparationGrant(grant) {
 		return Workspace{}, errors.New("coordinator grant does not delegate worktree preparation")
+	}
+	base := grant.WorkspacePrepareBase
+	if strategy != "GIT_WORKTREE" {
+		if strategy != "SCRATCH_DIRECTORY" || !grant.AllowScratchWorkspace {
+			return Workspace{}, errors.New("workspace strategy is unavailable under this coordinator grant")
+		}
+		base = ""
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -107,7 +118,7 @@ func (s *Store) CoordinatorReserveWorktree(grant CoordinatorGrant, workstream, r
 		mission.ProjectID, mission.MissionID, request))
 	if err == nil {
 		if w.ProjectID != mission.ProjectID || w.MissionID != mission.MissionID || w.WorkstreamID != workstream || w.Repository != repository ||
-			filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot || w.BaseRevision != grant.WorkspacePrepareBase {
+			filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot || w.BaseRevision != base || w.Strategy != strategy {
 			return Workspace{}, errors.New("workspace request is already bound to different inputs")
 		}
 		return w, nil
@@ -123,7 +134,7 @@ func (s *Store) CoordinatorReserveWorktree(grant CoordinatorGrant, workstream, r
 	if outstanding >= instanceConcurrencyLimit {
 		return Workspace{}, errors.New("delegated worktree reservation limit reached")
 	}
-	w, fresh, err := reserveWorkspace(tx, "GIT_WORKTREE", mission.ProjectID, mission.MissionID, workstream, repository, grant.WorkspacePrepareRoot, grant.WorkspacePrepareBase, core.NewID())
+	w, fresh, err := reserveWorkspace(tx, strategy, mission.ProjectID, mission.MissionID, workstream, repository, grant.WorkspacePrepareRoot, base, core.NewID())
 	if err != nil {
 		return Workspace{}, err
 	}
@@ -353,7 +364,7 @@ func (s *Store) CoordinatorUnusedWorktreeCleanup(grant CoordinatorGrant, w Works
 	var eligible bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM coordinator_worktree_requests r JOIN workspaces w ON w.id=r.workspace_id
 		WHERE r.project_id=? AND r.mission_id=? AND w.project_id=r.project_id AND w.mission_id=r.mission_id AND w.id=? AND w.version=?
-		AND NOT EXISTS(SELECT 1 FROM workspace_native_writers ww WHERE ww.workspace_id=w.id)
+	AND w.strategy='GIT_WORKTREE' AND NOT EXISTS(SELECT 1 FROM workspace_native_writers ww WHERE ww.workspace_id=w.id)
 		AND NOT EXISTS(SELECT 1 FROM workspace_candidates c WHERE c.workspace_id=w.id)
 		AND NOT EXISTS(SELECT 1 FROM workspace_artifact_captures a WHERE a.workspace_id=w.id))`,
 		w.ProjectID, w.MissionID, w.ID, w.Version).Scan(&eligible); err != nil {
@@ -361,6 +372,36 @@ func (s *Store) CoordinatorUnusedWorktreeCleanup(grant CoordinatorGrant, w Works
 	}
 	if !eligible {
 		return errors.New("unused workspace cleanup requires a delegated worktree without writer or candidate history")
+	}
+	return nil
+}
+
+func (s *Store) CoordinatorScratchCleanup(grant CoordinatorGrant, w Workspace) error {
+	if !grant.AllowWorkspaceCleanup || !grant.AllowScratchWorkspace || !validScratchWorkspaceGrant(grant) ||
+		w.Strategy != "SCRATCH_DIRECTORY" || w.BaseRevision != "" || w.ProjectID != grant.ProjectID || w.MissionID != grant.MissionID ||
+		filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot {
+		return errors.New("scratch cleanup requires explicit cleanup and current pool delegation")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+		return err
+	}
+	var eligible bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM coordinator_worktree_requests r JOIN workspaces w ON w.id=r.workspace_id
+		WHERE r.project_id=? AND r.mission_id=? AND w.project_id=r.project_id AND w.mission_id=r.mission_id AND w.id=? AND w.version=?
+		AND w.strategy='SCRATCH_DIRECTORY' AND NOT EXISTS(SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=w.id)
+		AND NOT EXISTS(SELECT 1 FROM workspace_native_writers ww WHERE ww.workspace_id=w.id)
+		AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers rr WHERE rr.workspace_id=w.id)
+		AND NOT EXISTS(SELECT 1 FROM workspace_candidates c WHERE c.workspace_id=w.id))`,
+		w.ProjectID, w.MissionID, w.ID, w.Version).Scan(&eligible); err != nil {
+		return err
+	}
+	if !eligible {
+		return errors.New("scratch cleanup requires a matching delegated reservation without retained output or worker history")
 	}
 	return nil
 }
@@ -414,14 +455,18 @@ func (s *Store) TransitionWorkspace(w Workspace, state, admin, reason string) (W
 }
 
 func (s *Store) RecordRevisionSnapshotDirectory(w Workspace, identity string) (Workspace, error) {
-	if w.Strategy != "READ_ONLY_SNAPSHOT" || w.State != "PROVISIONING" || w.AdminID != "" ||
-		validateBoundedIdentifier("snapshot identity", identity) != nil {
-		return Workspace{}, errors.New("snapshot identity requires an unbound provisioning reservation")
+	return s.RecordWorkspaceDirectory(w, identity)
+}
+
+func (s *Store) RecordWorkspaceDirectory(w Workspace, identity string) (Workspace, error) {
+	if (w.Strategy != "READ_ONLY_SNAPSHOT" && w.Strategy != "SCRATCH_DIRECTORY") || w.State != "PROVISIONING" || w.AdminID != "" ||
+		validateBoundedIdentifier("directory identity", identity) != nil {
+		return Workspace{}, errors.New("directory identity requires an unbound provisioning reservation")
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	result, err := s.db.Exec(`UPDATE workspaces SET admin_id=?,version=version+1,updated_at=?
-		WHERE id=? AND project_id=? AND version=? AND strategy='READ_ONLY_SNAPSHOT' AND state='PROVISIONING' AND admin_id=''`,
-		identity, now, w.ID, w.ProjectID, w.Version)
+		WHERE id=? AND project_id=? AND version=? AND strategy=? AND state='PROVISIONING' AND admin_id=''`,
+		identity, now, w.ID, w.ProjectID, w.Version, w.Strategy)
 	if err != nil {
 		return Workspace{}, err
 	}
@@ -447,9 +492,9 @@ func (s *Store) transitionWorkspace(w Workspace, state, admin, reason string, ca
 		"CLEANUP_PENDING": {"REMOVED": true, "QUARANTINED": true, "CLEANUP_RETRY": true, "CLEANUP_PENDING": true},
 		"CLEANUP_RETRY":   {"CLEANUP_PENDING": true, "QUARANTINED": true, "REMOVED": true},
 	}
-	settleAbsentSnapshot := w.Strategy == "READ_ONLY_SNAPSHOT" && state == "REMOVED" &&
+	settleAbsentDirectory := (w.Strategy == "READ_ONLY_SNAPSHOT" || w.Strategy == "SCRATCH_DIRECTORY") && state == "REMOVED" &&
 		(w.State == "RESERVED" || w.State == "QUARANTINED") && admin == w.AdminID
-	if (!allowed[w.State][state] && !settleAbsentSnapshot) || (state == "READY" && admin == "") || (w.AdminID != "" && admin != w.AdminID) {
+	if (!allowed[w.State][state] && !settleAbsentDirectory) || (state == "READY" && admin == "") || (w.AdminID != "" && admin != w.AdminID) {
 		return Workspace{}, errors.New("invalid workspace transition")
 	}
 	clock := time.Now().UTC()
@@ -475,15 +520,17 @@ func (s *Store) transitionWorkspace(w Workspace, state, admin, reason string, ca
 	result, err := tx.Exec(`UPDATE workspaces SET state=?,version=version+1,admin_id=?,reason=?,updated_at=?,cleanup_attempts=?,retry_at=?
 		WHERE id=? AND project_id=? AND version=? AND state=? AND strategy=?
 		AND (?<>'PROVISIONING' OR EXISTS(SELECT 1 FROM missions m WHERE m.id=workspaces.mission_id AND m.status='ACTIVE'))
-		AND (strategy<>'READ_ONLY_SNAPSHOT' OR ? NOT IN ('CLEANUP_PENDING','REMOVED') OR NOT EXISTS(
+		AND (strategy NOT IN ('READ_ONLY_SNAPSHOT','SCRATCH_DIRECTORY') OR ? NOT IN ('CLEANUP_PENDING','REMOVED') OR NOT EXISTS(
 			SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=workspaces.id))
 		AND (strategy<>'READ_ONLY_SNAPSHOT' OR ? NOT IN ('CLEANUP_PENDING','REMOVED')
 			OR NOT EXISTS(SELECT 1 FROM workspaces w WHERE w.id=workspaces.id AND `+snapshotCleanupObligation+`))
+		AND (strategy<>'SCRATCH_DIRECTORY' OR ? NOT IN ('CLEANUP_PENDING','REMOVED') OR NOT EXISTS(
+			SELECT 1 FROM workspace_native_reviewers rr WHERE rr.workspace_id=workspaces.id))
 		AND (? OR ? NOT IN ('CLEANUP_PENDING','REMOVED') OR (
 			NOT EXISTS(SELECT 1 FROM workspace_artifact_captures a WHERE a.workspace_id=workspaces.id)
 			AND NOT EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
 				WHERE ww.workspace_id=workspaces.id AND p.state<>'FAILED_DEFINITE')))`,
-		state, admin, reason, now, attempts, retry, w.ID, w.ProjectID, w.Version, w.State, w.Strategy, state, state, state, capture != nil, state)
+		state, admin, reason, now, attempts, retry, w.ID, w.ProjectID, w.Version, w.State, w.Strategy, state, state, state, state, capture != nil, state)
 	if err != nil {
 		return Workspace{}, err
 	}

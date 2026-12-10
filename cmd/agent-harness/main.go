@@ -49,7 +49,7 @@ func main() {
 	}
 	if os.Args[1] == "workspace" {
 		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: agent-harness workspace prepare|prepare-snapshot|list|preview|reconcile|retire|preserve-candidate")
+			fmt.Fprintln(os.Stderr, "usage: agent-harness workspace prepare|prepare-snapshot|prepare-scratch|list|preview|reconcile|retire|preserve-candidate")
 			os.Exit(2)
 		}
 		if err := runWorkspace(os.Args[2], os.Args[3:], os.Stdout); err != nil {
