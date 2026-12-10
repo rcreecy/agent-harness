@@ -1756,6 +1756,19 @@ func checkRetireAcceptedManagedWriter(t *testing.T, ctx context.Context, harness
 	}
 	var capture store.WorkspaceArtifactCapture
 	if cleanup {
+		gitRun := func(args ...string) string {
+			t.Helper()
+			cmd := exec.CommandContext(ctx, git, append([]string{"-C", workspace.Directory, "-c", "user.name=Fixture Writer", "-c", "user.email=writer@example.invalid"}, args...)...)
+			if output, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("could not create the fixture writer commit: %q, %v", output, err)
+			} else {
+				return strings.TrimSpace(string(output))
+			}
+			return ""
+		}
+		gitRun("add", "--", productiveArtifactPath)
+		gitRun("commit", "-m", "Fixture writer deliverable")
+		writerRevision := gitRun("rev-parse", "HEAD")
 		target, err := db.CommittedArtifactTarget(grant.ProjectID, assignment.TaskID)
 		if err != nil {
 			t.Fatal(err)
@@ -1786,7 +1799,7 @@ func checkRetireAcceptedManagedWriter(t *testing.T, ctx context.Context, harness
 			t.Fatal("workspace capture ignored interrupted finalization")
 		}
 		pending, found, err := db.WorkspaceArtifactCapture(workspace)
-		if err != nil || !found || pending.State != "PENDING" {
+		if err != nil || !found || pending.State != "PENDING" || pending.Revision != writerRevision {
 			t.Fatalf("capture left no durable pending reservation: %+v, %v", pending, err)
 		}
 		if _, err := inject.Exec("DROP TRIGGER fixture_interrupt_capture"); err != nil {
