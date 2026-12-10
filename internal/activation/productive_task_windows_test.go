@@ -114,6 +114,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			productiveTaskReadyFile+"="+os.Getenv(productiveTaskReadyFile),
 			productiveTaskArtifactGit+"="+os.Getenv(productiveTaskArtifactGit),
 			productiveTaskRecovery+"="+os.Getenv(productiveTaskRecovery),
+			"AGENT_HARNESS_MXC_RETIREMENT_PROBE="+os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE"),
 			productiveTaskWriter+"="+os.Getenv(productiveTaskWriter),
 			"AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE="+profile,
 			"AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX="+os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX"),
@@ -1088,6 +1089,10 @@ var errProductiveNativeApproval = errors.New("native server requested authorizat
 var errProductiveNativeApprovalWait = errors.New("native worker is waiting on approval or other input")
 
 func connectProductiveTaskObserver(ctx context.Context, socket, profile string, anonymous bool) (*productiveTaskObserver, error) {
+	return connectProductiveTaskObserverWithCapabilities(ctx, socket, profile, anonymous, false)
+}
+
+func connectProductiveTaskObserverWithCapabilities(ctx context.Context, socket, profile string, anonymous, experimental bool) (*productiveTaskObserver, error) {
 	transport := &http.Transport{DisableKeepAlives: true, MaxResponseHeaderBytes: 16 << 10,
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, "unix", socket)
@@ -1104,7 +1109,7 @@ func connectProductiveTaskObserver(ctx context.Context, socket, profile string, 
 	observer := &productiveTaskObserver{conn: conn, toolCompletions: map[string]int{}}
 	var hello struct{ CodexHome string }
 	err = observer.call(ctx, "initialize", map[string]any{"clientInfo": map[string]string{"name": "agent_harness_task_probe", "version": "1"},
-		"capabilities": map[string]bool{"experimentalApi": false}}, &hello)
+		"capabilities": map[string]bool{"experimentalApi": experimental}}, &hello)
 	if err != nil || !samePath(hello.CodexHome, profile) {
 		conn.CloseNow()
 		return nil, errors.New("native observer could not confirm the disposable Codex profile")

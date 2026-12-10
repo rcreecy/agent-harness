@@ -240,4 +240,68 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		}
 	}
 	t.Logf("interrupted managed writer %s turn %s in worktree %s despite Git HEAD drift, preserved both receipts and peer native state", target.writer.NativeSessionID, turn, target.workspace.ID)
+	if os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE") == "1" {
+		probeManagedWriterRetirementReadback(t, ctx, grant, target.writer.NativeSessionID, peer.writer.NativeSessionID, queues)
+	}
+}
+
+func probeManagedWriterRetirementReadback(t *testing.T, ctx context.Context, grant store.CoordinatorGrant, interrupted, peer string, queues []string) {
+	t.Helper()
+	observer, err := connectProductiveTaskObserverWithCapabilities(ctx, grant.NativeSocket, grant.WritableCodexProfile, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer observer.conn.CloseNow()
+	for i, thread := range []string{interrupted, peer} {
+		var queue struct {
+			Data       []struct{ ID string }
+			NextCursor *string
+		}
+		params := map[string]any{"threadId": thread, "limit": 2}
+		if err := observer.call(ctx, "thread/queue/list", params, &queue); err != nil || queue.Data == nil || len(queue.Data) > 1 || queue.NextCursor != nil {
+			t.Fatalf("could not read the bounded native queue for %s: %v", thread, err)
+		}
+		if len(queue.Data) == 1 && queue.Data[0].ID != queues[i] {
+			t.Fatalf("queue item differed from the exact Harness receipt for %s", thread)
+		}
+		var terminals struct {
+			Data       []json.RawMessage
+			NextCursor *string
+		}
+		err := observer.call(ctx, "thread/backgroundTerminals/list", params, &terminals)
+		if err != nil || terminals.Data == nil || len(terminals.Data) != 0 || terminals.NextCursor != nil {
+			t.Fatalf("could not prove an empty background terminal inventory for %s: %v", thread, err)
+		}
+		t.Logf("retirement readback for %s found %d queued directives and zero reported background terminals", thread, len(queue.Data))
+	}
+	// Verify the endpoint can see an item it explicitly queues. This does
+	// not initiate a native turn and the exact disposable item is deleted.
+	var added struct{ QueuedSubmission struct{ ID string } }
+	if err := observer.call(ctx, "thread/queue/add", map[string]any{
+		"threadId": interrupted, "clientUserMessageId": core.NewID(),
+		"input": []map[string]string{{"type": "text", "text": "Inert queue inventory fixture"}},
+	}, &added); err != nil || added.QueuedSubmission.ID == "" {
+		t.Fatalf("inert native queue positive control could not be added: %v", err)
+	}
+	var pending struct {
+		Data       []struct{ ID string }
+		NextCursor *string
+	}
+	if err := observer.call(ctx, "thread/queue/list", map[string]any{"threadId": interrupted, "limit": 2}, &pending); err != nil ||
+		len(pending.Data) != 1 || pending.Data[0].ID != added.QueuedSubmission.ID || pending.NextCursor != nil {
+		t.Fatalf("native queue did not report the inert positive control: %v", err)
+	}
+	var deleted struct{ Deleted bool }
+	if err := observer.call(ctx, "thread/queue/delete", map[string]string{"threadId": interrupted, "queuedSubmissionId": added.QueuedSubmission.ID}, &deleted); err != nil || !deleted.Deleted {
+		t.Fatalf("inert positive queue control was not removed: %v", err)
+	}
+	var after struct {
+		Data       []json.RawMessage
+		NextCursor *string
+	}
+	if err := observer.call(ctx, "thread/queue/list", map[string]any{"threadId": interrupted, "limit": 1}, &after); err != nil ||
+		after.Data == nil || len(after.Data) != 0 || after.NextCursor != nil {
+		t.Fatalf("native queue did not confirm the removed positive control: %v", err)
+	}
+	t.Log("experimental queue list observed and cleared an App Server queue fixture; its earlier empty results did not resolve Harness CLI queue receipts")
 }
