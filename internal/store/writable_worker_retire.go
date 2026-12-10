@@ -25,7 +25,16 @@ func (s *Store) unresolvedWriterRetirementItems(ctx context.Context, projectID s
 	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='writable_worker_retirements')`).Scan(&installed); err != nil || !installed {
 		return 0, items, err
 	}
-	rows, err := s.db.QueryContext(ctx, `SELECT p.id,p.mission_id,p.native_session_id,r.requested_at,count(*) OVER()`+
+	var repairColumns bool
+	if err := s.db.QueryRowContext(ctx, `SELECT count(*)=3 FROM pragma_table_info('writable_worker_retirements')
+		WHERE name IN ('repair_outbox_id','repair_turn_id','repair_attempt_id')`).Scan(&repairColumns); err != nil {
+		return 0, nil, err
+	}
+	columns := `NULL,NULL,NULL`
+	if repairColumns {
+		columns = `r.repair_outbox_id,r.repair_turn_id,r.repair_attempt_id`
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT p.id,p.mission_id,p.native_session_id,r.requested_at,count(*) OVER(),`+columns+
 		openWriterRetirement+` ORDER BY r.requested_at,p.id LIMIT 50`, projectID, "")
 	if err != nil {
 		return 0, nil, err
@@ -34,12 +43,17 @@ func (s *Store) unresolvedWriterRetirementItems(ctx context.Context, projectID s
 	var count int
 	for rows.Next() {
 		var reservationID, missionID, sessionID, requestedAt string
-		if err := rows.Scan(&reservationID, &missionID, &sessionID, &requestedAt, &count); err != nil {
+		var outbox, turn, attempt sql.NullString
+		if err := rows.Scan(&reservationID, &missionID, &sessionID, &requestedAt, &count, &outbox, &turn, &attempt); err != nil {
 			return 0, nil, err
 		}
-		items = append(items, map[string]string{
+		item := map[string]string{
 			"reservation_id": reservationID, "mission_id": missionID, "session_id": sessionID, "requested_at": requestedAt,
-		})
+		}
+		if outbox.Valid && turn.Valid && attempt.Valid {
+			item["repair_outbox_id"], item["repair_turn_id"], item["repair_attempt_id"] = outbox.String, turn.String, attempt.String
+		}
+		items = append(items, item)
 	}
 	return count, items, rows.Err()
 }
@@ -196,6 +210,7 @@ func findRecoverableWriterRetirement(tx *sql.Tx, grant CoordinatorGrant, reserva
 		JOIN sessions s ON s.id=p.native_session_id AND s.project_id=p.project_id AND s.role=p.role
 		WHERE p.project_id=?1 AND p.mission_id=?2 AND p.grant_version<?3 AND p.role='implementation' AND p.state='OBSERVED'
 		AND r.runtime_socket=?4 AND r.runtime_profile=?5
+		AND r.repair_outbox_id IS NULL
 		AND (p.id=?6 OR (?6='' AND r.finished_at IS NULL))
 		AND (?7 OR NOT EXISTS(SELECT 1 FROM workspace_native_writers ww WHERE ww.reservation_id=p.id))
 		AND ((r.finished_at IS NOT NULL AND s.status='RETIRED') OR (

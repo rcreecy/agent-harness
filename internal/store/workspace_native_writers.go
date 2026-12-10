@@ -71,7 +71,8 @@ func reserveWorkspaceWriter(tx *sql.Tx, grant CoordinatorGrant, reservation, wor
 		AND NOT EXISTS(SELECT 1 FROM workspace_candidates c WHERE c.workspace_id=w.id)
 		AND NOT EXISTS(SELECT 1 FROM writable_worker_fences f WHERE f.project_id=w.project_id)
 		AND NOT EXISTS(SELECT 1 FROM workspace_native_writers other JOIN native_worker_provisions p ON p.id=other.reservation_id
-			WHERE other.task_id=t.id AND p.state IN ('PENDING','OBSERVED','UNKNOWN','RECONCILED_UNKNOWN')))`,
+			WHERE other.task_id=t.id AND p.state IN ('PENDING','OBSERVED','UNKNOWN','RECONCILED_UNKNOWN')
+			AND `+unreleasedWorkspaceTaskRoute+`))`,
 		workspace, grant.ProjectID, grant.MissionID, task, version).Scan(&eligible); err != nil {
 		return err
 	}
@@ -165,5 +166,12 @@ const workspaceRouteForTask = `(NOT EXISTS(SELECT 1 FROM workspace_native_writer
 	OR EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN workspaces w ON w.id=ww.workspace_id
 		WHERE ww.reservation_id=p.id AND ww.task_id=t.id AND ww.task_version=t.version AND ww.assignment_id IS NULL AND w.state='READY'))`
 
-const noForeignWorkspaceRouteForTask = `NOT EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN native_worker_provisions wp ON wp.id=ww.reservation_id
-	WHERE ww.task_id=t.id AND wp.state<>'FAILED_DEFINITE' AND wp.id<>p.id)`
+// Both the observed archive and the one-generation operator repair must match
+// the old assignment. The workspace allocation remains an independent fence.
+const unreleasedWorkspaceTaskRoute = `NOT EXISTS(SELECT 1 FROM writable_worker_retirements r
+	JOIN native_task_repairs repair ON repair.outbox_id=r.repair_outbox_id
+	WHERE r.reservation_id=other.reservation_id AND r.finished_at IS NOT NULL
+	AND repair.assignment_id=other.assignment_id AND repair.task_id=other.task_id)`
+
+const noForeignWorkspaceRouteForTask = `NOT EXISTS(SELECT 1 FROM workspace_native_writers other JOIN native_worker_provisions wp ON wp.id=other.reservation_id
+	WHERE other.task_id=t.id AND wp.state<>'FAILED_DEFINITE' AND wp.id<>p.id AND ` + unreleasedWorkspaceTaskRoute + `)`

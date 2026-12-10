@@ -1,0 +1,195 @@
+package store
+
+import (
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"agent-harness/internal/core"
+	"agent-harness/internal/nativecontrol"
+)
+
+func TestManagedWriterRepairReleasesOnlyArchivedTaskRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		legacyRepair bool
+		abandon      bool
+	}{
+		{name: "archive replay", abandon: true},
+		{name: "upgrade after old authorization", legacyRepair: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) { checkManagedWriterRepairRoute(t, tc.legacyRepair, tc.abandon) })
+	}
+}
+
+func checkManagedWriterRepairRoute(t *testing.T, legacyRepair, abandon bool) {
+	t.Helper()
+	f := newWorkerHoldFixture(t)
+	grant := f.grant
+	grant.WorkspaceWriters, grant.AllowWriterInterrupt = true, true
+	grant.WritableCodexProfile = filepath.Join(t.TempDir(), "private-profile")
+	grant.ArtifactGitExecutable = grant.CodexExecutable
+	grant = issueNativeWorkerFixture(t, f.db, grant)
+	prepare := func(name string) Workspace {
+		t.Helper()
+		w, err := f.db.ReserveWorktree(grant.ProjectID, grant.MissionID, "", "repo", "pool", strings.Repeat("a", 40), name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err = f.db.TransitionWorkspace(w, "PROVISIONING", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err = f.db.TransitionWorkspace(w, "READY", w.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w
+	}
+	old, next := prepare("old"), prepare("new")
+	_, task, err := f.db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "Replace stopped writer once", "TEST", core.RoleImplementation, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := f.db.ReserveWorkspaceWriter(grant, "old", old.ID, task.ID, task.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.FinishNativeWorker(grant, worker.ID, NativeWorkerObserved, workerFixtureUUID); err != nil {
+		t.Fatal(err)
+	}
+	a, outbox, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(grant, task.ID, workerFixtureUUID, task.Version, "old")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetOutboxSubmittedUnknown(outbox, "old-queue"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.CoordinatorInterruptWriter(grant, worker.ID, fixtureInterruptTurn, "stop", func() error { return nil },
+		func(_, thread, turn string) (nativecontrol.InterruptResult, error) {
+			return observedInterrupt(thread, turn), nil
+		}); err != nil {
+		t.Fatal(err)
+	}
+	recovery, err := f.db.RecoverStaleAssignment(grant.ProjectID, task.ID, a.Generation, "operator confirmed exact interrupt")
+	if err != nil || recovery["state"] != core.Blocked {
+		t.Fatalf("quarantine failed: %+v, %v", recovery, err)
+	}
+	version := recovery["version"].(int)
+	if err := f.db.PauseDispatch(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ManagedWriterRepairForArchive(grant.ProjectID, outbox, fixtureInterruptTurn); err == nil {
+		t.Fatal("unsettled directive authorized a repair archive")
+	}
+	if _, err := f.db.ReconcileUnknownOutbox(grant.ProjectID, outbox, "disposed", "operator settled the exact interrupted directive"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ManagedWriterRepairForArchive(grant.ProjectID, outbox, fixtureSecondInterruptTurn); err == nil {
+		t.Fatal("wrong turn authorized a repair archive")
+	}
+	repair := func() (map[string]any, error) {
+		return f.db.AuthorizeNativeTaskRepair(grant.ProjectID, task.ID, outbox, "repair", "operator inspected old workspace", version, a.Generation)
+	}
+	if _, err := repair(); err == nil {
+		t.Fatal("repair released an unarchived worker")
+	}
+	if legacyRepair {
+		// A previous binary could consume the generation's repair budget even
+		// though the old worktree route still prevented any dispatch.
+		if _, err := f.db.db.Exec(`UPDATE tasks SET state='READY',version=version+1 WHERE id=?`, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.db.Exec(`UPDATE task_blockers SET resolved_at='fixture',resolution='fixture' WHERE task_id=?`, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.db.Exec(`INSERT INTO native_task_repairs(outbox_id,assignment_id,task_id,project_id,generation,expected_version,request_id,reason,response)
+			VALUES(?,?,?,?,?,?,?,?,?)`, outbox, a.ID, task.ID, grant.ProjectID, a.Generation, version, "repair", "operator inspected old workspace", `{"state":"READY"}`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target, err := f.db.ManagedWriterRepairForArchive(grant.ProjectID, outbox, fixtureInterruptTurn)
+	if err != nil || target.Workspace.ID != old.ID || target.Worker.ID != worker.ID {
+		t.Fatalf("wrong archive target: %+v, %v", target, err)
+	}
+	if _, err := f.db.ReserveManagedWriterRepairArchiveWithLockHeld(target, true); err == nil {
+		t.Fatal("unreserved native archive was adopted")
+	}
+	attempt, err := f.db.ReserveManagedWriterRepairArchiveWithLockHeld(target, false)
+	if err != nil || attempt == "" {
+		t.Fatalf("archive reservation failed: %q, %v", attempt, err)
+	}
+	target.Attempt = attempt
+	f.reopen(t)
+	if _, err := repair(); err == nil && !legacyRepair {
+		t.Fatal("unconfirmed archive released the route after restart")
+	}
+	if replay, err := f.db.ReserveManagedWriterRepairArchiveWithLockHeld(target, false); err != nil || replay != "" {
+		t.Fatalf("uncertain archive was resubmittable: %q, %v", replay, err)
+	}
+	if abandon {
+		if err := f.db.AbandonManagedWriterRepairArchiveWithLockHeld(target); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := repair(); err == nil {
+			t.Fatal("abandoned archive released an unarchived worker")
+		}
+		abandoned := target
+		target.Attempt = ""
+		fresh, err := f.db.ReserveManagedWriterRepairArchiveWithLockHeld(target, false)
+		if err != nil || fresh == "" || fresh == abandoned.Attempt {
+			t.Fatalf("fresh operator attempt after abandonment failed: %q, %v", fresh, err)
+		}
+		target.Attempt = fresh
+		if err := f.db.AbandonManagedWriterRepairArchiveWithLockHeld(abandoned); err == nil {
+			t.Fatal("stale abandonment canceled a newer archive attempt")
+		}
+	}
+	if err := f.db.FinishManagedWriterRepairArchiveWithLockHeld(target); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.EnrollSessionForProjectRole(workerFixtureUUID, grant.ProjectID, core.RoleImplementation); err == nil {
+		t.Fatal("archived repair worker was reenrolled")
+	}
+	if result, err := repair(); err != nil || result["state"] != core.Ready {
+		t.Fatalf("exact repair failed: %+v, %v", result, err)
+	}
+	if replay, err := f.db.ManagedWriterRepairForArchive(grant.ProjectID, outbox, fixtureInterruptTurn); err != nil || !replay.Archived {
+		t.Fatalf("archive replay changed after task repair: %+v, %v", replay, err)
+	}
+	gen, err := f.db.DispatchGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.ResumeDispatchWithManifest(grant.ProjectID, grant.SessionID, gen, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ReserveWorkspaceWriter(grant, "reuse-old", old.ID, task.ID, version+1); err == nil {
+		t.Fatal("old workspace became eligible for a new writer")
+	}
+	newWorker, err := f.db.ReserveWorkspaceWriter(grant, "replacement", next.ID, task.ID, version+1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const session = "d2345678-abcd-7abc-8abc-123456789abc"
+	if _, err := f.db.FinishNativeWorker(grant, newWorker.ID, NativeWorkerObserved, session); err != nil {
+		t.Fatal(err)
+	}
+	newAssignment, newOutbox, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(grant, task.ID, session, version+1, "new")
+	if err != nil || newAssignment.Generation != a.Generation+1 || newOutbox == outbox {
+		t.Fatalf("replacement generation was not established: %+v, %v", newAssignment, err)
+	}
+	if oldDelivery, err := f.db.HistoricalDirectiveStatus(grant.ProjectID, a, outbox); err != nil || oldDelivery["state"] != "RECONCILED_UNKNOWN" || oldDelivery["assignment_id"] != a.ID {
+		t.Fatalf("old delivery history changed: %+v, %v", oldDelivery, err)
+	}
+	var oldQueue string
+	if err := f.db.db.QueryRow(`SELECT json_extract(payload,'$.queued_message_id') FROM outbox WHERE id=?`, outbox).Scan(&oldQueue); err != nil || oldQueue != "old-queue" {
+		t.Fatalf("original persisted queue identity changed: %s, %v", oldQueue, err)
+	}
+	if obligation, err := f.db.WorkspaceWriterObligation(old); err != nil || !obligation {
+		t.Fatalf("old workspace lost its writer obligation: %v, %v", obligation, err)
+	}
+	if _, err := f.db.TransitionWorkspace(old, "CLEANUP_PENDING", old.AdminID, ""); err == nil {
+		t.Fatal("repair authorized unsafe old workspace removal")
+	}
+}

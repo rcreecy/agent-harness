@@ -36,7 +36,7 @@ func productiveTaskWriterEnabled() bool {
 
 func productiveWorktreeWriters() bool {
 	mode := os.Getenv(productiveTaskWriter)
-	return mode == "worktrees" || mode == "worktree-blocker" || mode == "worktree-interrupt"
+	return mode == "worktrees" || mode == "worktree-blocker" || mode == "worktree-interrupt" || mode == "worktree-repair"
 }
 
 func checkProductiveWriterHandoff(t *testing.T, ctx context.Context, socket, profile string, binding CoordinatorBinding,
@@ -1085,7 +1085,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		}
 	}
 	writerMode := os.Getenv(productiveTaskWriter)
-	writerInterrupt := writerMode == "interrupt" || writerMode == "worktree-interrupt" || os.Getenv(productiveTaskRecovery) == "workspace-writers"
+	writerInterrupt := writerMode == "interrupt" || writerMode == "worktree-interrupt" || writerMode == "worktree-repair" || os.Getenv(productiveTaskRecovery) == "workspace-writers"
 	if writerInterrupt {
 		args = append(args, "--allow-writer-interruption")
 	}

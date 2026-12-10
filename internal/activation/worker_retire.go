@@ -175,6 +175,73 @@ func RetireCompletedManagedWriter(binding CoordinatorBinding, grant store.Coordi
 	return result, err
 }
 
+// ArchiveManagedWriterForRepair is an operator recovery action. It observes
+// and archives one stopped writer under exclusive custody, retaining its
+// workspace. It neither settles delivery nor authorizes the replacement.
+func ArchiveManagedWriterForRepair(binding CoordinatorBinding, outbox, turn, abandonAttempt string) (WorkerStatus, error) {
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		return WorkerStatus{}, err
+	}
+	defer db.Close()
+	var result WorkerStatus
+	err = db.WithDispatchLock(func() error {
+		current, err := BindCoordinator(binding.Manifest.ProjectRoot)
+		if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != binding.Manifest.ProjectID {
+			return errors.New("managed repair archive requires the current installed project binding")
+		}
+		target, err := db.ManagedWriterRepairForArchive(current.Manifest.ProjectID, outbox, turn)
+		if err != nil {
+			return err
+		}
+		worker := target.Worker
+		if abandonAttempt != "" && (target.Attempt != abandonAttempt || target.Attempt == "") {
+			return errors.New("abandonment does not match the current repair archive attempt")
+		}
+		result = WorkerStatus{Provision: worker, Enrollment: core.SessionEnrolled, Execution: "UNCONFIRMED"}
+		if target.Archived {
+			result.Enrollment, result.Execution = core.SessionRetired, "ARCHIVE_RECORDED"
+			return nil
+		}
+		if err := ValidateWritableWorktreeRoute(current.Manifest, target.Workspace, target.Profile); err != nil {
+			return err
+		}
+		abandoned := false
+		observed, err := nativecontrol.ArchiveInterruptedManagedWriter(context.Background(), target.Socket,
+			target.Workspace.Directory, target.Profile, worker.NativeSessionID, turn, func(alreadyArchived bool) (bool, error) {
+				if abandonAttempt != "" && !alreadyArchived {
+					if err := db.AbandonManagedWriterRepairArchiveWithLockHeld(target); err != nil {
+						return false, err
+					}
+					abandoned = true
+					return false, nil
+				}
+				attempt, err := db.ReserveManagedWriterRepairArchiveWithLockHeld(target, alreadyArchived)
+				if attempt != "" {
+					target.Attempt = attempt
+				}
+				return attempt != "", err
+			})
+		if err != nil {
+			return err
+		}
+		if abandoned {
+			result.Execution = "ARCHIVE_ABANDONED"
+			return nil
+		}
+		result.Observation = &observed
+		if observed.State != nativecontrol.Observed {
+			return nil
+		}
+		if err := db.FinishManagedWriterRepairArchiveWithLockHeld(target); err != nil {
+			return err
+		}
+		result.Enrollment, result.Execution = core.SessionRetired, "OBSERVED_ARCHIVED"
+		return nil
+	})
+	return result, err
+}
+
 // RetireDelegatedReviewer removes the idle reviewer from Harness routing.
 // It neither interrupts nor archives the native thread.
 func RetireDelegatedReviewer(binding CoordinatorBinding, grant store.CoordinatorGrant, reservationID string) (WorkerStatus, error) {

@@ -50,6 +50,17 @@ func (s *Store) enrollSessionWithLockHeld(id, projectID, role string, exclusiveC
 	if previousProject.Valid && previousProject.String != projectID {
 		return errors.New("session is already bound to another project")
 	}
+	if previousProject.Valid && previousStatus == core.SessionRetired {
+		var archivedForRepair bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM native_worker_provisions p
+			JOIN writable_worker_retirements r ON r.reservation_id=p.id WHERE p.project_id=? AND p.native_session_id=?
+			AND r.repair_outbox_id IS NOT NULL AND r.finished_at IS NOT NULL)`, projectID, id).Scan(&archivedForRepair); err != nil {
+			return err
+		}
+		if archivedForRepair {
+			return errors.New("a writer archived for repair cannot be reenrolled")
+		}
+	}
 	if exclusiveCoordinator {
 		grant, err := readCoordinatorGrant(tx, projectID)
 		if err != nil {

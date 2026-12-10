@@ -93,6 +93,17 @@ func (s *Store) AuthorizeNativeTaskRepair(projectID, taskID, outboxID, requestID
 		if count != 0 || openInterrupt || openGoal {
 			return errors.New("reconcile the previous worker's unresolved native effects before authorizing a retry")
 		}
+		var managedWriter, archivedForRepair bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspace_native_writers WHERE assignment_id=?1),
+			EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN writable_worker_retirements r ON r.reservation_id=ww.reservation_id
+			JOIN native_worker_provisions p ON p.id=ww.reservation_id JOIN sessions s ON s.id=p.native_session_id AND s.project_id=p.project_id
+			WHERE ww.assignment_id=?1 AND r.repair_outbox_id=?2 AND r.finished_at IS NOT NULL AND s.status='RETIRED')`,
+			assignmentID, outboxID).Scan(&managedWriter, &archivedForRepair); err != nil {
+			return err
+		}
+		if managedWriter && !archivedForRepair {
+			return errors.New("managed native repair requires a verified archive of the prior writer for the exact directive")
+		}
 		next, err := blockerPrerequisiteState(tx, taskID, task.missionID)
 		if err != nil {
 			return err

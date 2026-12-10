@@ -96,23 +96,8 @@ func (s *Store) FinishManagedWriterRetirementWithLockHeld(grant CoordinatorGrant
 	if err := requireAcceptedManagedWriter(tx, worker); err != nil {
 		return err
 	}
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	for _, mutation := range []struct {
-		query string
-		args  []any
-	}{
-		{`UPDATE writable_worker_retirements SET finished_at=? WHERE reservation_id=? AND finished_at IS NULL
-			AND runtime_socket=? AND runtime_profile=?`, []any{now, worker.ID, grant.NativeSocket, grant.WritableCodexProfile}},
-		{`UPDATE sessions SET status='RETIRED' WHERE id=? AND project_id=? AND role='implementation' AND status='ENROLLED'`,
-			[]any{worker.NativeSessionID, grant.ProjectID}},
-	} {
-		result, err := tx.Exec(mutation.query, mutation.args...)
-		if err != nil {
-			return err
-		}
-		if count, err := result.RowsAffected(); err != nil || count != 1 {
-			return errors.New("managed writer retirement changed before completion")
-		}
+	if err := finishManagedWriterRetirement(tx, worker, grant.NativeSocket, grant.WritableCodexProfile); err != nil {
+		return err
 	}
 	if err := recordNativeWorkerEvent(tx, worker, "NATIVE_MANAGED_WRITER_ARCHIVED"); err != nil {
 		return err
@@ -126,6 +111,28 @@ func (s *Store) FinishManagedWriterRetirementWithLockHeld(grant CoordinatorGrant
 		}
 	}
 	return tx.Commit()
+}
+
+func finishManagedWriterRetirement(tx *sql.Tx, worker NativeWorkerReservation, socket, profile string) error {
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, mutation := range []struct {
+		query string
+		args  []any
+	}{
+		{`UPDATE writable_worker_retirements SET finished_at=? WHERE reservation_id=? AND finished_at IS NULL
+			AND runtime_socket=? AND runtime_profile=?`, []any{now, worker.ID, socket, profile}},
+		{`UPDATE sessions SET status='RETIRED' WHERE id=? AND project_id=? AND role='implementation' AND status='ENROLLED'`,
+			[]any{worker.NativeSessionID, worker.ProjectID}},
+	} {
+		result, err := tx.Exec(mutation.query, mutation.args...)
+		if err != nil {
+			return err
+		}
+		if count, err := result.RowsAffected(); err != nil || count != 1 {
+			return errors.New("managed writer retirement changed before completion")
+		}
+	}
+	return nil
 }
 
 func requireCompletedManagedWriter(tx *sql.Tx, grant CoordinatorGrant, worker NativeWorkerReservation) error {

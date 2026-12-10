@@ -17,7 +17,7 @@ func ArchiveUnusedWritableWorker(ctx context.Context, socket, workspace, profile
 	if reserve == nil {
 		return Inspection{}, errors.New("archive requires a reservation callback")
 	}
-	return archiveWritableWorkerAtSocket(ctx, socket, workspace, profile, threadID, func(bool) (bool, error) { return reserve() }, false)
+	return archiveWritableWorkerAtSocket(ctx, socket, workspace, profile, threadID, func(bool) (bool, error) { return reserve() }, false, "")
 }
 
 // ArchiveCompletedManagedWriter archives the exact quiescent writer. The
@@ -25,7 +25,18 @@ func ArchiveUnusedWritableWorker(ctx context.Context, socket, workspace, profile
 func ArchiveCompletedManagedWriter(ctx context.Context, socket, workspace, profile, threadID string,
 	reserve func(alreadyArchived bool) (bool, error),
 ) (Inspection, error) {
-	return archiveWritableWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, true)
+	return archiveWritableWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, true, "")
+}
+
+// ArchiveInterruptedManagedWriter requires the same interrupted turn before
+// archive submission and during archive readback.
+func ArchiveInterruptedManagedWriter(ctx context.Context, socket, workspace, profile, threadID, turnID string,
+	reserve func(alreadyArchived bool) (bool, error),
+) (Inspection, error) {
+	if !validTurnIdentifier(turnID) {
+		return Inspection{}, errors.New("archive requires the exact interrupted turn UUID")
+	}
+	return archiveWritableWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, true, turnID)
 }
 
 // InspectQuiescentManagedWriter observes native writer custody without loading
@@ -59,7 +70,7 @@ func InspectQuiescentManagedWriter(ctx context.Context, socket, workspace, profi
 }
 
 func archiveWritableWorkerAtSocket(ctx context.Context, socket, workspace, profile, threadID string,
-	reserve func(bool) (bool, error), completed bool,
+	reserve func(bool) (bool, error), completed bool, interruptedTurn string,
 ) (Inspection, error) {
 	if err := validateWritablePaths(socket, workspace, profile); err != nil {
 		return Inspection{}, err
@@ -77,14 +88,14 @@ func archiveWritableWorkerAtSocket(ctx context.Context, socket, workspace, profi
 		return Inspection{State: Unknown, Reason: "control_socket_upgrade_unavailable"}, nil
 	}
 	defer conn.CloseNow()
-	return archiveWritableWorker(newSocketRPC(ctx, conn), filepath.Clean(workspace), filepath.Clean(profile), threadID, reserve, completed)
+	return archiveWritableWorker(newSocketRPC(ctx, conn), filepath.Clean(workspace), filepath.Clean(profile), threadID, reserve, completed, interruptedTurn)
 }
 
 func archiveUnusedWritableWorker(client *rpcClient, workspace, profile, threadID string, reserve func() (bool, error)) (Inspection, error) {
-	return archiveWritableWorker(client, workspace, profile, threadID, func(bool) (bool, error) { return reserve() }, false)
+	return archiveWritableWorker(client, workspace, profile, threadID, func(bool) (bool, error) { return reserve() }, false, "")
 }
 
-func archiveWritableWorker(client *rpcClient, workspace, profile, threadID string, reserve func(bool) (bool, error), completed bool) (Inspection, error) {
+func archiveWritableWorker(client *rpcClient, workspace, profile, threadID string, reserve func(bool) (bool, error), completed bool, interruptedTurn string) (Inspection, error) {
 	home, err := client.initializeWithExperimental(completed)
 	if err != nil {
 		return Inspection{State: Unknown, Reason: "initialization_unavailable"}, nil
@@ -109,6 +120,9 @@ func archiveWritableWorker(client *rpcClient, workspace, profile, threadID strin
 		if before.State != Observed {
 			return before, nil
 		}
+		if interruptedTurn != "" && (before.Turn == nil || *before.Turn != (TurnState{ID: interruptedTurn, Status: "interrupted"})) {
+			return Inspection{State: Mismatch, Reason: "archive_requires_exact_interrupted_turn", Turn: before.Turn}, nil
+		}
 	}
 	fresh, err := reserve(archived)
 	if err != nil {
@@ -131,7 +145,11 @@ func archiveWritableWorker(client *rpcClient, workspace, profile, threadID strin
 	if err != nil || !archived || after.Thread.Ephemeral || after.Thread.Status != "notLoaded" {
 		return Inspection{State: Unknown, Reason: "archive_readback_unconfirmed", Thread: after.Thread}, nil
 	}
-	return confirmArchiveTurnHistory(client, after, threadID, completed), nil
+	after = confirmArchiveTurnHistory(client, after, threadID, completed)
+	if after.State == Observed && interruptedTurn != "" && (after.Turn == nil || *after.Turn != (TurnState{ID: interruptedTurn, Status: "interrupted"})) {
+		after.State, after.Reason = Mismatch, "archived_interrupted_turn_mismatch"
+	}
+	return after, nil
 }
 
 func inspectIdleWriterWithHistory(client *rpcClient, workspace, threadID string, completed bool) Inspection {

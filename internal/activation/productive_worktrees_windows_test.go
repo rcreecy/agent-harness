@@ -29,8 +29,9 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 	}
 	defer db.Close()
 	root := binding.Manifest.ProjectRoot
+	repairTrial := os.Getenv(productiveTaskWriter) == "worktree-repair"
 	interruptTrial := os.Getenv(productiveTaskWriter) == "worktree-interrupt"
-	blockerTrial := interruptTrial || os.Getenv(productiveTaskWriter) == "worktree-blocker"
+	blockerTrial := repairTrial || interruptTrial || os.Getenv(productiveTaskWriter) == "worktree-blocker"
 	pool := filepath.Join(filepath.Dir(root), "wt")
 	if err := os.Mkdir(pool, 0700); err != nil {
 		t.Fatal(err)
@@ -48,6 +49,9 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 	lanes := []lane{
 		{file: "lane-one.txt", contents: "Isolated native lane one\n"},
 		{file: "lane-two.txt", contents: "Isolated native lane two\n"},
+	}
+	if repairTrial {
+		lanes = lanes[:1]
 	}
 	for i := range lanes {
 		l := &lanes[i]
@@ -111,7 +115,7 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 			t.Fatalf("assigned artifact already exists: %s", l.file)
 		}
 	}
-	if lanes[0].writer.NativeSessionID == lanes[1].writer.NativeSessionID || samePath(lanes[0].workspace.Directory, lanes[1].workspace.Directory) {
+	if len(lanes) == 2 && (lanes[0].writer.NativeSessionID == lanes[1].writer.NativeSessionID || samePath(lanes[0].workspace.Directory, lanes[1].workspace.Directory)) {
 		t.Fatal("both lanes acquired the same native session or workspace")
 	}
 	fill := func(request string, limit int) []map[string]any {
@@ -193,6 +197,14 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 		}
 		t.Logf("worktree %s writer %s turn %s assignment %s queue %s", l.workspace.ID, l.writer.NativeSessionID, l.observer.started.ID, a.ID, queue)
 	}
+	if repairTrial {
+		first := lanes[0]
+		confirmWait(first)
+		stopWriter(first, false)
+		checkProductiveManagedRepair(t, ctx, harness, git, binding, grant, control, db, first.workspace, first.observer,
+			first.assignment, first.outbox, first.contents, func() map[string]any { return fill("repaired-writer-capacity", 1)[0] })
+		return
+	}
 	for i, l := range lanes {
 		for _, forbidden := range []string{filepath.Join(root, l.file), filepath.Join(lanes[1-i].workspace.Directory, l.file)} {
 			if _, err := os.Lstat(forbidden); !errors.Is(err, os.ErrNotExist) {
@@ -247,4 +259,104 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 		}
 		t.Logf("%s last write %s after latest bounded native turn start %s", l.file, info.ModTime().UTC().Format(time.RFC3339Nano), latestStart.UTC().Format(time.RFC3339Nano))
 	}
+}
+
+func checkProductiveManagedRepair(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, db *store.Store, old store.Workspace, observer *productiveTaskObserver,
+	assignment core.Assignment, outbox, contents string, fill func() map[string]any,
+) {
+	t.Helper()
+	if err := db.PauseDispatch(); err != nil {
+		t.Fatal(err)
+	}
+	quarantine, err := db.RecoverStaleAssignment(grant.ProjectID, assignment.TaskID, assignment.Generation, "fixture operator observed terminal interruption and retained the isolated original worktree")
+	if err != nil || quarantine["state"] != core.Blocked {
+		t.Fatalf("interrupted route did not quarantine: %+v, %v", quarantine, err)
+	}
+	if _, err := db.ReconcileUnknownOutbox(grant.ProjectID, outbox, "settle-interrupted-writer", "fixture operator settled exact interrupted delivery under exclusive runtime custody"); err != nil {
+		t.Fatal(err)
+	}
+	observer.conn.CloseNow()
+	root := binding.Manifest.ProjectRoot
+	archiveArgs := []string{"task", "archive-interrupted-writer", "--project-root", root, "--outbox", outbox,
+		"--turn", observer.started.ID, "--confirm-exclusive-runtime-custody"}
+	archive := func(expected string) {
+		t.Helper()
+		output, err := exec.CommandContext(ctx, harness, archiveArgs...).CombinedOutput()
+		var result WorkerStatus
+		if err != nil || json.Unmarshal(output, &result) != nil || result.Execution != expected ||
+			result.Provision.NativeSessionID != observer.threadID || result.Provision.WorkspaceID != old.ID || result.Enrollment != core.SessionRetired {
+			t.Fatalf("repair archive expected %s: %s, %v", expected, output, err)
+		}
+		t.Logf("repair archive readback: %s for worker %s and turn %s", expected, observer.threadID, observer.started.ID)
+	}
+	archive("OBSERVED_ARCHIVED")
+	archive("ARCHIVE_RECORDED")
+	checkProductiveWriterFile(t, observer.writerArtifact, contents)
+	version, ok := quarantine["version"].(int)
+	if !ok {
+		t.Fatal("quarantine did not return a task version")
+	}
+	if repair, err := db.AuthorizeNativeTaskRepair(grant.ProjectID, assignment.TaskID, outbox, "authorize-one-native-repair",
+		"fixture operator verified archive and retained partial output", version, assignment.Generation); err != nil || repair["state"] != core.Ready {
+		t.Fatalf("replacement was not authorized: %+v, %v", repair, err)
+	}
+	gen, err := db.DispatchGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.ResumeDispatchWithManifest(grant.ProjectID, grant.SessionID, gen, nil); err != nil {
+		t.Fatal(err)
+	}
+	output, err := exec.CommandContext(ctx, harness, "workspace", "prepare", "--project-root", root, "--workspace-root", filepath.Dir(old.Directory),
+		"--mission", grant.MissionID, "--workstream", old.WorkstreamID, "--base", old.BaseRevision, "--git", git, "--request-id", "replacement-worktree", "--confirm").CombinedOutput()
+	var next store.Workspace
+	if err != nil || json.Unmarshal(output, &next) != nil || next.ID == old.ID || next.State != "READY" {
+		t.Fatalf("replacement worktree preparation failed: %s, %v", output, err)
+	}
+	var writer store.NativeWorkerReservation
+	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_workspace_writer", map[string]any{"request_id": "replacement-writer", "workspace_id": next.ID,
+		"task_id": assignment.TaskID, "expected_version": version + 1}, &writer); err != nil || writer.State != "OBSERVED" || writer.NativeSessionID == observer.threadID {
+		t.Fatalf("replacement writer provisioning failed: %+v, %v", writer, err)
+	}
+	replacement, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, grant.WritableCodexProfile, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer replacement.conn.CloseNow()
+	replacement.threadID, replacement.writerArtifact = writer.NativeSessionID, filepath.Join(next.Directory, filepath.Base(observer.writerArtifact))
+	if err := replacement.attach(ctx, next.Directory); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(replacement.writerArtifact); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("replacement worktree unexpectedly started with the original partial file")
+	}
+	a, nextOutbox, queue := productiveTaskDispatch(t, fill(), assignment.TaskID, writer.NativeSessionID)
+	if a.ID == assignment.ID || nextOutbox == outbox {
+		t.Fatal("replacement reused original assignment or directive")
+	}
+	for replacement.completed.ID == "" {
+		if _, err := replacement.receive(ctx); err != nil {
+			if !errors.Is(err, errProductiveNativeApproval) && !errors.Is(err, errProductiveNativeApprovalWait) {
+				t.Fatal(err)
+			}
+			break
+		}
+	}
+	if replacement.started.ID == "" || replacement.fileChanges != 1 {
+		t.Fatal("replacement did not produce the expected single file change")
+	}
+	a.Generation = assignment.Generation + 1
+	if state, err := db.AssignmentTaskState(grant.ProjectID, a); err != nil || state != core.Assigned {
+		t.Fatalf("replacement did not retain next assignment generation: %s, %v", state, err)
+	}
+	if receipt, err := db.HistoricalDirectiveStatus(grant.ProjectID, a, nextOutbox); err != nil || receipt["queued_message_id"] != queue || receipt["state"] != "SUBMITTED_UNKNOWN" {
+		t.Fatalf("replacement lost exact delivery: %+v, %v", receipt, err)
+	}
+	if prior, err := db.HistoricalDirectiveStatus(grant.ProjectID, assignment, outbox); err != nil || prior["state"] != "RECONCILED_UNKNOWN" {
+		t.Fatalf("original delivery disposition changed: %+v, %v", prior, err)
+	}
+	checkProductiveWriterFile(t, replacement.writerArtifact, contents)
+	checkProductiveWriterFile(t, observer.writerArtifact, contents)
+	t.Logf("replacement worktree %s writer %s turn %s assignment %s generation %d queue %s", next.ID, writer.NativeSessionID, replacement.started.ID, a.ID, a.Generation, queue)
 }

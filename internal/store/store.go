@@ -966,6 +966,9 @@ CREATE TABLE IF NOT EXISTS mission_dispatch_links (
 		{"mission_dispatch_batches", "artifact_evidence_id", "TEXT"},
 		{"writable_worker_retirements", "runtime_socket", "TEXT"},
 		{"writable_worker_retirements", "runtime_profile", "TEXT"},
+		{"writable_worker_retirements", "repair_outbox_id", "TEXT REFERENCES outbox(id)"},
+		{"writable_worker_retirements", "repair_turn_id", "TEXT"},
+		{"writable_worker_retirements", "repair_attempt_id", "TEXT"},
 		{"evidence", "source", "TEXT NOT NULL DEFAULT 'LEGACY' CHECK(source IN ('LEGACY','WORKER','LOCAL'))"},
 	} {
 		var count int
