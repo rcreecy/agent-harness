@@ -1004,3 +1004,9 @@ The Desktop connector still showed only the original project chat and no chat un
 ### Delegated coordinator context verified locally before Desktop connection
 
 The private socket remained reachable. A read-only stdio call from the exact `coordinator-1` directory returned project `97293a0b-bc30-4a3a-9a0e-4bd96fb404c6`, reserved mission `7440050e-888b-4e37-9cef-be33caf1f1b4`, grant 1, `PENDING_INITIALIZATION`, and capacity ceiling three. Generic mutations and dispatch were unavailable. This establishes workspace and database binding only. Desktop still listed no project or chat for the delegated directory. Once the operator opens that folder and reviews its project-local MCP prompt, use the connected chat to initialize the objective and prepare the planning controls. No worker or assignment was created.
+
+### Connected delegated coordinator MCP readback
+
+On 2026-12-10, Codex Desktop listed `Validate MCP trust prompt` (`01a2608a-25fb-73b1-ab84-205dae380142`) at the exact delegated `coordinator-1` workspace. One read-only `agent_harness_control.coordinator_context({})` call in that chat returned project `97293a0b-bc30-4a3a-9a0e-4bd96fb404c6`, reserved mission `7440050e-888b-4e37-9cef-be33caf1f1b4`, grant 1, and ceiling three. The mission remained `PENDING_INITIALIZATION`. Generic mutations, native assignments and dispatch were unavailable. The native Desktop connection is verified. Operator-visible trust dialog presentation and the operator's choice remain unobserved.
+
+Source checkpoint `8e597fc`. The installed Codex executable reported `0.174.0-alpha.17` with `--version`. The configured trial executable's SHA-256 was `aa9ae63d0340f0cd421fc566efa1fe14d94e3de4c7194e4503ff6fa47c354331`. The check used one scoped MCP read, one recent-chat lookup and read-only local checks. It created no trial resources. Obtain the operator's direct observation if trust dialog coverage is required. Worker approval visibility remains a separate open gate.
