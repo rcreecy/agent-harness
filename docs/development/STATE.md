@@ -665,3 +665,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - A new explicit custody and archive grant supports a completed worker with exact combined handoff and independent acceptance. It verifies terminal native state and checks the bound runtime for pending queue items, background terminals, spawned threads and attached chats before sending archive. The workspace remains retained for preservation and physical cleanup decisions.
 - NC-60 faulted SQLite after the native archive. A recovery-only grant discovered and confirmed the native result, the previous grant was rejected, and the workspace file and peer enrollment survived. Delivery and acceptance were fixtures. A productive Desktop retirement and physical cleanup of a used workspace remain open. [NC-60](WORKSPACE-RECONCILIATION.md#nc-60--managed-writer-archive-recovery)
+
+### Physical cleanup after managed artifact preservation
+
+- Worktree retirement now accepts an exact archived managed writer with an independently accepted and preserved single-file capture. Harness checks the captured ref, linked registration, original index and administrative files, exact working bytes, and readable local copies of all matched blobs. The existing custody confirmation and quarantine rules still apply.
+- NC-61 captured fixture bytes, verified the artifact through native coordinator MCP, recovered the actual writer archive, refused destructive cleanup when an auxiliary object was missing, and reconciled a physical removal after SQLite finalization failed. It recovered the accepted bytes from the surviving ref. Productive Desktop execution and scheduled used-work cleanup remain open. [NC-61](WORKSPACE-RECONCILIATION.md#nc-61--managed-artifact-preservation-and-physical-cleanup)

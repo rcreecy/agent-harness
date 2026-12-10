@@ -135,8 +135,19 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 }
 
 func previewWorkspaceCleanup(db *store.Store, git committedArtifactGit, w store.Workspace) (string, error) {
-	if blocked, err := db.WorkspaceCleanupObligation(w); err != nil || blocked != "" {
+	blocked, err := db.WorkspaceCleanupObligation(w)
+	if err != nil {
 		return blocked, err
+	}
+	if blocked == "RETAINED_USED_WRITER_WORKSPACE" {
+		capture, err := db.PreservedWorkspaceCleanup(w)
+		if err != nil {
+			return blocked, nil
+		}
+		return inspectPreservedWorkspaceCleanup(git, w, capture)
+	}
+	if blocked != "" {
+		return blocked, nil
 	}
 	return inspectWorkspaceCleanup(git, w)
 }
@@ -221,6 +232,10 @@ func reconcileWorktreeProvision(db *store.Store, g committedArtifactGit, w store
 }
 
 func inspectWorkspaceCleanup(g committedArtifactGit, w store.Workspace) (string, error) {
+	return inspectWorkspaceCleanupAgainst(g, w, "")
+}
+
+func inspectWorkspaceCleanupAgainst(g committedArtifactGit, w store.Workspace, preservedRevision string) (string, error) {
 	if w.State == "REMOVED" || w.State == "QUARANTINED" {
 		return w.State, nil
 	}
@@ -261,30 +276,55 @@ func inspectWorkspaceCleanup(g committedArtifactGit, w store.Workspace) (string,
 	if len(staged) != 0 {
 		return "UNPRESERVED_FILES", nil
 	}
-	return compareWorkspaceFiles(g, w)
+	if preservedRevision != "" {
+		result, err := compareWorkspaceFiles(g, w, preservedRevision, true)
+		// The preserved candidate changes exactly one file. Extra or indirect
+		// paths cannot become part of the original base tree.
+		if err != nil || result != "TRACKED_CONTENT_DIFFERS_FROM_BASE" {
+			return result, err
+		}
+	}
+	return compareWorkspaceFiles(g, w, w.BaseRevision, preservedRevision != "")
 }
 
 func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, destructiveAuthorized bool) (store.Workspace, error) {
 	if w.State == "REMOVED" || w.State == "QUARANTINED" {
 		return w, nil
 	}
-	if bound, err := db.WorkspaceWriterObligation(w); err != nil {
+	var capture store.WorkspaceArtifactCapture
+	obligation, err := db.WorkspaceCleanupObligation(w)
+	if err != nil {
 		return w, err
-	} else if bound {
+	}
+	switch obligation {
+	case "NATIVE_WRITER_RETIREMENT_REQUIRED":
 		return w, errors.New("settle the native workspace writer before retirement")
+	case "RETAINED_USED_WRITER_WORKSPACE":
+		capture, err = db.PreservedWorkspaceCleanup(w)
+		if err != nil {
+			return w, err
+		}
+	case "RETAINED_ARTIFACT_WORKSPACE":
+		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, "captured workspace requires exact managed writer archive")
 	}
-	if _, captured, err := db.WorkspaceArtifactCapture(w); err != nil {
-		return w, err
-	} else if captured {
-		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, "captured workspace requires used-work retirement")
+	inspect := func() (string, error) {
+		return inspectPreservedWorkspaceCleanup(g, w, capture)
 	}
-	disposition, err := inspectWorkspaceCleanup(g, w)
+	transition := func(state, reason string) (store.Workspace, error) {
+		if capture.Revision != "" {
+			return db.TransitionPreservedWorkspaceCleanup(w, state, reason, capture)
+		}
+		return db.TransitionWorkspace(w, state, w.AdminID, reason)
+	}
+	disposition, err := inspect()
 	if err != nil {
 		return w, err
 	}
 	switch disposition {
 	case "ABSENT_CONFIRMED":
-		return db.TransitionWorkspace(w, "REMOVED", w.AdminID, "filesystem and Git registration absent")
+		return transition("REMOVED", "filesystem and Git registration absent")
+	case "PRESERVED_ARTIFACT_UNCONFIRMED":
+		return w, errors.New("could not verify the preserved artifact before workspace cleanup")
 	case "RECONCILE_PROVISIONING":
 		return w, errors.New("reconcile provisioning before retirement")
 	case "ELIGIBLE":
@@ -303,7 +343,7 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 	if w.Attempts >= 3 {
 		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, "workspace cleanup retry budget exhausted")
 	}
-	w, err = db.TransitionWorkspace(w, "CLEANUP_PENDING", w.AdminID, "")
+	w, err = transition("CLEANUP_PENDING", "")
 	if err != nil {
 		return w, err
 	}
@@ -318,19 +358,49 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 	} else if reg.Lock != "" {
 		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, "foreign worktree lock")
 	}
-	disposition, err = inspectWorkspaceCleanup(g, w)
+	disposition, err = inspect()
 	if err != nil || disposition != "ELIGIBLE" {
 		if err != nil {
 			return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "workspace could not be inspected before removal")
 		}
+		if disposition == "PRESERVED_ARTIFACT_UNCONFIRMED" {
+			return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "preserved artifact could not be verified before removal")
+		}
 		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, disposition)
 	}
-	if _, err := g.workspaceGit(4096, "worktree", "remove", "--", w.Directory); err != nil {
+	remove := []string{"worktree", "remove"}
+	if capture.Revision != "" {
+		// Only the exact archived writer's worktree reached this point. The
+		// inventory just proved every file against the base or preserved tree.
+		remove = append(remove, "--force")
+	}
+	if _, err := g.workspaceGit(4096, append(remove, "--", w.Directory)...); err != nil {
 		return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "Git removal could not be confirmed")
 	}
-	disposition, err = inspectWorkspaceCleanup(g, w)
+	disposition, err = inspect()
 	if err != nil || disposition != "ABSENT_CONFIRMED" {
 		return w, errors.New("workspace removal has not converged")
 	}
-	return db.TransitionWorkspace(w, "REMOVED", w.AdminID, "filesystem and Git registration absent")
+	return transition("REMOVED", "filesystem and Git registration absent")
+}
+
+func inspectPreservedWorkspaceCleanup(g committedArtifactGit, w store.Workspace, capture store.WorkspaceArtifactCapture) (string, error) {
+	if capture.Revision != "" {
+		if err := verifyPreservedCleanupArtifact(g, w, capture); err != nil {
+			return "PRESERVED_ARTIFACT_UNCONFIRMED", nil
+		}
+	}
+	return inspectWorkspaceCleanupAgainst(g, w, capture.Revision)
+}
+
+func verifyPreservedCleanupArtifact(g committedArtifactGit, w store.Workspace, capture store.WorkspaceArtifactCapture) error {
+	if capture.Ref != "refs/agent-harness/candidates/"+w.ID {
+		return errors.New("cleanup capture reference differs from the workspace")
+	}
+	ref, err := workspaceCandidateRef(g, capture.Ref)
+	if err != nil || ref != capture.Revision {
+		return errors.New("cleanup requires the exact preserved candidate reference")
+	}
+	_, err = g.verifyArtifactCandidate(store.CommittedArtifactVerificationTarget{Path: capture.Path, ExpectedSHA256: capture.SHA256}, w.BaseRevision, capture.Revision)
+	return err
 }

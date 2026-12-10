@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha1"
 	"crypto/sha256"
@@ -216,13 +217,15 @@ func verifiedWorkspaceAdmin(g committedArtifactGit, w store.Workspace) (string, 
 
 // Inspect bytes independently of the worktree index and git-status hints. Git
 // can omit changed tracked files marked assume-unchanged or skip-worktree.
-func compareWorkspaceFiles(g committedArtifactGit, w store.Workspace) (string, error) {
-	tree, err := g.workspaceGit(8<<20, "ls-tree", "-r", "-z", w.BaseRevision)
+func compareWorkspaceFiles(g committedArtifactGit, w store.Workspace, revision string, verifyObjects bool) (string, error) {
+	tree, err := g.workspaceGit(8<<20, "ls-tree", "-r", "-z", revision)
 	if err != nil {
 		return "", err
 	}
 	type entry struct{ mode, oid string }
 	files := map[string]entry{}
+	objects := make([]string, 0)
+	seenObjects := map[string]bool{}
 	dirs := map[string]bool{".": true}
 	for _, raw := range bytes.Split(tree, []byte{0}) {
 		if len(raw) == 0 {
@@ -233,9 +236,16 @@ func compareWorkspaceFiles(g committedArtifactGit, w store.Workspace) (string, e
 		path := filepath.FromSlash(string(name))
 		if !ok || len(fields) != 3 || fields[1] != "blob" || !artifactGitOID.MatchString(fields[2]) ||
 			len(fields[2]) != len(w.BaseRevision) || !filepath.IsLocal(path) {
-			return "", errors.New("could not classify the exact workspace base tree")
+			return "", errors.New("could not classify the exact workspace tree")
 		}
 		files[path] = entry{fields[0], fields[2]}
+		if verifyObjects && !seenObjects[fields[2]] {
+			if len(objects) == maxWorkspaceEntries {
+				return "", errors.New("workspace object inventory exceeds the inspection bound")
+			}
+			seenObjects[fields[2]] = true
+			objects = append(objects, fields[2])
+		}
 		for parent := filepath.Dir(path); !dirs[parent]; parent = filepath.Dir(parent) {
 			dirs[parent] = true
 		}
@@ -296,7 +306,57 @@ func compareWorkspaceFiles(g committedArtifactGit, w store.Workspace) (string, e
 	case err != nil:
 		return "", err
 	}
+	if verifyObjects {
+		if err := verifyWorkspaceBlobs(g, objects); err != nil {
+			return "", err
+		}
+	}
 	return "ELIGIBLE", nil
+}
+
+func verifyWorkspaceBlobs(g committedArtifactGit, objects []string) error {
+	if len(objects) == 0 {
+		return nil
+	}
+	// A bounded batch proves local object readability without depending on a
+	// remote or an alternate store. The raw checkout scan has bounded the sum
+	// of the expected blob sizes. Verify their object IDs from the actual bytes.
+	input := strings.NewReader(strings.Join(objects, "\n") + "\n")
+	limit := int64(maxWorkspaceBytes) + int64(len(objects))*128
+	_, err := g.scopedGitRead(g.root, "", "-", input, limit, func(output io.Reader) ([]byte, error) {
+		return nil, readWorkspaceBlobs(bufio.NewReaderSize(output, 4096), objects)
+	}, "cat-file", "--batch")
+	return err
+}
+
+func readWorkspaceBlobs(reader *bufio.Reader, objects []string) error {
+	var remaining int64 = maxWorkspaceBytes
+	for _, oid := range objects {
+		header, err := reader.ReadSlice('\n')
+		if err != nil || len(header) > 128 {
+			return errors.New("workspace blob response is incomplete")
+		}
+		fields := strings.Fields(string(header))
+		if len(fields) != 3 || fields[0] != oid || fields[1] != "blob" {
+			return errors.New("workspace blob is missing or has a different type")
+		}
+		size, err := strconv.ParseInt(fields[2], 10, 64)
+		if err != nil || size < 0 || size > remaining {
+			return errors.New("workspace blob exceeds the inspection bound")
+		}
+		digest := workspaceBlobHash(oid, size)
+		if _, err := io.CopyN(digest, reader, size); err != nil || hex.EncodeToString(digest.Sum(nil)) != oid {
+			return errors.New("workspace blob bytes could not be verified")
+		}
+		if delimiter, err := reader.ReadByte(); err != nil || delimiter != '\n' {
+			return errors.New("workspace blob response has no separator")
+		}
+		remaining -= size
+	}
+	if _, err := reader.ReadByte(); !errors.Is(err, io.EOF) {
+		return errors.New("workspace blob response contains unexpected output")
+	}
+	return nil
 }
 
 func compareWorkspaceBlob(root *os.Root, path, mode, oid string, total *int64) error {
@@ -319,11 +379,7 @@ func compareWorkspaceBlob(root *os.Root, path, mode, oid string, total *int64) e
 	if runtime.GOOS != "windows" && (info.Mode()&0100 != 0) != (mode == "100755") {
 		return errWorkspaceChanged
 	}
-	var digest hash.Hash = sha1.New()
-	if len(oid) == 64 {
-		digest = sha256.New()
-	}
-	fmt.Fprintf(digest, "blob %d\x00", info.Size())
+	digest := workspaceBlobHash(oid, info.Size())
 	n, err := io.Copy(digest, io.LimitReader(file, info.Size()+1))
 	if err != nil {
 		return err
@@ -333,6 +389,15 @@ func compareWorkspaceBlob(root *os.Root, path, mode, oid string, total *int64) e
 	}
 	*total += n
 	return nil
+}
+
+func workspaceBlobHash(oid string, size int64) hash.Hash {
+	var digest hash.Hash = sha1.New()
+	if len(oid) == 64 {
+		digest = sha256.New()
+	}
+	fmt.Fprintf(digest, "blob %d\x00", size)
+	return digest
 }
 
 var (

@@ -7,6 +7,8 @@ import (
 	"time"
 )
 
+var errPreservedCleanupRequiresEvidence = errors.New("used worktree cleanup requires a preserved artifact, independent acceptance and exact managed writer archive")
+
 // WorkspaceArtifactCapture is a custody-attested capture of the pinned bytes
 // for an exact handoff. It establishes neither native ownership nor acceptance.
 type WorkspaceArtifactCapture struct {
@@ -61,8 +63,12 @@ func acceptedWorkspaceArtifact(db interface {
 }
 
 func (s *Store) WorkspaceArtifactCapture(w Workspace) (WorkspaceArtifactCapture, bool, error) {
+	return readWorkspaceArtifactCapture(s.db, w)
+}
+
+func readWorkspaceArtifactCapture(db interface{ QueryRow(string, ...any) *sql.Row }, w Workspace) (WorkspaceArtifactCapture, bool, error) {
 	var c WorkspaceArtifactCapture
-	err := s.db.QueryRow(`SELECT c.workspace_id,c.revision,c.git_ref,c.state,a.task_id,a.assignment_id,a.generation,a.task_version,a.path,a.sha256
+	err := db.QueryRow(`SELECT c.workspace_id,c.revision,c.git_ref,c.state,a.task_id,a.assignment_id,a.generation,a.task_version,a.path,a.sha256
 		FROM workspace_artifact_captures a JOIN workspace_candidates c ON c.workspace_id=a.workspace_id
 		JOIN workspaces w ON w.id=c.workspace_id WHERE w.id=? AND w.project_id=?`, w.ID, w.ProjectID).
 		Scan(&c.WorkspaceID, &c.Revision, &c.Ref, &c.State, &c.TaskID, &c.AssignmentID, &c.Generation, &c.TaskVersion, &c.Path, &c.SHA256)
@@ -70,6 +76,51 @@ func (s *Store) WorkspaceArtifactCapture(w Workspace) (WorkspaceArtifactCapture,
 		return WorkspaceArtifactCapture{}, false, nil
 	}
 	return c, err == nil, err
+}
+
+// PreservedWorkspaceCleanup requires acceptance of the captured artifact and
+// an archived worker bound to the same assignment. It does not attest Git or
+// filesystem state, which must be checked by the cleanup actuator.
+func (s *Store) PreservedWorkspaceCleanup(w Workspace) (WorkspaceArtifactCapture, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return WorkspaceArtifactCapture{}, err
+	}
+	defer tx.Rollback()
+	return preservedWorkspaceCleanup(tx, w)
+}
+
+func preservedWorkspaceCleanup(tx *sql.Tx, w Workspace) (WorkspaceArtifactCapture, error) {
+	c, found, err := readWorkspaceArtifactCapture(tx, w)
+	if err != nil {
+		return WorkspaceArtifactCapture{}, err
+	}
+	if !found || c.State != "PRESERVED" {
+		return WorkspaceArtifactCapture{}, errPreservedCleanupRequiresEvidence
+	}
+	accepted, err := acceptedWorkspaceArtifact(tx, w, c)
+	if err != nil {
+		return WorkspaceArtifactCapture{}, err
+	}
+	var retired bool
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspace_native_writers ww
+		JOIN native_worker_provisions p ON p.id=ww.reservation_id
+		JOIN writable_worker_retirements r ON r.reservation_id=p.id
+		JOIN sessions s ON s.id=p.native_session_id AND s.project_id=p.project_id
+		JOIN assignments a ON a.id=ww.assignment_id AND a.session_id=s.id
+		WHERE ww.workspace_id=?1 AND ww.task_id=?2 AND ww.assignment_id=?3 AND a.task_id=?2 AND a.generation=?4
+		AND p.project_id=?5 AND p.mission_id=?6 AND p.role='implementation' AND p.state='OBSERVED'
+		AND r.finished_at IS NOT NULL AND s.status='RETIRED' AND s.role=p.role
+		AND NOT EXISTS(SELECT 1 FROM assignments active WHERE active.session_id=s.id AND active.state IN ('CLAIMED','ACTIVE','HANDOFF'))
+		AND `+noUnresolvedNativeGoalForRoute+` AND `+noUnresolvedNativeInterruptForRoute+`)`,
+		w.ID, c.TaskID, c.AssignmentID, c.Generation, w.ProjectID, w.MissionID).Scan(&retired)
+	if err != nil {
+		return WorkspaceArtifactCapture{}, err
+	}
+	if !accepted || !retired {
+		return WorkspaceArtifactCapture{}, errPreservedCleanupRequiresEvidence
+	}
+	return c, nil
 }
 
 func validateWorkspaceCapture(tx *sql.Tx, w Workspace, target CommittedArtifactVerificationTarget) error {

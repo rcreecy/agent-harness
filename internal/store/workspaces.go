@@ -106,25 +106,32 @@ func (s *Store) CoordinatorWorkspaces(grant CoordinatorGrant) ([]Workspace, bool
 
 // CoordinatorWorkspaceCleanup reads the workspace and its durable cleanup
 // obligations in the same authorized snapshot.
-func (s *Store) CoordinatorWorkspaceCleanup(grant CoordinatorGrant, id string) (Workspace, string, error) {
+func (s *Store) CoordinatorWorkspaceCleanup(grant CoordinatorGrant, id string) (Workspace, string, WorkspaceArtifactCapture, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return Workspace{}, "", err
+		return Workspace{}, "", WorkspaceArtifactCapture{}, err
 	}
 	defer tx.Rollback()
 	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
-		return Workspace{}, "", err
+		return Workspace{}, "", WorkspaceArtifactCapture{}, err
 	}
 	w, err := scanWorkspace(tx.QueryRow("SELECT "+workspaceColumns+" FROM workspaces WHERE id=? AND project_id=? AND mission_id=?",
 		id, grant.ProjectID, grant.MissionID))
 	if errors.Is(err, sql.ErrNoRows) {
-		return Workspace{}, "", errors.New("workspace is not recorded in the delegated mission")
+		return Workspace{}, "", WorkspaceArtifactCapture{}, errors.New("workspace is not recorded in the delegated mission")
 	}
 	if err != nil {
-		return Workspace{}, "", err
+		return Workspace{}, "", WorkspaceArtifactCapture{}, err
 	}
 	obligation, err := workspaceCleanupObligation(tx, w)
-	return w, obligation, err
+	var capture WorkspaceArtifactCapture
+	if err == nil && obligation == "RETAINED_USED_WRITER_WORKSPACE" {
+		capture, err = preservedWorkspaceCleanup(tx, w)
+		if errors.Is(err, errPreservedCleanupRequiresEvidence) {
+			err = nil
+		}
+	}
+	return w, obligation, capture, err
 }
 
 func (s *Store) WorkspaceCleanupObligation(w Workspace) (string, error) {
@@ -170,6 +177,17 @@ func listWorkspaces(db interface {
 }
 
 func (s *Store) TransitionWorkspace(w Workspace, state, admin, reason string) (Workspace, error) {
+	return s.transitionWorkspace(w, state, admin, reason, nil)
+}
+
+func (s *Store) TransitionPreservedWorkspaceCleanup(w Workspace, state, reason string, capture WorkspaceArtifactCapture) (Workspace, error) {
+	if state != "CLEANUP_PENDING" && state != "REMOVED" {
+		return Workspace{}, errors.New("unsupported preserved cleanup transition")
+	}
+	return s.transitionWorkspace(w, state, w.AdminID, reason, &capture)
+}
+
+func (s *Store) transitionWorkspace(w Workspace, state, admin, reason string, capture *WorkspaceArtifactCapture) (Workspace, error) {
 	allowed := map[string]map[string]bool{
 		"RESERVED":        {"PROVISIONING": true, "QUARANTINED": true},
 		"PROVISIONING":    {"READY": true, "QUARANTINED": true},
@@ -194,14 +212,20 @@ func (s *Store) TransitionWorkspace(w Workspace, state, admin, reason string) (W
 		return Workspace{}, err
 	}
 	defer tx.Rollback()
+	if capture != nil {
+		current, err := preservedWorkspaceCleanup(tx, w)
+		if err != nil || current != *capture {
+			return Workspace{}, errors.New("preserved worktree cleanup proof changed")
+		}
+	}
 	result, err := tx.Exec(`UPDATE workspaces SET state=?,version=version+1,admin_id=?,reason=?,updated_at=?,cleanup_attempts=?,retry_at=?
 		WHERE id=? AND project_id=? AND version=? AND state=?
 		AND (?<>'PROVISIONING' OR EXISTS(SELECT 1 FROM missions m WHERE m.id=workspaces.mission_id AND m.status='ACTIVE'))
-		AND (?<>'CLEANUP_PENDING' OR (
+		AND (? OR ? NOT IN ('CLEANUP_PENDING','REMOVED') OR (
 			NOT EXISTS(SELECT 1 FROM workspace_artifact_captures a WHERE a.workspace_id=workspaces.id)
 			AND NOT EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
 				WHERE ww.workspace_id=workspaces.id AND p.state<>'FAILED_DEFINITE')))`,
-		state, admin, reason, now, attempts, retry, w.ID, w.ProjectID, w.Version, w.State, state, state)
+		state, admin, reason, now, attempts, retry, w.ID, w.ProjectID, w.Version, w.State, state, capture != nil, state)
 	if err != nil {
 		return Workspace{}, err
 	}

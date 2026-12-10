@@ -228,7 +228,7 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			if err := checkBinding(); err != nil {
 				return nil, err
 			}
-			w, obligation, err := db.CoordinatorWorkspaceCleanup(grant, id)
+			w, obligation, capture, err := db.CoordinatorWorkspaceCleanup(grant, id)
 			if err != nil {
 				return nil, err
 			}
@@ -238,8 +238,8 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			}
 			git := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: m.ProjectRoot}
 			outcome := obligation
-			if outcome == "" {
-				outcome, err = inspectWorkspaceCleanup(git, w)
+			if outcome == "" || capture.Revision != "" {
+				outcome, err = inspectPreservedWorkspaceCleanup(git, w, capture)
 				if err != nil {
 					return nil, err
 				}
@@ -247,7 +247,7 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			if err := checkBinding(); err != nil {
 				return nil, err
 			}
-			if current, currentObligation, err := db.CoordinatorWorkspaceCleanup(grant, id); err != nil || current != w || currentObligation != obligation {
+			if current, currentObligation, currentCapture, err := db.CoordinatorWorkspaceCleanup(grant, id); err != nil || current != w || currentObligation != obligation || currentCapture != capture {
 				return nil, errors.New("workspace changed during cleanup inspection")
 			}
 			return map[string]any{"workspace_id": id, "state": w.State, "version": w.Version, "cleanup": outcome, "retry_at": w.RetryAt, "cleanup_attempts": w.Attempts, "reason": w.Reason}, nil

@@ -201,6 +201,12 @@ func (g committedArtifactGit) plumbing(index string, input io.Reader, limit int6
 }
 
 func (g committedArtifactGit) scopedGit(worktree, index, workspaceAdmin string, input io.Reader, limit int64, args ...string) ([]byte, error) {
+	return g.scopedGitRead(worktree, index, workspaceAdmin, input, limit, nil, args...)
+}
+
+func (g committedArtifactGit) scopedGitRead(worktree, index, workspaceAdmin string, input io.Reader, limit int64,
+	read func(io.Reader) ([]byte, error), args ...string,
+) ([]byte, error) {
 	if err := nativecontrol.ValidateExecutable(g.executable); err != nil {
 		return nil, errors.New("artifact verification requires an approved direct local Git executable")
 	}
@@ -237,7 +243,7 @@ func (g committedArtifactGit) scopedGit(worktree, index, workspaceAdmin string, 
 			"-c", "core.splitIndex=false", "-c", "core.sparseCheckout=false", "-c", "gc.auto=0",
 			"-c", "commit.gpgSign=false", "-c", "user.name=Agent Harness", "-c", "user.email=agent-harness@localhost")
 	}
-	return g.executeWithInput(g.root, index, input, limit, append(fixed, args...)...)
+	return g.executeGit(g.root, index, input, limit, read, append(fixed, args...)...)
 }
 
 func (g committedArtifactGit) execute(directory string, limit int64, args ...string) ([]byte, error) {
@@ -245,6 +251,12 @@ func (g committedArtifactGit) execute(directory string, limit int64, args ...str
 }
 
 func (g committedArtifactGit) executeWithInput(directory, index string, input io.Reader, limit int64, args ...string) ([]byte, error) {
+	return g.executeGit(directory, index, input, limit, nil, args...)
+}
+
+func (g committedArtifactGit) executeGit(directory, index string, input io.Reader, limit int64,
+	read func(io.Reader) ([]byte, error), args ...string,
+) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, g.executable, args...)
@@ -267,10 +279,16 @@ func (g committedArtifactGit) executeWithInput(directory, index string, input io
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	data, readErr := io.ReadAll(io.LimitReader(stdout, limit+1))
+	if read == nil {
+		read = io.ReadAll
+	}
+	data, readErr := read(io.LimitReader(stdout, limit+1))
 	_ = stdout.Close()
 	waitErr := cmd.Wait()
-	if readErr != nil || int64(len(data)) > limit {
+	if readErr != nil {
+		return nil, fmt.Errorf("bounded Git artifact observation failed: %w", readErr)
+	}
+	if int64(len(data)) > limit {
 		return nil, errors.New("bounded Git artifact observation failed")
 	}
 	if waitErr != nil {

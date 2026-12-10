@@ -1013,6 +1013,13 @@ func prepareProductiveArtifact(t *testing.T, ctx context.Context, git, workspace
 		t.Fatal(err)
 	}
 	gitRun("add", "--", productiveArtifactPath)
+	if os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE") == "1" {
+		const auxiliary = "preserved-base-fixture.txt"
+		if err := os.WriteFile(filepath.Join(workspace, auxiliary), []byte("Fixture base blob outside the accepted artifact.\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		gitRun("add", "--", auxiliary)
+	}
 	gitRun("-c", "user.name=Agent Harness Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false", "commit", "--quiet", "-m", "Prepare independent fixture")
 	return gitRun("rev-parse", "HEAD"), fmt.Sprintf("%x", sha256.Sum256(content))
 }

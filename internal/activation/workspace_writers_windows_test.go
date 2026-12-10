@@ -2,12 +2,14 @@ package activation
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -35,8 +37,16 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		writer    store.NativeWorkerReservation
 	}
 	lanes := make([]lane, 2)
+	retirementProbe := os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE") == "1"
+	cleanupProbe := os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE") == "1"
 	for i := range lanes {
-		_, task, err := db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "Inert workspace route fixture", "TEST", core.RoleImplementation, nil)
+		var task core.Task
+		if cleanupProbe && i == 0 {
+			_, task, err = db.AdmitCommittedArtifactTask(grant.ProjectID, grant.MissionID, "Preserve an exact fixture artifact",
+				core.RoleImplementation, productiveArtifactPath, fmt.Sprintf("%x", sha256.Sum256([]byte(managedCleanupFixtureContent))), nil)
+		} else {
+			_, task, err = db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "Inert workspace route fixture", "TEST", core.RoleImplementation, nil)
+		}
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -221,11 +231,14 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 	if err := os.WriteFile(head, []byte("ref: refs/heads/fixture-drift\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		if err := os.WriteFile(head, originalHead, 0600); err != nil {
-			t.Error(err)
+	drifted := true
+	defer func() {
+		if drifted {
+			if err := os.WriteFile(head, originalHead, 0600); err != nil {
+				t.Error(err)
+			}
 		}
-	})
+	}()
 	if err := ValidateWritableWorktree(binding.Manifest, target.workspace, grant.WritableCodexProfile); err == nil {
 		t.Fatal("drifted Git metadata still permits dispatch")
 	}
@@ -254,15 +267,138 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		}
 	}
 	t.Logf("interrupted managed writer %s turn %s in worktree %s despite Git HEAD drift, preserved both receipts and peer native state", target.writer.NativeSessionID, turn, target.workspace.ID)
-	if os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE") == "1" {
+	if retirementProbe {
 		probeManagedWriterRetirementReadback(t, ctx, grant, target.writer.NativeSessionID, peer.writer.NativeSessionID, queues)
-		checkRetireAcceptedManagedWriter(t, ctx, harness, binding, db, grant, control, target.writer, target.workspace, assignments[0], outboxes[0], queues[0], peer.writer)
+		if err := os.WriteFile(head, originalHead, 0600); err != nil {
+			t.Fatal(err)
+		}
+		drifted = false
+		checkRetireAcceptedManagedWriter(t, ctx, harness, git, binding, db, grant, control, target.writer, target.workspace, assignments[0], outboxes[0], queues[0], peer.writer, cleanupProbe)
 	}
 }
 
-func checkRetireAcceptedManagedWriter(t *testing.T, ctx context.Context, harness string, binding CoordinatorBinding, db *store.Store, grant store.CoordinatorGrant,
+func checkPreservedWorkspaceCleanup(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
+	db *store.Store, w store.Workspace, capture store.WorkspaceArtifactCapture, contents string, injector *sql.DB,
+) {
+	t.Helper()
+	preview := func(want string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, harness, "workspace", "preview", "--project-root", binding.Manifest.ProjectRoot,
+			"--id", w.ID, "--git", git)
+		output, err := cmd.CombinedOutput()
+		var result struct{ Cleanup string }
+		if err != nil || json.Unmarshal(output, &result) != nil || result.Cleanup != want {
+			t.Fatalf("expected preview %s: %q, %v", want, output, err)
+		}
+	}
+	gitRun := func(args ...string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, git, append([]string{"-C", w.Repository}, args...)...)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("Git fixture preflight: %q, %v", output, err)
+		}
+	}
+	gitRun("update-ref", "-d", capture.Ref, capture.Revision)
+	preview("PRESERVED_ARTIFACT_UNCONFIRMED")
+	gitRun("update-ref", capture.Ref, capture.Revision)
+	extra := filepath.Join(w.Directory, "unpreserved-fixture.txt")
+	if err := os.WriteFile(extra, []byte("valuable bytes\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	preview("UNPRESERVED_FILES")
+	if err := os.Remove(extra); err != nil {
+		t.Fatal(err)
+	}
+	preview("ELIGIBLE")
+	checkMissingWorkspaceBlob(t, ctx, harness, git, binding, w)
+	run := func(operation string, expectedError bool) store.Workspace {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, harness, "workspace", operation, "--project-root", binding.Manifest.ProjectRoot,
+			"--id", w.ID, "--git", git, "--confirm")
+		output, err := cmd.CombinedOutput()
+		if expectedError {
+			if err == nil {
+				t.Fatalf("cleanup finalization ignored injected fault: %q", output)
+			}
+			return store.Workspace{}
+		}
+		var result store.Workspace
+		if err != nil || json.Unmarshal(output, &result) != nil || result.State != "REMOVED" {
+			t.Fatalf("physical cleanup did not converge: %q, %v", output, err)
+		}
+		return result
+	}
+	if _, err := injector.Exec(`CREATE TRIGGER fixture_interrupt_cleanup_finish BEFORE UPDATE OF state ON workspaces
+		WHEN NEW.state='REMOVED' BEGIN SELECT RAISE(ABORT,'fixture interrupts cleanup bookkeeping'); END`); err != nil {
+		t.Fatal(err)
+	}
+	run("retire", true)
+	if _, err := injector.Exec(`DROP TRIGGER fixture_interrupt_cleanup_finish`); err != nil {
+		t.Fatal(err)
+	}
+	pending, err := db.Workspace(w.ProjectID, w.ID)
+	if err != nil || pending.State != "CLEANUP_PENDING" || pending.Attempts != 1 {
+		t.Fatalf("failed finalization did not retain a cleanup reservation: %+v, %v", pending, err)
+	}
+	for _, path := range []string{w.Directory, filepath.Join(w.Repository, ".git", "worktrees", w.AdminID)} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("exact worktree resource remained at %s: %v", path, err)
+		}
+	}
+	badGit := exec.CommandContext(ctx, harness, "workspace", "reconcile", "--project-root", binding.Manifest.ProjectRoot,
+		"--id", w.ID, "--git", filepath.Join(w.Repository, "fixture-missing-git.exe"))
+	if output, err := badGit.CombinedOutput(); err == nil {
+		t.Fatalf("reconcile without a usable Git observer succeeded: %q", output)
+	}
+	if current, err := db.Workspace(w.ProjectID, w.ID); err != nil || current != pending {
+		t.Fatalf("temporary Git error changed the pending obligation: %+v, %v", current, err)
+	}
+	final := run("reconcile", false)
+	if replay := run("retire", false); final != replay || replay.Attempts != 1 {
+		t.Fatalf("cleanup replay changed terminal state: %+v, %+v", final, replay)
+	}
+	cmd := exec.CommandContext(ctx, git, "-C", w.Repository, "show", capture.Ref+":"+capture.Path)
+	read, err := cmd.Output()
+	if err != nil || string(read) != contents {
+		t.Fatalf("could not recover accepted bytes from the preserved ref: %q, %v", read, err)
+	}
+	t.Logf("removed worktree %s and its Git registration, reconciled one interrupted cleanup, and recovered accepted bytes from %s", w.ID, capture.Revision)
+}
+
+func checkMissingWorkspaceBlob(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, w store.Workspace) {
+	t.Helper()
+	const auxiliary = "preserved-base-fixture.txt"
+	cmd := exec.CommandContext(ctx, git, "-C", w.Repository, "rev-parse", w.BaseRevision+":"+auxiliary)
+	output, err := cmd.Output()
+	oid := strings.TrimSpace(string(output))
+	if err != nil || len(oid) != len(w.BaseRevision) {
+		t.Fatalf("could not find the auxiliary fixture blob: %q, %v", output, err)
+	}
+	object := filepath.Join(w.Repository, ".git", "objects", oid[:2], oid[2:])
+	saved := filepath.Join(filepath.Dir(w.Repository), "saved-fixture-blob")
+	if err := os.Rename(object, saved); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := os.Rename(saved, object); err != nil {
+			t.Error(err)
+		}
+	}()
+	cmd = exec.CommandContext(ctx, harness, "workspace", "retire", "--project-root", binding.Manifest.ProjectRoot,
+		"--id", w.ID, "--git", git, "--confirm")
+	if output, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(output), "workspace blob is missing") {
+		t.Fatalf("cleanup did not reject missing base blob: %q, %v", output, err)
+	}
+	if _, err := os.Stat(filepath.Join(w.Directory, auxiliary)); err != nil {
+		t.Fatalf("cleanup lost the remaining copy of the auxiliary file: %v", err)
+	}
+}
+
+const managedCleanupFixtureContent = "Fixture artifact that must remain recoverable after native archive and worktree cleanup.\n"
+
+func checkRetireAcceptedManagedWriter(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, db *store.Store, grant store.CoordinatorGrant,
 	control *productiveTaskObserver, worker store.NativeWorkerReservation, workspace store.Workspace, assignment core.Assignment,
-	outbox, queue string, peer store.NativeWorkerReservation,
+	outbox, queue string, peer store.NativeWorkerReservation, cleanup bool,
 ) {
 	t.Helper()
 	args := map[string]string{"reservation_id": worker.ID}
@@ -275,16 +411,45 @@ func checkRetireAcceptedManagedWriter(t *testing.T, ctx context.Context, harness
 		Kind: "TEST", Outcome: "PASS", Digest: "sha256:fixture-only"}); err != nil {
 		t.Fatal(err)
 	}
-	evidence, err := db.SubmitEvidence(assignment, "TEST", "OBSERVED", "sha256:archive-fixture-only")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Accept(assignment, evidence); err != nil {
-		t.Fatal(err)
-	}
 	retained := filepath.Join(workspace.Directory, "retained-fixture.txt")
-	if err := os.WriteFile(retained, []byte("preserve this working file\n"), 0600); err != nil {
+	contents := "preserve this working file\n"
+	if cleanup {
+		retained, contents = filepath.Join(workspace.Directory, productiveArtifactPath), managedCleanupFixtureContent
+	}
+	if err := os.WriteFile(retained, []byte(contents), 0600); err != nil {
 		t.Fatal(err)
+	}
+	var capture store.WorkspaceArtifactCapture
+	if cleanup {
+		target, err := db.CommittedArtifactTarget(grant.ProjectID, assignment.TaskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cmd := exec.CommandContext(ctx, harness, "task", "prepare-artifact", "--project-root", binding.Manifest.ProjectRoot,
+			"--task", assignment.TaskID, "--expected-version", fmt.Sprint(target.Version), "--workspace", workspace.ID,
+			"--base", workspace.BaseRevision, "--git", git, "--confirm")
+		output, err := cmd.CombinedOutput()
+		if err != nil || json.Unmarshal(output, &capture) != nil || capture.State != "PRESERVED" {
+			t.Fatalf("could not capture the managed artifact: %q, %v", output, err)
+		}
+		cmd = exec.CommandContext(ctx, git, "-C", binding.Manifest.ProjectRoot, "update-ref", "HEAD", capture.Revision, workspace.BaseRevision)
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("could not set the fixture integration target: %q, %v", output, err)
+		}
+		var accepted map[string]any
+		if err := callProductiveCoordinator(ctx, control, "coordinator_verify_artifact", map[string]any{
+			"task_id": assignment.TaskID, "expected_version": target.Version, "revision": capture.Revision,
+		}, &accepted); err != nil {
+			t.Fatalf("independent artifact verification failed: %v", err)
+		}
+	} else {
+		evidence, err := db.SubmitEvidence(assignment, "TEST", "OBSERVED", "sha256:archive-fixture-only")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Accept(assignment, evidence); err != nil {
+			t.Fatal(err)
+		}
 	}
 	injector, err := sql.Open("sqlite", binding.Database)
 	if err != nil {
@@ -340,10 +505,13 @@ func checkRetireAcceptedManagedWriter(t *testing.T, ctx context.Context, harness
 	if obligation, err := db.WorkspaceCleanupObligation(workspace); err != nil || obligation != "RETAINED_USED_WRITER_WORKSPACE" {
 		t.Fatalf("archived writer released a filesystem obligation: %s, %v", obligation, err)
 	}
-	if contents, err := os.ReadFile(retained); err != nil || string(contents) != "preserve this working file\n" {
-		t.Fatalf("archive changed workspace bytes: %q, %v", contents, err)
+	if read, err := os.ReadFile(retained); err != nil || string(read) != contents {
+		t.Fatalf("archive changed workspace bytes: %q, %v", read, err)
 	}
 	t.Logf("recovery-only grant confirmed the native archive of managed writer %s after interrupted bookkeeping, retained workspace %s and peer enrollment", worker.NativeSessionID, workspace.ID)
+	if cleanup {
+		checkPreservedWorkspaceCleanup(t, ctx, harness, git, binding, db, workspace, capture, contents, injector)
+	}
 }
 
 func probeManagedWriterRetirementReadback(t *testing.T, ctx context.Context, grant store.CoordinatorGrant, interrupted, peer string, queues []string) {
