@@ -35,6 +35,7 @@ func runCoordinator() error {
 	amendObjective := f.Bool("allow-objective-amendment", false, "explicitly authorize objective amendments in the selected existing mission")
 	interruptReviewer := f.Bool("allow-reviewer-interruption", false, "explicitly delegate interruption of exact in-progress turns for reviewers provisioned under this private runtime grant")
 	interruptWriter := f.Bool("allow-writer-interruption", false, "delegate exact-turn interruption of the bound writable worker")
+	pauseManagedGoal := f.Bool("allow-managed-goal-pause", false, "delegate status-only Goal pause for assigned managed worktree writers")
 	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
 	confirm := f.Bool("confirm", false, "explicitly authorize this delegation change")
 	if err := f.Parse(os.Args[3:]); err != nil {
@@ -96,6 +97,9 @@ func runCoordinator() error {
 		if *workspaceWriters && (*writableProfile == "" || *artifactGit == "") {
 			return errors.New("managed workspace writers require a writable profile and approved artifact Git")
 		}
+		if *pauseManagedGoal && !*workspaceWriters {
+			return errors.New("managed Goal pause requires --workspace-writers")
+		}
 		if *recoverWriterProfile != "" {
 			if *mission == "" || *workerSocket == "" || *ceiling != 1 || *dispatchCodex != "" || *writableProfile != "" ||
 				*interruptReviewer || *amendObjective || *artifactGit != "" {
@@ -125,8 +129,9 @@ func runCoordinator() error {
 				ProjectID: project, MissionID: *mission, SessionID: session, MaxConcurrency: *ceiling,
 				CodexExecutable: *dispatchCodex, NativeSocket: *workerSocket, ArtifactGitExecutable: *artifactGit,
 				AllowObjectiveAmendment: *amendObjective, AllowReviewerInterrupt: *interruptReviewer, WritableCodexProfile: *writableProfile,
-				AllowWriterInterrupt: *interruptWriter,
-				WorkspaceWriters:     *workspaceWriters,
+				AllowWriterInterrupt:  *interruptWriter,
+				WorkspaceWriters:      *workspaceWriters,
+				AllowManagedGoalPause: *pauseManagedGoal,
 			}, *expected)
 		} else if *interruptReviewer {
 			grant, err = db.IssueCoordinatorReviewerInterruptGrant(store.CoordinatorGrant{
@@ -288,7 +293,7 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 				return activation.ProvisionDelegatedImplementation(current, grant, requestID)
 			}
 		}
-		if grant.AllowReviewerInterrupt || grant.AllowWriterInterrupt {
+		if grant.AllowReviewerInterrupt || grant.AllowWriterInterrupt || grant.AllowManagedGoalPause {
 			checkEnrollment := func() error {
 				current, err := activation.BindCoordinator(root)
 				if err != nil {
@@ -296,7 +301,7 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 				}
 				approved, err := current.ApprovedSession()
 				if err != nil || approved != grant.SessionID || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID {
-					return errors.New("worker interruption requires the bound coordinator")
+					return errors.New("native worker control requires the bound coordinator")
 				}
 				return nil
 			}
@@ -321,6 +326,18 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 								workspace = writer.Workspace.Directory
 							}
 							return nativecontrol.InterruptWritableTurn(context.Background(), socket, workspace, grant.WritableCodexProfile, thread, turn)
+						})
+				}
+			}
+			if grant.AllowManagedGoalPause {
+				server.PauseManagedWriterGoal = func(reservationID, requestID string) (store.NativeGoalPauseAttempt, error) {
+					return db.CoordinatorPauseManagedWriterGoal(grant, reservationID, requestID, checkEnrollment,
+						func(socket, thread, _ string, _ int64) (nativecontrol.GoalEditResult, error) {
+							writer, found, err := db.NativeWriterWorkspace(grant, thread)
+							if err != nil || !found || activation.ValidateWritableWorktreeRoute(binding.Manifest, writer.Workspace, grant.WritableCodexProfile) != nil {
+								return nativecontrol.GoalEditResult{State: nativecontrol.Mismatch, Reason: "workspace_write_paths_unavailable", ThreadID: thread}, nil
+							}
+							return nativecontrol.PauseManagedWriterGoal(context.Background(), socket, writer.Workspace.Directory, grant.WritableCodexProfile, thread)
 						})
 				}
 			}

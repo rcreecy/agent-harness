@@ -183,9 +183,17 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		t.Fatal("exact active workspace writer turn was not observed")
 	}
 	turn := active.Observation.Turn.ID
-	if paused, err := nativecontrol.SetPausedGoal(ctx, grant.NativeSocket, target.workspace.Directory, target.writer.NativeSessionID, "", 0); err != nil || paused.State != nativecontrol.Observed {
-		t.Fatalf("inert managed worker Goal did not pause: %+v, %v", paused, err)
+	pauseArgs := map[string]string{"reservation_id": target.writer.ID, "request_id": "workspace-goal-pause"}
+	var paused, pauseReplay store.NativeGoalPauseAttempt
+	if err := callProductiveCoordinator(ctx, control, "coordinator_pause_managed_writer_goal", pauseArgs, &paused); err != nil ||
+		paused.State != "OBSERVED" || paused.Observation == nil || !paused.Observation.Attempted || paused.Observation.Goal == nil || paused.Observation.Goal.Status != "paused" || paused.Replayed {
+		t.Fatalf("inert managed worker Goal did not pause through MCP: %+v, %v", paused, err)
 	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_pause_managed_writer_goal", pauseArgs, &pauseReplay); err != nil ||
+		pauseReplay.State != paused.State || !pauseReplay.Replayed || store.Marshal(pauseReplay.Observation) != store.Marshal(paused.Observation) {
+		t.Fatalf("Goal pause replay changed its outcome: %+v, %v", pauseReplay, err)
+	}
+	t.Logf("paused managed writer Goal through coordinator MCP, exact request replayed for native writer %s", paused.SessionID)
 	peer := lanes[1]
 	peerBefore, err := nativecontrol.InspectWithTurn(ctx, grant.NativeSocket, peer.workspace.Directory, peer.writer.NativeSessionID)
 	if err != nil || peerBefore.State != nativecontrol.Observed {

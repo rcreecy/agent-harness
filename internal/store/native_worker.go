@@ -30,8 +30,7 @@ const nativeWorkerAttemptLimit = 4
 const noUnresolvedNativeGoalForRoute = `NOT EXISTS(SELECT 1 FROM idempotency original
 	WHERE original.scope='` + nativeGoalPauseScope + `'||s.project_id AND ` + uncertainNativeGoalSQL + `
 	AND json_extract(original.response,'$.session_id')=lower(s.id)
-	AND NOT EXISTS(SELECT 1 FROM idempotency disposition WHERE disposition.scope='` + nativeGoalReconcileScope + `'||s.project_id
-		AND disposition.request_id=original.request_id))`
+	AND NOT EXISTS(SELECT 1 FROM events e WHERE ` + nativeGoalDispositionMatch + `))`
 
 const knownSocketNativeWorker = `p.native_session_id=lower(s.id) AND p.state='OBSERVED'`
 const observedNativeWorkerBinding = knownSocketNativeWorker + ` AND p.project_id=s.project_id AND p.native_session_id=s.id AND p.role=s.role

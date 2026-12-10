@@ -31,6 +31,19 @@ type GoalEditResult struct {
 // Amendments require an inactive thread at readback. Pausing a Goal may leave
 // an active turn running.
 func SetPausedGoal(ctx context.Context, socketPath, workspace, threadID, objective string, tokenBudget int64) (GoalEditResult, error) {
+	return editPausedGoal(ctx, socketPath, workspace, "", threadID, objective, tokenBudget)
+}
+
+// PauseManagedWriterGoal preserves the existing objective and budget and
+// verifies the private profile on the connection that can perform the edit.
+func PauseManagedWriterGoal(ctx context.Context, socketPath, workspace, profile, threadID string) (GoalEditResult, error) {
+	if !cleanLocalPath(profile) || !directDirectory(profile) {
+		return GoalEditResult{}, errors.New("managed Goal pause requires a direct private profile")
+	}
+	return editPausedGoal(ctx, socketPath, workspace, profile, threadID, "", 0)
+}
+
+func editPausedGoal(ctx context.Context, socketPath, workspace, profile, threadID, objective string, tokenBudget int64) (GoalEditResult, error) {
 	if !uuidPattern.MatchString(threadID) {
 		return GoalEditResult{}, errors.New("paused Goal edits require a thread UUID")
 	}
@@ -66,7 +79,7 @@ func SetPausedGoal(ctx context.Context, socketPath, workspace, threadID, objecti
 		return GoalEditResult{State: Unknown, Reason: "control_socket_upgrade_unavailable"}, nil
 	}
 	defer conn.CloseNow()
-	return setPausedGoal(ctx, newSocketRPC(ctx, conn), workspace, threadID, objective, tokenBudget), nil
+	return setPausedGoal(ctx, newSocketRPC(ctx, conn), workspace, profile, threadID, objective, tokenBudget), nil
 }
 
 type goalEditSnapshot struct {
@@ -74,10 +87,15 @@ type goalEditSnapshot struct {
 	objective string
 }
 
-func setPausedGoal(ctx context.Context, client *rpcClient, workspace, threadID, objective string, tokenBudget int64) GoalEditResult {
+func setPausedGoal(ctx context.Context, client *rpcClient, workspace, profile, threadID, objective string, tokenBudget int64) GoalEditResult {
 	result := GoalEditResult{State: Unknown}
-	if _, err := client.initialize(); err != nil {
+	home, err := client.initialize()
+	if err != nil {
 		result.Reason = "initialization_unavailable"
+		return result
+	}
+	if profile != "" && (!cleanLocalPath(home) || !sameLocalPath(filepath.Clean(home), profile)) {
+		result.State, result.Reason = Mismatch, "workspace_write_profile_mismatch"
 		return result
 	}
 	var read struct {

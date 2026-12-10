@@ -177,18 +177,8 @@ func (s *Store) reserveNativeInterrupt(grant CoordinatorGrant, requestID, sessio
 		if err := requireWritableWorkerRoute(tx, grant.ProjectID, sessionID, &grant); err != nil {
 			return NativeInterruptAttempt{}, err
 		}
-		var assigned bool
-		err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM assignments a JOIN tasks t ON t.id=a.task_id AND t.generation=a.generation
-			WHERE a.session_id=? AND t.mission_id=? AND a.state IN ('CLAIMED','ACTIVE','HANDOFF')
-			AND (?=0 OR EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN workspaces w ON w.id=ww.workspace_id
-				WHERE ww.reservation_id=? AND ww.assignment_id=a.id AND ww.task_id=a.task_id
-				AND w.project_id=? AND w.mission_id=t.mission_id AND w.state='READY')))`,
-			sessionID, grant.MissionID, grant.WorkspaceWriters, provisionID, grant.ProjectID).Scan(&assigned)
-		if err != nil {
+		if err := requireCurrentWriterAssignment(tx, grant, provisionID, sessionID); err != nil {
 			return NativeInterruptAttempt{}, err
-		}
-		if !assigned {
-			return NativeInterruptAttempt{}, errors.New("writable worker interruption requires a current mission assignment")
 		}
 	}
 	if reservationID != "" {

@@ -52,8 +52,7 @@ const noQuarantinedNativeDirective = `t.id NOT IN (` + nativeDirectiveBindings +
 		AND NOT EXISTS(SELECT 1 FROM idempotency original
 			WHERE original.scope='` + nativeGoalPauseScope + `'||d.project_id AND ` + uncertainNativeGoalSQL + `
 			AND json_extract(original.response,'$.session_id')=lower(a.session_id)
-			AND NOT EXISTS(SELECT 1 FROM idempotency disposition WHERE disposition.scope='` + nativeGoalReconcileScope + `'||d.project_id
-				AND disposition.request_id=original.request_id))))`
+			AND NOT EXISTS(SELECT 1 FROM events e WHERE ` + nativeGoalDispositionMatch + `))))`
 
 func requireNativeRepairClearance(tx *sql.Tx, taskID string) error {
 	var clear bool

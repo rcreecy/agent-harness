@@ -13,6 +13,15 @@ import (
 	"time"
 )
 
+func TestManagedGoalPauseRefusesWrongProfile(t *testing.T) {
+	var sent bytes.Buffer
+	client := newRPCClient(strings.NewReader(initializeReply+"\n"), &sent)
+	result := setPausedGoal(t.Context(), client, t.TempDir(), t.TempDir(), testThread, "", 0)
+	if result.State != Mismatch || result.Attempted || result.Reason != "workspace_write_profile_mismatch" || strings.Contains(sent.String(), "thread/read") {
+		t.Fatalf("wrong profile reached native thread: %+v, calls %s", result, sent.String())
+	}
+}
+
 func TestSetPausedGoalPreservesObjectiveAndBudgetDuringPause(t *testing.T) {
 	workspace := t.TempDir()
 	var sent bytes.Buffer
@@ -24,7 +33,7 @@ func TestSetPausedGoalPreservesObjectiveAndBudgetDuringPause(t *testing.T) {
 		goalEditReply(5, testThread, "Existing Goal", "paused", "75"),
 	}
 	client := newRPCClient(strings.NewReader(strings.Join(replies, "\n")+"\n"), &sent)
-	result := setPausedGoal(context.Background(), client, workspace, testThread, "", 0)
+	result := setPausedGoal(context.Background(), client, workspace, "", testThread, "", 0)
 	if result.State != Observed || !result.Attempted || result.ThreadID != testThread ||
 		result.Thread == nil || result.Thread.Status != "active" || result.Goal == nil ||
 		result.Goal.Status != "paused" || result.Goal.TokenBudget == nil || *result.Goal.TokenBudget != 75 {
@@ -106,7 +115,7 @@ func TestSetPausedGoalFencesWritesAndReadback(t *testing.T) {
 			}
 			var sent bytes.Buffer
 			client := newRPCClient(strings.NewReader(strings.Join(replies, "\n")+"\n"), &sent)
-			result := setPausedGoal(context.Background(), client, workspace, testThread, tc.objective, tc.budget)
+			result := setPausedGoal(context.Background(), client, workspace, "", testThread, tc.objective, tc.budget)
 			if result.State != tc.state || result.Attempted != tc.attempted ||
 				strings.Contains(sent.String(), "thread/goal/set") != tc.attempted ||
 				strings.Count(sent.String(), "thread/goal/set") > 1 || strings.Contains(sent.String(), "turn/") {

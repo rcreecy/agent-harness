@@ -128,9 +128,36 @@ func TestNativeGoalPauseKeepsPendingProofAfterDispositionWriteFailure(t *testing
 	if _, err := s.PauseNativeGoal(grant, "independent-attempt", workerFixtureUUID, "", 0, newEdit); err == nil {
 		t.Fatal("separate request bypassed durable PENDING Goal write")
 	}
+	if _, err := s.db.Exec(`INSERT INTO idempotency(scope,request_id,payload_hash,response,created_at)
+		VALUES(?,'pending-attempt','fixture','{"state":"CLAIMED"}','fixture')`, nativeGoalReconcileScope+grant.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	if count, _, err := s.unresolvedNativeGoalItems(grant.ProjectID); err != nil || count != 1 {
+		t.Fatalf("a foreign idempotency row suppressed the pending Goal: %d, %v", count, err)
+	}
+	var routable bool
+	if err := s.db.QueryRow(`SELECT `+noUnresolvedNativeGoalForRoute+` FROM sessions s WHERE s.id=?`, workerFixtureUUID).Scan(&routable); err != nil || routable {
+		t.Fatalf("foreign idempotency row enabled a pending route: %v, %v", routable, err)
+	}
 	disposition, err := s.ReconcileNativeGoal(grant.ProjectID, grant.MissionID, workerFixtureUUID, "pending-attempt", "isolated runtime readback confirmed the Goal was paused")
 	if err != nil || disposition.PriorState != NativeWorkerPending || disposition.State != "RECONCILED_UNKNOWN" {
 		t.Fatalf("pending disposition = %+v, %v", disposition, err)
+	}
+	if count, _, err := s.unresolvedNativeGoalItems(grant.ProjectID); err != nil || count != 0 {
+		t.Fatalf("an actual operator disposition did not clear the pending Goal: %d, %v", count, err)
+	}
+	if err := s.db.QueryRow(`SELECT `+noUnresolvedNativeGoalForRoute+` FROM sessions s WHERE s.id=?`, workerFixtureUUID).Scan(&routable); err != nil || !routable {
+		t.Fatalf("operator declaration did not restore Goal routing: %v, %v", routable, err)
+	}
+	if _, err := s.db.Exec(`UPDATE idempotency SET response=? WHERE scope=? AND request_id='pending-attempt'`,
+		Marshal(disposition), nativeGoalReconcileScope+grant.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE events SET payload=json_remove(payload,'$.result.disposition') WHERE kind='NATIVE_GOAL_PAUSE_RECONCILED'`); err != nil {
+		t.Fatal(err)
+	}
+	if legacy, err := s.ReconcileNativeGoal(grant.ProjectID, grant.MissionID, workerFixtureUUID, "pending-attempt", disposition.Reason); err != nil || legacy != disposition {
+		t.Fatalf("legacy disposition with matching operator audit did not replay: %+v, %v", legacy, err)
 	}
 	replay, err = s.PauseNativeGoal(grant, "pending-attempt", workerFixtureUUID, "", 0, edit)
 	if err != nil || !replay.Replayed || replay.State != NativeWorkerPending || calls != 1 {

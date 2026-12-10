@@ -648,4 +648,9 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - Explicit interruption delegation applies to the exact current worktree writer and assignment. Stop validates the recorded runtime directory and private profile. Provisioning and dispatch still require pinned Git metadata and a trusted configuration path.
 - NC-56 interrupted an inert managed writer through installed coordinator MCP with two independently assigned routes. Replay kept the original result, both queue receipts stayed in place, and peer runtime status stayed unchanged. Independent review found an acceptance race. A transactional regression now rejects acceptance during unresolved interruption of that writer and allows unrelated acceptance. [NC-56](WORKSPACE-RECONCILIATION.md#nc-56--exact-managed-writer-interruption)
-- Managed writer Goal pause through coordinator MCP, productive concurrent execution, partial-work recovery and retirement remain open.
+- Productive concurrent execution, partial-work recovery and retirement remain open.
+
+### Delegated managed writer Goal pause
+
+- An explicit new opt-in lets the coordinator pause an existing Goal for the exact current managed writer. The native adapter verifies workspace and private profile and preserves the Goal objective and budget. The running turn can remain active and requires its own interruption decision.
+- NC-57 used the installed MCP surface for pause, exact replay and exact-turn interruption. Local tests exercised denial without the new grant, wrong profile, pending acceptance and restart replay. Independent review found that a cooperative claim sharing an idempotency key could mask an uncertain Goal write. Routing, recovery and acceptance now require a matching operator audit event. Audited legacy dispositions remain replayable. [NC-57](WORKSPACE-RECONCILIATION.md#nc-57--pause-a-managed-writer-goal-through-coordinator-mcp)

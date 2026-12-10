@@ -66,6 +66,12 @@ func (s *Server) coordinatorTools() []interface{} {
 				"reservation_id", "turn_id", "request_id"),
 		})
 	}
+	if mission.MutationsAvailable && s.Coordinator.AllowManagedGoalPause && s.PauseManagedWriterGoal != nil {
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_pause_managed_writer_goal", "description": "Pause the existing native Goal for the assigned managed worktree writer. Preserves objective, budget and assignment. An active turn may remain in progress. Replay with the original request ID.",
+			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string", "request_id": "string"}, "reservation_id", "request_id"),
+		})
+	}
 	workerDispatchDelegated := s.Coordinator.NativeSocket != "" && s.Coordinator.CodexExecutable != ""
 	if workerDispatchDelegated {
 		available = append(available, map[string]interface{}{
@@ -253,6 +259,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"writer_retirement_recovery_delegated": available && grant.WritableCodexProfile != "" && s.RetireUnusedWriter != nil,
 			"reviewer_interruption_delegated":      available && mission.MutationsAvailable && grant.AllowReviewerInterrupt && s.InterruptReviewer != nil,
 			"writer_interruption_delegated":        available && mission.MutationsAvailable && grant.AllowWriterInterrupt && s.InterruptWriter != nil,
+			"managed_writer_goal_pause_delegated":  available && mission.MutationsAvailable && grant.AllowManagedGoalPause && s.PauseManagedWriterGoal != nil,
 			"worker_dispatch_hold_delegated":       available && mission.MutationsAvailable && grant.NativeSocket != "" && grant.CodexExecutable != "",
 			"objective_amendment_delegated":        available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
 			"artifact_verification_delegated":      artifactVerificationDelegated,
@@ -383,6 +390,22 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = status
+	case "coordinator_pause_managed_writer_goal":
+		if !grant.AllowManagedGoalPause || s.PauseManagedWriterGoal == nil {
+			return nil, errors.New("managed writer Goal pause is unavailable on this coordinator connection")
+		}
+		var args struct {
+			ReservationID string `json:"reservation_id"`
+			RequestID     string `json:"request_id"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.ReservationID == "" || args.RequestID == "" {
+			return nil, errors.New("managed writer Goal pause requires the reservation ID and request ID")
+		}
+		attempt, err := s.PauseManagedWriterGoal(args.ReservationID, args.RequestID)
+		if err != nil && attempt.RequestID == "" {
+			return nil, err
+		}
+		result = attempt
 	case "coordinator_interrupt_reviewer", "coordinator_interrupt_writer":
 		interrupt, delegated := s.InterruptReviewer, grant.AllowReviewerInterrupt
 		if name == "coordinator_interrupt_writer" {

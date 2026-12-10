@@ -1040,7 +1040,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		args = append(args, "--writable-worker-profile", writerProfile)
 	}
 	if workspaceWriters {
-		args = append(args, "--workspace-writers")
+		args = append(args, "--workspace-writers", "--allow-managed-goal-pause")
 	}
 	writerInterrupt := os.Getenv(productiveTaskWriter) == "interrupt" || workspaceWriters
 	if writerInterrupt {

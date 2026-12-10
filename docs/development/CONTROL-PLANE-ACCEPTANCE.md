@@ -52,7 +52,7 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 | V-CONCURRENT-01 | Partial | NC-53 observed one installed anonymous MXC worker’s inert writes and peer, primary, shared Git and protected-path denials. NC-54 provisioned two exact worktree writers, verified their handoff catalogs and acknowledged both queues. Simultaneous productive writes remain open. |
 | V-CONCURRENT-02 | Partial | NC-55 filled two native worktree routes within one capacity request and recovered after interrupted bookkeeping. Three productive lanes and independent review remain open. |
 | V-CONCURRENT-03 | Open | Confirm an approval or prerequisite blocker while peers continue productive work. |
-| V-CONCURRENT-04 | Partial | NC-56 observed an exact managed writer turn interrupted with both assignment and receipt bindings preserved and unchanged peer state. The runtime was anonymous. Productive peer execution, partial work preservation and recovery remain open. |
+| V-CONCURRENT-04 | Partial | NC-56 and NC-57 observed managed Goal pause and exact turn interruption through coordinator MCP, with both assignment and receipt bindings preserved and unchanged peer state. The runtime was anonymous. Productive peer execution, partial work preservation and recovery remain open. |
 | V-CONCURRENT-05 | Open | Replace the coordinator with multiple active assignments and reject the displaced grant. |
 | V-INTEGRATION-01 | Open | Independently passing candidates fail semantic checks together. Record remediation and combined verification. |
 | V-INTEGRATION-02 | Open | Conditional promotion refuses target drift and initiates bounded remediation. |

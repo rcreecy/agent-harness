@@ -14,6 +14,7 @@ func TestWorkspaceWriterUncertaintyAndGrantRotationFence(t *testing.T) {
 	grant := f.grant
 	grant.WorkspaceWriters = true
 	grant.AllowWriterInterrupt = true
+	grant.AllowManagedGoalPause = true
 	grant.WritableCodexProfile = filepath.Join(t.TempDir(), "private-profile")
 	grant.ArtifactGitExecutable = grant.CodexExecutable
 	grant = issueNativeWorkerFixture(t, f.db, grant)
@@ -75,6 +76,19 @@ func TestWorkspaceWriterUncertaintyAndGrantRotationFence(t *testing.T) {
 		return observedInterrupt(thread, turn), nil
 	}
 	approved := func() error { return nil }
+	pauseCalls := 0
+	var assertPauseFence func()
+	pause := func(_, thread, objective string, budget int64) (nativecontrol.GoalEditResult, error) {
+		pauseCalls++
+		if thread != nativePeer || objective != "" || budget != 0 || assertPauseFence == nil {
+			t.Fatalf("unexpected managed pause target or amendment: %q, %q, %d", thread, objective, budget)
+		}
+		assertPauseFence()
+		return nativecontrol.GoalEditResult{State: nativecontrol.Observed, ThreadID: thread, Attempted: true}, nil
+	}
+	if _, err := f.db.CoordinatorPauseManagedWriterGoal(grant, reservation.ID, "unassigned-pause", approved, pause); err == nil || pauseCalls != 0 {
+		t.Fatalf("unassigned managed writer reached the Goal adapter: %v", err)
+	}
 	if _, err := f.db.CoordinatorInterruptWriter(grant, reservation.ID, fixtureInterruptTurn, "unassigned", approved, interrupt); err == nil || calls != 0 {
 		t.Fatalf("unassigned managed writer reached the native runtime: %v", err)
 	}
@@ -105,13 +119,35 @@ func TestWorkspaceWriterUncertaintyAndGrantRotationFence(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	unapproved := grant
+	unapproved.AllowManagedGoalPause = false
+	if _, err := f.db.CoordinatorPauseManagedWriterGoal(unapproved, reservation.ID, "not-delegated", approved, pause); err == nil || pauseCalls != 0 {
+		t.Fatalf("existing grant without the new opt-in reached the Goal adapter: %v", err)
+	}
 	_, other, err := f.db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "unrelated", "TEST", core.RoleCoordinator, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherAssignment, err := f.db.Claim(other.ID, grant.SessionID, other.Version)
+	claimScope := nativeGoalReconcileScope + grant.ProjectID
+	if err := f.db.EnrollSessionForProject(claimScope, grant.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	otherAssignment, err := f.db.ClaimIdempotent(other.ID, claimScope, other.Version, "pause-goal")
 	if err != nil {
 		t.Fatal(err)
+	}
+	assertPauseFence = func() {
+		if err := f.db.Accept(assignment, evidence); err == nil || !strings.Contains(err.Error(), "unresolved Goal write") {
+			t.Fatalf("acceptance raced the Goal pause reservation: %v", err)
+		}
+	}
+	paused, err := f.db.CoordinatorPauseManagedWriterGoal(grant, reservation.ID, "pause-goal", approved, pause)
+	if err != nil || paused.State != NativeWorkerObserved || pauseCalls != 1 {
+		t.Fatalf("managed writer Goal pause was not recorded: %+v, %v", paused, err)
+	}
+	f.reopen(t)
+	if replay, err := f.db.CoordinatorPauseManagedWriterGoal(grant, reservation.ID, "pause-goal", approved, pause); err != nil || !replay.Replayed || pauseCalls != 1 {
+		t.Fatalf("Goal pause replay did not retain its original effect: %+v, %v", replay, err)
 	}
 	if _, err := f.db.Checkpoint(otherAssignment, `{"fixture":"unrelated"}`); err != nil {
 		t.Fatal(err)

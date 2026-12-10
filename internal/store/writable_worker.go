@@ -7,6 +7,23 @@ import (
 
 const noWritableWorkerFence = `NOT EXISTS(SELECT 1 FROM writable_worker_fences f WHERE f.project_id=m.project_id)`
 
+func requireCurrentWriterAssignment(tx *sql.Tx, grant CoordinatorGrant, provisionID, sessionID string) error {
+	var assigned bool
+	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM assignments a JOIN tasks t ON t.id=a.task_id AND t.generation=a.generation
+		WHERE a.session_id=? AND t.mission_id=? AND a.state IN ('CLAIMED','ACTIVE','HANDOFF')
+		AND (?=0 OR EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN workspaces w ON w.id=ww.workspace_id
+			WHERE ww.reservation_id=? AND ww.assignment_id=a.id AND ww.task_id=a.task_id
+			AND w.project_id=? AND w.mission_id=t.mission_id AND w.state='READY')))`,
+		sessionID, grant.MissionID, grant.WorkspaceWriters, provisionID, grant.ProjectID).Scan(&assigned)
+	if err != nil {
+		return err
+	}
+	if !assigned {
+		return errors.New("writable worker operation requires a current mission assignment")
+	}
+	return nil
+}
+
 func (s *Store) WritableWorkerFenceExists(projectID string) (bool, error) {
 	return writableWorkerFenceExists(s.db, projectID)
 }

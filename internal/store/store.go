@@ -2907,18 +2907,27 @@ func acceptAssignment(tx *sql.Tx, projectID *string, a core.Assignment, evidence
 	if assignmentState != "HANDOFF" {
 		return fmt.Errorf("assignment not handed off: %s", assignmentState)
 	}
-	// A managed writer's pending native cancellation still depends on this
+	// A managed writer's pending native control still depends on this
 	// assignment for authority. Check inside the same transaction as release.
 	var interruptionPending bool
-	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspace_native_writers w
-		JOIN native_worker_provisions p ON p.id=w.reservation_id
-		JOIN native_turn_interrupts i ON i.project_id=p.project_id AND i.session_id=lower(p.native_session_id)
-		WHERE w.assignment_id=? AND `+openNativeInterrupts+`)`, a.ID).Scan(&interruptionPending)
-	if err != nil {
+	var managedProject, managedSession string
+	err = tx.QueryRow(`SELECT p.project_id,p.native_session_id FROM workspace_native_writers w
+		JOIN native_worker_provisions p ON p.id=w.reservation_id WHERE w.assignment_id=?`, a.ID).Scan(&managedProject, &managedSession)
+	if err == nil {
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM native_turn_interrupts i WHERE i.project_id=? AND i.session_id=? AND `+openNativeInterrupts+`)`,
+			managedProject, managedSession).Scan(&interruptionPending); err != nil {
+			return err
+		}
+		if interruptionPending {
+			return errors.New("managed writer acceptance requires reconciliation of its unresolved interruption")
+		}
+		if unresolved, err := unresolvedNativeGoalEffect(tx, managedProject, "", managedSession); err != nil {
+			return err
+		} else if unresolved {
+			return errors.New("managed writer acceptance requires reconciliation of its unresolved Goal write")
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
 		return err
-	}
-	if interruptionPending {
-		return errors.New("managed writer acceptance requires reconciliation of its unresolved interruption")
 	}
 	unresolved, err := countUnresolvedDirectives(tx, "", "", a.TaskID)
 	if err != nil {
