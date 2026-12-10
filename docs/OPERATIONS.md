@@ -86,7 +86,7 @@ Workers can read the correlated queue ID using `task_delivery_status` and submit
 
 The initial Windows workflow covers worktrees that have never been assigned. Supply an existing short, local directory outside the primary checkout and Harness state, an active mission and an exact base commit. Retain the stable request ID so a repeat resolves the original reservation. Use `workspace list` or the granted coordinator chat's `coordinator_context` to find unresolved workspaces.
 
-Preview before retirement. Confirm that the workspace is under exclusive Harness custody and that no external process is writing or will resume writing until cleanup finishes. Git and filesystem checks protect the pinned bytes and administrative state, with conservative quarantine for unexpected content such as checkout conversions. After interruption, run `workspace reconcile` for the original ID. Expiry and retry timing confer no deletion authority. The operator owns quarantine disposition in this slice. [Commands](CONTRACTS.md#cli-minimum-surface-by-milestone)
+Preview before retirement. Confirm that the workspace is under exclusive Harness custody and that no external process is writing or will resume writing until cleanup finishes. Git and filesystem checks protect the pinned bytes and administrative state, with conservative quarantine for unexpected content such as checkout conversions. After interruption, run `workspace reconcile` for the original ID. Renew the custody confirmation with `--confirm` before retrying a deletion. Expiry and retry timing confer no deletion authority. The operator owns quarantine disposition in this slice. [Commands](CONTRACTS.md#cli-minimum-surface-by-milestone)
 
 ## Metrics (not goals to optimize at expense of correctness)
 

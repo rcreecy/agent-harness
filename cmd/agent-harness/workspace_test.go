@@ -3,17 +3,27 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"agent-harness/internal/activation"
 	"agent-harness/internal/store"
 )
 
-func TestWorkspaceGitLifecycle(t *testing.T) {
+type workspaceFixture struct {
+	git, repo, base, parent string
+	binding                 activation.CoordinatorBinding
+	db                      *store.Store
+	mission                 string
+}
+
+func newWorkspaceFixture(t *testing.T) workspaceFixture {
+	t.Helper()
 	if runtime.GOOS != "windows" {
 		t.Skip("workspace effect locking is supported on Windows")
 	}
@@ -30,7 +40,7 @@ func TestWorkspaceGitLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer db.Close()
+	t.Cleanup(func() { _ = db.Close() })
 	mission, _, err := db.AdmitProjectTask(binding.Manifest.ProjectID, "Disposable workspace fixture", "TEST")
 	if err != nil {
 		t.Fatal(err)
@@ -39,35 +49,47 @@ func TestWorkspaceGitLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	return workspaceFixture{git, repo, base, parent, binding, db, mission.MissionID}
+}
+
+func (f workspaceFixture) run(t *testing.T, op string, args ...string) bytes.Buffer {
+	t.Helper()
+	var output bytes.Buffer
+	if err := runWorkspace(op, append([]string{"--project-root", f.repo, "--git", f.git}, args...), &output); err != nil {
+		t.Fatal(err)
+	}
+	return output
+}
+
+func (f workspaceFixture) workspace(t *testing.T, op string, args ...string) store.Workspace {
+	t.Helper()
+	response := f.run(t, op, args...)
+	var w store.Workspace
+	if err := json.Unmarshal(response.Bytes(), &w); err != nil || w.ID == "" {
+		t.Fatalf("invalid workspace response %q: %v", response.String(), err)
+	}
+	return w
+}
+
+func (f workspaceFixture) prepare(t *testing.T, request string) store.Workspace {
+	t.Helper()
+	w := f.workspace(t, "prepare", "--mission", f.mission, "--workspace-root", f.parent, "--base", f.base, "--request-id", request, "--confirm")
+	if w.State != "READY" || w.AdminID != w.ID {
+		t.Fatalf("unexpected provision: %+v", w)
+	}
+	return w
+}
+
+func TestWorkspaceGitLifecycle(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	git, repo, base, parent, binding, db := f.git, f.repo, f.base, f.parent, f.binding, f.db
 	const contents = "retain this ignored data"
 	if err := os.WriteFile(filepath.Join(repo, ".git", "info", "exclude"), []byte("valuable.cache\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	run := func(op string, args ...string) bytes.Buffer {
-		t.Helper()
-		var output bytes.Buffer
-		if err := runWorkspace(op, append([]string{"--project-root", repo, "--git", git}, args...), &output); err != nil {
-			t.Fatal(err)
-		}
-		return output
-	}
-	workspace := func(op string, args ...string) store.Workspace {
-		t.Helper()
-		response := run(op, args...)
-		var w store.Workspace
-		if err := json.Unmarshal(response.Bytes(), &w); err != nil || w.ID == "" {
-			t.Fatalf("invalid workspace response %q: %v", response.String(), err)
-		}
-		return w
-	}
-	prepare := func(request string) store.Workspace {
-		t.Helper()
-		w := workspace("prepare", "--mission", mission.MissionID, "--workspace-root", parent, "--base", base, "--request-id", request, "--confirm")
-		if w.State != "READY" || w.AdminID != w.ID {
-			t.Fatalf("unexpected provision: %+v", w)
-		}
-		return w
-	}
+	run := func(op string, args ...string) bytes.Buffer { t.Helper(); return f.run(t, op, args...) }
+	workspace := func(op string, args ...string) store.Workspace { t.Helper(); return f.workspace(t, op, args...) }
+	prepare := func(request string) store.Workspace { t.Helper(); return f.prepare(t, request) }
 	dirty := prepare("dirty")
 	clean := prepare("clean")
 	hidden := prepare("hidden-change")
@@ -137,7 +159,7 @@ func TestWorkspaceGitLifecycle(t *testing.T) {
 		"12345678-1234-1234-1234-123456789abc"}, &ignored); err == nil {
 		t.Fatal("retired a workspace absent from the ownership ledger")
 	}
-	interrupted, err := db.ReserveWorktree(binding.Manifest.ProjectID, mission.MissionID, "", repo, parent, base, "interrupted")
+	interrupted, err := db.ReserveWorktree(binding.Manifest.ProjectID, f.mission, "", repo, parent, base, "interrupted")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,4 +192,54 @@ func TestWorkspaceGitLifecycle(t *testing.T) {
 		strings.Contains(listing, pending.ID) || !strings.Contains(listing, "foreign") || !strings.Contains(listing, dirty.ID) {
 		t.Fatalf("unexpected registrations after recovery: %s", listing)
 	}
+}
+
+func TestWorkspaceGitCleanEndurance(t *testing.T) {
+	if os.Getenv("AGENT_HARNESS_WORKSPACE_ENDURANCE") != "1" {
+		t.Skip("100 real Git lifecycles require explicit opt-in")
+	}
+	f := newWorkspaceFixture(t)
+	const count = 100
+	unrelated := filepath.Join(f.parent, "unrelated")
+	fixtureGitRun(t, f.git, f.repo, "worktree", "add", "--detach", unrelated, f.base)
+	const preserved = "unrelated worktree evidence\n"
+	preservedPath := filepath.Join(unrelated, "retain.txt")
+	if err := os.WriteFile(preservedPath, []byte(preserved), 0600); err != nil {
+		t.Fatal(err)
+	}
+	registryBefore := fixtureGitRun(t, f.git, f.repo, "worktree", "list", "--porcelain")
+	refsBefore := fixtureGitRun(t, f.git, f.repo, "show-ref")
+	started := time.Now()
+	var prepareTotal, retireTotal time.Duration
+	for n := 1; n <= count; n++ {
+		start := time.Now()
+		w := f.prepare(t, fmt.Sprintf("endurance-%03d", n))
+		prepareTotal += time.Since(start)
+		start = time.Now()
+		finished := f.workspace(t, "retire", "--id", w.ID, "--confirm")
+		retireTotal += time.Since(start)
+		if finished.State != "REMOVED" || finished.Attempts != 1 {
+			t.Fatalf("cycle %d failed: %+v", n, finished)
+		}
+	}
+	if registryAfter := fixtureGitRun(t, f.git, f.repo, "worktree", "list", "--porcelain"); registryAfter != registryBefore {
+		t.Fatalf("worktree registrations changed after endurance run: %s", registryAfter)
+	}
+	if refsAfter := fixtureGitRun(t, f.git, f.repo, "show-ref"); refsAfter != refsBefore {
+		t.Fatalf("refs changed after endurance run: %s", refsAfter)
+	}
+	if entries, err := os.ReadDir(f.parent); err != nil || len(entries) != 1 || entries[0].Name() != "unrelated" {
+		t.Fatalf("residual workspace directories: %v, %v", entries, err)
+	}
+	if entries, err := os.ReadDir(filepath.Join(f.repo, ".git", "worktrees")); err != nil || len(entries) != 1 || entries[0].Name() != "unrelated" {
+		t.Fatalf("residual administrative directories: %v, %v", entries, err)
+	}
+	if after, err := os.ReadFile(preservedPath); err != nil || string(after) != preserved {
+		t.Fatalf("unrelated file changed: %q, %v", after, err)
+	}
+	if items, truncated, err := f.db.Workspaces(f.binding.Manifest.ProjectID); err != nil || truncated || len(items) != 0 {
+		t.Fatalf("outstanding workspace obligations: %+v, %t, %v", items, truncated, err)
+	}
+	t.Logf("%d pristine lifecycles in %s, mean prepare %s, mean retire %s, zero tracked residuals and unrelated checkout preserved",
+		count, time.Since(started).Round(time.Millisecond), (prepareTotal / count).Round(time.Millisecond), (retireTotal / count).Round(time.Millisecond))
 }

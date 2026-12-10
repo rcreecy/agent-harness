@@ -56,9 +56,9 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 | V-CONCURRENT-05 | Open | Replace the coordinator with multiple active assignments and reject the displaced grant. |
 | V-INTEGRATION-01 | Open | Independently passing candidates fail semantic checks together. Record remediation and combined verification. |
 | V-INTEGRATION-02 | Open | Conditional promotion refuses target drift and initiates bounded remediation. |
-| V-CLEANUP-01 | Open | At least 100 disposable lifecycles with zero unexplained residuals, lost deliverables or unrelated changes. |
+| V-CLEANUP-01 | Partial | 100 never-assigned Git lifecycles ran in 2m35.08s with zero managed residuals and an untouched unrelated checkout. Repeat with real deliverable preservation before closing the gate. |
 | V-CLEANUP-02 | Partial | Real Git fixture recovered exact provision and removal after injected database finalization gaps. Capture, active-writer and process interruption cases remain open. |
-| V-CLEANUP-03 | Partial | Real Git fixture quarantined an ignored file, an assume-unchanged tracked file with altered bytes, an NTFS named data stream and unexpected administrative state. Locked file and broader Windows failure cases remain open. |
+| V-CLEANUP-03 | Partial | Real Git fixture quarantined an ignored file, an assume-unchanged tracked file with altered bytes, an NTFS named data stream and unexpected administrative state. An actual Windows open handle caused a durable backoff with no false removal. Used work, detached candidate preservation and broader Windows failure cases remain open. |
 | V-CLEANUP-04 | Partial | Real Git fixture refused an unowned workspace request and preserved an unrelated linked worktree. Additional path, ownership and interference cases remain open. |
 | V-CLEANUP-05 | Partial | Quarantine remained visible while a clean peer was removed. Productive peer execution and recovery of preserved work remain open. |
 | V-TEAM-01 | Open | Create, validate, instantiate, modify, suspend, resume and retire a versioned development team. |

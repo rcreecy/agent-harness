@@ -113,7 +113,7 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 		case (operation == "reconcile" || operation == "prepare") && w.State == "PROVISIONING":
 			w, err = reconcileWorktreeProvision(db, g, w)
 		case operation == "retire" || operation == "reconcile" && (w.State == "CLEANUP_PENDING" || w.State == "CLEANUP_RETRY"):
-			w, err = retireWorktree(db, g, w)
+			w, err = retireWorktree(db, g, w, *confirm)
 		}
 		return err
 	})
@@ -245,7 +245,7 @@ func inspectWorkspaceCleanup(g committedArtifactGit, w store.Workspace) (string,
 	return compareWorkspaceFiles(g, w)
 }
 
-func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace) (store.Workspace, error) {
+func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, destructiveAuthorized bool) (store.Workspace, error) {
 	if w.State == "REMOVED" || w.State == "QUARANTINED" {
 		return w, nil
 	}
@@ -261,6 +261,9 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace) 
 	case "ELIGIBLE":
 	default:
 		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, disposition)
+	}
+	if !destructiveAuthorized {
+		return w, nil
 	}
 	if w.RetryAt != "" {
 		next, err := time.Parse(time.RFC3339Nano, w.RetryAt)
