@@ -37,17 +37,20 @@ func verifyNativeReviewArtifacts(db *sql.DB) error {
 }
 
 type NativeReviewArtifact struct {
-	TaskID              string                     `json:"task_id"`
-	Version             int                        `json:"task_version"`
-	EvidenceID          string                     `json:"evidence_id"`
-	SHA256              string                     `json:"sha256"`
-	Text                string                     `json:"text"`
-	DecisionState       string                     `json:"decision_state"`
-	WorkerSessionID     string                     `json:"worker_session_id"`
-	SnapshotWorkspaceID string                     `json:"snapshot_workspace_id,omitempty"`
-	SnapshotRevision    string                     `json:"snapshot_revision,omitempty"`
-	AttestedRevision    string                     `json:"attested_revision,omitempty"`
-	DirectoryCapture    *DirectoryCaptureReference `json:"directory_capture,omitempty"`
+	TaskID                string                     `json:"task_id"`
+	Version               int                        `json:"task_version"`
+	EvidenceID            string                     `json:"evidence_id"`
+	AssignmentID          string                     `json:"assignment_id"`
+	Generation            int                        `json:"generation"`
+	SHA256                string                     `json:"sha256"`
+	Text                  string                     `json:"text"`
+	DecisionState         string                     `json:"decision_state"`
+	WorkerSessionID       string                     `json:"worker_session_id"`
+	SnapshotWorkspaceID   string                     `json:"snapshot_workspace_id,omitempty"`
+	SnapshotRevision      string                     `json:"snapshot_revision,omitempty"`
+	AttestedRevision      string                     `json:"attested_revision,omitempty"`
+	DirectoryCapture      *DirectoryCaptureReference `json:"directory_capture,omitempty"`
+	DirectoryPreservation string                     `json:"directory_preservation,omitempty"`
 }
 
 type DirectoryCaptureReference struct {
@@ -128,22 +131,39 @@ func (s *Store) CoordinatorNativeReviewArtifact(grant CoordinatorGrant, task, ev
 	if err != nil {
 		return NativeReviewArtifact{}, err
 	}
-	if grant.AllowArtifactWorkspace && artifact.DecisionState == "AWAITING_OPERATOR_ATTESTATION" {
+	var hasDirectoryDeliverables bool
+	if artifact.DecisionState == "AWAITING_OPERATOR_ATTESTATION" {
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='workspace_directory_deliverables' AND type='table')`).Scan(&hasDirectoryDeliverables); err != nil {
+			return NativeReviewArtifact{}, err
+		}
+	}
+	if hasDirectoryDeliverables {
 		var ref DirectoryCaptureReference
-		var directory string
-		err := tx.QueryRow(`SELECT w.id,w.version,w.directory,ww.reservation_id FROM workspace_native_writers ww
-			JOIN evidence e ON e.assignment_id=ww.assignment_id AND e.task_id=ww.task_id
+		var directory, state string
+		var routeMatches bool
+		err := tx.QueryRow(`SELECT w.id,w.version,w.directory,w.state,ww.reservation_id,COALESCE(route.socket_path=? AND route.profile_path=?,0)
+			FROM workspace_native_writers ww
 			JOIN workspaces w ON w.id=ww.workspace_id AND w.project_id=? AND w.mission_id=?
-			JOIN workspace_writer_runtime_routes route ON route.reservation_id=ww.reservation_id AND route.socket_path=? AND route.profile_path=?
-			WHERE e.id=? AND e.task_id=? AND w.strategy='ARTIFACT_DIRECTORY' AND w.state='READY'`,
-			grant.ProjectID, grant.MissionID, grant.NativeSocket, grant.WritableCodexProfile, evidence, task).Scan(&ref.WorkspaceID, &ref.WorkspaceVersion, &directory, &ref.WriterReservationID)
+			LEFT JOIN workspace_writer_runtime_routes route ON route.reservation_id=ww.reservation_id
+			WHERE ww.assignment_id=? AND ww.task_id=? AND w.strategy='ARTIFACT_DIRECTORY'`,
+			grant.NativeSocket, grant.WritableCodexProfile, grant.ProjectID, grant.MissionID, artifact.AssignmentID, task).
+			Scan(&ref.WorkspaceID, &ref.WorkspaceVersion, &directory, &state, &ref.WriterReservationID, &routeMatches)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return NativeReviewArtifact{}, err
 		}
-		if err == nil && directoryWorkspaceInGrant(grant, Workspace{Strategy: "ARTIFACT_DIRECTORY", Directory: directory}) {
+		if err == nil {
 			ref.SHA256 = directoryDeliverableReportDigest(artifact.Text)
-			if ref.SHA256 != "" {
+			if ref.SHA256 != "" && state == "READY" && routeMatches &&
+				directoryWorkspaceInGrant(grant, Workspace{Strategy: "ARTIFACT_DIRECTORY", Directory: directory}) {
 				artifact.DirectoryCapture = &ref
+			}
+			artifact.DirectoryPreservation = "UNCONFIRMED"
+			file, err := readDirectoryDeliverable(tx, ref.WorkspaceID)
+			switch {
+			case err == nil && file.EvidenceID == evidence && ref.SHA256 != "" && file.SHA256 == ref.SHA256:
+				artifact.DirectoryPreservation = "VERIFIED"
+			case errors.Is(err, sql.ErrNoRows) && ref.SHA256 != "":
+				artifact.DirectoryPreservation = "CAPTURE_REQUIRED"
 			}
 		}
 	}
@@ -186,7 +206,7 @@ func readNativeReviewArtifact(tx *sql.Tx, project, mission, task, evidence strin
 	artifact := NativeReviewArtifact{TaskID: task, EvidenceID: evidence}
 	var taskState string
 	var attestedRevision sql.NullString
-	err := tx.QueryRow(`SELECT t.version, ar.sha256, ar.body, t.state, a.session_id,
+	err := tx.QueryRow(`SELECT t.version, ar.sha256, ar.body, t.state, a.session_id,a.id,a.generation,
 		CASE WHEN t.state='ACCEPTED' THEN (SELECT CASE WHEN json_valid(review.payload) THEN json_extract(review.payload,'$.revision') END
 			FROM events accepted JOIN events review ON review.kind='REVIEW_ATTESTED'
 			AND review.task_id=accepted.task_id AND review.assignment_id=accepted.assignment_id AND review.generation=accepted.generation
@@ -209,7 +229,7 @@ func readNativeReviewArtifact(tx *sql.Tx, project, mission, task, evidence strin
 		AND e.kind=t.required_gate AND e.assurance='CLAIM' AND e.source='WORKER' AND e.outcome='PASS'
 		AND ((t.state='VERIFYING' AND a.state='HANDOFF') OR (t.state='ACCEPTED' AND a.state='RELEASED'))`,
 		project, mission, mission, task, evidence).Scan(&artifact.Version, &artifact.SHA256, &artifact.Text, &taskState,
-		&artifact.WorkerSessionID, &attestedRevision)
+		&artifact.WorkerSessionID, &artifact.AssignmentID, &artifact.Generation, &attestedRevision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return NativeReviewArtifact{}, errors.New("no submitted review artifact matches this task, evidence and mission")
 	}

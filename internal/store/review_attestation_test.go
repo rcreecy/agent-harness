@@ -55,6 +55,30 @@ func TestReviewContinuationRollsBackAndFencesGrantReplacement(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	legacyPath := filepath.Join(t.TempDir(), "pre-directory.db")
+	if err := db.Backup(legacyPath); err != nil {
+		t.Fatal(err)
+	}
+	legacyDB, err := Open(legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := legacyDB.db.Exec(`DROP TABLE workspace_directory_deliverables; DROP TABLE workspace_writer_runtime_routes; DROP TABLE workspace_native_reviewers`); err != nil {
+		_ = legacyDB.Close()
+		t.Fatal(err)
+	}
+	if err := legacyDB.Close(); err != nil {
+		t.Fatal(err)
+	}
+	legacyReadOnly, err := OpenReadOnly(legacyPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer legacyReadOnly.Close()
+	if report, err := legacyReadOnly.CoordinatorNativeReviewArtifact(grant, task.ID, evidence); err != nil || report != preview ||
+		report.AssignmentID != a.ID || report.Generation != a.Generation || report.DecisionState != "AWAITING_OPERATOR_ATTESTATION" {
+		t.Fatalf("legacy pending review read lost provenance or text: %+v, %v", report, err)
+	}
 	proof := ReviewAttestation{ArtifactID: evidence, Revision: strings.Repeat("a", 40), ReviewerSessionID: reviewer,
 		Explanation: "fixture review", UseSubmittedArtifact: true}
 	drift := errors.New("fixture revision drift")

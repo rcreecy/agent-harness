@@ -545,7 +545,8 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 		}
 		if err := callProductiveCoordinator(ctx, control, "coordinator_review_artifact", map[string]string{"task_id": task.ID, "evidence_id": id}, &report); err != nil ||
 			report.DirectoryCapture == nil || report.DirectoryCapture.WorkspaceID != w.ID || report.DirectoryCapture.WorkspaceVersion != w.Version ||
-			report.DirectoryCapture.SHA256 != fileDigest || report.DirectoryCapture.WriterReservationID != worker.ID {
+			report.DirectoryCapture.SHA256 != fileDigest || report.DirectoryCapture.WriterReservationID != worker.ID ||
+			report.DirectoryPreservation != "CAPTURE_REQUIRED" || report.AssignmentID != assignment.ID || report.Generation != assignment.Generation {
 			t.Fatalf("replacement did not recover the exact capture reference: %+v, %v", report, err)
 		}
 		routeDB, err := sql.Open("sqlite", binding.Database)
@@ -555,6 +556,11 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 		defer routeDB.Close()
 		if _, err := routeDB.Exec("UPDATE workspace_writer_runtime_routes SET socket_path=? WHERE reservation_id=?", grant.NativeSocket+".fixture", worker.ID); err != nil {
 			t.Fatal(err)
+		}
+		var mismatched store.NativeReviewArtifact
+		if err := callProductiveCoordinator(ctx, control, "coordinator_review_artifact", map[string]string{"task_id": task.ID, "evidence_id": id}, &mismatched); err != nil ||
+			mismatched.DirectoryPreservation != "CAPTURE_REQUIRED" || mismatched.DirectoryCapture != nil {
+			t.Fatalf("mismatched runtime route exposed capture authority: %+v, %v", mismatched, err)
 		}
 		if err := callProductiveCoordinator(ctx, control, "coordinator_capture_directory_deliverable", captureArgs, &ignored); err == nil {
 			t.Fatal("current grant captured bytes from a mismatched recorded writer route")
@@ -616,6 +622,30 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 		if got, err := capture(fileDigest); err != nil || got.SHA256 != fileDigest || got.EvidenceID != id || got.Size != len(fileBytes) {
 			t.Fatalf("artifact capture failed: %+v, %v", got, err)
 		}
+		readDecision := func(want string) {
+			t.Helper()
+			var submitted store.NativeReviewArtifact
+			if err := callProductiveCoordinator(ctx, control, "coordinator_review_artifact", map[string]string{"task_id": task.ID, "evidence_id": id}, &submitted); err != nil ||
+				submitted.DirectoryPreservation != want || submitted.DecisionState != "AWAITING_OPERATOR_ATTESTATION" ||
+				submitted.AssignmentID != assignment.ID || submitted.Generation != assignment.Generation || submitted.SHA256 != report.SHA256 {
+				t.Fatalf("review decision readback expected %s: %+v, %v", want, submitted, err)
+			}
+		}
+		readDecision("VERIFIED")
+		inject, err := sql.Open("sqlite", binding.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inject.Close()
+		if _, err := inject.Exec(`UPDATE workspace_directory_deliverables SET body=? WHERE workspace_id=?`, []byte("different fixture data"), w.ID); err != nil {
+			t.Fatal(err)
+		}
+		readDecision("UNCONFIRMED")
+		if _, err := inject.Exec(`UPDATE workspace_directory_deliverables SET body=? WHERE workspace_id=?`, fileBytes, w.ID); err != nil {
+			t.Fatal(err)
+		}
+		readDecision("VERIFIED")
+		t.Logf("replacement review readback distinguished capture required, verified preservation and corrupted preservation for exact workspace %s and evidence %s", w.ID, id)
 	}
 	if output, err := approve(); err != nil {
 		t.Fatalf("directory fixture attestation failed: %s, %v", output, err)

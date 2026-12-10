@@ -109,8 +109,11 @@ Recover any unfinished_dispatch_requests listed by coordinator_context using
 their original IDs. Report delivery uncertainty and preserve existing owners.
 For a submitted review awaiting attestation, discover its evidence reference
 in coordinator_context.pending_native_reviews or task_get.
-Call coordinator_review_artifact to recover the exact digest,
-submitting worker and any pinned snapshot revision. Bring pending attestation
+Call coordinator_review_artifact to recover the exact assignment generation,
+digest, submitting worker and any pinned snapshot revision. For an artifact
+directory, check directory_preservation and capture the file when required and
+delegated. Treat VERIFIED preservation as evidence for the pending decision.
+Bring pending attestation
 to the operator with this provenance. A native tool approval and independent
 review attestation are separate decisions. Preserve the original review and
 let the operator confirm with a distinct enrolled reviewer.
