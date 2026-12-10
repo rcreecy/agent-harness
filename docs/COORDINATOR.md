@@ -136,6 +136,9 @@ handoff version and Git revision to repeat coordinator_verify_and_continue.
 These requests already have recorded acceptance. An unstarted_prior_grant
 entry identifies a standalone managed continuation the replacement may
 recover. The first batch reservation records the authority transfer.
+A capacity replay may report TASK_VERSION_CHANGED for an obsolete slot that
+had no linked dispatch. That slot consumed one decision from the batch.
+Later slots can still dispatch tasks under their current versions.
 For an entry with integration_candidate_id, repeat
 coordinator_integration_accept_and_continue with that ID and exact revision.
 Read worker_interruptions for unresolved interruption attempts or observed

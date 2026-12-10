@@ -57,7 +57,7 @@ func TestAcceptedArtifactCapacityIntentSurvivesCompletionBeforeBatch(t *testing.
 		t.Fatal("generic replay entered an accepted artifact batch")
 	}
 	outcome, completed, err := s.ResolveStoppedDispatchBatchSlot(grant, b)
-	if err != nil || !completed || !strings.Contains(Marshal(outcome), `"action":"COMPLETE"`) {
+	if err != nil || completed != "MISSION_DECISION" || !strings.Contains(Marshal(outcome), `"action":"COMPLETE"`) {
 		t.Fatalf("batch did not read back completion without a send: %+v, %v", outcome, err)
 	}
 	if _, err := s.RecordDispatchBatchSlot(grant, b, outcome, "MISSION_DECISION"); err != nil {
@@ -196,8 +196,8 @@ func TestDispatchBatchRecoversTerminalCompletionAfterReopen(t *testing.T) {
 		t.Fatal(err)
 	}
 	outcome, stopped, err := f.db.ResolveStoppedDispatchBatchSlot(g, b)
-	if err != nil || !stopped || Marshal(outcome["decision"]) != Marshal(decision) {
-		t.Fatalf("terminal slot replay changed: %+v, %t, %v", outcome, stopped, err)
+	if err != nil || stopped != "MISSION_DECISION" || Marshal(outcome["decision"]) != Marshal(decision) {
+		t.Fatalf("terminal slot replay changed: %+v, %s, %v", outcome, stopped, err)
 	}
 	b, err = f.db.RecordDispatchBatchSlot(g, b, outcome, "MISSION_DECISION")
 	if err != nil || b.StopReason != "MISSION_DECISION" || len(b.Results) != 1 {
@@ -243,8 +243,8 @@ func TestDispatchBatchDisposesUnlinkedDecisionAfterPause(t *testing.T) {
 	}
 	outcome, stopped, err := f.db.ResolveStoppedDispatchBatchSlot(g, b)
 	got, _ := outcome["decision"].(map[string]any)
-	if err != nil || !stopped || got["action"] != "WAIT" || got["dispatch"] != nil {
-		t.Fatalf("stale unlinked decision was not resolved safely: %+v, %t, %v", got, stopped, err)
+	if err != nil || stopped != "MISSION_DECISION" || got["action"] != "WAIT" || got["dispatch"] != nil {
+		t.Fatalf("stale unlinked decision was not resolved safely: %+v, %s, %v", got, stopped, err)
 	}
 	if state, err := f.db.StatusForProject(task.ID, g.ProjectID); err != nil || state["state"] != core.Ready {
 		t.Fatalf("stale decision changed task state: %+v, %v", state, err)

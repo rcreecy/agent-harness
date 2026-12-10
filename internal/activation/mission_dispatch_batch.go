@@ -67,31 +67,29 @@ func runDelegatedCapacity(binding CoordinatorBinding, grant store.CoordinatorGra
 			return err
 		}
 		for batch.StopReason == "" {
-			outcome, completed, err := db.ResolveStoppedDispatchBatchSlot(grant, batch)
+			outcome, stop, err := db.ResolveStoppedDispatchBatchSlot(grant, batch)
 			if err != nil {
 				return err
 			}
-			if completed {
-				batch, err = db.RecordDispatchBatchSlot(grant, batch, outcome, "MISSION_DECISION")
-				return err
-			}
-			current, err := BindCoordinator(binding.Manifest.ProjectRoot)
-			if err != nil || current.Database != binding.Database ||
-				filepath.Clean(current.Manifest.StateRoot) != filepath.Clean(binding.Manifest.StateRoot) {
-				return errors.New("capacity fill lost its installed project binding")
-			}
-			outcome, err = continueDelegatedMissionWithSlot(current.Manifest, grant, batch.NextSlot(), queue, true, verifySnapshot)
-			if err != nil {
-				terminal, completed, recoveryErr := db.ResolveStoppedDispatchBatchSlot(grant, batch)
-				if recoveryErr != nil || !completed {
-					return errors.Join(err, recoveryErr)
+			if outcome == nil {
+				current, bindErr := BindCoordinator(binding.Manifest.ProjectRoot)
+				if bindErr != nil || current.Database != binding.Database ||
+					filepath.Clean(current.Manifest.StateRoot) != filepath.Clean(binding.Manifest.StateRoot) {
+					return errors.New("capacity fill lost its installed project binding")
 				}
-				batch, err = db.RecordDispatchBatchSlot(grant, batch, terminal, "MISSION_DECISION")
-				return err
-			}
-			stop, err := dispatchBatchStop(outcome)
-			if err != nil {
-				return err
+				outcome, err = continueDelegatedMissionWithSlot(current.Manifest, grant, batch.NextSlot(), queue, true, verifySnapshot)
+				if err != nil {
+					recovered, recoveredStop, recoveryErr := db.ResolveStoppedDispatchBatchSlot(grant, batch)
+					if recoveryErr != nil || recovered == nil {
+						return errors.Join(err, recoveryErr)
+					}
+					outcome, stop = recovered, recoveredStop
+				} else {
+					stop, err = dispatchBatchStop(outcome)
+					if err != nil {
+						return err
+					}
+				}
 			}
 			batch, err = db.RecordDispatchBatchSlot(grant, batch, outcome, stop)
 			if err != nil {

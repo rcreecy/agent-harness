@@ -135,49 +135,50 @@ func readDispatchBatch(tx *sql.Tx, grant CoordinatorGrant, request string) (Miss
 	return b, nil
 }
 
-// ResolveStoppedDispatchBatchSlot recovers a terminal or fenced slot without
-// creating a continuation or directive.
-func (s *Store) ResolveStoppedDispatchBatchSlot(grant CoordinatorGrant, batch MissionDispatchBatch) (map[string]any, bool, error) {
+// ResolveStoppedDispatchBatchSlot recovers a terminal, fenced or superseded
+// slot without creating a continuation or directive.
+func (s *Store) ResolveStoppedDispatchBatchSlot(grant CoordinatorGrant, batch MissionDispatchBatch) (map[string]any, string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
 	defer tx.Rollback()
 	mission, err := requireCoordinatorGrantBinding(tx, grant)
 	if err != nil {
-		return nil, false, err
+		return nil, "", err
 	}
 	terminal := mission.status == core.MissionCompleted
 	current, err := readDispatchBatch(tx, grant, batch.RequestID)
 	if err != nil || current.nonce != batch.nonce || current.NextSlot() != batch.NextSlot() || current.StopReason != "" {
-		return nil, false, errors.New("capacity batch changed before terminal recovery")
+		return nil, "", errors.New("capacity batch changed before terminal recovery")
 	}
 	slot := current.NextSlot()
 	var decision map[string]any
+	stop := "MISSION_DECISION"
 	var raw string
 	err = tx.QueryRow(`SELECT response FROM idempotency WHERE scope=? AND request_id=? AND payload_hash=?
 		AND length(CAST(response AS BLOB))<=16384`, "mission_continue/"+grant.MissionID, slot,
 		hashMissionContinuation(grant.ProjectID, grant.MissionID)).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		if !terminal {
-			return nil, false, nil
+			return nil, "", nil
 		}
 		decision = map[string]any{"project_id": grant.ProjectID, "mission_id": grant.MissionID,
 			"mission_state": core.MissionCompleted, "action": "COMPLETE", "reason": "mission completed before this capacity slot"}
 	} else {
 		if err != nil {
-			return nil, false, err
+			return nil, "", err
 		}
 		if json.Unmarshal([]byte(raw), &decision) != nil || decision["coordinator_session"] != grant.SessionID ||
 			decision["project_id"] != grant.ProjectID || decision["mission_id"] != grant.MissionID {
-			return nil, false, errors.New("terminal capacity slot decision is outside its authorized binding")
+			return nil, "", errors.New("terminal capacity slot decision is outside its authorized binding")
 		}
 		if decision["action"] == "DISPATCH" && decision["dispatch"] == nil {
 			linked, err := recoverMissionDispatch(tx, grant.ProjectID, MissionDispatch{
 				MissionID: grant.MissionID, RequestID: slot, Coordinator: grant.SessionID,
 			})
 			if err != nil {
-				return nil, false, err
+				return nil, "", err
 			}
 			if linked == nil {
 				if terminal {
@@ -185,32 +186,48 @@ func (s *Store) ResolveStoppedDispatchBatchSlot(grant CoordinatorGrant, batch Mi
 				} else {
 					recorded, err := readMissionDispatchDecision(tx, grant.ProjectID, grant.MissionID, slot)
 					if err != nil {
-						return nil, false, err
+						return nil, "", err
 					}
 					if recorded.Finalized {
-						return nil, false, errors.New("continuation has no unfinished dispatch decision")
+						return nil, "", errors.New("continuation has no unfinished dispatch decision")
 					}
 					var epoch int
 					if err := tx.QueryRow(`SELECT dispatch_epoch FROM missions WHERE id=? AND project_id=?`, grant.MissionID, grant.ProjectID).Scan(&epoch); err != nil {
-						return nil, false, err
+						return nil, "", err
 					}
 					if mission.status != core.MissionPaused && recorded.DispatchEpoch == epoch {
-						return nil, false, nil
+						var version int
+						err := tx.QueryRow(`SELECT version FROM tasks WHERE id=? AND mission_id=?`,
+							recorded.TaskID, grant.MissionID).Scan(&version)
+						if err != nil {
+							return nil, "", err
+						}
+						if version <= recorded.TaskVersion {
+							return nil, "", nil
+						}
+						// This request has no linked delivery and its exact selected
+						// version can no longer be claimed. A later slot can reselect.
+						decision["dispatch"] = map[string]any{"project_id": grant.ProjectID, "mission_id": grant.MissionID,
+							"mode": "ACTIVE", "limit": 1, "considered": 1, "results": []map[string]any{{
+								"task_id": recorded.TaskID, "state": "SKIPPED", "reason": "TASK_VERSION_CHANGED",
+							}}}
+						stop = ""
+					} else {
+						decision["action"], decision["reason"] = "WAIT", "mission dispatch changed before the capacity slot was linked"
 					}
-					decision["action"], decision["reason"] = "WAIT", "mission dispatch changed before the capacity slot was linked"
 				}
 			} else {
 				if !terminal {
-					return nil, false, nil
+					return nil, "", nil
 				}
 				decision["dispatch"] = map[string]any{"project_id": grant.ProjectID, "mission_id": grant.MissionID,
 					"mode": "ACTIVE", "limit": 1, "considered": 1, "results": []map[string]any{linked}}
 			}
 		} else if !terminal {
-			return nil, false, nil
+			return nil, "", nil
 		}
 	}
-	return map[string]any{"ok": true, "operation": "mission_continue", "decision": decision}, true, nil
+	return map[string]any{"ok": true, "operation": "mission_continue", "decision": decision}, stop, nil
 }
 
 func (s *Store) RecordDispatchBatchSlot(grant CoordinatorGrant, batch MissionDispatchBatch, outcome map[string]any, stop string) (MissionDispatchBatch, error) {

@@ -141,6 +141,10 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		}
 	}
 	t.Logf("scoped storage inventory observed logical bytes and volume free space for %d registered worktrees", len(storage.Workspaces))
+	if capacityProbe == "stale-slot" {
+		checkNativeCapacityAfterStaleSlot(t, ctx, db, grant, control, lanes[0].task, lanes[1].task, lanes[0].writer.NativeSessionID, lanes[1].writer.NativeSessionID)
+		return
+	}
 	if capacityProbe == "adopted-pool" {
 		replacement := replaceManagedCoordinatorFixture(t, ctx, harness, git, binding, grant, "", "")
 		fresh := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(replacement.Version), true)
@@ -1305,6 +1309,60 @@ func checkWorkspaceArtifactCapacityContinuation(t *testing.T, ctx context.Contex
 		t.Fatalf("accepted continuation did not retain exactly two assignments and receipts: %+v, %v", readBack.NativeDelivery, err)
 	}
 	t.Logf("accepted artifact %s, replayed %s, and observed two distinct native queue acknowledgements", response.Acceptance["evidence_id"], response.Request)
+}
+
+func checkNativeCapacityAfterStaleSlot(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, selected, peer core.Task, selectedWorker, peerWorker string,
+) {
+	t.Helper()
+	const request = "fixture-interrupt-before-claim"
+	pin := func(task core.Task, priority int) int {
+		t.Helper()
+		var result struct{ Version int }
+		if err := callProductiveCoordinator(ctx, control, "coordinator_task_set_priority", map[string]any{
+			"task_id": task.ID, "expected_version": task.Version, "priority": priority,
+		}, &result); err != nil || result.Version <= task.Version {
+			t.Fatalf("failed to change fixture priority: %+v, %v", result, err)
+		}
+		return result.Version
+	}
+	selected.Version = pin(selected, 10)
+	initial, err := db.ReserveDispatchBatch(grant, request, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The fixture stops after storing a selected slot and before any native
+	// effect. Real MCP reprioritization then invalidates the selected version.
+	decision, err := db.ContinueDelegatedNativeMissionWithProbe(grant, initial.NextSlot(), func(pool []string) (string, string, error) {
+		if len(pool) != 1 || pool[0] != selectedWorker {
+			t.Fatalf("fixture selected an unexpected writer: %v", pool)
+		}
+		return selectedWorker, "", nil
+	})
+	if err != nil || decision["task_id"] != selected.ID || decision["action"] != "DISPATCH" {
+		t.Fatalf("fixture did not prepare an unlinked slot: %+v, %v", decision, err)
+	}
+	selected.Version = pin(selected, -10)
+	args := map[string]any{"request_id": request, "limit": 2}
+	var result, replay store.MissionDispatchBatch
+	const fill = "coordinator_fill_capacity"
+	if err := callProductiveCoordinator(ctx, control, fill, args, &result); err != nil ||
+		len(result.Results) != 2 || result.StopReason != "LIMIT_REACHED" ||
+		!strings.Contains(store.Marshal(result.Results[0]), `"reason":"TASK_VERSION_CHANGED"`) {
+		t.Fatalf("batch did not recover the stale slot and continue: %+v, %v", result, err)
+	}
+	assignment, _, queue := productiveTaskDispatch(t, result.Results[1], peer.ID, peerWorker)
+	if err := callProductiveCoordinator(ctx, control, fill, args, &replay); err != nil || store.Marshal(result) != store.Marshal(replay) {
+		t.Fatalf("batch replay changed the disposition or native receipt: %+v, %v", replay, err)
+	}
+	if snapshot, err := db.ProjectSnapshot(grant.ProjectID); err != nil || snapshot.AssignmentCapacity["live_assignments"] != 1 ||
+		snapshot.NativeDelivery.States["SUBMITTED_UNKNOWN"] != 1 {
+		t.Fatalf("recovery created unexpected delivery or ownership: %+v, %v", snapshot.NativeDelivery, err)
+	}
+	if state, err := db.StatusForProject(selected.ID, grant.ProjectID); err != nil || state["state"] != core.Ready || state["version"] != selected.Version {
+		t.Fatalf("recovery changed the original task: %+v, %v", state, err)
+	}
+	t.Logf("capacity replay recorded an obsolete selection for task %s without sending and dispatched peer assignment %s, queue %s", selected.ID, assignment.ID, queue)
 }
 
 func checkNativeProvisionBudget(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver) {
