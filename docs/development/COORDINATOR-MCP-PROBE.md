@@ -278,3 +278,15 @@ With source base `99e0f8b` plus the review repair changes, Windows Codex `0.174.
 `TestReviewRepairPreservesEvidenceAndRequiresFreshIndependentAcceptance` separately uses SQLite and fixture observations. It rejects a busy reviewer, revision drift, self-review, same-worker replacement after re-enrollment, a second repair, and file-backed substitution. It preserves the rejected report, replays the disposition, selects unrelated work when the repair's alternate reviewer waits for approval, and releases a dependent only after an independently attested changed report from a distinct assignment. The legacy native repair regression preserves replay and directive context for older request IDs. Productive report replacement and Desktop approval remain open. [Idle reviewer trace](../../lab/codex-native-validation-20261209/review-repair-preflight.log)
 
 The targeted race-detector run requires cgo. With cgo temporarily enabled for the command, Go reported that the Windows GCC compiler was unavailable on PATH. The ordinary test run and the installed App Server probe ran without changing host configuration.
+
+## NC-95 — Measured native context overhead
+
+At base `0c65389`, runs of `TestSignedInReviewer` set `AGENT_HARNESS_NATIVE_CONTEXT_PROBE` to one of the variants below. Each used a fresh private socket, empty project, existing isolated ChatGPT profile, Codex `0.174.0-alpha.17`, and the same 76-byte no-tool prompt at standard speed and low reasoning. The runtime emitted one exact `thread/tokenUsage/updated` event per completed turn. Apps, plugins, hooks, web search and project-document injection were disabled in all variants.
+
+| Test-only variant | Input | Cached input | Input minus cached | Output | Test duration |
+|---|---:|---:|---:|---:|---:|
+| Baseline | 14,839 | 11,392 | 3,447 | 13 | 3.06 s |
+| Omit automatic skill instructions | 12,919 | 11,392 | 1,527 | 13 | 3.35 s |
+| Omit skill instructions and disable shell and multi-agent v2 | 12,060 | 10,368 | 1,692 | 13 | 2.87 s |
+
+The baseline had three independent read-only sentinel observations in the existing evidence. This matched comparison used one turn per variant. Omitting skill instructions lowered total input by 1,920 and lowered input minus cached by the same amount in this sample. The second variant lowered total input further while caching fewer input tokens. The observations establish substantial runtime context overhead before any Harness assignment is added. They leave per-component attribution of the remaining context, productive worker performance, cache variability and subscription accounting open. The flags applied only to the probe subprocess. [Baseline](../../lab/codex-native-validation-20261209/context-baseline.log) · [Skill instructions](../../lab/codex-native-validation-20261209/context-no-skill-instructions.log) · [Limited tools](../../lab/codex-native-validation-20261209/context-limited-tools.log) · [Codex configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference)

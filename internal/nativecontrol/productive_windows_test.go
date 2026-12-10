@@ -38,8 +38,12 @@ func TestSignedInReviewer(t *testing.T) {
 	}
 	workspaceWrite := os.Getenv("AGENT_HARNESS_PRODUCTIVE_WORKSPACE_WRITE") == "1"
 	workspaceQueue := os.Getenv("AGENT_HARNESS_PRODUCTIVE_WORKSPACE_QUEUE") == "1"
+	contextProbe := os.Getenv("AGENT_HARNESS_NATIVE_CONTEXT_PROBE")
 	if workspaceQueue && !workspaceWrite {
 		t.Fatal("the queued worker probe requires workspace-write mode")
+	}
+	if contextProbe != "" && (workspaceWrite || (contextProbe != "baseline" && contextProbe != "no-skill-instructions" && contextProbe != "limited-tools")) {
+		t.Fatal("context comparison requires one supported read-only probe variant")
 	}
 	root := t.TempDir()
 	workspace, socketDir := filepath.Join(root, "repo"), filepath.Join(root, "s")
@@ -56,6 +60,12 @@ func TestSignedInReviewer(t *testing.T) {
 		"--disable", "apps", "--disable", "plugins", "--disable", "hooks",
 		"-c", `cli_auth_credentials_store="file"`, "-c", `forced_login_method="chatgpt"`,
 		"-c", `model_provider="openai"`, "-c", `web_search="disabled"`, "-c", `project_doc_max_bytes=0`}
+	if contextProbe == "no-skill-instructions" || contextProbe == "limited-tools" {
+		args = append(args, "-c", "skills.include_instructions=false")
+	}
+	if contextProbe == "limited-tools" {
+		args = append(args, "--disable", "shell_tool", "--disable", "multi_agent_v2")
+	}
 	if workspaceWrite {
 		args = append(args, "-c", `windows.sandbox="mxc"`, "-c", "sandbox_workspace_write.network_access=false",
 			"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true")
@@ -187,6 +197,18 @@ func TestSignedInReviewer(t *testing.T) {
 		t.Logf("observed exact-turn model usage totalTokens=%d inputTokens=%d outputTokens=%d",
 			*probe.usage.Total, *probe.usage.Input, *probe.usage.Output)
 	}
+	if contextProbe != "" {
+		if probe.usage == nil || probe.usageTurn != turnID || !probe.lastUsage.observed() ||
+			probe.lastUsage.Cached == nil || probe.lastUsage.Reasoning == nil ||
+			*probe.lastUsage.Cached < 0 || *probe.lastUsage.Cached > *probe.lastUsage.Input ||
+			*probe.lastUsage.Reasoning < 0 || *probe.lastUsage.Reasoning > *probe.lastUsage.Output ||
+			probe.contextWindow == nil || *probe.contextWindow <= 0 || probe.usageUpdates != 1 {
+			t.Fatal("context comparison requires a single exact-turn usage event with cached and reasoning counts")
+		}
+		t.Logf("context variant=%s promptBytes=%d usageUpdates=%d requestInput=%d requestCached=%d requestOutput=%d requestReasoning=%d contextWindow=%d",
+			contextProbe, len(prompt), probe.usageUpdates, *probe.lastUsage.Input, *probe.lastUsage.Cached,
+			*probe.lastUsage.Output, *probe.lastUsage.Reasoning, *probe.contextWindow)
+	}
 	t.Logf("observed exact native turn start and completion for thread %s turn %s, Goal remained paused", probe.thread, turnID)
 }
 
@@ -272,9 +294,11 @@ func (item productiveItem) inert() bool {
 }
 
 type productiveUsage struct {
-	Total  *int64 `json:"totalTokens"`
-	Input  *int64 `json:"inputTokens"`
-	Output *int64 `json:"outputTokens"`
+	Total     *int64 `json:"totalTokens"`
+	Input     *int64 `json:"inputTokens"`
+	Output    *int64 `json:"outputTokens"`
+	Cached    *int64 `json:"cachedInputTokens"`
+	Reasoning *int64 `json:"reasoningOutputTokens"`
 }
 
 func (usage *productiveUsage) observed() bool {
@@ -289,6 +313,9 @@ type productiveTurnProbe struct {
 	turn               string
 	started, completed productiveTurn
 	usage              *productiveUsage
+	lastUsage          *productiveUsage
+	contextWindow      *int64
+	usageUpdates       int
 	usageTurn          string
 	workspaceWrite     bool
 }
@@ -326,7 +353,9 @@ func (probe *productiveTurnProbe) observe(frame []byte) error {
 		Turn     productiveTurn `json:"turn"`
 		Item     productiveItem `json:"item"`
 		Usage    struct {
-			Total *productiveUsage `json:"total"`
+			Total         *productiveUsage `json:"total"`
+			Last          *productiveUsage `json:"last"`
+			ContextWindow *int64           `json:"modelContextWindow"`
 		} `json:"tokenUsage"`
 	}
 	if json.Unmarshal(envelope.Params, &event) != nil || probe.thread == "" || event.ThreadID != probe.thread {
@@ -358,6 +387,8 @@ func (probe *productiveTurnProbe) observe(frame []byte) error {
 	case "thread/tokenUsage/updated":
 		if event.Usage.Total.observed() {
 			probe.usageTurn, probe.usage = event.TurnID, event.Usage.Total
+			probe.lastUsage, probe.contextWindow = event.Usage.Last, event.Usage.ContextWindow
+			probe.usageUpdates++
 		}
 	}
 	return nil

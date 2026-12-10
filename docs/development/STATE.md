@@ -841,3 +841,7 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - NC-94 added opt-in one-round repair for native read-only reviewer stages through explicit operator disposition. The old report remains durable, the old reviewer is excluded from that task, and ordinary scheduling can select unrelated work while a replacement is unavailable. Independent review identified and verified fixes for legacy repair namespaces, artifact substitution, reviewer re-enrollment and same-role route starvation.
 - The installed App Server refused an idle reviewer with no terminal turn and confirmed quiescence after one signed-in read-only sentinel turn. That turn reported 14,839 input and 13 output tokens despite a minimal prompt. The successful retry, changed artifact and downstream release are SQLite fixtures. Productive review replacement, writer remediation and Desktop approval remain open. [NC-94](COORDINATOR-MCP-PROBE.md#nc-94--review-repair-preflight-and-replacement)
+
+### Native context cost baseline
+
+- NC-95 measured 14,839 baseline input tokens for a 76-byte no-tool prompt, including 11,392 cached. Omitting automatic skill instructions in the isolated test reduced reported input by 1,920. Disabling additional test-only tools lowered total input further and also lowered cache reuse. All three exact turns completed with 13 output tokens. No runtime defaults changed. Productive per-assignment accounting and organization throughput remain open. [NC-95](COORDINATOR-MCP-PROBE.md#nc-95--measured-native-context-overhead)
