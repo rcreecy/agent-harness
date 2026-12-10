@@ -1,0 +1,182 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+
+	"agent-harness/internal/activation"
+	"agent-harness/internal/store"
+)
+
+func runArtifactCandidate(args []string, output io.Writer) error {
+	f := flag.NewFlagSet("task prepare-artifact", flag.ContinueOnError)
+	root := f.String("project-root", "", "installed project root")
+	task := f.String("task", "", "handed-off task ID")
+	version := f.Int("expected-version", 0, "current handoff version")
+	base := f.String("base", "", "exact current Git HEAD")
+	git := f.String("git", "", "approved local Git executable")
+	confirm := f.Bool("confirm", false, "confirm the writer is stopped and authorize local candidate creation")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 || !*confirm || *root == "" || *task == "" || *version < 1 || !artifactGitOID.MatchString(*base) {
+		return errors.New("artifact preparation requires project root, task, handoff version, exact base and confirmation")
+	}
+	binding, err := activation.BindCoordinator(*root)
+	if err != nil {
+		return err
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var result map[string]any
+	err = db.WithDispatchLock(func() error {
+		target, err := db.CommittedArtifactTarget(binding.Manifest.ProjectID, *task)
+		if err != nil {
+			return err
+		}
+		if target.Version != *version {
+			return errors.New("artifact handoff version changed")
+		}
+		g := committedArtifactGit{executable: *git, root: binding.Manifest.ProjectRoot}
+		candidate, err := g.prepareCandidate(target, *base, binding.Manifest.StateRoot)
+		if err != nil {
+			return err
+		}
+		if current, err := db.CommittedArtifactTarget(binding.Manifest.ProjectID, *task); err != nil || current != target {
+			return errors.New("artifact handoff changed while its candidate was prepared")
+		}
+		result = map[string]any{"ok": true, "task_id": *task, "expected_version": *version,
+			"base": *base, "candidate": candidate.Revision, "path": candidate.Path, "sha256": candidate.SHA256, "state": "CANDIDATE_PREPARED"}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	_, err = fmt.Fprintln(output, store.Marshal(result))
+	return err
+}
+
+func (g committedArtifactGit) prepareCandidate(target store.CommittedArtifactVerificationTarget, base, stateRoot string) (store.CommittedArtifactObservation, error) {
+	if err := g.confirmHead(base); err != nil {
+		return store.CommittedArtifactObservation{}, err
+	}
+	content, err := readArtifactCandidate(g.root, target.Path)
+	if err != nil {
+		return store.CommittedArtifactObservation{}, err
+	}
+	if fmt.Sprintf("%x", sha256.Sum256(content)) != target.ExpectedSHA256 {
+		return store.CommittedArtifactObservation{}, errors.New("working artifact does not match the immutable SHA-256")
+	}
+	baseEntry, err := g.read(1024, "ls-tree", "-z", "--full-tree", base, "--", target.Path)
+	if err != nil {
+		return store.CommittedArtifactObservation{}, err
+	}
+	mode := "100644"
+	if len(baseEntry) != 0 {
+		metadata, path, ok := bytes.Cut(baseEntry, []byte{'\t'})
+		fields := strings.Fields(string(metadata))
+		if !ok || string(path) != target.Path+"\x00" || len(fields) != 3 ||
+			(fields[0] != "100644" && fields[0] != "100755") || fields[1] != "blob" {
+			return store.CommittedArtifactObservation{}, errors.New("candidate can only create or update a regular Git file")
+		}
+		mode = fields[0]
+	}
+	dir, err := os.MkdirTemp(stateRoot, "artifact-index-")
+	if err != nil {
+		return store.CommittedArtifactObservation{}, err
+	}
+	defer os.Remove(dir)
+	index := filepath.Join(dir, "index")
+	defer os.Remove(index)
+	defer os.Remove(index + ".lock")
+	if _, err := g.plumbing(index, nil, 0, "read-tree", base); err != nil {
+		return store.CommittedArtifactObservation{}, err
+	}
+	object := func(input io.Reader, args ...string) (string, error) {
+		data, err := g.plumbing(index, input, 66, args...)
+		oid := strings.TrimSpace(string(data))
+		if err != nil {
+			return "", err
+		}
+		if !artifactGitOID.MatchString(oid) || len(oid) != len(base) {
+			return "", errors.New("Git returned an invalid candidate object ID")
+		}
+		return oid, nil
+	}
+	blob, err := object(bytes.NewReader(content), "hash-object", "-w", "--no-filters", "--stdin")
+	if err != nil {
+		return store.CommittedArtifactObservation{}, err
+	}
+	entry := strings.NewReader(mode + " " + blob + "\t" + target.Path + "\x00")
+	if _, err := g.plumbing(index, entry, 0, "update-index", "-z", "--index-info"); err != nil {
+		return store.CommittedArtifactObservation{}, err
+	}
+	tree, err := object(nil, "write-tree")
+	if err != nil {
+		return store.CommittedArtifactObservation{}, err
+	}
+	candidate, err := object(nil, "commit-tree", tree, "-p", base, "-m", "Prepare Agent Harness artifact candidate")
+	if err != nil {
+		return store.CommittedArtifactObservation{}, err
+	}
+	changed, err := g.read(1024, "diff-tree", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-only", "-r", "-z", base, candidate)
+	if err != nil || string(changed) != target.Path+"\x00" {
+		return store.CommittedArtifactObservation{}, errors.New("candidate needs exactly one changed path matching its artifact policy")
+	}
+	observed, err := g.observe(candidate, target.Path)
+	if err != nil || observed.SHA256 != target.ExpectedSHA256 {
+		return store.CommittedArtifactObservation{}, errors.New("candidate blob verification failed")
+	}
+	if err := g.confirmHead(base); err != nil {
+		return store.CommittedArtifactObservation{}, err
+	}
+	return observed, nil
+}
+
+func readArtifactCandidate(root, path string) ([]byte, error) {
+	relative := filepath.FromSlash(path)
+	if !filepath.IsLocal(relative) || strings.ContainsAny(path, "\\:\x00") {
+		return nil, errors.New("artifact path must remain inside the checkout")
+	}
+	for _, part := range strings.Split(path, "/") {
+		if part == "" || strings.EqualFold(strings.TrimRight(part, " ."), ".git") || strings.TrimRight(part, " .") != part {
+			return nil, errors.New("artifact path cannot address Git metadata or ambiguous local paths")
+		}
+	}
+	checkout, err := os.OpenRoot(root)
+	if err != nil {
+		return nil, err
+	}
+	defer checkout.Close()
+	location := filepath.Join(root, relative)
+	before, err := checkout.Lstat(relative)
+	resolved, resolveErr := filepath.EvalSymlinks(location)
+	if err != nil || resolveErr != nil || !sameArtifactPath(resolved, location) ||
+		!before.Mode().IsRegular() || before.Size() > store.MaxArtifactBytes {
+		return nil, errors.New("artifact candidate requires a direct bounded regular file")
+	}
+	file, err := checkout.Open(relative)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	opened, err := file.Stat()
+	if err != nil || !os.SameFile(before, opened) || !opened.Mode().IsRegular() {
+		return nil, errors.New("artifact changed while it was opened")
+	}
+	content, err := io.ReadAll(io.LimitReader(file, store.MaxArtifactBytes+1))
+	if err != nil || int64(len(content)) != opened.Size() || len(content) > store.MaxArtifactBytes {
+		return nil, errors.New("could not read an exact bounded working artifact")
+	}
+	return content, nil
+}

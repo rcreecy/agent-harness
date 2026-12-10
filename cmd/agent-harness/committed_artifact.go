@@ -193,6 +193,10 @@ func (g committedArtifactGit) observe(revision, path string) (store.CommittedArt
 }
 
 func (g committedArtifactGit) read(limit int64, args ...string) ([]byte, error) {
+	return g.plumbing("", nil, limit, args...)
+}
+
+func (g committedArtifactGit) plumbing(index string, input io.Reader, limit int64, args ...string) ([]byte, error) {
 	if err := nativecontrol.ValidateExecutable(g.executable); err != nil {
 		return nil, errors.New("artifact verification requires an approved direct local Git executable")
 	}
@@ -213,14 +217,24 @@ func (g committedArtifactGit) read(limit int64, args ...string) ([]byte, error) 
 	}
 	fixed := []string{"--git-dir=" + gitDir, "--work-tree=" + g.root, "--no-pager", "--no-optional-locks", "--no-replace-objects",
 		"--no-lazy-fetch", "--literal-pathspecs", "-c", "protocol.allow=never"}
-	return g.execute(g.root, limit, append(fixed, args...)...)
+	if index != "" {
+		fixed = append(fixed, "-c", "core.hooksPath="+filepath.Dir(index), "-c", "core.fsmonitor=false",
+			"-c", "core.splitIndex=false", "-c", "core.sparseCheckout=false", "-c", "gc.auto=0",
+			"-c", "commit.gpgSign=false", "-c", "user.name=Agent Harness", "-c", "user.email=agent-harness@localhost")
+	}
+	return g.executeWithInput(g.root, index, input, limit, append(fixed, args...)...)
 }
 
 func (g committedArtifactGit) execute(directory string, limit int64, args ...string) ([]byte, error) {
+	return g.executeWithInput(directory, "", nil, limit, args...)
+}
+
+func (g committedArtifactGit) executeWithInput(directory, index string, input io.Reader, limit int64, args ...string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, g.executable, args...)
 	cmd.Dir = directory
+	cmd.Stdin = input
 	for _, name := range []string{"SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP"} {
 		if value, ok := os.LookupEnv(name); ok {
 			cmd.Env = append(cmd.Env, name+"="+value)
@@ -228,6 +242,9 @@ func (g committedArtifactGit) execute(directory string, limit int64, args ...str
 	}
 	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=",
 		"GIT_CEILING_DIRECTORIES="+directory)
+	if index != "" {
+		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+index)
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -250,7 +267,7 @@ func directArtifactGitDirectory(root string) (string, error) {
 		path := filepath.Join(gitDir, relative)
 		resolved, resolveErr := filepath.EvalSymlinks(path)
 		info, statErr := os.Lstat(path)
-		if resolveErr != nil || statErr != nil || !(resolved == path || runtime.GOOS == "windows" && strings.EqualFold(resolved, path)) {
+		if resolveErr != nil || statErr != nil || !sameArtifactPath(resolved, path) {
 			return "", errors.New("artifact verification requires direct local Git metadata")
 		}
 		if relative == "." || relative == "objects" {
@@ -299,7 +316,7 @@ func inspectArtifactGitEntry(path string, info os.FileInfo, remaining *int) erro
 		return nil
 	}
 	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil || !(resolved == path || runtime.GOOS == "windows" && strings.EqualFold(resolved, path)) {
+	if err != nil || !sameArtifactPath(resolved, path) {
 		return errors.New("Git metadata directory is not direct")
 	}
 	file, err := os.Open(path)
@@ -317,4 +334,8 @@ func inspectArtifactGitEntry(path string, info os.FileInfo, remaining *int) erro
 		}
 	}
 	return nil
+}
+
+func sameArtifactPath(resolved, expected string) bool {
+	return resolved == expected || runtime.GOOS == "windows" && strings.EqualFold(resolved, expected)
 }

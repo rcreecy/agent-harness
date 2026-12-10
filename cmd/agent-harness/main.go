@@ -103,6 +103,8 @@ func main() {
 			run = runCommittedArtifactAdmission
 		case "verify-artifact":
 			run = runCommittedArtifactVerification
+		case "prepare-artifact":
+			run = func(args []string) error { return runArtifactCandidate(args, os.Stdout) }
 		case "repair-native":
 			run = runNativeTaskRepair
 		}

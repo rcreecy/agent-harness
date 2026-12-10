@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,13 +20,24 @@ import (
 )
 
 func TestCommittedArtifactOperatorWorkflow(t *testing.T) {
+	testCommittedArtifactOperatorWorkflow(t, false)
+}
+
+func TestArtifactCandidateOperatorWorkflow(t *testing.T) {
+	testCommittedArtifactOperatorWorkflow(t, true)
+}
+
+func testCommittedArtifactOperatorWorkflow(t *testing.T, prepare bool) {
 	git, repo, revision := committedArtifactTestRepository(t)
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	if _, err := activation.Bootstrap(repo, "disposable"); err != nil {
 		t.Fatal(err)
 	}
 	const artifactPath = "verified artifact.txt"
-	const content = "committed result\n"
+	content := "committed result\n"
+	if prepare {
+		content = "writer result\r\n"
+	}
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
 	if err := runCommittedArtifactAdmission([]string{"--project-root", repo, "--objective", "Verify a committed result",
 		"--path", artifactPath, "--sha256", digest, "--confirm"}); err != nil {
@@ -77,6 +89,80 @@ func TestCommittedArtifactOperatorWorkflow(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(repo, artifactPath), []byte("uncommitted change"), 0600); err != nil {
 		t.Fatal(err)
 	}
+	if prepare {
+		base := revision
+		if err := os.WriteFile(filepath.Join(repo, "unrelated.txt"), []byte("staged unrelated file\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		fixtureGitRun(t, git, repo, "add", "--", "unrelated.txt")
+		staged := fixtureGitRun(t, git, repo, "diff", "--cached", "--name-only")
+		refs := fixtureGitRun(t, git, repo, "show-ref")
+		indexPath := filepath.Join(repo, ".git", "index")
+		index, err := os.ReadFile(indexPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("*.txt text eol=lf\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		args := []string{"--project-root", repo, "--task", task.ID, "--expected-version", fmt.Sprint(target.Version),
+			"--base", base, "--git", git}
+		if err := runArtifactCandidate(args, io.Discard); err == nil {
+			t.Fatal("prepared without explicit operator confirmation")
+		}
+		args = append(args, "--confirm")
+		stale := append(append([]string(nil), args...), "--expected-version", fmt.Sprint(target.Version+1))
+		if err := runArtifactCandidate(stale, io.Discard); err == nil || !strings.Contains(err.Error(), "handoff version changed") {
+			t.Fatalf("prepared under stale handoff version: %v", err)
+		}
+		if err := runArtifactCandidate(args, io.Discard); err == nil || !strings.Contains(err.Error(), "working artifact does not match") {
+			t.Fatalf("prepared incorrect artifact: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(repo, artifactPath), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		var output bytes.Buffer
+		if err := runArtifactCandidate(args, &output); err != nil {
+			t.Fatal(err)
+		}
+		var result struct {
+			Candidate string `json:"candidate"`
+			State     string `json:"state"`
+			SHA256    string `json:"sha256"`
+		}
+		if err := json.Unmarshal(output.Bytes(), &result); err != nil || result.State != "CANDIDATE_PREPARED" || result.SHA256 != digest {
+			t.Fatalf("unexpected preparation result: %s, %v", output.String(), err)
+		}
+		t.Log(output.String())
+		revision = result.Candidate
+		if got := fixtureGitRun(t, git, repo, "rev-parse", revision+"^"); got != base {
+			t.Fatalf("candidate has parent %q, want %q", got, base)
+		}
+		if got := fixtureGitRun(t, git, repo, "diff-tree", "--no-commit-id", "--name-only", "-r", revision); got != artifactPath {
+			t.Fatalf("candidate includes unexpected paths: %q", got)
+		}
+		if got := fixtureGitRun(t, git, repo, "show-ref"); got != refs {
+			t.Fatalf("candidate changed refs: %q", got)
+		}
+		if got := fixtureGitRun(t, git, repo, "diff", "--cached", "--name-only"); got != staged {
+			t.Fatalf("candidate changed staged files: %q", got)
+		}
+		if after, err := os.ReadFile(indexPath); err != nil || !bytes.Equal(after, index) {
+			t.Fatalf("candidate changed normal index bytes: %v", err)
+		}
+		if err := runCommittedArtifactVerification([]string{"--project-root", repo, "--task", task.ID, "--expected-version", fmt.Sprint(target.Version),
+			"--revision", revision, "--git", git, "--confirm"}); err == nil {
+			t.Fatal("candidate accepted before integration")
+		}
+		if state, err := db.StatusForProject(dependent.ID, project); err != nil || state["state"] != core.Pending {
+			t.Fatalf("candidate released dependent before acceptance: %+v, %v", state, err)
+		}
+		// Represent an explicit local operator decision in this disposable repository.
+		fixtureGitRun(t, git, repo, "update-ref", "HEAD", revision, base)
+		if err := runArtifactCandidate(args, io.Discard); err == nil {
+			t.Fatal("candidate accepted stale base after integration")
+		}
+	}
 	args := []string{"--project-root", repo, "--task", task.ID, "--expected-version", fmt.Sprint(target.Version),
 		"--revision", revision, "--git", git, "--confirm"}
 	if err := runCommittedArtifactVerification(args); err != nil {
@@ -90,6 +176,15 @@ func TestCommittedArtifactOperatorWorkflow(t *testing.T) {
 	}
 	if err := runCommittedArtifactVerification(args); err == nil {
 		t.Fatal("stale verification was applied twice")
+	}
+}
+
+func TestArtifactCandidateRejectsNonportableCheckoutPaths(t *testing.T) {
+	_, repo, _ := committedArtifactTestRepository(t)
+	for _, path := range []string{"../outside", ".GIT/HEAD", "verified artifact.txt.", "verified artifact.txt:alternate"} {
+		if _, err := readArtifactCandidate(repo, path); err == nil {
+			t.Errorf("read disallowed path %q", path)
+		}
 	}
 }
 
