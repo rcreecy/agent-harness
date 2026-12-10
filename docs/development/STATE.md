@@ -564,3 +564,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - A bound coordinator can discover up to eight relevant interruptions for its mission, including attempts from a prior grant. The response prioritizes unresolved attempts and reports current assignment and delivery state separately from the recorded turn. It never authorizes assignment release.
 - The anonymous Windows Codex `0.174.0-alpha.17` reviewer interruption probe returned the exact recorded turn, current assignment and `PENDING` delivery from the installed coordinator MCP. A SQLite regression reopened an interrupted writer, rotated the coordinator grant, denied the stale binding and reconstructed the same owner under the new binding. [NC-45](COORDINATOR-MCP-PROBE.md#nc-45--interruption-discovery-in-coordinator-context)
+
+## 2026-12-09 checkpoint — bounded native assignment repair
+
+- Explicit operator repair on a paused instance can authorize one new generation of a quarantined native-routed task. The exact prior directive must be settled and the old session's Goal and interruption effects must be reconciled. The original assignment and receipt stay in history. Newly unresolved prior-session effects still fence the retry.
+- NC-46 interrupted an inert native reviewer, used the real repair CLI twice to read one authorization, then queued a distinct generation through installed coordinator MCP. Initial ownership, activation and safe operator disposition were fixtures. The subsequent task execution and native receipt were unconfirmed. [NC-46](COORDINATOR-MCP-PROBE.md#nc-46--operator-authorized-native-task-repair)

@@ -491,7 +491,7 @@ func checkNativeCoordinatorReplacement(t *testing.T, ctx context.Context, socket
 		native.ThreadID, grant.MissionID, assignment.ID, grant.SessionID)
 }
 
-func checkNativeCoordinatorReviewerInterrupt(t *testing.T, ctx context.Context, socket string, binding CoordinatorBinding, grant store.CoordinatorGrant,
+func checkNativeCoordinatorReviewerInterrupt(t *testing.T, ctx context.Context, socket, harness string, binding CoordinatorBinding, grant store.CoordinatorGrant,
 	control, observer *productiveTaskObserver, reviewer store.NativeWorkerReservation,
 ) {
 	t.Helper()
@@ -504,7 +504,7 @@ func checkNativeCoordinatorReviewerInterrupt(t *testing.T, ctx context.Context, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	assignment, _, _, err := db.ClaimAndQueueDelegatedTaskDirective(grant, task.ID, reviewer.NativeSessionID, task.Version, "interruption-fixture")
+	assignment, outbox, _, err := db.ClaimAndQueueDelegatedTaskDirective(grant, task.ID, reviewer.NativeSessionID, task.Version, "interruption-fixture")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -564,6 +564,62 @@ func checkNativeCoordinatorReviewerInterrupt(t *testing.T, ctx context.Context, 
 	t.Logf("native coordinator interrupted exact reviewer %s turn %s, replay preserved the result and assignment %s remained owned; paused Goal reported zero tokens",
 		reviewer.NativeSessionID, turn, assignment.ID)
 	t.Logf("coordinator context discovered the exact interruption and current assignment with PENDING delivery")
+	checkNativeTaskRepair(t, ctx, harness, binding, grant, control, db, reviewer, assignment, outbox)
+}
+
+func checkNativeTaskRepair(t *testing.T, ctx context.Context, harness string, binding CoordinatorBinding, grant store.CoordinatorGrant, control *productiveTaskObserver,
+	db *store.Store, reviewer store.NativeWorkerReservation, old core.Assignment, outbox string,
+) {
+	t.Helper()
+	if err := db.PauseDispatch(); err != nil {
+		t.Fatal(err)
+	}
+	result, err := db.RecoverStaleAssignment(grant.ProjectID, old.TaskID, old.Generation, "fixture operator independently confirmed stopped reviewer")
+	if err != nil || result["state"] != core.Blocked {
+		t.Fatalf("interrupted assignment did not enter quarantine: %+v, %v", result, err)
+	}
+	if _, err := db.ReconcileUnknownOutbox(grant.ProjectID, outbox, "fixture-outbox-reconciliation", "fixture operator reviewed the original delivery state"); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"task", "repair-native", "--project-root", binding.Manifest.ProjectRoot, "--task", old.TaskID,
+		"--generation", fmt.Sprint(old.Generation), "--expected-version", fmt.Sprint(result["version"]), "--outbox", outbox,
+		"--request-id", "fixture-native-repair", "--reason", "fixture operator checked the isolated read-only reviewer and authorizes a retry", "--confirm"}
+	var authorization map[string]any
+	for range 2 {
+		cmd := exec.CommandContext(ctx, harness, args...)
+		cmd.Dir = binding.Manifest.ProjectRoot
+		raw, err := cmd.Output()
+		if err != nil || json.Unmarshal(raw, &authorization) != nil || authorization["state"] != core.Ready ||
+			authorization["outbox_id"] != outbox || authorization["assignment_id"] != old.ID {
+			if exit, ok := err.(*exec.ExitError); ok {
+				t.Logf("isolated repair command: %.2048s", exit.Stderr)
+			}
+			t.Fatalf("native repair authorization failed: %+v, %v", authorization, err)
+		}
+	}
+	generation, err := db.DispatchGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// This lab already uses fixture activation and has no scheduled wake.
+	if err := db.ResumeDispatchWithManifest(grant.ProjectID, grant.SessionID, generation, nil); err != nil {
+		t.Fatal(err)
+	}
+	var dispatch map[string]any
+	if err := callProductiveCoordinator(ctx, control, "coordinator_reconcile", map[string]string{"request_id": "fixture-post-repair"}, &dispatch); err != nil {
+		t.Fatal(err)
+	}
+	next, nextOutbox, queue := productiveTaskDispatch(t, dispatch, old.TaskID, reviewer.NativeSessionID)
+	state, err := db.StatusForProject(old.TaskID, grant.ProjectID)
+	if err != nil || state["generation"] != old.Generation+1 || next.ID == old.ID || nextOutbox == outbox {
+		t.Fatalf("post-repair dispatch did not create one fresh generation: %+v, %+v, %v", state, next, err)
+	}
+	prior, err := db.HistoricalDirectiveStatus(grant.ProjectID, old, outbox)
+	if err != nil || prior["state"] != "RECONCILED_UNKNOWN" {
+		t.Fatalf("post-repair dispatch changed old delivery: %+v, %v", prior, err)
+	}
+	t.Logf("CLI authorized one repair of %s, and coordinator MCP queued %s for fresh assignment %s at generation %d; earlier delivery stayed RECONCILED_UNKNOWN",
+		outbox, queue, next.ID, old.Generation+1)
 }
 
 func checkNativeIndependentRoute(t *testing.T, ctx context.Context, socket string, binding CoordinatorBinding, grant store.CoordinatorGrant,

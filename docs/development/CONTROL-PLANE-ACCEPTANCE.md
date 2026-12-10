@@ -94,6 +94,8 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 
 | AH-007–008, AH-016–017 / V-09–10, V-13–14, V-28 | Writer interruption and disposition store regressions, anonymous reviewer interruption probe | Installed Windows Codex App Server and SQLite, fixture activation | Expected current scope to discover a recorded interruption and current ownership independently. Observed exact native turn, assignment and `PENDING` delivery. SQLite confirmed restart and stale-grant rejection. | Verified scoped readback. Productive recovery remains open. [NC-45](COORDINATOR-MCP-PROBE.md#nc-45--interruption-discovery-in-coordinator-context) |
 
+| AH-005, AH-008, AH-011, AH-016–017 / V-08–10, V-14, V-20, V-28 | `TestNativeTaskRepairAllowsOneFreshGeneration`, installed interruption and repair probe | Anonymous Codex App Server, SQLite, activation and operator disposition fixtures | Expected exact old generation preserved and one authorized retry. Observed an interrupted turn and new native queue receipt at generation 2. SQLite regressions denied new unresolved effects and a second repair. | Verified through queue receipt. Productive recovery and connected Desktop operation remain open. [NC-46](COORDINATOR-MCP-PROBE.md#nc-46--operator-authorized-native-task-repair) |
+
 ## Next gates
 
 1. Extend the verified single productive task to connected-coordinator dispatch and independent acceptance. NC-26 verified exact receipt, evidence and handoff. NC-23 closed connected planning.

@@ -834,6 +834,11 @@ CREATE INDEX IF NOT EXISTS task_acceptance_events ON events(task_id,generation,k
   WHERE kind='TASK_ACCEPTED' OR kind='REVIEW_ATTESTED';
 CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS outbox_kind_state ON outbox(kind,state);
+CREATE TABLE IF NOT EXISTS native_task_repairs (
+  outbox_id TEXT PRIMARY KEY REFERENCES outbox(id), assignment_id TEXT NOT NULL REFERENCES assignments(id),
+  task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id), project_id TEXT NOT NULL, generation INTEGER NOT NULL,
+  expected_version INTEGER NOT NULL, request_id TEXT NOT NULL, reason TEXT NOT NULL, response TEXT NOT NULL,
+  UNIQUE(project_id,request_id));
 CREATE TABLE IF NOT EXISTS observations (id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, dedupe_key TEXT NOT NULL, event_name TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(instance_id,dedupe_key));
 CREATE INDEX IF NOT EXISTS observations_project_recorded ON observations(
   CASE WHEN json_valid(payload) THEN json_extract(payload,'$.project_id') END, rtrim(created_at,'Z') DESC, id DESC);

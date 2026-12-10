@@ -389,7 +389,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 				return
 			}
 			if os.Getenv(productiveTaskRecovery) == "reviewer-interrupt" {
-				checkNativeCoordinatorReviewerInterrupt(t, ctx, socket, binding, grant, control, observer, reviewer)
+				checkNativeCoordinatorReviewerInterrupt(t, ctx, socket, harness, binding, grant, control, observer, reviewer)
 				return
 			}
 			if os.Getenv(productiveTaskRecovery) == "coordinator-replacement" {

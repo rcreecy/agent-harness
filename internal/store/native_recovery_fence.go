@@ -42,7 +42,18 @@ WITH directives AS (
 
 // READY rows left by legacy recovery must not be advertised or selected.
 const noQuarantinedNativeDirective = `t.id NOT IN (` + nativeDirectiveBindings + `
-	SELECT task_id FROM directive_bindings WHERE assignment_state='QUARANTINED' AND mission_id IS NOT NULL)`
+	SELECT d.task_id FROM directive_bindings d JOIN assignments a ON a.id=d.assignment_id
+	WHERE d.assignment_state='QUARANTINED' AND d.mission_id IS NOT NULL
+	AND NOT EXISTS(SELECT 1 FROM native_task_repairs r WHERE r.outbox_id=d.id AND r.assignment_id=d.assignment_id
+		AND r.task_id=d.task_id AND r.project_id=d.project_id AND r.generation=d.generation
+		AND d.state IN ('RECONCILED_UNKNOWN','DELIVERED','FAILED_DEFINITE')
+		AND NOT EXISTS(SELECT 1 FROM native_turn_interrupts i
+			WHERE i.project_id=d.project_id AND i.session_id=lower(a.session_id) AND ` + openNativeInterrupts + `)
+		AND NOT EXISTS(SELECT 1 FROM idempotency original
+			WHERE original.scope='` + nativeGoalPauseScope + `'||d.project_id AND ` + uncertainNativeGoalSQL + `
+			AND json_extract(original.response,'$.session_id')=lower(a.session_id)
+			AND NOT EXISTS(SELECT 1 FROM idempotency disposition WHERE disposition.scope='` + nativeGoalReconcileScope + `'||d.project_id
+				AND disposition.request_id=original.request_id))))`
 
 func requireNativeRepairClearance(tx *sql.Tx, taskID string) error {
 	var clear bool
