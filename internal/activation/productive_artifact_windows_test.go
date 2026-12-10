@@ -679,6 +679,108 @@ func checkNativeIndependentRoute(t *testing.T, ctx context.Context, socket strin
 	t.Logf("anonymous native dispatch skipped budget-limited task %s and queued independent task %s to peer %s as %s", high.ID, lower.ID, peer.ThreadID, queueID)
 }
 
+func checkNativeBudgetExhaustion(t *testing.T, ctx context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant,
+	control, observer *productiveTaskObserver, worker store.NativeWorkerReservation,
+) {
+	t.Helper()
+	const budget = 1
+	var start struct {
+		Goal struct {
+			Status                  string
+			TokenBudget, TokensUsed int64
+		}
+	}
+	if err := observer.call(ctx, "thread/goal/set", map[string]any{
+		"threadId": worker.NativeSessionID, "objective": "Return the text budget fixture. Use no tools and make no changes.",
+		"status": "active", "tokenBudget": budget,
+	}, &start); err != nil || start.Goal.Status != "active" || start.Goal.TokenBudget != budget || start.Goal.TokensUsed != 0 {
+		t.Fatalf("could not establish the native token budget: %+v, %v", start, err)
+	}
+	turnCtx, cancel := context.WithTimeout(ctx, 35*time.Second)
+	defer cancel()
+	for observer.completed.ID == "" {
+		if _, err := observer.receive(turnCtx); err != nil {
+			t.Fatalf("native budget trial stopped before a terminal turn: %v", err)
+		}
+	}
+	var workerStatus WorkerStatus
+	for range 4 {
+		if err := callProductiveCoordinator(turnCtx, control, "coordinator_worker_status", map[string]string{"reservation_id": worker.ID}, &workerStatus); err != nil {
+			t.Fatal(err)
+		}
+		if workerStatus.Observation != nil && workerStatus.Observation.Goal != nil && workerStatus.Observation.Goal.Status == "budgetLimited" {
+			break
+		}
+		time.Sleep(75 * time.Millisecond)
+	}
+	if workerStatus.Observation == nil || workerStatus.Observation.Goal == nil || workerStatus.Observation.Turn == nil {
+		t.Fatalf("native budget status unavailable: %+v", workerStatus)
+	}
+	goal, turn := workerStatus.Observation.Goal, workerStatus.Observation.Turn
+	if goal.Status != "budgetLimited" || goal.TokenBudget == nil || *goal.TokenBudget != budget || goal.TokensUsed < budget ||
+		workerStatus.DispatchWait != "NATIVE_GOAL_LIMIT_REACHED" ||
+		turn.ID != observer.completed.ID || observer.completed.ID != observer.started.ID ||
+		(turn.Status != "completed" && turn.Status != "failed") {
+		t.Fatalf("native turn did not reach runtime budget exhaustion: %+v, %+v", goal, turn)
+	}
+	t.Logf("native turn %s reached %s under reported budget %d and usage %d", turn.ID, goal.Status, *goal.TokenBudget, goal.TokensUsed)
+	var paused struct {
+		Goal struct {
+			Status     string
+			TokensUsed int64
+		}
+	}
+	if err := observer.call(turnCtx, "thread/goal/set", map[string]string{"threadId": worker.NativeSessionID, "status": "paused"}, &paused); err != nil ||
+		(paused.Goal.Status != "paused" && paused.Goal.Status != "budgetLimited") || paused.Goal.TokensUsed != goal.TokensUsed {
+		t.Fatalf("pause request did not preserve exhausted Goal accounting: %+v, %v", paused, err)
+	}
+	if err := callProductiveCoordinator(turnCtx, control, "coordinator_worker_status", map[string]string{"reservation_id": worker.ID}, &workerStatus); err != nil ||
+		workerStatus.DispatchWait != "NATIVE_GOAL_LIMIT_REACHED" || workerStatus.Observation == nil ||
+		workerStatus.Observation.Goal == nil || workerStatus.Observation.Goal.Status != paused.Goal.Status ||
+		workerStatus.Observation.Goal.TokenBudget == nil || *workerStatus.Observation.Goal.TokenBudget != budget ||
+		workerStatus.Observation.Goal.TokensUsed != goal.TokensUsed ||
+		workerStatus.Observation.Turn == nil || *workerStatus.Observation.Turn != *turn {
+		t.Fatalf("pausing an exhausted Goal restored apparent dispatch eligibility: %+v, %v", workerStatus, err)
+	}
+	t.Logf("native pause request returned %s with the same measured usage; dispatch stayed fenced", paused.Goal.Status)
+	var task struct {
+		ID string `json:"task_id"`
+	}
+	if err := callProductiveCoordinator(turnCtx, control, "coordinator_task_admit", map[string]any{
+		"request_id": "budget-fixture-task", "objective": "Remain ready after the worker's native limit", "role": core.RoleReviewer, "required_gate": "TEST",
+	}, &task); err != nil || task.ID == "" {
+		t.Fatalf("could not create a ready task for exhaustion readback: %+v, %v", task, err)
+	}
+	for _, request := range []string{"budget-wait", "budget-wait", "budget-fresh-check"} {
+		var result map[string]any
+		err := callProductiveCoordinator(turnCtx, control, "coordinator_reconcile", map[string]string{"request_id": request}, &result)
+		decision, _ := result["decision"].(map[string]any)
+		if err != nil || decision["action"] != "WAIT" || decision["dispatch"] != nil ||
+			!strings.Contains(store.Marshal(decision["runtime_waits"]), "NATIVE_GOAL_LIMIT_REACHED") {
+			t.Fatalf("native limit offered dispatch: %+v, %v", result, err)
+		}
+	}
+	db, err := store.OpenReadOnly(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	view, err := db.ProjectSnapshot(grant.ProjectID)
+	if err != nil || view.AssignmentCapacity["live_assignments"] != 0 || view.TaskStates[core.Ready] != 1 {
+		t.Fatalf("budget limit changed ownership: %+v, %v", view.AssignmentCapacity, err)
+	}
+	var history struct {
+		Data       []nativecontrol.TurnState
+		NextCursor *string
+	}
+	if err := observer.call(turnCtx, "thread/turns/list", map[string]any{"threadId": worker.NativeSessionID,
+		"limit": 2, "sortDirection": "desc", "itemsView": "notLoaded"}, &history); err != nil ||
+		len(history.Data) != 1 || history.NextCursor != nil || history.Data[0] != *turn {
+		t.Fatalf("native history did not confirm a single terminal turn: %+v, %v", history, err)
+	}
+	t.Log("coordinator reconciliation and replay left the task READY with zero assignments at the native budget limit")
+}
+
 func checkNativeContinuationRestart(t *testing.T, ctx context.Context, socket, profile, codex string, binding CoordinatorBinding,
 	grant store.CoordinatorGrant, reviewer store.NativeWorkerReservation,
 ) {

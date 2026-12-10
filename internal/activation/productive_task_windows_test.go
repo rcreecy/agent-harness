@@ -55,7 +55,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 		t.Skip("signed-in Harness Queue/MCP test requires explicit opt-in and a disposable authenticated profile")
 	}
 	preflight := os.Getenv(productiveTaskPreflight)
-	if preflight != "" && preflight != "anonymous" && preflight != "anonymous-tui" && preflight != "signed-in" && preflight != "signed-in-terminal" {
+	if preflight != "" && preflight != "anonymous" && preflight != "anonymous-tui" && preflight != "signed-in" && preflight != "signed-in-terminal" && preflight != "native-budget" {
 		t.Fatal("unsupported disposable MCP preflight")
 	}
 	trialSetting := os.Getenv(productiveTaskApprovalTrial)
@@ -68,8 +68,11 @@ func TestProductiveHarnessTask(t *testing.T) {
 	if writerTrial && (approvalTrial || preflight != "" || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("productive writer test requires a signed-in isolated profile and artifact Git")
 	}
-	if os.Getenv(productiveTaskArtifactGit) != "" && !directTrial && preflight != "anonymous" && !writerTrial {
+	if os.Getenv(productiveTaskArtifactGit) != "" && !directTrial && preflight != "anonymous" && preflight != "native-budget" && !writerTrial {
 		t.Fatal("artifact continuation requires anonymous preflight or the direct native approval trial")
+	}
+	if preflight == "native-budget" && os.Getenv(productiveTaskArtifactGit) == "" {
+		t.Fatal("native budget observation requires the isolated coordinator MCP fixture")
 	}
 	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt" && mode != "coordinator-replacement" && mode != "writable-worker" && mode != "writer-archive-recovery" && mode != "artifact-continuation") || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("recovery probes require the anonymous artifact preflight")
@@ -366,6 +369,11 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	observer.threadID = reviewer.NativeSessionID
 	if err := observer.attach(ctx, workspace); err != nil {
 		t.Fatal(err)
+	}
+	if preflight == "native-budget" {
+		observer.budgetOnly = true
+		checkNativeBudgetExhaustion(t, ctx, binding, grant, control, observer, reviewer)
+		return
 	}
 	t.Logf("observed disposable reviewer %s and the exact project Harness MCP server (%s)", reviewer.NativeSessionID, observer.discovery)
 	if preflight == "anonymous-tui" {
@@ -1033,6 +1041,7 @@ type productiveTaskObserver struct {
 	discovery          string
 	approval           *productiveTaskApproval
 	writerArtifact     string
+	budgetOnly         bool
 	fileChanges        int
 }
 
@@ -1223,7 +1232,7 @@ func (o *productiveTaskObserver) receive(ctx context.Context) (productiveTaskRPC
 	switch frame.Method {
 	case "thread/status/changed", "turn/started", "turn/completed", "item/started", "item/completed", "thread/tokenUsage/updated", "serverRequest/resolved":
 	case "item/autoApprovalReview/started", "item/autoApprovalReview/completed":
-		if o.approval != nil || o.writerArtifact != "" {
+		if o.approval != nil || o.writerArtifact != "" || o.budgetOnly {
 			return frame, errors.New("native trial observed unexpected automatic approval activity")
 		}
 		return frame, nil
@@ -1277,6 +1286,9 @@ func (o *productiveTaskObserver) receive(ctx context.Context) (productiveTaskRPC
 		}
 		o.completed = event.Turn
 	case "item/started", "item/completed":
+		if o.budgetOnly && event.Item.Type != "userMessage" && event.Item.Type != "agentMessage" && event.Item.Type != "reasoning" {
+			return frame, errors.New("native budget trial observed an unexpected execution item")
+		}
 		if o.writerArtifact != "" && event.Item.Type == "fileChange" {
 			if frame.Method == "item/completed" {
 				if event.Item.Status != "completed" || len(event.Item.Changes) != 1 ||

@@ -135,6 +135,8 @@ For runtime status, report delivery states as persisted and mention `PARTIAL` wh
 
 If `coordinator_worker_status` reports `WAITING_ON_APPROVAL`, report the exact observed native turn and its `checked_at` time. The Harness delivery record may still say `SUBMITTED_UNKNOWN` while that turn waits for the worker's first tool call. Keep the assignment and let Codex surface the approval through the authorized client. An approval wait on a worker identifies that worker's native state. Associate it with a specific task only when the current assignment and turn have been correlated.
 
+Report `native_dispatch_wait` separately from activity and assignment ownership. At `NATIVE_GOAL_LIMIT_REACHED`, use the reported Goal budget and tokens used. The delegated route holds future dispatch. Codex can exceed the threshold within a turn, and these counters describe one Goal.
+
 ## Emergency recovery
 
 Pause dispatch before investigating an uncertain external effect. Revoke a compromised or stale planning connection using `coordinator revoke --project-root <project-root> --expected-version <version> --confirm`. Resolve uncertain delivery before issuing a new directive. Use `session pause-goal` for a currently granted, provisioned reviewer. A paused Goal can coexist with an active native turn. Ask the coordinator for the exact turn status. The operator can use `session interrupt-turn` for emergency cancellation, then verify the external writer independently before requeuing an assignment. Restore a validated backup to a separate root in paused mode, and reconcile that instance before enabling dispatch. [Recovery procedure](OPERATIONS.md) · [Native lifecycle evidence](development/NATIVE-CONTROL-PROBE.md)

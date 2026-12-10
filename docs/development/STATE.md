@@ -574,3 +574,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - The coordinator can verify a pinned committed artifact and reconcile once in the same call when both authorities are delegated. An exact grant-bound continuation marker commits with acceptance. Replaying the original handoff reads the stored result and uses the same continuation request. Standalone acceptance cannot authorize this operation retroactively.
 - NC-47 exercised real Git verification, a native successor queue acknowledgement, identical readback from a fresh connection and terminal mission completion after a second fixture handoff. It used anonymous Codex, fixture activation and cooperative handoffs. Unattended wakes and productive continuation remain open. [NC-47](COORDINATOR-MCP-PROBE.md#nc-47--verify-a-committed-artifact-and-continue-once)
+
+## 2026-12-09 checkpoint — native Goal budget exhaustion
+
+- Worker status reports the current native dispatch wait separately from execution. The dispatch guard honors native limited status and observed usage at or above a reported budget, including a paused Goal.
+- NC-48 observed a signed-in Goal reach `budgetLimited` from actual usage. The final probe recorded one turn, 4,634 reported tokens under a budget of 1, and zero Harness assignments after repeated reconciliation. The separate anonymous peer probe preserved independent route eligibility. Productive multi-worker exhaustion, native unavailability during recovery and a global resource budget remain open. [NC-48](COORDINATOR-MCP-PROBE.md#nc-48--runtime-triggered-goal-budget-exhaustion)

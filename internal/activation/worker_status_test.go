@@ -65,6 +65,13 @@ func TestNativeDispatchRequiresConfirmedEligibleRuntime(t *testing.T) {
 			t.Fatalf("dispatch decision for %+v = %q; want %q", test, got, test.want)
 		}
 	}
+	budget := int64(10)
+	exhausted := nativecontrol.Inspection{State: nativecontrol.Observed,
+		Thread: &nativecontrol.ThreadState{Status: "idle"},
+		Goal:   &nativecontrol.GoalState{Status: "paused", TokensUsed: budget, TokenBudget: &budget}}
+	if got := unavailableNativeDispatchTarget(exhausted); got != "NATIVE_GOAL_LIMIT_REACHED" {
+		t.Fatalf("reported exhausted budget retained dispatch eligibility: %s", got)
+	}
 }
 
 func TestNativeDispatchSkipsUnavailableWorkerForEligiblePeer(t *testing.T) {

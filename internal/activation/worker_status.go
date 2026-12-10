@@ -12,11 +12,12 @@ import (
 )
 
 type WorkerStatus struct {
-	Provision   store.NativeWorkerReservation `json:"provision"`
-	Enrollment  string                        `json:"enrollment"`
-	Execution   string                        `json:"execution"`
-	CheckedAt   string                        `json:"checked_at,omitempty"`
-	Observation *nativecontrol.Inspection     `json:"native_observation,omitempty"`
+	Provision    store.NativeWorkerReservation `json:"provision"`
+	Enrollment   string                        `json:"enrollment"`
+	Execution    string                        `json:"execution"`
+	CheckedAt    string                        `json:"checked_at,omitempty"`
+	Observation  *nativecontrol.Inspection     `json:"native_observation,omitempty"`
+	DispatchWait string                        `json:"native_dispatch_wait,omitempty"`
 }
 
 // InspectDelegatedWorker reads the exact current worker without accepting a
@@ -59,6 +60,7 @@ func inspectDelegatedWorker(binding CoordinatorBinding, grant store.CoordinatorG
 	status.Observation = &inspection
 	status.CheckedAt = time.Now().UTC().Format(time.RFC3339Nano)
 	status.Execution = classifyNativeExecution(inspection)
+	status.DispatchWait = unavailableNativeDispatchTarget(inspection)
 	return status, nil
 }
 
@@ -100,6 +102,9 @@ func unavailableNativeDispatchTarget(inspection nativecontrol.Inspection) string
 		return classifyNativeExecution(inspection)
 	}
 	if inspection.Goal != nil {
+		if inspection.Goal.TokenBudget != nil && inspection.Goal.TokensUsed >= *inspection.Goal.TokenBudget {
+			return "NATIVE_GOAL_LIMIT_REACHED"
+		}
 		switch inspection.Goal.Status {
 		case "active":
 			return "NATIVE_GOAL_ALREADY_ACTIVE"
