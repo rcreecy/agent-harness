@@ -48,6 +48,15 @@ func TestAdapterEmitsFixedDirective(t *testing.T) {
 	}
 }
 
+func TestActivationWakeRequestsFreshReadbackAndMarker(t *testing.T) {
+	d := directive(TriggerSpec{Instance: "lab", Project: "project-1", Mission: "activation-canary", TriggerID: "wake-1", Generation: 1})
+	for _, want := range []string{"project_status once", "project_id matches this wake", "activation_mode is CANARY", "AGENT_HARNESS_CANARY_OK", "do not dispatch"} {
+		if !strings.Contains(d, want) {
+			t.Fatalf("activation wake omitted %q: %s", want, d)
+		}
+	}
+}
+
 func TestAdapterEmitsBoundedRecurringInterval(t *testing.T) {
 	var got []string
 	a := Adapter{run: func(_ context.Context, args []string) ([]byte, error) {

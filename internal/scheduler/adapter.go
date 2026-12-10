@@ -210,7 +210,9 @@ func dedupe(s TriggerSpec) string {
 }
 func directive(s TriggerSpec) string {
 	next := "reconcile current authoritative state once"
-	if s.EveryMinutes > 0 {
+	if s.Mission == "activation-canary" && s.EveryMinutes == 0 {
+		next = "call Agent Harness project_status once; if the returned project_id matches this wake and activation_mode is CANARY, reply AGENT_HARNESS_CANARY_OK and report the mode; otherwise report the observed result"
+	} else if s.EveryMinutes > 0 {
 		next = "run one bounded mission continuation: read coordinator_context and confirm this project and mission match the current grant; call coordinator_reconcile at most once if delegated; await native approvals and never retry unknown delivery from this wake"
 	}
 	return "AGENT-HARNESS v1;kind=RECONCILE_WAKE;instance=" + s.Instance + ";project=" + s.Project + ";mission=" + s.Mission + ";trigger=" + s.TriggerID + ";generation=" + fmt.Sprint(s.Generation) + ";next=" + next + ";do not dispatch from this message"
