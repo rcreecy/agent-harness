@@ -155,9 +155,9 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			map[string]interface{}{"name": "reconcile_get", "description": "List bounded READY work for the registered session role.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "limit": "string"}, "project_id", "session_id", "limit")},
 			map[string]interface{}{"name": "task_claim", "description": "Claim one READY task for an explicitly registered session with version and role fencing. Apply any returned agent definition only within the task and authorized policies.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "session_id": "string", "expected_version": "string", "request_id": "string"}, "project_id", "task_id", "session_id", "expected_version", "request_id")},
 			map[string]interface{}{"name": "task_writer_heartbeat", "description": "Record a bounded heartbeat for the exact local MCP runtime that claimed an assignment; this never authorizes takeover.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id")},
-			map[string]interface{}{"name": "task_delivery_status", "description": "Read exact live delivery, required gate and prerequisite references. For a submitted queue, copy the returned receipt_digest into the native handoff. Supply prerequisite_artifact_id for a shared text report or prerequisite_deliverable_id for shared base64 file bytes. Sharing requires an explicit approval and a direct dependency.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "prerequisite_artifact_id": "string", "prerequisite_deliverable_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id"), "annotations": map[string]bool{"readOnlyHint": true, "openWorldHint": false}},
+			map[string]interface{}{"name": "task_delivery_status", "description": "Read exact live delivery, required gate and prerequisite references. A submitted queue includes a cooperative receipt_digest for the exact binding. Supply prerequisite_artifact_id for a shared text report or prerequisite_deliverable_id for shared base64 file bytes. Sharing requires an explicit approval and a direct dependency.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "prerequisite_artifact_id": "string", "prerequisite_deliverable_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id"), "annotations": map[string]bool{"readOnlyHint": true, "openWorldHint": false}},
 			map[string]interface{}{"name": "task_delivery_ack", "description": "Record a bounded observed native receipt for a submitted task directive; this is cooperative same-user evidence, not authentication.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "queued_message_id": "string", "receipt_digest": "string", "request_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id", "queued_message_id", "receipt_digest", "request_id")},
-			map[string]interface{}{"name": "task_complete_native_handoff", "description": "Record the exact delivery receipt, checkpoint and worker claim atomically. For an INDEPENDENT_REVIEW PASS claim with review_text up to 16 KiB, omit digest to have Harness compute SHA-256. Directory workspaces require review_text on PASS. For ARTIFACT_DIRECTORY, add one line 'deliverable-sha256: ' and the lowercase SHA-256 of the fixed deliverable file. Repeat the same inputs after a lost response. Independent acceptance is separate.", "inputSchema": nativeHandoffSchema(), "annotations": map[string]bool{"readOnlyHint": false, "idempotentHint": true, "openWorldHint": false}},
+			map[string]interface{}{"name": "task_complete_native_handoff", "description": "Record the exact delivery receipt, checkpoint and worker claim atomically. Omit receipt_digest to derive the cooperative receipt from the exact queue binding. For an INDEPENDENT_REVIEW PASS claim with review_text up to 16 KiB, omit digest to have Harness compute SHA-256. Directory workspaces require review_text on PASS. For ARTIFACT_DIRECTORY, add one line 'deliverable-sha256: ' and the lowercase SHA-256 of the fixed deliverable file. Repeat the same inputs after a lost response. Independent acceptance is separate.", "inputSchema": nativeHandoffSchema(), "annotations": map[string]bool{"readOnlyHint": false, "idempotentHint": true, "openWorldHint": false}},
 			map[string]interface{}{"name": "status_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "task_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "observation_get", "description": "Read the latest metadata-only hook observation for a registered session and project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string"}, "project_id", "session_id")},
@@ -534,6 +534,7 @@ func validateArguments(tool string, args map[string]interface{}) error {
 	} else if tool == "task_complete_native_handoff" {
 		allowed["review_text"] = true
 		allowed["digest"] = true
+		allowed["receipt_digest"] = true
 		if args["review_text"] == nil || args["review_text"] == "" {
 			required["digest"] = true
 		}
@@ -600,15 +601,16 @@ func objectSchema(properties map[string]string) map[string]interface{} {
 }
 
 var nativeHandoffFields = []string{"project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id",
-	"queued_message_id", "receipt_digest", "payload", "kind", "outcome"}
+	"queued_message_id", "payload", "kind", "outcome"}
 
 func nativeHandoffSchema() map[string]interface{} {
-	fields := make(map[string]string, len(nativeHandoffFields)+2)
+	fields := make(map[string]string, len(nativeHandoffFields)+3)
 	for _, key := range nativeHandoffFields {
 		fields[key] = "string"
 	}
 	fields["review_text"] = "string"
 	fields["digest"] = "string"
+	fields["receipt_digest"] = "string"
 	return objectSchemaRequired(fields, nativeHandoffFields...)
 }
 

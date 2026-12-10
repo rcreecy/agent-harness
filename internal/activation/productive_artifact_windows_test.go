@@ -1464,12 +1464,13 @@ func checkNativeArtifactContinuation(t *testing.T, ctx context.Context, socket, 
 		"generation": fmt.Sprint(status["generation"]), "outbox_id": nextOutbox,
 	}
 	var receipt struct {
-		State   string                     `json:"state"`
-		QueueID string                     `json:"queued_message_id"`
-		Context store.DirectiveTaskContext `json:"task_context"`
+		State         string                     `json:"state"`
+		QueueID       string                     `json:"queued_message_id"`
+		ReceiptDigest string                     `json:"receipt_digest"`
+		Context       store.DirectiveTaskContext `json:"task_context"`
 	}
 	if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", workerArgs, &receipt); err != nil ||
-		receipt.State != "SUBMITTED_UNKNOWN" || receipt.QueueID != queue || receipt.Context.RequiredGate != store.CommittedArtifactGate ||
+		receipt.State != "SUBMITTED_UNKNOWN" || receipt.QueueID != queue || receipt.ReceiptDigest == "" || receipt.Context.RequiredGate != store.CommittedArtifactGate ||
 		receipt.Context.Artifact == nil || receipt.Context.Artifact.ExpectedSHA256 != digest || len(receipt.Context.Prerequisites) != 2 {
 		t.Fatalf("exact worker queue was not discoverable: %+v, %v", receipt, err)
 	}
@@ -1491,7 +1492,7 @@ func checkNativeArtifactContinuation(t *testing.T, ctx context.Context, socket, 
 	}
 	delete(workerArgs, "prerequisite_artifact_id")
 	t.Logf("native worker read approved shared text artifact %s with digest %s", reviewArtifactID, sha)
-	workerArgs["queued_message_id"], workerArgs["receipt_digest"] = queue, "sha256:fixture-receipt"
+	workerArgs["queued_message_id"] = queue
 	workerArgs["payload"], workerArgs["kind"], workerArgs["outcome"], workerArgs["digest"] = "fixture handoff", "TEST", "PASS", "sha256:fixture-claim"
 	var combined map[string]string
 	if err := callProductiveMCP(ctx, worker, "agent_harness", "task_complete_native_handoff", workerArgs, &combined); err != nil ||
@@ -1515,6 +1516,7 @@ func checkNativeArtifactContinuation(t *testing.T, ctx context.Context, socket, 
 		t.Fatalf("completed mission lost exact continuation readback: %+v, %v", terminalReplay, err)
 	}
 	var combinedReplay map[string]string
+	workerArgs["receipt_digest"] = receipt.ReceiptDigest
 	if err := callProductiveMCP(ctx, worker, "agent_harness", "task_complete_native_handoff", workerArgs, &combinedReplay); err != nil ||
 		store.Marshal(combinedReplay) != store.Marshal(combined) {
 		t.Fatalf("native worker MCP lost receipt replay after independent acceptance: %+v, %v", combinedReplay, err)

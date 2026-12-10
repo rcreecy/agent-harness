@@ -40,7 +40,7 @@ func TestNativeHandoffToolKeepsEvidenceAtClaim(t *testing.T) {
 	}
 	args := map[string]any{"project_id": project, "task_id": task.ID, "assignment_id": a.ID,
 		"generation": strconv.Itoa(a.Generation), "session_id": session, "outbox_id": outbox,
-		"queued_message_id": queue, "receipt_digest": "sha256:receipt", "payload": `{"fixture":"done"}`,
+		"queued_message_id": queue, "payload": `{"fixture":"done"}`,
 		"kind": "TEST", "outcome": "PASS", "digest": "sha256:claim"}
 	const tool = "task_complete_native_handoff"
 	for name, invalid := range map[string]string{"queued_message_id": "other-queue", "project_id": "other-project",
@@ -63,6 +63,14 @@ func TestNativeHandoffToolKeepsEvidenceAtClaim(t *testing.T) {
 	}
 	if replay, err := callCoordinatorTaskFixture(t, worker, tool, args); err != nil || !reflect.DeepEqual(replay, result) {
 		t.Fatalf("handoff replay = %+v, %v", replay, err)
+	}
+	receipt, ok := status["receipt_digest"].(string)
+	if !ok || receipt == "" {
+		t.Fatal("delivery status omitted the derived receipt digest")
+	}
+	args["receipt_digest"] = receipt
+	if replay, err := callCoordinatorTaskFixture(t, worker, tool, args); err != nil || !reflect.DeepEqual(replay, result) {
+		t.Fatalf("handoff replay with the advertised receipt = %+v, %v", replay, err)
 	}
 	args["payload"] = "different"
 	if _, err := callCoordinatorTaskFixture(t, worker, tool, args); err == nil {

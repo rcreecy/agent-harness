@@ -30,6 +30,9 @@ type NativeHandoff struct {
 func (s *Store) CompleteNativeHandoff(h NativeHandoff) (map[string]string, error) {
 	a := h.Assignment
 	h.Assignment.State = ""
+	if h.Receipt == "" {
+		h.Receipt = directiveReceiptDigest(h.ProjectID, a, h.OutboxID, h.QueueID)
+	}
 	if h.ReviewText != "" {
 		if len(h.ReviewText) > maxSharedReviewBytes {
 			return nil, errors.New("review artifact exceeds 16 KiB")
