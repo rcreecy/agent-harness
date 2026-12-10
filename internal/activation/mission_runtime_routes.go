@@ -53,26 +53,32 @@ func continueWithNativeRoutes(db *store.Store, m Manifest, grant store.Coordinat
 func inspectMissionRuntimePools(ctx context.Context, pools [][]string, inspect func(context.Context, string) string) (map[string]string, error) {
 	observations := make(map[string]string)
 	type observation struct{ session, reason string }
-	// Provisioning limits a current grant to four worker allocations.
-	results := make(chan observation, 4)
-	started := 0
+	// Each bounded task route can contain several workers. Idle writers
+	// adopted from earlier grants do not spend this grant's allocation budget.
+	if len(pools) > store.NativeRouteTaskLimit {
+		return nil, errors.New("native worker inspection exceeded the bounded task route count")
+	}
+	var sessions []string
 	for _, pool := range pools {
+		if len(pool) > store.NativeRouteWorkerLimit {
+			return nil, errors.New("native worker inspection exceeded the workers per route")
+		}
 		for _, session := range pool {
 			if _, exists := observations[session]; exists {
 				continue
 			}
-			if started == cap(results) {
-				return nil, errors.New("native worker inspection exceeded the grant's allocation limit")
-			}
 			observations[session] = "NATIVE_TARGET_UNCONFIRMED"
-			started++
-			go func() {
-				results <- observation{session, inspect(ctx, session)}
-			}()
+			sessions = append(sessions, session)
 		}
 	}
+	results := make(chan observation, len(sessions))
+	for _, session := range sessions {
+		go func() {
+			results <- observation{session, inspect(ctx, session)}
+		}()
+	}
 collect:
-	for range started {
+	for range sessions {
 		select {
 		case result := <-results:
 			observations[result.session] = result.reason

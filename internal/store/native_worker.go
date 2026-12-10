@@ -87,7 +87,7 @@ func unassignedBoundNativeWorkers(db interface {
 				WHERE ww.reservation_id=p.id AND t.id=?7 AND ww.task_version=t.version AND ww.assignment_id IS NULL AND w.state='READY'))))
 		AND NOT EXISTS(SELECT 1 FROM assignments a WHERE a.session_id=s.id AND a.state IN ('CLAIMED','ACTIVE','HANDOFF'))
 		ORDER BY s.created_at,s.id LIMIT ?8`, grant.ProjectID, role, grant.MissionID, grant.Version, grant.SessionID,
-		grant.WorkspaceWriters, taskID, nativeWorkerAttemptLimit)
+		grant.WorkspaceWriters, taskID, NativeRouteWorkerLimit)
 	if err != nil {
 		return nil, err
 	}

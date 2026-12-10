@@ -48,7 +48,12 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		task      core.Task
 		writer    store.NativeWorkerReservation
 	}
-	lanes := make([]lane, 2)
+	capacityProbe := os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE")
+	laneCount := 2
+	if capacityProbe == "adopted-pool" {
+		laneCount = 4
+	}
+	lanes := make([]lane, laneCount)
 	retirementProbe := os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE") == "1"
 	cleanupProbe := os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE") == "1"
 	for i := range lanes {
@@ -110,7 +115,7 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 			t.Fatalf("provisioning replay changed native identity: %+v, %v", replay, err)
 		}
 	}
-	t.Log("cleanup previews reported both clean worktrees, then the writer obligations, without changing their workspace versions")
+	t.Log("cleanup previews reported clean worktrees, then the writer obligations, without changing their workspace versions")
 	var storage struct {
 		Workspaces []struct {
 			ID           string `json:"workspace_id"`
@@ -123,7 +128,7 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 	if err := callProductiveCoordinator(ctx, control, storageTool, map[string]string{"path": binding.Manifest.ProjectRoot}, nil); err == nil {
 		t.Fatal("storage observation accepted a caller-supplied filesystem path")
 	}
-	if err := callProductiveCoordinator(ctx, control, storageTool, map[string]string{}, &storage); err != nil || len(storage.Workspaces) != 2 || storage.Oldest == "" {
+	if err := callProductiveCoordinator(ctx, control, storageTool, map[string]string{}, &storage); err != nil || len(storage.Workspaces) != len(lanes) || storage.Oldest == "" {
 		t.Fatalf("worktree storage inventory: %+v, %v", storage, err)
 	}
 	for _, row := range storage.Workspaces {
@@ -132,10 +137,56 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		}
 	}
 	t.Logf("scoped storage inventory observed logical bytes and volume free space for %d registered worktrees", len(storage.Workspaces))
-	if mode := os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE"); mode == "1" || mode == "replacement" {
+	if capacityProbe == "adopted-pool" {
+		replacement := replaceManagedCoordinatorFixture(t, ctx, harness, git, binding, grant, "", "")
+		fresh := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(replacement.Version), true)
+		for _, current := range lanes {
+			adoptIdleWorkspaceWriter(t, ctx, fresh, current.writer)
+		}
+		reviewTask, err := db.CoordinatorAdmitTask(replacement, "review-independent-lane", "Observe the reviewer despite an inherited writer pool", "TEST", core.RoleReviewer, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.CoordinatorSetTaskPriority(replacement, reviewTask.ID, reviewTask.Version, 8); err != nil {
+			t.Fatal(err)
+		}
+		var reviewer store.NativeWorkerReservation
+		if err := callProductiveCoordinator(ctx, fresh, "coordinator_provision_reviewer", map[string]string{"request_id": "new-reviewer-after-adoption"}, &reviewer); err != nil ||
+			reviewer.State != store.NativeWorkerObserved {
+			t.Fatalf("replacement did not provision the independent reviewer: %+v, %v", reviewer, err)
+		}
+		const dispatchRequest = "dispatch-with-five-ready-workers"
+		pools, err := db.MissionRuntimePools(replacement, dispatchRequest)
+		if err != nil || len(pools) != len(lanes)+1 {
+			t.Fatalf("replacement did not observe five eligible task routes: %v, %v", pools, err)
+		}
+		expected := map[string]bool{reviewer.NativeSessionID: true}
+		for _, current := range lanes {
+			expected[current.writer.NativeSessionID] = true
+		}
+		for _, pool := range pools {
+			if len(pool) != 1 || !expected[pool[0]] {
+				t.Fatalf("unexpected native worker in dispatch pools: %v", pools)
+			}
+			delete(expected, pool[0])
+		}
+		var outcome map[string]any
+		if err := callProductiveCoordinator(ctx, fresh, "coordinator_reconcile", map[string]string{"request_id": dispatchRequest}, &outcome); err != nil {
+			t.Fatalf("five available native routes blocked dispatch: %v", err)
+		}
+		assignment, _, queue := productiveTaskDispatch(t, outcome, reviewTask.ID, reviewer.NativeSessionID)
+		if snapshot, err := db.ProjectSnapshot(grant.ProjectID); err != nil || snapshot.AssignmentCapacity["live_assignments"] != 1 ||
+			snapshot.NativeDelivery.States["SUBMITTED_UNKNOWN"] != 1 {
+			t.Fatalf("unexpected ownership after independent reviewer dispatch: %+v, %v", snapshot.NativeDelivery, err)
+		}
+		t.Logf("replacement coordinator %s adopted four idle native writers and selected new reviewer assignment %s, queue %s",
+			replacement.SessionID, assignment.ID, queue)
+		return
+	}
+	if capacityProbe == "1" || capacityProbe == "replacement" {
 		checkWorkspaceArtifactCapacityContinuation(t, ctx, binding, db, grant, control, base,
 			[]store.NativeWorkerReservation{lanes[0].writer, lanes[1].writer}, []core.Task{lanes[0].task, lanes[1].task},
-			harness, git, mode == "replacement")
+			harness, git, capacityProbe == "replacement")
 		return
 	}
 	if lanes[0].writer.NativeSessionID == lanes[1].writer.NativeSessionID {
@@ -1194,11 +1245,7 @@ func checkWorkspaceArtifactCapacityContinuation(t *testing.T, ctx context.Contex
 	}
 	if replace {
 		for _, writer := range writers {
-			var adopted store.NativeWorkerReservation
-			if err := callProductiveCoordinator(ctx, fresh, "coordinator_adopt_unassigned_writer", map[string]string{"reservation_id": writer.ID}, &adopted); err != nil ||
-				adopted.NativeSessionID != writer.NativeSessionID {
-				t.Fatalf("replacement could not adopt the verified idle writer: %+v, %v", adopted, err)
-			}
+			adoptIdleWorkspaceWriter(t, ctx, fresh, writer)
 		}
 	}
 	originalRequest, originalEvidence := response.Request, response.Acceptance["evidence_id"]
@@ -1239,6 +1286,15 @@ func checkWorkspaceArtifactCapacityContinuation(t *testing.T, ctx context.Contex
 		t.Fatalf("accepted continuation did not retain exactly two assignments and receipts: %+v, %v", readBack.NativeDelivery, err)
 	}
 	t.Logf("accepted artifact %s, replayed %s, and observed two distinct native queue acknowledgements", response.Acceptance["evidence_id"], response.Request)
+}
+
+func adoptIdleWorkspaceWriter(t *testing.T, ctx context.Context, control *productiveTaskObserver, writer store.NativeWorkerReservation) {
+	t.Helper()
+	var adopted store.NativeWorkerReservation
+	if err := callProductiveCoordinator(ctx, control, "coordinator_adopt_unassigned_writer", map[string]string{"reservation_id": writer.ID}, &adopted); err != nil ||
+		adopted.NativeSessionID != writer.NativeSessionID {
+		t.Fatalf("replacement could not adopt the verified idle writer: %+v, %v", adopted, err)
+	}
 }
 
 func checkPreservedWorkspaceCleanup(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,

@@ -36,7 +36,7 @@ func (s *Store) MissionRuntimePools(grant CoordinatorGrant, requestID string) ([
 	if err != nil || used >= limit {
 		return nil, err
 	}
-	tasks, err := readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, "", grant.SessionID, nativeRouteRoleLimit, grant.Version, !grant.WorkspaceWriters, true)
+	tasks, err := readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, "", grant.SessionID, NativeRouteTaskLimit, grant.Version, !grant.WorkspaceWriters, true)
 	if err != nil {
 		return nil, err
 	}
@@ -51,12 +51,13 @@ func (s *Store) MissionRuntimePools(grant CoordinatorGrant, requestID string) ([
 	return pools, nil
 }
 
-const nativeRouteRoleLimit = 6
+const NativeRouteTaskLimit = 6
+const NativeRouteWorkerLimit = 4
 
 func probeMissionRoutes(tx *sql.Tx, grant CoordinatorGrant, probe func([]string) (string, string, error), result map[string]any) ([]core.Task, string, error) {
 	// Compare one task per role and rejected-reviewer exclusion when workers
 	// share a route. Managed worktrees may have task-specific routes.
-	candidates, err := readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, "", grant.SessionID, nativeRouteRoleLimit, grant.Version, !grant.WorkspaceWriters, true)
+	candidates, err := readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, "", grant.SessionID, NativeRouteTaskLimit, grant.Version, !grant.WorkspaceWriters, true)
 	if err != nil {
 		return nil, "", err
 	}

@@ -56,6 +56,34 @@ func TestRuntimePoolDeadlinePreservesAnIndependentObservation(t *testing.T) {
 	}
 }
 
+func TestRuntimePoolInspectsAdoptedWritersAndNewReviewer(t *testing.T) {
+	pools := [][]string{{"writer-1"}, {"writer-2"}, {"writer-3"}, {"writer-4"}, {"fresh-reviewer"}, {"fresh-reviewer"}}
+	observed, err := inspectMissionRuntimePools(context.Background(), pools, func(_ context.Context, id string) string {
+		if id == "fresh-reviewer" {
+			return ""
+		}
+		return "NATIVE_GOAL_BLOCKED"
+	})
+	if ready, detected := observed["fresh-reviewer"]; err != nil || len(observed) != 5 || !detected || ready != "" ||
+		observed["writer-4"] != "NATIVE_GOAL_BLOCKED" {
+		t.Fatalf("adopted writers prevented an independent reviewer observation: %+v, %v", observed, err)
+	}
+	extra := append(pools, []string{"excess-route"})
+	if _, err := inspectMissionRuntimePools(context.Background(), extra, func(context.Context, string) string {
+		t.Error("oversized route list triggered inspection")
+		return ""
+	}); err == nil {
+		t.Fatal("oversized route list was accepted")
+	}
+	oversized := [][]string{{"valid"}, {"extra-1", "extra-2", "extra-3", "extra-4", "extra-5"}}
+	if _, err := inspectMissionRuntimePools(context.Background(), oversized, func(context.Context, string) string {
+		t.Error("oversized worker list triggered inspection")
+		return ""
+	}); err == nil {
+		t.Fatal("oversized worker list was accepted")
+	}
+}
+
 func TestWorkerExecutionClassificationUsesThreadActivity(t *testing.T) {
 	for _, test := range []struct {
 		name       string
