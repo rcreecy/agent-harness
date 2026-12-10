@@ -58,6 +58,17 @@ func main() {
 		}
 		return
 	}
+	if os.Args[1] == "integration" {
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "usage: agent-harness integration prepare|status|verify|promote|abandon-promotion")
+			os.Exit(2)
+		}
+		if err := runIntegration(os.Args[2], os.Args[3:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
 	if os.Args[1] == "session" && len(os.Args) > 2 && os.Args[2] == "native-status" {
 		if err := runNativeStatus(); err != nil {
 			fmt.Fprintln(os.Stderr, err)

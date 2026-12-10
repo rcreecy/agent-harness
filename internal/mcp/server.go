@@ -190,7 +190,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			Arguments map[string]interface{}
 		}{Name: name, Arguments: arguments}
 		switch p.Name {
-		case "coordinator_context", "coordinator_initialize", "coordinator_amend_objective", "coordinator_task_admit", "coordinator_set_concurrency",
+		case "coordinator_context", "coordinator_integration_candidates", "coordinator_initialize", "coordinator_amend_objective", "coordinator_task_admit", "coordinator_set_concurrency",
 			"coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock", "coordinator_reconcile", "coordinator_fill_capacity", "coordinator_provision_reviewer", "coordinator_provision_implementation",
 			"coordinator_workstreams", "coordinator_workstream_create", "coordinator_worker_status", "coordinator_retry_prelaunch", "coordinator_provision_workspace_writer",
 			"coordinator_worker_dispatch_hold", "coordinator_set_worker_dispatch_hold", "coordinator_verify_artifact", "coordinator_verify_and_continue", "coordinator_set_mission_paused",

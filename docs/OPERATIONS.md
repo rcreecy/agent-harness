@@ -98,6 +98,12 @@ Delegate the first removal through the coordinator with `--allow-workspace-clean
 
 To preserve an exact committed deliverable in a retained disposable worktree, use `workspace preserve-candidate` with the observed detached HEAD and custody confirmation. The resulting local ref keeps the commit reachable even if its checkout disappears. The ref covers committed content. Use the workspace preview and keep changed worktrees for separate preservation and integration. [Git update-ref](https://git-scm.com/docs/git-update-ref)
 
+## Verify a combined integration revision
+
+Prepare a pair of preserved candidates that share the exact pinned base of the local integration target. Supply the installed project root and approved Git executable to each `integration` command. The returned candidate ID identifies the exact combined revision. A conflict keeps both original candidates available. Examine the combined revision in an independent verification environment and record its actual result with `integration verify`. The caller supplies an evidence reference and attests that the exact combined revision was checked. Harness does not execute an arbitrary test command in this path. Use a new request after bounded remediation. [Git merge-tree](https://git-scm.com/docs/git-merge-tree)
+
+Use `integration status --id <id> --git <absolute-exe>` to read live target freshness alongside the historical record. After independent verification, promotion requires exclusive control of the repository and linked worktrees while the operation runs. Only unchecked-out branches under `refs/heads/agent-harness/` qualify. If the update is interrupted, repeat the exact promotion inputs to recognize an observed result. If it remains unresolved at the original base, review the target and history under exclusive custody and record the disposition through `integration abandon-promotion --evidence <reference>`. That operation records the decision without writing Git. A new promotion needs its own candidate and verification. [Git update-ref](https://git-scm.com/docs/git-update-ref)
+
 ## Metrics (not goals to optimize at expense of correctness)
 
 - Runnable task stranded past approved reconcile deadline, count and age; denominator eligible tasks.

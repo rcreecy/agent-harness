@@ -67,6 +67,14 @@ func missionCompletionBlockers(tx *sql.Tx, projectID, missionID string) (map[str
 	if retirements != 0 {
 		blockers["unresolved_writer_retirements"] = retirements
 	}
+	var integrations int
+	if err := tx.QueryRow(`SELECT count(*) FROM integration_candidates WHERE project_id=? AND mission_id=? AND state IN ('PENDING','PROMOTING')`,
+		projectID, missionID).Scan(&integrations); err != nil {
+		return nil, err
+	}
+	if integrations != 0 {
+		blockers["unresolved_integration_effects"] = integrations
+	}
 	return blockers, nil
 }
 

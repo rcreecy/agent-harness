@@ -30,6 +30,10 @@ func (s *Server) coordinatorTools() []interface{} {
 		"description": "List recent workstreams in the delegated mission with task counts derived from persisted state.",
 		"inputSchema": objectSchemaRequired(map[string]string{}),
 	})
+	available = append(available, map[string]interface{}{
+		"name": "coordinator_integration_candidates", "description": "Read recent integration candidates and historical dispositions in the delegated mission. Target freshness is unobserved by this inventory.",
+		"inputSchema": objectSchemaRequired(map[string]string{}),
+	})
 	if s.Coordinator.ArtifactGitExecutable != "" && s.PreviewWorkspaceCleanup != nil {
 		available = append(available, map[string]interface{}{
 			"name": "coordinator_workspace_cleanup_preview", "description": "Inspect the current cleanup disposition for one workspace in this mission. Read-only observation. Does not establish writer custody or authorize cleanup.",
@@ -252,6 +256,16 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 	decoder.DisallowUnknownFields()
 	var result any
 	switch name {
+	case "coordinator_integration_candidates":
+		var args struct{}
+		if err := decoder.Decode(&args); err != nil {
+			return nil, errors.New("integration inventory takes no arguments")
+		}
+		items, more, err := s.Store.CoordinatorIntegrationCandidates(grant)
+		if err != nil {
+			return nil, err
+		}
+		result = map[string]any{"candidates": items, "truncated": more, "target_freshness": "UNOBSERVED"}
 	case "coordinator_workspace_cleanup":
 		if !grant.AllowWorkspaceCleanup || s.CleanupWorkspace == nil {
 			return nil, errors.New("workspace cleanup is unavailable on this coordinator connection")

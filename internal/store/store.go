@@ -805,6 +805,14 @@ CREATE TABLE IF NOT EXISTS workspaces (
   UNIQUE(project_id,request_id)
 );
 CREATE INDEX IF NOT EXISTS workspaces_by_project ON workspaces(project_id,created_at,id);
+CREATE TABLE IF NOT EXISTS integration_candidates (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), request_id TEXT NOT NULL,
+  target_ref TEXT NOT NULL, target_revision TEXT NOT NULL, left_workspace TEXT NOT NULL REFERENCES workspaces(id),
+  right_workspace TEXT NOT NULL REFERENCES workspaces(id), left_revision TEXT NOT NULL, right_revision TEXT NOT NULL,
+  candidate_revision TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('PENDING','READY','CONFLICT','REJECTED','VERIFIED','PROMOTING','PROMOTED','STALE','ABANDONED')),
+  evidence TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(project_id,request_id)
+);
+CREATE UNIQUE INDEX IF NOT EXISTS one_open_integration_promotion ON integration_candidates(project_id,target_ref COLLATE NOCASE) WHERE state='PROMOTING';
 CREATE TABLE IF NOT EXISTS workspace_candidates (
   workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id), revision TEXT NOT NULL, git_ref TEXT NOT NULL UNIQUE,
   state TEXT NOT NULL CHECK(state IN ('PENDING','PRESERVED')), created_at TEXT NOT NULL, verified_at TEXT
