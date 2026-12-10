@@ -862,6 +862,8 @@ CREATE TABLE IF NOT EXISTS mission_dispatch_links (
 		{"tasks", "required_role", "TEXT NOT NULL DEFAULT 'coordinator'"},
 		{"tasks", "priority", "INTEGER NOT NULL DEFAULT 0"},
 		{"tasks", "native_required", "INTEGER NOT NULL DEFAULT 0 CHECK(native_required IN (0,1))"},
+		{"writable_worker_retirements", "runtime_socket", "TEXT"},
+		{"writable_worker_retirements", "runtime_profile", "TEXT"},
 		{"evidence", "source", "TEXT NOT NULL DEFAULT 'LEGACY' CHECK(source IN ('LEGACY','WORKER','LOCAL'))"},
 	} {
 		var count int

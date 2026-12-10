@@ -29,7 +29,7 @@ func (s *Store) CoordinatorMissionAvailability(grant CoordinatorGrant) (Coordina
 		Version:               mission.version,
 		PolicyVersion:         mission.PolicyVersion,
 		InitializationPending: grant.InitializeMission && mission.status == missionPendingInitialization,
-		MutationsAvailable:    mission.isOpen(false),
+		MutationsAvailable:    !grant.WriterArchiveRecoveryOnly() && mission.isOpen(false),
 	}, nil
 }
 

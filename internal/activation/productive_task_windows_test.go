@@ -71,7 +71,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 	if os.Getenv(productiveTaskArtifactGit) != "" && !directTrial && preflight != "anonymous" && !writerTrial {
 		t.Fatal("artifact continuation requires anonymous preflight or the direct native approval trial")
 	}
-	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt" && mode != "coordinator-replacement" && mode != "writable-worker") || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
+	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt" && mode != "coordinator-replacement" && mode != "writable-worker" && mode != "writer-archive-recovery") || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("recovery probes require the anonymous artifact preflight")
 	}
 	if os.Getenv(productiveTaskProcess) != "1" {
@@ -115,7 +115,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			"AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE="+profile,
 			"AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX="+os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX"),
 			"AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS="+os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"))
-		if writerTrial || os.Getenv(productiveTaskRecovery) == "writable-worker" {
+		if writerTrial || productiveTaskWritableRecovery() {
 			home, err := os.UserHomeDir()
 			if err != nil || !filepath.IsAbs(home) {
 				t.Fatal("writable worker preflight requires an observed local user profile path")
@@ -239,7 +239,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		artifactRevision, artifactDigest = prepareProductiveArtifact(t, ctx, artifactGit, workspace)
 		coordinatorWorkspace := filepath.Join(manifest.StateRoot, "coordinator-2")
 		trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, coordinatorWorkspace)
-		if os.Getenv(productiveTaskRecovery) == "coordinator-replacement" {
+		if mode := os.Getenv(productiveTaskRecovery); mode == "coordinator-replacement" || mode == "writer-archive-recovery" {
 			replacementWorkspace := filepath.Join(manifest.StateRoot, "coordinator-4")
 			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, replacementWorkspace)
 		}
@@ -255,7 +255,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if productiveTaskAnonymous(preflight) {
 		args = append(args, "-c", `openai_base_url="http://127.0.0.1:0/v1"`, "-c", `chatgpt_base_url="http://127.0.0.1:0/backend-api/"`)
 	}
-	if os.Getenv(productiveTaskRecovery) == "writable-worker" || os.Getenv(productiveTaskWriter) == "1" {
+	if productiveTaskWritableRecovery() || os.Getenv(productiveTaskWriter) == "1" {
 		args = append(args, "-c", `windows.sandbox="mxc"`, "-c", "sandbox_workspace_write.network_access=false",
 			"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true")
 	}
@@ -344,6 +344,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	}
 	if os.Getenv(productiveTaskRecovery) == "writable-worker" {
 		checkNativeCoordinatorWritableWorker(t, ctx, binding, grant, control)
+		return
+	}
+	if os.Getenv(productiveTaskRecovery) == "writer-archive-recovery" {
+		checkNativeWriterArchiveRecovery(t, ctx, harness, binding, grant, control)
 		return
 	}
 	if os.Getenv(productiveTaskWriter) == "1" {

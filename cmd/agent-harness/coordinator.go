@@ -30,6 +30,7 @@ func runCoordinator() error {
 	dispatchCodex := f.String("dispatch-codex", "", "explicitly delegate native dispatch via this approved absolute Codex executable")
 	workerSocket := f.String("worker-socket", "", "explicitly authorize read-only reviewer provisioning via this local runtime socket")
 	writableProfile := f.String("writable-worker-profile", "", "delegate one MXC implementation worker using this private Codex profile")
+	recoverWriterProfile := f.String("recover-writer-profile", "", "reconcile an existing writer archive using this private profile, without native dispatch")
 	amendObjective := f.Bool("allow-objective-amendment", false, "explicitly authorize objective amendments in the selected existing mission")
 	interruptReviewer := f.Bool("allow-reviewer-interruption", false, "explicitly delegate interruption of exact in-progress turns for reviewers provisioned under this private runtime grant")
 	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
@@ -87,6 +88,15 @@ func runCoordinator() error {
 		if *interruptReviewer && (*mission == "" || *workerSocket == "") {
 			return errors.New("reviewer interruption requires an initialized mission and --worker-socket")
 		}
+		if *recoverWriterProfile != "" {
+			if *mission == "" || *workerSocket == "" || *ceiling != 1 || *dispatchCodex != "" || *writableProfile != "" ||
+				*interruptReviewer || *amendObjective || *artifactGit != "" {
+				return errors.New("writer archive recovery requires --mission, --worker-socket and --max-concurrency 1 with no other native or artifact delegation")
+			}
+			if err := activation.ValidateWritableWorkspace(binding.Manifest, *recoverWriterProfile); err != nil {
+				return err
+			}
+		}
 		if *writableProfile != "" {
 			if *mission == "" || *workerSocket == "" || *dispatchCodex == "" || *ceiling != 1 {
 				return errors.New("writable worker delegation requires --mission, --worker-socket, --dispatch-codex and --max-concurrency 1")
@@ -100,7 +110,9 @@ func runCoordinator() error {
 			return err
 		}
 		var grant store.CoordinatorGrant
-		if *writableProfile != "" {
+		if *recoverWriterProfile != "" {
+			grant, err = db.IssueCoordinatorWriterRecoveryGrant(project, *mission, session, *expected, *workerSocket, *recoverWriterProfile)
+		} else if *writableProfile != "" {
 			grant, err = db.IssueCoordinatorWritableWorkerGrant(store.CoordinatorGrant{
 				ProjectID: project, MissionID: *mission, SessionID: session, MaxConcurrency: *ceiling,
 				CodexExecutable: *dispatchCodex, NativeSocket: *workerSocket, ArtifactGitExecutable: *artifactGit,
@@ -217,6 +229,8 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			server.RetireUnusedWriter = func(reservationID string) (any, error) {
 				return activation.RetireUnusedWritableWorker(binding, grant, reservationID)
 			}
+		}
+		if grant.CodexExecutable != "" && grant.WritableCodexProfile != "" {
 			server.ProvisionImplementation = func(requestID string) (store.NativeWorkerReservation, error) {
 				current, err := activation.BindCoordinator(root)
 				if err != nil {
@@ -269,6 +283,8 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			}
 			return activation.InspectDelegatedWorker(current, grant, reservationID)
 		}
+	}
+	if grant.NativeSocket != "" && !grant.WriterArchiveRecoveryOnly() {
 		server.RetireReviewer = func(reservationID string) (any, error) {
 			current, err := activation.BindCoordinator(root)
 			if err != nil {

@@ -47,6 +47,8 @@ For an existing mission with operator-admitted `COMMITTED_ARTIFACT` tasks, add `
 
 Run `coordinator status --project-root <project-root>` during maintenance to read the current grant version. Approving a replacement retires the old coordinator's enrollment and revokes its grant. Stop any recurring wake and reconcile recorded canaries before replacement. Read the new grant version after approval and grant the replacement access to the existing mission. Use its returned workspace for a fresh chat. Repeat native activation checks for the replacement before enabling dispatch.
 
+An unfinished unused-writer archive can be recovered before enabling dispatch. With an operator-granted archive recovery workspace, use `coordinator_context` to discover the recorded reservation and ask the coordinator to verify its native archive. A verified archive releases the checkout. Unconfirmed readback leaves it fenced. [Writer recovery procedure](OPERATIONS.md#reconcile-and-resume-an-activated-instance)
+
 ## Initialization prompt
 
 ```text
@@ -113,6 +115,7 @@ requires intervention and what evidence would resolve the gap.
 - “Reconcile the mission once and tell me which eligible task was submitted, if any.”
 - “Check the failed submission and retry it once if Codex never started the queue process.” The same-assignment retry requires the exact recorded pre-launch failure and a current bound native dispatch grant.
 - “I’m replacing the coordinator. Reconstruct our progress from Agent Harness and tell me what you can confirm.”
+- “Check whether the previous coordinator’s writer archive finished. Confirm the checkout was released only if Codex can verify the archive.”
 - “Pause this mission after the current assignments and show which workers are still active.” This requires the native dispatch grant. Use the emergency instance pause for a project-wide stop. [Pause and recovery](OPERATIONS.md)
 - “Resume this mission and reconcile once. Report the first eligible assignment and any remaining holds.” Resume and fresh reconciliation use the current mission version and dispatch authority.
 

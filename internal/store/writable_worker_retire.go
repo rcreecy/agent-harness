@@ -55,8 +55,9 @@ func (s *Store) ReserveUnusedWriterRetirementWithLockHeld(grant CoordinatorGrant
 	if err := requireUnusedWriterRetirement(tx, grant, worker); err != nil {
 		return false, err
 	}
-	result, err := tx.Exec(`INSERT INTO writable_worker_retirements(reservation_id,requested_at) VALUES(?,?) ON CONFLICT DO NOTHING`,
-		worker.ID, time.Now().UTC().Format(time.RFC3339Nano))
+	result, err := tx.Exec(`INSERT INTO writable_worker_retirements(reservation_id,requested_at,runtime_socket,runtime_profile)
+		VALUES(?,?,?,?) ON CONFLICT DO NOTHING`,
+		worker.ID, time.Now().UTC().Format(time.RFC3339Nano), grant.NativeSocket, grant.WritableCodexProfile)
 	if err != nil {
 		return false, err
 	}
@@ -64,18 +65,45 @@ func (s *Store) ReserveUnusedWriterRetirementWithLockHeld(grant CoordinatorGrant
 	if err != nil {
 		return false, err
 	}
+	if changed == 0 {
+		// A pre-upgrade reservation can only learn its runtime from the
+		// still-current original grant checked above.
+		if _, err := tx.Exec(`UPDATE writable_worker_retirements SET runtime_socket=?,runtime_profile=?
+			WHERE reservation_id=? AND finished_at IS NULL AND runtime_socket IS NULL AND runtime_profile IS NULL`,
+			grant.NativeSocket, grant.WritableCodexProfile, worker.ID); err != nil {
+			return false, err
+		}
+	}
 	return changed == 1, tx.Commit()
 }
 
 // FinishUnusedWriterRetirementWithLockHeld is called only after the native
 // archive and unloaded state have been read back from the bound profile.
 func (s *Store) FinishUnusedWriterRetirementWithLockHeld(grant CoordinatorGrant, worker NativeWorkerReservation) error {
+	return s.finishUnusedWriterRetirement(grant, worker, false)
+}
+
+// FinishRecoveredWriterRetirementWithLockHeld settles a prior grant's exact
+// reservation after native readback. It cannot authorize an archive request.
+func (s *Store) FinishRecoveredWriterRetirementWithLockHeld(grant CoordinatorGrant, worker NativeWorkerReservation) error {
+	return s.finishUnusedWriterRetirement(grant, worker, true)
+}
+
+func (s *Store) finishUnusedWriterRetirement(grant CoordinatorGrant, worker NativeWorkerReservation, recovery bool) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	if err := requireUnusedWriterRetirement(tx, grant, worker); err != nil {
+	if recovery {
+		current, finished, err := readRecoverableWriterRetirement(tx, grant, worker.ID)
+		if err != nil {
+			return err
+		}
+		if finished || current != worker {
+			return errors.New("writer archive recovery reservation changed")
+		}
+	} else if err := requireUnusedWriterRetirement(tx, grant, worker); err != nil {
 		return err
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
@@ -99,14 +127,75 @@ func (s *Store) FinishUnusedWriterRetirementWithLockHeld(grant CoordinatorGrant,
 	if err := recordNativeWorkerEvent(tx, worker, "NATIVE_UNUSED_WRITER_ARCHIVED"); err != nil {
 		return err
 	}
+	if recovery {
+		if err := insertMissionEvent(tx, grant.MissionID, "NATIVE_WRITER_ARCHIVE_RECOVERED", map[string]any{
+			"project_id": grant.ProjectID, "reservation_id": worker.ID, "native_session_id": worker.NativeSessionID,
+			"original_grant_version": worker.GrantVersion, "grant_version": grant.Version, "coordinator_session_id": grant.SessionID,
+		}); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+// CoordinatorRecoverableWriterRetirement returns the original reservation only
+// to a current writable grant for the same mission and pinned native runtime.
+// An empty ID discovers the single fenced unfinished reservation.
+func (s *Store) CoordinatorRecoverableWriterRetirement(grant CoordinatorGrant, reservationID string) (NativeWorkerReservation, bool, error) {
+	if reservationID != "" {
+		if err := validateCoordinatorIdentifier("reservation", reservationID); err != nil {
+			return NativeWorkerReservation{}, false, err
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return NativeWorkerReservation{}, false, err
+	}
+	defer tx.Rollback()
+	return readRecoverableWriterRetirement(tx, grant, reservationID)
+}
+
+func readRecoverableWriterRetirement(tx *sql.Tx, grant CoordinatorGrant, reservationID string) (NativeWorkerReservation, bool, error) {
+	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+		return NativeWorkerReservation{}, false, err
+	}
+	if !validWritableRuntimeGrant(grant) {
+		return NativeWorkerReservation{}, false, errors.New("writer archive recovery requires a current writable grant")
+	}
+	id, finished, err := findRecoverableWriterRetirement(tx, grant, reservationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return NativeWorkerReservation{}, false, nil
+	}
+	if err != nil {
+		return NativeWorkerReservation{}, false, err
+	}
+	worker, err := readNativeWorker(tx.QueryRow(`SELECT `+nativeWorkerColumns+` FROM native_worker_provisions WHERE id=?`, id))
+	return worker, finished, err
+}
+
+func findRecoverableWriterRetirement(tx *sql.Tx, grant CoordinatorGrant, reservationID string) (id string, finished bool, err error) {
+	err = tx.QueryRow(`SELECT p.id,r.finished_at IS NOT NULL FROM native_worker_provisions p
+		JOIN writable_worker_retirements r ON r.reservation_id=p.id
+		JOIN sessions s ON s.id=p.native_session_id AND s.project_id=p.project_id AND s.role=p.role
+		WHERE p.project_id=?1 AND p.mission_id=?2 AND p.grant_version<?3 AND p.role='implementation' AND p.state='OBSERVED'
+		AND r.runtime_socket=?4 AND r.runtime_profile=?5
+		AND (p.id=?6 OR (?6='' AND r.finished_at IS NULL))
+		AND ((r.finished_at IS NOT NULL AND s.status='RETIRED') OR (
+			r.finished_at IS NULL AND s.status='ENROLLED'
+			AND EXISTS(SELECT 1 FROM writable_worker_fences f WHERE f.project_id=p.project_id AND f.reservation_id=p.id)
+			AND NOT EXISTS(SELECT 1 FROM assignments a WHERE a.session_id=s.id)
+			AND `+noUnresolvedNativeInterruptForRoute+` AND `+noUnresolvedNativeGoalForRoute+`))`,
+		grant.ProjectID, grant.MissionID, grant.Version, grant.NativeSocket, grant.WritableCodexProfile, reservationID).Scan(&id, &finished)
+	return id, finished, err
 }
 
 func requireUnusedWriterRetirement(tx *sql.Tx, grant CoordinatorGrant, worker NativeWorkerReservation) error {
 	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
 		return err
 	}
-	if grant.WritableCodexProfile == "" || worker.Role != core.RoleImplementation || worker.State != NativeWorkerObserved ||
+	if grant.WritableCodexProfile == "" || grant.CodexExecutable == "" || worker.Role != core.RoleImplementation || worker.State != NativeWorkerObserved ||
 		worker.ProjectID != grant.ProjectID || worker.MissionID != grant.MissionID || worker.GrantVersion != grant.Version ||
 		worker.CoordinatorSessionID != grant.SessionID {
 		return errors.New("writer retirement requires the exact current writable allocation")

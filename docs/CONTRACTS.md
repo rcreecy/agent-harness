@@ -66,6 +66,7 @@ Use protocol-compatible names such as `mission_get` (not arbitrary punctuation) 
 | `coordinator_worker_dispatch_hold` | Read, explicit private dispatch delegation | Current provisioning reservation ID for an enrolled reviewer or the grant's isolated writer. Returns durable hold state and version. |
 | `coordinator_set_worker_dispatch_hold` | Mutate, explicit private dispatch delegation | Reservation ID, expected hold version and `held` boolean. A hold fences fresh claims and prelaunch retries without changing current assignment ownership or native execution. |
 | `coordinator_retire_reviewer` | Mutate, explicit private runtime delegation | Reservation ID from the current grant. Requires the exact idle reviewer, paused or absent Goal, confirmed latest-turn disposition, and settled assignment and native effects. Records Harness enrollment retirement once. Codex retains the native chat. |
+| `coordinator_retire_unused_writer` | Mutate, explicit writable grant or archive recovery grant | Provisioning reservation ID. A writable dispatch grant can archive its exact writer with no assignment or turn history. A replacement grant can read back a pending archive discovered in `coordinator_context` for the original profile and socket. Only verified archive releases the checkout. Recovery never submits a native archive. |
 | `mission_get` | Read | project/mission ID -> versioned contract, constraints, concise state |
 | `task_get` | Read | task ID -> gates, ownership, checkpoint, blockers |
 | `status_get` | Read | project ID -> compact status and confidence |

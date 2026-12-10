@@ -65,7 +65,7 @@ func readCoordinatorGrant(db interface {
 		validateCoordinatorIdentifier("mission", grant.MissionID) != nil || validateCoordinatorIdentifier("session", grant.SessionID) != nil ||
 		(grant.InitializeMission && grant.AllowObjectiveAmendment) ||
 		(grant.AllowReviewerInterrupt && grant.NativeSocket == "") ||
-		(grant.WritableCodexProfile != "" && !validWritableWorkerGrant(grant)) ||
+		(grant.WritableCodexProfile != "" && !validWritableRuntimeGrant(grant)) ||
 		(grant.CodexExecutable != "" && (grant.InitializeMission || len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) ||
 		(grant.NativeSocket != "" && (grant.InitializeMission || len(grant.NativeSocket) > 4096 || !filepath.IsAbs(grant.NativeSocket))) ||
 		(grant.ArtifactGitExecutable != "" && (grant.InitializeMission || len(grant.ArtifactGitExecutable) > 4096 || !filepath.IsAbs(grant.ArtifactGitExecutable))) {
@@ -121,15 +121,27 @@ func (s *Store) IssueCoordinatorReviewerInterruptGrant(grant CoordinatorGrant, e
 }
 
 func (s *Store) IssueCoordinatorWritableWorkerGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
-	if !validWritableWorkerGrant(grant) {
+	if !validWritableRuntimeGrant(grant) || grant.CodexExecutable == "" {
 		return CoordinatorGrant{}, errors.New("writable worker delegation requires an initialized mission, a private socket and profile, native dispatch and a concurrency ceiling of one")
 	}
 	return s.issueCoordinatorGrant(grant, expectedVersion)
 }
 
-func validWritableWorkerGrant(grant CoordinatorGrant) bool {
-	return !grant.InitializeMission && grant.NativeSocket != "" && grant.CodexExecutable != "" && grant.MaxConcurrency == 1 &&
+func (s *Store) IssueCoordinatorWriterRecoveryGrant(projectID, missionID, sessionID string, expectedVersion int, socket, profile string) (CoordinatorGrant, error) {
+	grant := CoordinatorGrant{ProjectID: projectID, MissionID: missionID, SessionID: sessionID, MaxConcurrency: 1, NativeSocket: socket, WritableCodexProfile: profile}
+	if !validWritableRuntimeGrant(grant) {
+		return CoordinatorGrant{}, errors.New("writer archive recovery requires an initialized mission and its private socket and profile")
+	}
+	return s.issueCoordinatorGrant(grant, expectedVersion)
+}
+
+func validWritableRuntimeGrant(grant CoordinatorGrant) bool {
+	return !grant.InitializeMission && grant.NativeSocket != "" && grant.MaxConcurrency == 1 &&
 		len(grant.WritableCodexProfile) <= 4096 && filepath.IsAbs(grant.WritableCodexProfile)
+}
+
+func (g CoordinatorGrant) WriterArchiveRecoveryOnly() bool {
+	return g.WritableCodexProfile != "" && g.CodexExecutable == ""
 }
 
 func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
@@ -174,7 +186,15 @@ func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion in
 		if err != nil {
 			return err
 		}
-		if !mission.isOpen(grant.InitializeMission) {
+		if grant.WriterArchiveRecoveryOnly() {
+			id, _, err := findRecoverableWriterRetirement(tx, grant, "")
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if id == "" {
+				return errors.New("writer archive recovery requires an unfinished archive in the exact delegated runtime")
+			}
+		} else if !mission.isOpen(grant.InitializeMission) {
 			return errors.New("coordinator grant requires an open mission")
 		}
 		if grant.CodexExecutable != "" {
@@ -269,7 +289,7 @@ func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason stri
 		"objective_amendment_delegated":    grant.Active && grant.AllowObjectiveAmendment,
 		"artifact_verification_delegated":  grant.Active && grant.ArtifactGitExecutable != "",
 		"reviewer_interruption_delegated":  grant.Active && grant.AllowReviewerInterrupt,
-		"writable_worker_delegated":        grant.Active && grant.WritableCodexProfile != "",
+		"writable_worker_delegated":        grant.Active && grant.WritableCodexProfile != "" && grant.CodexExecutable != "",
 	})
 }
 
@@ -296,6 +316,9 @@ func requireCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant) (core.Mission, 
 	mission, err := requireCoordinatorGrantBinding(tx, grant)
 	if err != nil {
 		return core.Mission{}, err
+	}
+	if grant.WriterArchiveRecoveryOnly() {
+		return core.Mission{}, errors.New("writer archive recovery grant does not authorize mission mutations")
 	}
 	if !mission.isOpen(false) {
 		return core.Mission{}, errors.New("coordinator operation requires an initialized open mission")

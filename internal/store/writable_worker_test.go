@@ -10,6 +10,91 @@ import (
 	"agent-harness/internal/nativequeue"
 )
 
+func TestWriterArchiveRecoveryBindingAndLegacyReservation(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	opted := f.grant
+	opted.MaxConcurrency = 1
+	opted.WritableCodexProfile = filepath.Join(t.TempDir(), "profile")
+	f.grant = issueNativeWorkerFixture(t, f.db, opted)
+	writer := f.provision(t, "writer", "c2345678-abcd-7abc-8abc-123456789abc", core.RoleImplementation)
+	if err := f.db.WithDispatchLock(func() error {
+		_, err := f.db.ReserveUnusedWriterRetirementWithLockHeld(f.grant, writer)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recovery := f.grant
+	recovery.CodexExecutable = ""
+	recovery.Version++
+	recovery.SessionID = "replacement"
+	if err := f.db.EnrollSessionForProject(recovery.SessionID, recovery.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	setGrant := func(grant CoordinatorGrant) {
+		t.Helper()
+		tx, err := f.db.db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if err := writeCoordinatorGrant(tx, grant, "COORDINATOR_GRANT_ISSUED", "fixture"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wrongRuntime := recovery
+	wrongRuntime.WritableCodexProfile = filepath.Join(t.TempDir(), "different-profile")
+	setGrant(wrongRuntime)
+	if got, _, err := f.db.CoordinatorRecoverableWriterRetirement(wrongRuntime, writer.ID); err != nil || got.ID != "" {
+		t.Fatalf("incorrect runtime saw another archive: %+v, %v", got, err)
+	}
+	setGrant(recovery)
+	if _, _, err := f.db.CoordinatorRecoverableWriterRetirement(f.grant, writer.ID); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("stale grant saw previous archive: %v", err)
+	}
+	if got, finished, err := f.db.CoordinatorRecoverableWriterRetirement(recovery, ""); err != nil || got.ID != writer.ID || finished {
+		t.Fatalf("recovery did not discover the exact archive: %+v, %t, %v", got, finished, err)
+	}
+	if _, err := f.db.ReserveNativeWorker(recovery, "not-a-retirement", core.RoleReviewer); err == nil {
+		t.Fatal("recovery grant provisioned a reviewer")
+	}
+	if _, err := f.db.CoordinatorAdmitTask(recovery, "not-planning", "Do not admit this task", "TEST", core.RoleReviewer, nil); err == nil {
+		t.Fatal("recovery grant admitted a task")
+	}
+	for _, column := range []string{"runtime_socket", "runtime_profile"} {
+		if _, err := f.db.db.Exec(`ALTER TABLE writable_worker_retirements DROP COLUMN ` + column); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.reopen(t)
+	if got, _, err := f.db.CoordinatorRecoverableWriterRetirement(recovery, ""); err != nil || got.ID != "" {
+		t.Fatalf("recovery trusted a migrated archive without a runtime pin: %+v, %v", got, err)
+	}
+	if fenced, err := f.db.WritableWorkerFenceExists(recovery.ProjectID); err != nil || !fenced {
+		t.Fatalf("legacy archive lost its checkout fence: %v, %v", fenced, err)
+	}
+	if _, err := f.db.IssueCoordinatorWriterRecoveryGrant(recovery.ProjectID, recovery.MissionID, recovery.SessionID, recovery.Version,
+		recovery.NativeSocket, recovery.WritableCodexProfile); err == nil || !strings.Contains(err.Error(), "unfinished archive") {
+		t.Fatalf("operator could issue a recovery grant without a pinned archive: %v", err)
+	}
+	setGrant(f.grant)
+	if err := f.db.WithDispatchLock(func() error {
+		fresh, err := f.db.ReserveUnusedWriterRetirementWithLockHeld(f.grant, writer)
+		if fresh || err != nil {
+			t.Fatalf("original replay acquired another archive attempt: %v, %v", fresh, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	setGrant(recovery)
+	if got, finished, err := f.db.CoordinatorRecoverableWriterRetirement(recovery, ""); err != nil || got.ID != writer.ID || finished {
+		t.Fatalf("original replay did not pin the legacy archive: %+v, %t, %v", got, finished, err)
+	}
+}
+
 func TestUnconfirmedWriterRetirementBlocksCompletionAndResume(t *testing.T) {
 	f := newWorkerHoldFixture(t)
 	const session = "coordinator"

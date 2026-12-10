@@ -46,7 +46,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	if s.Coordinator.WritableCodexProfile != "" && s.RetireUnusedWriter != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_retire_unused_writer",
-			"description": "Archive the exact implementation worker with no assignment or turn history and release its checkout fence after native readback. An uncertain archive keeps the fence. Calling again reads back the same attempt.",
+			"description": "Archive the exact unused implementation worker allocated under this grant. For a listed recoverable_writer_retirement, read back an existing archive without resending it. Verified archive releases the checkout fence.",
 			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
 		})
 	}
@@ -173,7 +173,7 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string"}, "request_id"),
 		})
 	}
-	if s.Coordinator.WritableCodexProfile != "" && s.ProvisionImplementation != nil {
+	if s.Coordinator.WritableCodexProfile != "" && s.Coordinator.CodexExecutable != "" && s.ProvisionImplementation != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_provision_implementation",
 			"description": "Prepare the explicitly delegated implementation worker in the installed isolated checkout. Requires a ready bound MXC runtime. Starts idle with a paused Goal. Use the same request ID after a lost reply.",
@@ -207,20 +207,21 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		context := map[string]any{
 			"project_id": grant.ProjectID, "mission_id": grant.MissionID, "grant_version": grant.Version,
 			"available": available, "max_concurrency": grant.MaxConcurrency, "authority_source": "operator_delegated_workspace",
-			"initialization_pending":             available && mission.InitializationPending,
-			"mutations_available":                available && mission.MutationsAvailable,
-			"dispatch_delegated":                 dispatchDelegated,
-			"mission_pause_delegated":            dispatchDelegated,
-			"mission_dispatch_paused":            available && mission.State == core.MissionPaused,
-			"reviewer_provisioning_delegated":    available && mission.MutationsAvailable && grant.NativeSocket != "" && s.ProvisionReviewer != nil,
-			"writable_worker_delegated":          available && mission.MutationsAvailable && grant.WritableCodexProfile != "" && s.ProvisionImplementation != nil,
-			"worker_status_available":            available && grant.NativeSocket != "" && s.InspectWorker != nil,
-			"reviewer_retirement_delegated":      available && grant.NativeSocket != "" && s.RetireReviewer != nil,
-			"unused_writer_retirement_delegated": available && grant.WritableCodexProfile != "" && s.RetireUnusedWriter != nil,
-			"reviewer_interruption_delegated":    available && mission.MutationsAvailable && grant.AllowReviewerInterrupt && s.InterruptReviewer != nil,
-			"worker_dispatch_hold_delegated":     available && mission.MutationsAvailable && grant.NativeSocket != "" && grant.CodexExecutable != "",
-			"objective_amendment_delegated":      available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
-			"artifact_verification_delegated":    artifactVerificationDelegated,
+			"initialization_pending":               available && mission.InitializationPending,
+			"mutations_available":                  available && mission.MutationsAvailable,
+			"dispatch_delegated":                   dispatchDelegated,
+			"mission_pause_delegated":              dispatchDelegated,
+			"mission_dispatch_paused":              available && mission.State == core.MissionPaused,
+			"reviewer_provisioning_delegated":      available && mission.MutationsAvailable && grant.NativeSocket != "" && s.ProvisionReviewer != nil,
+			"writable_worker_delegated":            available && mission.MutationsAvailable && grant.WritableCodexProfile != "" && grant.CodexExecutable != "" && s.ProvisionImplementation != nil,
+			"worker_status_available":              available && grant.NativeSocket != "" && s.InspectWorker != nil,
+			"reviewer_retirement_delegated":        available && grant.NativeSocket != "" && s.RetireReviewer != nil,
+			"unused_writer_retirement_delegated":   available && grant.WritableCodexProfile != "" && grant.CodexExecutable != "" && s.RetireUnusedWriter != nil,
+			"writer_retirement_recovery_delegated": available && grant.WritableCodexProfile != "" && s.RetireUnusedWriter != nil,
+			"reviewer_interruption_delegated":      available && mission.MutationsAvailable && grant.AllowReviewerInterrupt && s.InterruptReviewer != nil,
+			"worker_dispatch_hold_delegated":       available && mission.MutationsAvailable && grant.NativeSocket != "" && grant.CodexExecutable != "",
+			"objective_amendment_delegated":        available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
+			"artifact_verification_delegated":      artifactVerificationDelegated,
 		}
 		if available {
 			context["mission_state"] = mission.State
@@ -254,6 +255,14 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 				context["worker_requests_status"] = "UNKNOWN"
 			} else if len(requests) > 0 {
 				context["recent_worker_requests"] = requests
+			}
+			if grant.WritableCodexProfile != "" && s.RetireUnusedWriter != nil {
+				worker, _, err := s.Store.CoordinatorRecoverableWriterRetirement(grant, "")
+				if err != nil {
+					context["writer_retirement_recovery_status"] = "UNKNOWN"
+				} else if worker.ID != "" {
+					context["recoverable_writer_retirement"] = worker
+				}
 			}
 			if mission.MutationsAvailable && grant.CodexExecutable != "" && grant.NativeSocket != "" && s.RetryDirective != nil {
 				failures, err := s.Store.CoordinatorDefiniteDirectiveFailures(grant)

@@ -24,6 +24,11 @@ import (
 
 const productiveArtifactPath = "review-fixture.txt"
 
+func productiveTaskWritableRecovery() bool {
+	mode := os.Getenv(productiveTaskRecovery)
+	return mode == "writable-worker" || mode == "writer-archive-recovery"
+}
+
 func checkProductiveWriterHandoff(t *testing.T, ctx context.Context, socket, profile string, binding CoordinatorBinding,
 	grant store.CoordinatorGrant, control, observer *productiveTaskObserver,
 ) {
@@ -242,6 +247,132 @@ func checkNativeCoordinatorWritableWorker(t *testing.T, ctx context.Context, bin
 	}
 	t.Logf("native MCP provisioned writer %s at reservation %s and queued %s for one durable assignment %s", worker.NativeSessionID, worker.ID, queue, assignment.ID)
 	t.Logf("native MCP held writer %s, observed WAIT, and released its hold at version %d before the single queue submission", worker.NativeSessionID, hold.Version)
+}
+
+func checkNativeWriterArchiveRecovery(t *testing.T, ctx context.Context, harness string, binding CoordinatorBinding,
+	grant store.CoordinatorGrant, prior *productiveTaskObserver,
+) {
+	t.Helper()
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	_, task, err := db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "Complete the disposable cleanup fixture", "TEST", core.RoleCoordinator, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := db.ClaimIdempotentForProject(task.ID, grant.ProjectID, grant.SessionID, task.Version, "fixture-claim")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Checkpoint(a, "fixture handoff"); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := db.SubmitEvidence(a, "TEST", "OBSERVED", "sha256:fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Accept(a, evidence); err != nil {
+		t.Fatal(err)
+	}
+	var writer store.NativeWorkerReservation
+	if err := callProductiveCoordinator(ctx, prior, "coordinator_provision_implementation", map[string]string{"request_id": "archive-recovery-writer"}, &writer); err != nil ||
+		writer.State != store.NativeWorkerObserved {
+		t.Fatalf("native writer provisioning: %+v, %v", writer, err)
+	}
+	complete, err := db.ContinueMission(grant.ProjectID, grant.MissionID, "archive-cleanup-after-completion")
+	if err != nil || complete["mission_state"] != core.MissionCompleted {
+		t.Fatalf("mission did not enter completed cleanup: %+v, %v", complete, err)
+	}
+	// Inject a crash after reservation and before SQLite finalization.
+	if err := db.WithDispatchLock(func() error {
+		fresh, err := db.ReserveUnusedWriterRetirementWithLockHeld(grant, writer)
+		if err != nil || !fresh {
+			return fmt.Errorf("archive reservation: fresh=%t, %w", fresh, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	native, err := nativecontrol.ProvisionPaused(ctx, grant.NativeSocket, binding.Manifest.ProjectRoot)
+	if err != nil || native.State != nativecontrol.Observed || native.ThreadID == grant.SessionID || native.ThreadID == writer.NativeSessionID {
+		t.Fatalf("replacement coordinator identity: %+v, %v", native, err)
+	}
+	enrollment, err := SelfEnroll(binding.Manifest, native.ThreadID, core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Approve(binding.Manifest, enrollment.Code); err != nil {
+		t.Fatal(err)
+	}
+	args := map[string]string{"reservation_id": writer.ID}
+	var status WorkerStatus
+	if err := callProductiveCoordinator(ctx, prior, "coordinator_retire_unused_writer", args, &status); err == nil {
+		t.Fatal("revoked coordinator retained archive authority")
+	}
+	cmd := exec.CommandContext(ctx, harness, "coordinator", "enable", "--project-root", binding.Manifest.ProjectRoot, "--mission", grant.MissionID,
+		"--expected-version", fmt.Sprint(grant.Version+1), "--max-concurrency", "1",
+		"--worker-socket", grant.NativeSocket, "--recover-writer-profile", grant.WritableCodexProfile, "--confirm")
+	cmd.Dir = binding.Manifest.ProjectRoot
+	output, err := cmd.Output()
+	var issued struct {
+		Grant     store.CoordinatorGrant
+		Workspace string `json:"coordinator_workspace"`
+	}
+	if err != nil || json.Unmarshal(output, &issued) != nil || issued.Grant.Version != grant.Version+2 || issued.Grant.SessionID != native.ThreadID ||
+		issued.Grant.CodexExecutable != "" {
+		if exit, ok := err.(*exec.ExitError); ok {
+			t.Logf("replacement grant command: %.2048s", exit.Stderr)
+		}
+		t.Fatalf("replacement writable grant was not issued: %v", err)
+	}
+	fresh := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, issued.Workspace, true)
+	var view struct {
+		Retirement        store.NativeWorkerReservation `json:"recoverable_writer_retirement"`
+		RecoveryDelegated bool                          `json:"writer_retirement_recovery_delegated"`
+		Dispatch          bool                          `json:"dispatch_delegated"`
+		ProvisionWriter   bool                          `json:"writable_worker_delegated"`
+		ProvisionReviewer bool                          `json:"reviewer_provisioning_delegated"`
+		MissionState      string                        `json:"mission_state"`
+		Mutations         bool                          `json:"mutations_available"`
+	}
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_context", map[string]string{}, &view); err != nil ||
+		view.Retirement.ID != writer.ID || !view.RecoveryDelegated || view.Dispatch || view.ProvisionWriter || view.ProvisionReviewer ||
+		view.MissionState != core.MissionCompleted || view.Mutations {
+		t.Fatalf("replacement did not discover the pending archive: %+v, %v", view, err)
+	}
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_retire_unused_writer", args, &status); err != nil ||
+		status.Observation == nil || status.Observation.Reason != "prior_archive_attempt_unconfirmed" || status.Enrollment != core.SessionEnrolled {
+		t.Fatalf("replacement attempted a new archive or misreported the pending effect: %+v, %v", status, err)
+	}
+	if fenced, err := db.WritableWorkerFenceExists(grant.ProjectID); err != nil || !fenced {
+		t.Fatalf("writer checkout lost its fence without native proof: %v, %v", fenced, err)
+	}
+	for _, tool := range []string{"coordinator_reconcile", "coordinator_provision_implementation", "coordinator_provision_reviewer"} {
+		if err := callProductiveCoordinator(ctx, fresh, tool, map[string]string{"request_id": "recovery-has-no-execution"}, nil); err == nil {
+			t.Fatalf("archive recovery grant authorized %s", tool)
+		}
+	}
+	// Supply the one native effect separately to emulate an archive that
+	// committed before the original process lost its result.
+	observed, err := nativecontrol.ArchiveUnusedWritableWorker(ctx, grant.NativeSocket, binding.Manifest.ProjectRoot,
+		grant.WritableCodexProfile, writer.NativeSessionID, func() (bool, error) { return true, nil })
+	if err != nil || observed.State != nativecontrol.Observed {
+		t.Fatalf("native archive fixture: %+v, %v", observed, err)
+	}
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_retire_unused_writer", args, &status); err != nil ||
+		status.Execution != "OBSERVED_ARCHIVED" || status.Enrollment != core.SessionRetired || status.Provision.ID != writer.ID {
+		t.Fatalf("replacement failed to settle the exact native archive: %+v, %v", status, err)
+	}
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_retire_unused_writer", args, &status); err != nil || status.Execution != "ARCHIVE_RECORDED" {
+		t.Fatalf("replacement archive replay: %+v, %v", status, err)
+	}
+	if fenced, err := db.WritableWorkerFenceExists(grant.ProjectID); err != nil || fenced {
+		t.Fatalf("verified archive did not release checkout: %v, %v", fenced, err)
+	}
+	t.Logf("replacement %s discovered archive %s for writer %s; unconfirmed readback retained the fence, verified archive released it, and replay returned ARCHIVE_RECORDED",
+		native.ThreadID, writer.ID, writer.NativeSessionID)
 }
 
 func checkNativeCoordinatorReplacement(t *testing.T, ctx context.Context, socket, profile, harness string, binding CoordinatorBinding,
@@ -551,7 +682,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		args = append(args, "--allow-reviewer-interruption")
 	}
 	writerProfile := ""
-	if os.Getenv(productiveTaskRecovery) == "writable-worker" || os.Getenv(productiveTaskWriter) == "1" {
+	if productiveTaskWritableRecovery() || os.Getenv(productiveTaskWriter) == "1" {
 		writerProfile = os.Getenv("CODEX_HOME")
 		args = append(args, "--writable-worker-profile", writerProfile)
 	}
