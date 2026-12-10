@@ -387,7 +387,7 @@ func inspectWorkspaceCleanupAgainst(g committedArtifactGit, w store.Workspace, p
 	if (w.State == "CLEANUP_PENDING" || w.State == "CLEANUP_RETRY") && !found && errors.Is(directoryErr, os.ErrNotExist) && errors.Is(adminErr, os.ErrNotExist) {
 		return "ABSENT_CONFIRMED", nil
 	}
-	if directoryErr != nil || !found || !reg.Detached || reg.Head != w.BaseRevision ||
+	if directoryErr != nil || !found || !reg.Detached || (reg.Head != w.BaseRevision && (preservedRevision == "" || reg.Head != preservedRevision)) ||
 		(reg.Lock != workspaceLock(w) && (w.State == "READY" || reg.Lock != "")) {
 		return "REGISTRATION_MISSING_OR_CHANGED", nil
 	}
@@ -399,13 +399,13 @@ func inspectWorkspaceCleanupAgainst(g committedArtifactGit, w store.Workspace, p
 	if err != nil || owner != workspaceLock(w) {
 		return "OWNERSHIP_MARKER_MISSING_OR_CHANGED", nil
 	}
-	if err := verifyPristineWorkspaceAdmin(filepath.Join(g.root, ".git", "worktrees", admin), w.BaseRevision); err != nil {
+	if err := g.verifyWorkspaceCleanupAdmin(filepath.Join(g.root, ".git", "worktrees", admin), w.BaseRevision, reg.Head); err != nil {
 		return "UNPRESERVED_ADMINISTRATIVE_STATE", nil
 	}
 	// Inspect the index without asking Git to enter a nested worktree. The
 	// raw inventory below classifies tracked, untracked and ignored bytes.
 	staged, err := g.scopedGit(w.Directory, "", admin, nil, 1<<20, "diff-index", "--cached", "--raw", "-z",
-		"--no-ext-diff", "--no-textconv", "--ignore-submodules=none", w.BaseRevision, "--")
+		"--no-ext-diff", "--no-textconv", "--ignore-submodules=none", reg.Head, "--")
 	if err != nil {
 		return "", err
 	}

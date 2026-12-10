@@ -104,19 +104,12 @@ func (g committedArtifactGit) buildArtifactCandidate(target store.CommittedArtif
 	if fmt.Sprintf("%x", sha256.Sum256(content)) != target.ExpectedSHA256 {
 		return store.CommittedArtifactObservation{}, errors.New("working artifact does not match the immutable SHA-256")
 	}
-	baseEntry, err := g.read(1024, "ls-tree", "-z", "--full-tree", base, "--", target.Path)
+	mode, err := g.artifactFileMode(base, target.Path)
 	if err != nil {
 		return store.CommittedArtifactObservation{}, err
 	}
-	mode := "100644"
-	if len(baseEntry) != 0 {
-		metadata, path, ok := bytes.Cut(baseEntry, []byte{'\t'})
-		fields := strings.Fields(string(metadata))
-		if !ok || string(path) != target.Path+"\x00" || len(fields) != 3 ||
-			(fields[0] != "100644" && fields[0] != "100755") || fields[1] != "blob" {
-			return store.CommittedArtifactObservation{}, errors.New("candidate can only create or update a regular Git file")
-		}
-		mode = fields[0]
+	if mode == "" {
+		mode = "100644"
 	}
 	dir, err := os.MkdirTemp(stateRoot, "artifact-index-")
 	if err != nil {
@@ -159,17 +152,54 @@ func (g committedArtifactGit) buildArtifactCandidate(target store.CommittedArtif
 	return g.verifyArtifactCandidate(target, base, candidate)
 }
 
+func (g committedArtifactGit) artifactFileMode(revision, path string) (string, error) {
+	entry, err := g.read(1024, "ls-tree", "-z", "--full-tree", revision, "--", path)
+	if err != nil || len(entry) == 0 {
+		return "", err
+	}
+	metadata, foundPath, ok := bytes.Cut(entry, []byte{'\t'})
+	fields := strings.Fields(string(metadata))
+	if !ok || string(foundPath) != path+"\x00" || len(fields) != 3 ||
+		(fields[0] != "100644" && fields[0] != "100755") || fields[1] != "blob" {
+		return "", errors.New("candidate can only create or update a regular Git file")
+	}
+	return fields[0], nil
+}
+
 func (g committedArtifactGit) verifyArtifactCandidate(target store.CommittedArtifactVerificationTarget, base, candidate string) (store.CommittedArtifactObservation, error) {
 	if !artifactGitOID.MatchString(base) || !artifactGitOID.MatchString(candidate) || len(base) != len(candidate) {
 		return store.CommittedArtifactObservation{}, errors.New("artifact candidate requires exact Git object IDs")
 	}
-	parents, err := g.read(132, "rev-list", "--parents", "-n", "1", candidate)
-	if err != nil || strings.TrimSpace(string(parents)) != candidate+" "+base {
+	if err := validateArtifactCandidatePath(target.Path); err != nil {
+		return store.CommittedArtifactObservation{}, err
+	}
+	commit, err := g.read(16384, "cat-file", "commit", candidate)
+	header, _, ok := bytes.Cut(commit, []byte("\n\n"))
+	parents := 0
+	for _, line := range strings.Split(string(header), "\n") {
+		if strings.HasPrefix(line, "parent ") {
+			if line != "parent "+base {
+				return store.CommittedArtifactObservation{}, errors.New("artifact candidate parent differs from the pinned workspace base")
+			}
+			parents++
+		}
+	}
+	if err != nil || !ok || parents != 1 {
 		return store.CommittedArtifactObservation{}, errors.New("artifact candidate parent differs from the pinned workspace base")
 	}
 	changed, err := g.read(1024, "diff-tree", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-only", "-r", "-z", base, candidate)
 	if err != nil || string(changed) != target.Path+"\x00" {
 		return store.CommittedArtifactObservation{}, errors.New("candidate needs exactly one changed path matching its artifact policy")
+	}
+	mode, err := g.artifactFileMode(base, target.Path)
+	if err != nil {
+		return store.CommittedArtifactObservation{}, err
+	}
+	if mode == "" {
+		mode = "100644"
+	}
+	if candidateMode, err := g.artifactFileMode(candidate, target.Path); err != nil || candidateMode != mode {
+		return store.CommittedArtifactObservation{}, errors.New("candidate file mode differs from the authorized artifact mode")
 	}
 	observed, err := g.observe(candidate, target.Path)
 	if err != nil || observed.SHA256 != target.ExpectedSHA256 {
@@ -178,16 +208,23 @@ func (g committedArtifactGit) verifyArtifactCandidate(target store.CommittedArti
 	return observed, nil
 }
 
-func readArtifactCandidate(root, path string) ([]byte, error) {
-	relative := filepath.FromSlash(path)
-	if !filepath.IsLocal(relative) || strings.ContainsAny(path, "\\:\x00") {
-		return nil, errors.New("artifact path must remain inside the checkout")
+func validateArtifactCandidatePath(path string) error {
+	if !filepath.IsLocal(filepath.FromSlash(path)) || strings.ContainsAny(path, "\\:\x00") {
+		return errors.New("artifact path must remain inside the checkout")
 	}
 	for _, part := range strings.Split(path, "/") {
 		if part == "" || strings.EqualFold(strings.TrimRight(part, " ."), ".git") || strings.TrimRight(part, " .") != part {
-			return nil, errors.New("artifact path cannot address Git metadata or ambiguous local paths")
+			return errors.New("artifact path cannot address Git metadata or ambiguous local paths")
 		}
 	}
+	return nil
+}
+
+func readArtifactCandidate(root, path string) ([]byte, error) {
+	if err := validateArtifactCandidatePath(path); err != nil {
+		return nil, err
+	}
+	relative := filepath.FromSlash(path)
 	checkout, err := os.OpenRoot(root)
 	if err != nil {
 		return nil, err

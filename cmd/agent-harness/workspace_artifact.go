@@ -232,8 +232,8 @@ func captureWorkspaceArtifact(db *store.Store, m activation.Manifest, git, id, t
 			return store.WorkspaceArtifactCapture{}, errors.New("capture requires a direct, separate workspace parent")
 		}
 		reg, found, err := g.workspaceRegistration(w.Directory)
-		if err != nil || !found || !reg.Detached || reg.Head != base || reg.Lock != workspaceLock(w) {
-			return store.WorkspaceArtifactCapture{}, errors.New("capture requires the exact locked worktree at its pinned base")
+		if err != nil || !found || !reg.Detached || reg.Lock != workspaceLock(w) {
+			return store.WorkspaceArtifactCapture{}, errors.New("capture requires the exact locked detached worktree")
 		}
 		admin, err := verifiedWorkspaceAdmin(g, w)
 		if err != nil {
@@ -244,11 +244,21 @@ func captureWorkspaceArtifact(db *store.Store, m activation.Manifest, git, id, t
 			return store.WorkspaceArtifactCapture{}, errors.New("workspace ownership marker could not be confirmed")
 		}
 		err = authority.effect(func() error {
-			artifact, err := g.buildArtifactCandidate(target, w.Directory, base, m.StateRoot)
-			if err != nil {
+			current, found, err := g.workspaceRegistration(w.Directory)
+			if err != nil || !found || !current.Detached || current.Head != reg.Head || current.Lock != workspaceLock(w) {
+				return errors.New("workspace registration changed before capture")
+			}
+			revision := current.Head
+			if revision == base {
+				artifact, err := g.buildArtifactCandidate(target, w.Directory, base, m.StateRoot)
+				if err != nil {
+					return err
+				}
+				revision = artifact.Revision
+			} else if _, err := g.verifyArtifactCandidate(target, base, revision); err != nil {
 				return err
 			}
-			capture, err = authority.reserve(w, target, artifact.Revision)
+			capture, err = authority.reserve(w, target, revision)
 			return err
 		})
 		if err != nil {

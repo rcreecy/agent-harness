@@ -16,6 +16,11 @@ import (
 )
 
 func TestWorkspaceArtifactCaptureUsesPinnedWorktreeAndPreservesHandoff(t *testing.T) {
+	t.Run("working file", func(t *testing.T) { testWorkspaceArtifactCapture(t, false) })
+	t.Run("native commit", func(t *testing.T) { testWorkspaceArtifactCapture(t, true) })
+}
+
+func testWorkspaceArtifactCapture(t *testing.T, nativeCommit bool) {
 	f := newWorkspaceFixture(t)
 	w := f.prepare(t, "worker-fixture")
 	peer := f.prepare(t, "peer-fixture")
@@ -51,14 +56,6 @@ func TestWorkspaceArtifactCaptureUsesPinnedWorktreeAndPreservesHandoff(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	indexPaths := []string{filepath.Join(f.repo, ".git", "index"), filepath.Join(f.repo, ".git", "worktrees", w.AdminID, "index")}
-	before := make([][]byte, len(indexPaths))
-	for i, index := range indexPaths {
-		before[i], err = os.ReadFile(index)
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
 	arguments := func(workspace string, version int) []string {
 		return []string{"--project-root", f.repo, "--git", f.git, "--task", task.ID, "--workspace", workspace,
 			"--base", f.base, "--expected-version", fmt.Sprint(version), "--confirm"}
@@ -71,6 +68,28 @@ func TestWorkspaceArtifactCaptureUsesPinnedWorktreeAndPreservesHandoff(t *testin
 	}
 	if err := runArtifactCandidate(arguments(w.ID, target.Version+1), io.Discard); err == nil {
 		t.Fatal("capture accepted a stale handoff version")
+	}
+	expectedHead := f.base
+	if nativeCommit {
+		fixtureGitRun(t, f.git, w.Directory, "add", "--", path)
+		fixtureGitRun(t, f.git, w.Directory, "update-index", "--chmod=+x", "--", path)
+		tree := fixtureGitRun(t, f.git, w.Directory, "write-tree")
+		unsafeMode := fixtureGitRun(t, f.git, w.Directory, "-c", "user.name=Worker", "-c", "user.email=worker@example.invalid", "commit-tree", tree, "-p", f.base, "-m", "executable artifact")
+		git := committedArtifactGit{executable: f.git, root: f.repo}
+		if _, err := git.verifyArtifactCandidate(target, f.base, unsafeMode); err == nil {
+			t.Fatal("verification accepted a new artifact with an executable mode")
+		}
+		fixtureGitRun(t, f.git, w.Directory, "update-index", "--chmod=-x", "--", path)
+		fixtureGitRun(t, f.git, w.Directory, "-c", "user.name=Worker", "-c", "user.email=worker@example.invalid", "commit", "-m", "worker deliverable")
+		expectedHead = fixtureGitRun(t, f.git, w.Directory, "rev-parse", "HEAD")
+	}
+	indexPaths := []string{filepath.Join(f.repo, ".git", "index"), filepath.Join(f.repo, ".git", "worktrees", w.AdminID, "index")}
+	before := make([][]byte, len(indexPaths))
+	for i, index := range indexPaths {
+		before[i], err = os.ReadFile(index)
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	injector, err := sql.Open("sqlite", f.binding.Database)
 	if err != nil {
@@ -101,13 +120,31 @@ func TestWorkspaceArtifactCaptureUsesPinnedWorktreeAndPreservesHandoff(t *testin
 		capture.AssignmentID != a.ID || capture.Generation != a.Generation || capture.SHA256 != digest {
 		t.Fatalf("unexpected capture: %s, %v", output.String(), err)
 	}
+	if nativeCommit {
+		if capture.Revision != expectedHead {
+			t.Fatalf("capture replaced the native commit: %+v", capture)
+		}
+		git := committedArtifactGit{executable: f.git, root: f.repo}
+		if got, err := inspectWorkspaceCleanup(git, w); err != nil || got != "REGISTRATION_MISSING_OR_CHANGED" {
+			t.Fatalf("uncaptured detached HEAD was eligible for cleanup: %s, %v", got, err)
+		}
+		if got, err := inspectPreservedWorkspaceCleanup(git, w, capture); err != nil || got != "ELIGIBLE" {
+			t.Fatalf("preserved native commit was ineligible for cleanup: %s, %v", got, err)
+		}
+		if err := os.WriteFile(filepath.Join(w.Directory, "extra.txt"), []byte("unpreserved"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := inspectPreservedWorkspaceCleanup(git, w, capture); err != nil || got == "ELIGIBLE" {
+			t.Fatalf("unpreserved file was eligible for cleanup: %s, %v", got, err)
+		}
+	}
 	for i, index := range indexPaths {
 		if after, err := os.ReadFile(index); err != nil || !bytes.Equal(after, before[i]) {
 			t.Fatalf("capture changed a checkout index: %v", err)
 		}
 	}
-	for _, checkout := range []string{f.repo, w.Directory, peer.Directory} {
-		if head := fixtureGitRun(t, f.git, checkout, "rev-parse", "HEAD"); head != f.base {
+	for checkout, expected := range map[string]string{f.repo: f.base, w.Directory: expectedHead, peer.Directory: f.base} {
+		if head := fixtureGitRun(t, f.git, checkout, "rev-parse", "HEAD"); head != expected {
 			t.Fatalf("capture moved checkout HEAD at %q", checkout)
 		}
 	}

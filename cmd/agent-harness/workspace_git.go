@@ -173,7 +173,7 @@ func directGitPointer(path string) (string, error) {
 	return strings.TrimSuffix(strings.TrimSuffix(string(b), "\n"), "\r"), nil
 }
 
-func verifyPristineWorkspaceAdmin(root, base string) error {
+func (g committedArtifactGit) verifyWorkspaceCleanupAdmin(root, base, head string) error {
 	// Git's initialized metadata includes the index, linked checkout pointers,
 	// a HEAD reflog and empty per-worktree refs. Operations such as rebase or
 	// cherry-pick add different paths and must preserve them for inspection.
@@ -182,6 +182,9 @@ func verifyPristineWorkspaceAdmin(root, base string) error {
 		"HEAD": false, "ORIG_HEAD": false, "index": false,
 		"commondir": false, "gitdir": false, "locked": false, "agent-harness-owner": false,
 		filepath.Join("logs", "HEAD"): false,
+	}
+	if head != base {
+		allowed["COMMIT_EDITMSG"] = false
 	}
 	return filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -198,16 +201,34 @@ func verifyPristineWorkspaceAdmin(root, base string) error {
 		if named, err := hasNamedWorkspaceStream(path); err != nil || named {
 			return errors.New("worktree administrative stream is present or unconfirmed")
 		}
+		if rel == "COMMIT_EDITMSG" {
+			commit, err := g.read(16384, "cat-file", "commit", head)
+			_, message, ok := bytes.Cut(commit, []byte("\n\n"))
+			contents, readErr := directGitPointer(path)
+			if err != nil || !ok || readErr != nil || contents != strings.TrimSuffix(string(message), "\n") {
+				return errors.New("worktree has an unpreserved commit message")
+			}
+		}
 		if rel == "HEAD" || rel == "ORIG_HEAD" {
+			expected := head
+			if rel == "ORIG_HEAD" {
+				expected = base
+			}
 			content, err := directGitPointer(path)
-			if err != nil || content != base {
+			if err != nil || content != expected {
 				return errors.New("unexpected worktree revision in metadata")
 			}
 		}
 		if rel == filepath.Join("logs", "HEAD") {
 			log, err := directGitPointer(path)
-			creation, ok := strings.CutPrefix(log, strings.Repeat("0", len(base))+" "+base+" ")
-			if err != nil || !ok || strings.ContainsAny(creation, "\r\n") {
+			entries := strings.Split(strings.ReplaceAll(log, "\r\n", "\n"), "\n")
+			if err != nil || !strings.HasPrefix(entries[0], strings.Repeat("0", len(base))+" "+base+" ") {
+				return errors.New("worktree creation history is unconfirmed")
+			}
+			if head == base && len(entries) == 1 {
+				return nil
+			}
+			if head == base || len(entries) != 2 || !strings.HasPrefix(entries[1], base+" "+head+" ") {
 				return errors.New("worktree has additional revision history")
 			}
 		}
