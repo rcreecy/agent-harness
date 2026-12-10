@@ -912,6 +912,19 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 					context["pending_review_continuations_truncated"] = more
 				}
 			}
+			if !grant.WorkspaceCleanupOnly() && !grant.WriterArchiveRecoveryOnly() {
+				reviews, more, err := s.Store.CoordinatorPendingNativeReviews(grant)
+				switch {
+				case err != nil:
+					context["pending_native_reviews_status"] = "UNKNOWN"
+				case len(reviews) == 0:
+					context["pending_native_reviews_status"] = "NONE"
+				default:
+					context["pending_native_reviews_status"] = "PENDING"
+					context["pending_native_reviews"] = reviews
+					context["pending_native_reviews_truncated"] = more
+				}
+			}
 			if artifactVerificationDelegated {
 				handoffs, more, err := s.Store.CoordinatorCommittedArtifactHandoffs(grant)
 				switch {

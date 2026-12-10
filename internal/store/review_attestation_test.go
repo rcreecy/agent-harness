@@ -39,6 +39,18 @@ func TestReviewContinuationRollsBackAndFencesGrantReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	evidence := handoff["evidence_id"]
+	pending, more, err := db.CoordinatorPendingNativeReviews(grant)
+	if err != nil || more || len(pending) != 1 || pending[0].EvidenceID != evidence || pending[0].TaskID != task.ID {
+		t.Fatalf("could not discover the pending report: %+v, %t, %v", pending, more, err)
+	}
+	displaced := grant
+	grant = issueNativeWorkerFixture(t, db, grant)
+	if resumed, more, err := db.CoordinatorPendingNativeReviews(grant); err != nil || more || len(resumed) != 1 || resumed[0] != pending[0] {
+		t.Fatalf("replacement did not recover the outstanding report: %+v, %t, %v", resumed, more, err)
+	}
+	if _, _, err := db.CoordinatorPendingNativeReviews(displaced); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("displaced grant recovered the pending inventory: %v", err)
+	}
 	preview, err := db.CoordinatorNativeReviewArtifact(grant, task.ID, evidence)
 	if err != nil {
 		t.Fatal(err)
@@ -72,6 +84,9 @@ func TestReviewContinuationRollsBackAndFencesGrantReplacement(t *testing.T) {
 		t.Fatal("generic dispatch consumed a reserved review request")
 	}
 	replacement := issueNativeWorkerFixture(t, db, grant)
+	if pending, more, err := db.CoordinatorPendingNativeReviews(replacement); err != nil || more || len(pending) != 0 {
+		t.Fatalf("accepted report remained in the pending inventory: %+v, %t, %v", pending, more, err)
+	}
 	items, more, err := db.CoordinatorPendingReviewContinuations(replacement)
 	if err != nil || more || len(items) != 1 || items[0] != (PendingReviewContinuation{TaskID: task.ID, EvidenceID: evidence, PriorGrant: true}) {
 		t.Fatalf("replacement did not discover prior approval as history: %+v, %v", items, err)

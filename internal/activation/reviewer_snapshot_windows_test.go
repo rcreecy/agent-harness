@@ -186,6 +186,14 @@ func checkAcceptedSnapshotCleanup(t *testing.T, ctx context.Context, harness, gi
 		t.Fatal(err)
 	}
 	evidenceID := handoff["evidence_id"]
+	var inventory struct {
+		Reviews []store.PendingNativeReview `json:"pending_native_reviews"`
+		Status  string                      `json:"pending_native_reviews_status"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &inventory); err != nil ||
+		inventory.Status != "PENDING" || len(inventory.Reviews) != 1 || inventory.Reviews[0].EvidenceID != evidenceID {
+		t.Fatalf("coordinator did not discover the pending review: %+v, %v", inventory, err)
+	}
 	var report store.NativeReviewArtifact
 	if err := callProductiveCoordinator(ctx, control, "coordinator_review_artifact", map[string]string{"task_id": assignment.TaskID, "evidence_id": evidenceID}, &report); err != nil ||
 		report.SnapshotRevision != snapshot.BaseRevision || report.SnapshotWorkspaceID != snapshot.ID || report.WorkerSessionID != reviewer.NativeSessionID ||

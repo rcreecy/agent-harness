@@ -1,9 +1,11 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 )
 
 func hasNativeReviewArtifacts(db interface{ QueryRow(string, ...any) *sql.Row }) (bool, error) {
@@ -45,6 +47,61 @@ type NativeReviewArtifact struct {
 	SnapshotWorkspaceID string `json:"snapshot_workspace_id,omitempty"`
 	SnapshotRevision    string `json:"snapshot_revision,omitempty"`
 	AttestedRevision    string `json:"attested_revision,omitempty"`
+}
+
+type PendingNativeReview struct {
+	TaskID     string `json:"task_id"`
+	Version    int    `json:"task_version"`
+	EvidenceID string `json:"evidence_id"`
+	SHA256     string `json:"sha256"`
+}
+
+// A bounded list of references only. Exact report bytes and provenance are
+// independently checked by CoordinatorNativeReviewArtifact.
+func (s *Store) CoordinatorPendingNativeReviews(grant CoordinatorGrant) ([]PendingNativeReview, bool, error) {
+	if grant.WorkspaceCleanupOnly() || grant.WriterArchiveRecoveryOnly() || grant.MissionID == "" {
+		return nil, false, errors.New("pending review read requires a mission coordinator grant")
+	}
+	const limit = 16
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+		return nil, false, err
+	}
+	if installed, err := hasNativeReviewArtifacts(tx); err != nil || !installed {
+		return nil, false, err
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT t.id,t.version,e.id,ar.sha256 FROM tasks t
+		JOIN missions m ON m.id=t.mission_id
+		JOIN assignments a ON a.task_id=t.id AND a.generation=t.generation AND a.state='HANDOFF'
+		JOIN evidence e ON e.assignment_id=a.id AND e.task_id=t.id AND e.generation=t.generation
+		JOIN native_review_artifacts ar ON ar.evidence_id=e.id AND e.digest='sha256:'||ar.sha256
+		WHERE m.project_id=? AND m.id=? AND t.state='VERIFYING' AND t.required_gate='INDEPENDENT_REVIEW'
+		AND e.kind=t.required_gate AND e.assurance='CLAIM' AND e.source='WORKER' AND e.outcome='PASS'
+		AND length(CAST(t.id AS BLOB)) BETWEEN 1 AND 256 AND length(CAST(e.id AS BLOB)) BETWEEN 1 AND 256
+		AND typeof(ar.sha256)='text' AND length(CAST(ar.sha256 AS BLOB))=64 AND ar.sha256 NOT GLOB '*[^0-9a-f]*'
+		ORDER BY t.priority DESC,t.created_at,t.id,e.id LIMIT ?`, grant.ProjectID, grant.MissionID, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	items := make([]PendingNativeReview, 0, limit)
+	for rows.Next() {
+		var item PendingNativeReview
+		if err := rows.Scan(&item.TaskID, &item.Version, &item.EvidenceID, &item.SHA256); err != nil {
+			return nil, false, err
+		}
+		if len(items) == limit {
+			return items, true, nil
+		}
+		items = append(items, item)
+	}
+	return items, false, rows.Err()
 }
 
 func (s *Store) CoordinatorNativeReviewArtifact(grant CoordinatorGrant, task, evidence string) (NativeReviewArtifact, error) {
