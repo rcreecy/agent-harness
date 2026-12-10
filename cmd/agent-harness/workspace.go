@@ -27,6 +27,7 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 	mission := f.String("mission", "", "current mission")
 	workstream := f.String("workstream", "", "optional workstream in the mission")
 	base := f.String("base", "", "exact local base commit")
+	revision := f.String("revision", "", "exact detached candidate commit")
 	id := f.String("id", "", "durable workspace identity")
 	request := f.String("request-id", "", "stable operator request for repeatable preparation")
 	confirm := f.Bool("confirm", false, "authorize the exact workspace operation")
@@ -70,10 +71,12 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 		}
 		w, err = db.ReserveWorktree(m.ProjectID, *mission, *workstream, m.ProjectRoot, *parent, *base, *request)
 		*id = w.ID
-	} else if operation != "preview" && operation != "reconcile" && operation != "retire" {
-		return errors.New("workspace operation must be prepare, preview, reconcile or retire")
+	} else if operation != "preview" && operation != "reconcile" && operation != "retire" && operation != "preserve-candidate" {
+		return errors.New("unknown workspace operation")
 	} else if operation == "retire" && !*confirm {
 		return errors.New("workspace retirement requires confirmation that the exact workspace is in exclusive Harness custody")
+	} else if operation == "preserve-candidate" && (!*confirm || !artifactGitOID.MatchString(*revision)) {
+		return errors.New("candidate preservation requires exclusive Harness custody confirmation and an exact revision")
 	}
 	if err != nil {
 		return err
@@ -87,7 +90,7 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 			return err
 		}
 		if w.Strategy != "GIT_WORKTREE" || w.ID != filepath.Base(w.Directory) || !sameArtifactPath(m.ProjectRoot, w.Repository) ||
-			!safeWorkspaceParent(m, filepath.Dir(w.Directory)) {
+			(operation != "preserve-candidate" && !safeWorkspaceParent(m, filepath.Dir(w.Directory))) {
 			return errors.New("workspace is outside its installed project or approved directory boundary")
 		}
 		return nil
@@ -103,11 +106,14 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 		_, err = fmt.Fprintln(output, store.Marshal(map[string]any{"workspace": w, "cleanup": disposition}))
 		return err
 	}
+	var candidate store.WorkspaceCandidate
 	err = db.WithWorkspaceLock(*id, func() error {
 		if err := read(); err != nil {
 			return err
 		}
 		switch {
+		case operation == "preserve-candidate":
+			candidate, err = preserveWorkspaceCandidate(db, g, m, w, *revision)
 		case operation == "prepare" && w.State == "RESERVED":
 			w, err = provisionWorktree(db, g, w)
 		case (operation == "reconcile" || operation == "prepare") && w.State == "PROVISIONING":
@@ -118,6 +124,10 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 		return err
 	})
 	if err != nil {
+		return err
+	}
+	if operation == "preserve-candidate" {
+		_, err = fmt.Fprintln(output, store.Marshal(candidate))
 		return err
 	}
 	_, err = fmt.Fprintln(output, store.Marshal(w))

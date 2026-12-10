@@ -805,6 +805,10 @@ CREATE TABLE IF NOT EXISTS workspaces (
   UNIQUE(project_id,request_id)
 );
 CREATE INDEX IF NOT EXISTS workspaces_by_project ON workspaces(project_id,created_at,id);
+CREATE TABLE IF NOT EXISTS workspace_candidates (
+  workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id), revision TEXT NOT NULL, git_ref TEXT NOT NULL UNIQUE,
+  state TEXT NOT NULL CHECK(state IN ('PENDING','PRESERVED')), created_at TEXT NOT NULL, verified_at TEXT
+);
 CREATE UNIQUE INDEX IF NOT EXISTS task_workstream_scope ON tasks(id,mission_id);
 CREATE TABLE IF NOT EXISTS task_workstreams (task_id TEXT PRIMARY KEY NOT NULL, mission_id TEXT NOT NULL, workstream_id TEXT NOT NULL, FOREIGN KEY(task_id,mission_id) REFERENCES tasks(id,mission_id), FOREIGN KEY(workstream_id,mission_id) REFERENCES workstreams(id,mission_id));
 CREATE INDEX IF NOT EXISTS task_workstreams_workstream ON task_workstreams(workstream_id,mission_id);

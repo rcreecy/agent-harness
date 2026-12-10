@@ -270,8 +270,11 @@ func (g committedArtifactGit) executeWithInput(directory, index string, input io
 	data, readErr := io.ReadAll(io.LimitReader(stdout, limit+1))
 	_ = stdout.Close()
 	waitErr := cmd.Wait()
-	if readErr != nil || waitErr != nil || int64(len(data)) > limit {
+	if readErr != nil || int64(len(data)) > limit {
 		return nil, errors.New("bounded Git artifact observation failed")
+	}
+	if waitErr != nil {
+		return nil, fmt.Errorf("bounded Git artifact observation failed: %w", waitErr)
 	}
 	return data, nil
 }

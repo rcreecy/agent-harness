@@ -88,6 +88,8 @@ The initial Windows workflow covers worktrees that have never been assigned. Sup
 
 Preview before retirement. Confirm that the workspace is under exclusive Harness custody and that no external process is writing or will resume writing until cleanup finishes. Git and filesystem checks protect the pinned bytes and administrative state, with conservative quarantine for unexpected content such as checkout conversions. After interruption, run `workspace reconcile` for the original ID. Renew the custody confirmation with `--confirm` before retrying a deletion. Expiry and retry timing confer no deletion authority. The operator owns quarantine disposition in this slice. [Commands](CONTRACTS.md#cli-minimum-surface-by-milestone)
 
+To preserve an exact committed deliverable in a retained disposable worktree, use `workspace preserve-candidate` with the observed detached HEAD and custody confirmation. The resulting local ref keeps the commit reachable even if its checkout disappears. The ref covers committed content. Use the workspace preview and keep changed worktrees for separate preservation and integration. [Git update-ref](https://git-scm.com/docs/git-update-ref)
+
 ## Metrics (not goals to optimize at expense of correctness)
 
 - Runnable task stranded past approved reconcile deadline, count and age; denominator eligible tasks.
