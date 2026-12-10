@@ -101,19 +101,21 @@ func unassignedBoundNativeWorkers(db interface {
 // NativeWorkerReservation records one authorized provisioning attempt. Fresh
 // only identifies the first durable reservation, not successful provisioning.
 type NativeWorkerReservation struct {
-	ID                   string `json:"reservation_id"`
-	ProjectID            string `json:"project_id"`
-	MissionID            string `json:"mission_id"`
-	GrantVersion         int    `json:"grant_version"`
-	CoordinatorSessionID string `json:"coordinator_session_id"`
-	RequestID            string `json:"request_id"`
-	Role                 string `json:"role"`
-	State                string `json:"state"`
-	NativeSessionID      string `json:"native_session_id,omitempty"`
-	WorkspaceID          string `json:"workspace_id,omitempty"`
-	CreatedAt            string `json:"created_at"`
-	FinishedAt           string `json:"finished_at,omitempty"`
-	Fresh                bool   `json:"fresh"`
+	ID                            string `json:"reservation_id"`
+	ProjectID                     string `json:"project_id"`
+	MissionID                     string `json:"mission_id"`
+	GrantVersion                  int    `json:"grant_version"`
+	CoordinatorSessionID          string `json:"coordinator_session_id"`
+	RequestID                     string `json:"request_id"`
+	Role                          string `json:"role"`
+	State                         string `json:"state"`
+	NativeSessionID               string `json:"native_session_id,omitempty"`
+	WorkspaceID                   string `json:"workspace_id,omitempty"`
+	ProvisionGrantVersion         int    `json:"provision_grant_version,omitempty"`
+	ProvisionCoordinatorSessionID string `json:"provision_coordinator_session_id,omitempty"`
+	CreatedAt                     string `json:"created_at"`
+	FinishedAt                    string `json:"finished_at,omitempty"`
+	Fresh                         bool   `json:"fresh"`
 }
 
 // CoordinatorNativeWorker returns one scoped allocation and its current local
@@ -149,6 +151,9 @@ func (s *Store) CoordinatorNativeWorker(grant CoordinatorGrant, reservationID st
 		return NativeWorkerReservation{}, "", err
 	}
 	item.WorkspaceID = writer.Workspace.ID
+	if err := loadWorkerProvisionAuthority(tx, &item); err != nil {
+		return item, "", err
+	}
 	if item.State != NativeWorkerObserved {
 		return item, "UNCONFIRMED", nil
 	}
@@ -201,6 +206,9 @@ func (s *Store) CoordinatorNativeWorkerRequests(grant CoordinatorGrant) ([]Nativ
 			return nil, err
 		}
 		result[i].WorkspaceID = writer.Workspace.ID
+		if err := loadWorkerProvisionAuthority(tx, &result[i]); err != nil {
+			return nil, err
+		}
 	}
 	return result, nil
 }
@@ -270,6 +278,9 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 			return NativeWorkerReservation{}, errors.New("provisioning request is already bound to different workspace inputs")
 		}
 		previous.WorkspaceID = item.Workspace.ID
+		if err := loadWorkerProvisionAuthority(tx, &previous); err != nil {
+			return NativeWorkerReservation{}, err
+		}
 		return previous, nil
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
@@ -281,7 +292,8 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 	if err := tx.QueryRow(`SELECT (SELECT value FROM runtime_state WHERE key='dispatch_mode'),
 		EXISTS(SELECT 1 FROM native_worker_provisions p WHERE project_id=? AND mission_id=? AND state IN ('PENDING','UNKNOWN')
 			AND NOT EXISTS(SELECT 1 FROM workspace_native_writers w WHERE w.reservation_id=p.id)),
-		(SELECT count(*) FROM native_worker_provisions WHERE project_id=? AND mission_id=? AND grant_version=?)`,
+		(SELECT count(*) FROM native_worker_provisions p LEFT JOIN workspace_writer_runtime_routes r ON r.reservation_id=p.id
+			WHERE p.project_id=? AND p.mission_id=? AND COALESCE(r.provision_grant_version,p.grant_version)=?)`,
 		grant.ProjectID, grant.MissionID, grant.ProjectID, grant.MissionID, grant.Version).Scan(&mode, &unresolved, &attempts); err != nil {
 		return NativeWorkerReservation{}, err
 	}
@@ -327,6 +339,7 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 			return NativeWorkerReservation{}, err
 		}
 		reservation.WorkspaceID = workspaceID
+		reservation.ProvisionGrantVersion, reservation.ProvisionCoordinatorSessionID = grant.Version, grant.SessionID
 	} else if role == core.RoleImplementation && grant.WritableCodexProfile != "" {
 		if _, err := tx.Exec(`INSERT INTO writable_worker_fences(project_id,reservation_id) VALUES(?,?)`, grant.ProjectID, reservation.ID); err != nil {
 			return NativeWorkerReservation{}, err
@@ -384,6 +397,9 @@ func (s *Store) FinishNativeWorker(grant CoordinatorGrant, reservationID, state,
 		return NativeWorkerReservation{}, err
 	}
 	reservation.WorkspaceID = writer.Workspace.ID
+	if err := loadWorkerProvisionAuthority(tx, &reservation); err != nil {
+		return NativeWorkerReservation{}, err
+	}
 	if reservation.State != NativeWorkerPending {
 		if reservation.State == state && reservation.NativeSessionID == nativeSessionID {
 			return reservation, nil

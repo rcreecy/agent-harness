@@ -261,6 +261,9 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 			replacementWorkspace := filepath.Join(manifest.StateRoot, "coordinator-4")
 			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, replacementWorkspace)
 		}
+		if os.Getenv(productiveTaskWriter) == productiveReviewSuccessor {
+			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, filepath.Join(manifest.StateRoot, "coordinator-3"))
+		}
 		if os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE") == "1" && os.Getenv(productiveTaskRecovery) == "workspace-writers" {
 			recoveryWorkspace := filepath.Join(manifest.StateRoot, "coordinator-3")
 			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, recoveryWorkspace)
@@ -378,7 +381,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	}
 	if os.Getenv(productiveTaskRecovery) == "workspace-writers" {
 		if os.Getenv("AGENT_HARNESS_REVIEW_CONTINUATION_PROBE") == "1" {
-			checkNativeReviewContinuation(t, ctx, harness, artifactGit, binding, grant, control, artifactRevision)
+			checkNativeReviewContinuation(t, ctx, harness, artifactGit, binding, grant, control, artifactRevision, false)
 			return
 		}
 		if mode := os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE"); mode == "1" || mode == "single" {
@@ -393,6 +396,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		return
 	}
 	if productiveTaskWriterEnabled() {
+		if os.Getenv(productiveTaskWriter) == productiveReviewSuccessor {
+			checkNativeReviewContinuation(t, ctx, harness, artifactGit, binding, grant, control, artifactRevision, true)
+			return
+		}
 		if productiveWorktreeWriters() {
 			checkProductiveWorktreeWriters(t, ctx, harness, artifactGit, binding, grant, control, artifactRevision)
 			return

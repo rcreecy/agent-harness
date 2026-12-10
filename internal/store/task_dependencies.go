@@ -43,18 +43,22 @@ func releaseReadyDependents(tx *sql.Tx, prerequisite, now string) error {
 		    JOIN tasks p ON p.id=d.prerequisite_id
 		    WHERE d.task_id=t.id AND p.state<>'ACCEPTED'
 		  )
-		RETURNING id`, prerequisite)
+		RETURNING id,version`, prerequisite)
 	if err != nil {
 		return err
 	}
-	var promoted []string
+	type releasedTask struct {
+		id      string
+		version int
+	}
+	var promoted []releasedTask
 	for rows.Next() {
-		var id string
-		if err := rows.Scan(&id); err != nil {
+		var task releasedTask
+		if err := rows.Scan(&task.id, &task.version); err != nil {
 			rows.Close()
 			return err
 		}
-		promoted = append(promoted, id)
+		promoted = append(promoted, task)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -63,9 +67,12 @@ func releaseReadyDependents(tx *sql.Tx, prerequisite, now string) error {
 	if err := rows.Close(); err != nil {
 		return err
 	}
-	for _, id := range promoted {
+	for _, task := range promoted {
+		if err := carryUnassignedWorkspaceTaskVersion(tx, task.id, task.version-1); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`INSERT INTO events(id,kind,task_id,generation,payload,created_at) VALUES(?,'TASK_PREREQUISITES_SATISFIED',?,0,?,?)`,
-			core.NewID(), id, `{"state":"READY"}`, now); err != nil {
+			core.NewID(), task.id, `{"state":"READY"}`, now); err != nil {
 			return err
 		}
 	}

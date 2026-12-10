@@ -110,6 +110,50 @@ func ProvisionDelegatedWorkspaceWriter(binding CoordinatorBinding, grant store.C
 	})
 }
 
+func AdoptUnassignedWorkspaceWriter(binding CoordinatorBinding, grant store.CoordinatorGrant, reservation string) (store.NativeWorkerReservation, error) {
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		return store.NativeWorkerReservation{}, err
+	}
+	defer db.Close()
+	var result store.NativeWorkerReservation
+	err = db.WithDispatchLock(func() error {
+		current, err := BindCoordinator(binding.Manifest.ProjectRoot)
+		if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID ||
+			current.Manifest.DispatchMode != "ACTIVE" || !current.Manifest.CanaryVerified || !current.Manifest.TaskCanaryVerified ||
+			current.Manifest.NativeDelivery != "PASS" || current.Manifest.Scheduler != "PASS" {
+			return errors.New("writer recovery requires the current verified native activation")
+		}
+		if session, err := current.ApprovedSession(); err != nil || session != grant.SessionID {
+			return errors.New("writer recovery requires the installed coordinator enrollment")
+		}
+		if replay, _ := db.CoordinatorAdoptedWriter(grant, reservation); replay.ID != "" {
+			result = replay
+			return nil
+		}
+		worker, route, err := db.CoordinatorUnassignedWriterForRecovery(grant, reservation)
+		if err != nil {
+			return err
+		}
+		if worker.GrantVersion == grant.Version {
+			result = worker
+			return nil
+		}
+		if err := ValidateWritableWorktree(current.Manifest, route.Workspace, grant.WritableCodexProfile); err != nil {
+			return err
+		}
+		observed, err := nativecontrol.CheckUnassignedManagedWorkspaceWriter(context.Background(), grant.NativeSocket, route.Workspace.Directory,
+			grant.WritableCodexProfile, worker.NativeSessionID)
+		if err != nil || observed.State != nativecontrol.Observed || observed.Turn != nil || observed.TurnUnavailable ||
+			observed.Thread == nil || len(observed.Thread.ActiveFlags) != 0 {
+			return errors.New("writer recovery requires a verified idle managed session with no turns or pending activity")
+		}
+		result, err = db.AdoptUnassignedWriterWithLockHeld(grant, worker, route)
+		return err
+	})
+	return result, err
+}
+
 func ValidateWritableWorktree(m Manifest, workspace store.Workspace, profile string) error {
 	if err := ValidateWritableWorktreeRoute(m, workspace, profile); err != nil {
 		return err

@@ -347,9 +347,15 @@ func (s *Server) coordinatorTools() []interface{} {
 	if s.Coordinator.WorkspaceWriters && s.ProvisionWorkspaceWriter != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_provision_workspace_writer",
-			"description": "Provision a paused native implementation worker for one exact ready task and managed detached worktree. Use the same request ID after a lost reply.",
+			"description": "Provision a paused native implementation worker for one exact ready task or task waiting on prerequisites, using a managed detached worktree. Dispatch still requires satisfied prerequisites. Use the same request ID after a lost reply.",
 			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "workspace_id": "string", "task_id": "string", "expected_version": "integer"},
 				"request_id", "workspace_id", "task_id", "expected_version"),
+		})
+	}
+	if s.AdoptUnassignedWriter != nil && mission.MutationsAvailable {
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_adopt_unassigned_writer", "description": "Recover an idle, never-assigned managed writer from a prior grant on the exact same runtime. This verifies the workspace and native session before adopting its existing task binding.",
+			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
 		})
 	}
 	if mission.State == core.MissionActive && s.Coordinator.WorkspacePrepareRoot != "" && s.PrepareWorkspace != nil {
@@ -780,6 +786,15 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			} else if len(requests) > 0 {
 				context["recent_worker_requests"] = requests
 			}
+			if s.AdoptUnassignedWriter != nil && mission.MutationsAvailable {
+				items, more, err := s.Store.CoordinatorUnassignedWriterRecoveries(grant)
+				if err != nil {
+					context["unassigned_writer_recoveries_status"] = "UNKNOWN"
+				} else if len(items) > 0 {
+					context["unassigned_writer_recoveries"] = items
+					context["unassigned_writer_recoveries_truncated"] = more
+				}
+			}
 			if grant.WritableCodexProfile != "" && (s.RetireUnusedWriter != nil || s.RetireCompletedManagedWriter != nil) {
 				worker, _, err := s.Store.CoordinatorRecoverableWriterRetirement(grant, "")
 				if err != nil {
@@ -1178,6 +1193,18 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = outcome
+	case "coordinator_adopt_unassigned_writer":
+		var args struct {
+			Reservation string `json:"reservation_id"`
+		}
+		if s.AdoptUnassignedWriter == nil || decoder.Decode(&args) != nil || args.Reservation == "" {
+			return nil, errors.New("unassigned writer recovery requires its exact reservation ID and managed runtime grant")
+		}
+		worker, err := s.AdoptUnassignedWriter(args.Reservation)
+		if err != nil {
+			return nil, err
+		}
+		result = worker
 	case "coordinator_provision_reviewer", "coordinator_provision_implementation":
 		provision := s.ProvisionReviewer
 		if name == "coordinator_provision_implementation" {

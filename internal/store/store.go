@@ -887,6 +887,10 @@ CREATE TABLE IF NOT EXISTS workspace_native_writers (
   task_id TEXT NOT NULL REFERENCES tasks(id), requested_version INTEGER NOT NULL, task_version INTEGER NOT NULL,
   assignment_id TEXT UNIQUE REFERENCES assignments(id)
 );
+CREATE TABLE IF NOT EXISTS workspace_writer_runtime_routes (
+  reservation_id TEXT PRIMARY KEY REFERENCES workspace_native_writers(reservation_id), socket_path TEXT NOT NULL, profile_path TEXT NOT NULL,
+  provision_grant_version INTEGER NOT NULL, provision_coordinator_session_id TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS mission_dispatch_batches (
   project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), request_id TEXT NOT NULL,
   coordinator_session_id TEXT NOT NULL, grant_version INTEGER NOT NULL, nonce TEXT NOT NULL UNIQUE,

@@ -9,6 +9,127 @@ import (
 	"agent-harness/internal/nativecontrol"
 )
 
+func TestPendingWorkspaceWriterRoutesOnlyAfterLastPrerequisite(t *testing.T) {
+	f, grant := makeDispatchBatchFixture(t)
+	db := f.db
+	prerequisites := make([]core.Task, 2)
+	for i := range prerequisites {
+		_, task, err := db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "Prerequisite", "TEST", core.RoleCoordinator, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prerequisites[i] = task
+	}
+	_, next, err := db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "Write after both prerequisites", "TEST", core.RoleImplementation,
+		[]string{prerequisites[0].ID, prerequisites[1].ID})
+	if err != nil || next.State != core.Pending {
+		t.Fatalf("dependent admission: %+v, %v", next, err)
+	}
+	w, err := db.ReserveWorktree(grant.ProjectID, grant.MissionID, "", "repo", "pool", strings.Repeat("a", 40), "prepare-next")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = db.TransitionWorkspace(w, "PROVISIONING", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = db.TransitionWorkspace(w, "READY", w.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ReserveWorkspaceWriter(grant, "stale", w.ID, next.ID, next.Version+1); err == nil {
+		t.Fatal("pending reservation accepted a stale task version")
+	}
+	reserved, err := db.ReserveWorkspaceWriter(grant, "next-writer", w.ID, next.ID, next.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const session = "ac0a93e2-7765-7062-85f5-969c8e486a4b"
+	if _, err := db.FinishNativeWorker(grant, reserved.ID, NativeWorkerObserved, session); err != nil {
+		t.Fatal(err)
+	}
+	assertHeld := func() {
+		t.Helper()
+		if ready, err := db.ReadyDelegatedNativeTasks(grant, next.ID, 1); err != nil || len(ready) != 0 {
+			t.Fatalf("pending dependent entered dispatch selection: %+v, %v", ready, err)
+		}
+		if _, _, _, err := db.ClaimAndQueueDelegatedTaskDirective(grant, next.ID, session, next.Version, "try-early"); err == nil {
+			t.Fatal("pending dependent entered the claim transaction")
+		}
+	}
+	assertHeld()
+	if _, _, err := db.CoordinatorUnassignedWriterForRecovery(grant, reserved.ID); err != nil {
+		t.Fatalf("current writer reservation cannot be replayed: %v", err)
+	}
+	wrongRoute := issueNativeWorkerFixture(t, db, grant)
+	if _, _, err := db.CoordinatorUnassignedWriterForRecovery(wrongRoute, reserved.ID); err == nil {
+		t.Fatal("a different runtime socket could adopt the writer")
+	}
+	replacement := grant
+	replacement.Version = wrongRoute.Version + 1
+	tx, err := db.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if err := writeCoordinatorGrant(tx, replacement, "COORDINATOR_GRANT_ISSUED", "fixture matching route"); err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.CoordinatorUnassignedWriterForRecovery(grant, reserved.ID); err == nil {
+		t.Fatal("a displaced grant could recover the writer")
+	}
+	prior, binding, err := db.CoordinatorUnassignedWriterForRecovery(replacement, reserved.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.WithDispatchLock(func() error {
+		_, err := db.AdoptUnassignedWriterWithLockHeld(replacement, prior, binding)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	grant = replacement
+	assertHeld()
+	for i, task := range prerequisites {
+		a, err := db.Claim(task.ID, grant.SessionID, task.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.Checkpoint(a, "fixture complete"); err != nil {
+			t.Fatal(err)
+		}
+		evidence, err := db.SubmitEvidence(a, "TEST", "OBSERVED", "sha256:fixture")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := db.Accept(a, evidence); err != nil {
+			t.Fatal(err)
+		}
+		if i == 0 {
+			assertHeld()
+		}
+	}
+	ready, err := db.ReadyDelegatedNativeTasks(grant, next.ID, 1)
+	if err != nil || len(ready) != 1 || ready[0].Version != next.Version+1 {
+		t.Fatalf("last acceptance did not release the same writer route: %+v, %v", ready, err)
+	}
+	if replay, found, err := db.ReplayWorkspaceWriter(grant, "next-writer", w.ID, next.ID, next.Version); err != nil || !found || replay.NativeSessionID != session {
+		t.Fatalf("original provisioning replay changed after release: %+v, %v", replay, err)
+	}
+	if _, _, _, err := db.ClaimAndQueueDelegatedTaskDirective(grant, next.ID, session, next.Version, "use-stale-version"); err == nil {
+		t.Fatal("pre-release task version could dispatch")
+	}
+	if _, _, _, err := db.ClaimAndQueueDelegatedTaskDirective(grant, next.ID, session, ready[0].Version, "use-released-version"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := db.CoordinatorUnassignedWriterForRecovery(grant, reserved.ID); err == nil {
+		t.Fatal("assigned writer was eligible for never-assigned recovery")
+	}
+}
+
 func TestWorkspaceWriterUncertaintyAndGrantRotationFence(t *testing.T) {
 	f := newWorkerHoldFixture(t)
 	grant := f.grant

@@ -71,14 +71,18 @@ func validateWritablePaths(socket, workspace, profile string) error {
 // effective sandbox before dispatch. It never starts a turn or responds to
 // native approvals. Callers must serialize this with their own dispatch.
 func CheckWritableWorker(ctx context.Context, socket, workspace, profile, threadID string) (Inspection, error) {
-	return checkWritableWorkerAtSocket(ctx, socket, workspace, profile, threadID, false)
+	return checkWritableWorkerAtSocket(ctx, socket, workspace, profile, threadID, false, false)
 }
 
 func CheckManagedWorkspaceWriter(ctx context.Context, socket, workspace, profile, threadID string) (Inspection, error) {
-	return checkWritableWorkerAtSocket(ctx, socket, workspace, profile, threadID, true)
+	return checkWritableWorkerAtSocket(ctx, socket, workspace, profile, threadID, true, false)
 }
 
-func checkWritableWorkerAtSocket(ctx context.Context, socket, workspace, profile, threadID string, requireHandoffTools bool) (Inspection, error) {
+func CheckUnassignedManagedWorkspaceWriter(ctx context.Context, socket, workspace, profile, threadID string) (Inspection, error) {
+	return checkWritableWorkerAtSocket(ctx, socket, workspace, profile, threadID, true, true)
+}
+
+func checkWritableWorkerAtSocket(ctx context.Context, socket, workspace, profile, threadID string, requireHandoffTools, requireUnused bool) (Inspection, error) {
 	if err := validateWritablePaths(socket, workspace, profile); err != nil {
 		return Inspection{}, err
 	}
@@ -96,7 +100,7 @@ func checkWritableWorkerAtSocket(ctx context.Context, socket, workspace, profile
 	}
 	defer conn.CloseNow()
 	client := newSocketRPC(ctx, conn)
-	checked := checkWritableWorker(client, filepath.Clean(workspace), filepath.Clean(profile), threadID)
+	checked := checkWritableWorkerPolicy(client, filepath.Clean(workspace), filepath.Clean(profile), threadID, requireUnused)
 	if requireHandoffTools && checked.State == Observed && !checkWorkspaceHandoffTools(client, threadID) {
 		checked.State, checked.Reason = Mismatch, "workspace_worker_handoff_tools_unconfirmed"
 	}
@@ -134,7 +138,11 @@ func checkWorkspaceHandoffTools(client *rpcClient, threadID string) bool {
 }
 
 func checkWritableWorker(client *rpcClient, workspace, profile, threadID string) Inspection {
-	home, err := client.initialize()
+	return checkWritableWorkerPolicy(client, workspace, profile, threadID, false)
+}
+
+func checkWritableWorkerPolicy(client *rpcClient, workspace, profile, threadID string, requireUnused bool) Inspection {
+	home, err := client.initializeWithExperimental(requireUnused)
 	if err != nil {
 		return Inspection{State: Unknown, Reason: "initialization_unavailable"}
 	}
@@ -159,6 +167,11 @@ func checkWritableWorker(client *rpcClient, workspace, profile, threadID string)
 	}
 	if turn != nil && turn.Status == "inProgress" {
 		return Inspection{State: Mismatch, Reason: "workspace_write_worker_active_turn"}
+	}
+	if requireUnused {
+		if reason := unusedWriterActivity(client, before, turn, threadID); reason != "" {
+			return Inspection{State: Unknown, Reason: reason}
+		}
 	}
 	var resumed struct {
 		CWD               string               `json:"cwd"`
@@ -185,7 +198,21 @@ func checkWritableWorker(client *rpcClient, workspace, profile, threadID string)
 			after.State, after.Reason = Unknown, "latest_turn_unconfirmed"
 		} else if (turn == nil) != (latest == nil) || (turn != nil && *turn != *latest) {
 			after.State, after.Reason = Mismatch, "workspace_write_worker_changed_during_resume"
+		} else {
+			after.Turn = latest
+			if requireUnused {
+				if reason := unusedWriterActivity(client, after, latest, threadID); reason != "" {
+					return Inspection{State: Unknown, Reason: reason}
+				}
+			}
 		}
 	}
 	return after
+}
+
+func unusedWriterActivity(client *rpcClient, observed Inspection, turn *TurnState, threadID string) string {
+	if turn != nil || observed.Thread == nil || len(observed.Thread.ActiveFlags) != 0 {
+		return "workspace_writer_has_turn_or_pending_activity"
+	}
+	return outstandingArchiveActivity(client, threadID)
 }

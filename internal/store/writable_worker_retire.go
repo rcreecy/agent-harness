@@ -195,6 +195,9 @@ func readRecoverableWriterRetirement(tx *sql.Tx, grant CoordinatorGrant, reserva
 	}
 	if found {
 		worker.WorkspaceID = writer.Workspace.ID
+		if err := loadWorkerProvisionAuthority(tx, &worker); err != nil {
+			return worker, finished, err
+		}
 		if !finished {
 			if err := requireAcceptedManagedWriter(tx, worker); err != nil {
 				return NativeWorkerReservation{}, false, err

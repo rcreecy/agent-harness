@@ -447,6 +447,12 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			}
 		}
 		if grant.CodexExecutable != "" && grant.WorkspaceWriters {
+			server.AdoptUnassignedWriter = func(reservationID string) (store.NativeWorkerReservation, error) {
+				if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+					return store.NativeWorkerReservation{}, err
+				}
+				return activation.AdoptUnassignedWorkspaceWriter(binding, grant, reservationID)
+			}
 			server.ProvisionWorkspaceWriter = func(request, workspaceID, taskID string, version int) (store.NativeWorkerReservation, error) {
 				if !workspaceIDPattern.MatchString(workspaceID) {
 					return store.NativeWorkerReservation{}, errors.New("writer provisioning requires an exact workspace UUID")

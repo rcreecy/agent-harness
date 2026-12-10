@@ -66,7 +66,10 @@ func reserveWorkspaceWriter(tx *sql.Tx, grant CoordinatorGrant, reservation, wor
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspaces w JOIN tasks t ON t.mission_id=w.mission_id
 		LEFT JOIN task_workstreams tw ON tw.task_id=t.id
 		WHERE w.id=? AND w.project_id=? AND w.mission_id=? AND w.state='READY' AND w.strategy='GIT_WORKTREE' AND w.admin_id=w.id
-		AND t.id=? AND t.version=? AND t.state='READY' AND t.required_role='implementation'
+		AND t.id=? AND t.version=? AND t.required_role='implementation'
+		AND (t.state='READY' OR (t.state='PENDING' AND EXISTS(SELECT 1 FROM task_dependencies d
+			JOIN tasks p ON p.id=d.prerequisite_id AND p.mission_id=t.mission_id
+			WHERE d.task_id=t.id AND p.state<>'ACCEPTED')))
 		AND COALESCE(w.workstream_id,'')=COALESCE(tw.workstream_id,'')
 		AND NOT EXISTS(SELECT 1 FROM workspace_candidates c WHERE c.workspace_id=w.id)
 		AND NOT EXISTS(SELECT 1 FROM writable_worker_fences f WHERE f.project_id=w.project_id)
@@ -81,6 +84,10 @@ func reserveWorkspaceWriter(tx *sql.Tx, grant CoordinatorGrant, reservation, wor
 	}
 	if _, err := tx.Exec(`INSERT INTO workspace_native_writers(workspace_id,reservation_id,task_id,requested_version,task_version) VALUES(?,?,?,?,?)`,
 		workspace, reservation, task, version, version); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO workspace_writer_runtime_routes(reservation_id,socket_path,profile_path,provision_grant_version,provision_coordinator_session_id)
+		VALUES(?,?,?,?,?)`, reservation, grant.NativeSocket, grant.WritableCodexProfile, grant.Version, grant.SessionID); err != nil {
 		return err
 	}
 	_, err := tx.Exec(`UPDATE tasks SET native_required=1 WHERE id=? AND version=?`, task, version)
@@ -123,7 +130,7 @@ func (s *Store) ReplayWorkspaceWriter(grant CoordinatorGrant, request, workspace
 		return NativeWorkerReservation{}, false, errors.New("workspace writer request is already bound to different inputs")
 	}
 	item.WorkspaceID = workspace
-	return item, true, nil
+	return item, true, loadWorkerProvisionAuthority(tx, &item)
 }
 
 func attachWorkspaceAssignment(tx *sql.Tx, grant *CoordinatorGrant, assignment core.Assignment, version int) error {

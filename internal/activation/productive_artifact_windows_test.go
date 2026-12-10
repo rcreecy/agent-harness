@@ -24,6 +24,7 @@ import (
 
 const productiveArtifactPath = "review-fixture.txt"
 const productiveThreeWorkstreams = "worktree-three-lanes"
+const productiveReviewSuccessor = "review-successor"
 
 func productiveTaskWritableRecovery() bool {
 	mode := os.Getenv(productiveTaskRecovery)
@@ -37,7 +38,7 @@ func productiveTaskWriterEnabled() bool {
 
 func productiveWorktreeWriters() bool {
 	mode := os.Getenv(productiveTaskWriter)
-	return mode == "worktrees" || mode == "worktree-blocker" || mode == "worktree-interrupt" || mode == "worktree-repair" || mode == "worktree-coordinator-replacement" || mode == productiveThreeWorkstreams
+	return mode == "worktrees" || mode == "worktree-blocker" || mode == "worktree-interrupt" || mode == "worktree-repair" || mode == "worktree-coordinator-replacement" || mode == productiveThreeWorkstreams || mode == productiveReviewSuccessor
 }
 
 func checkProductiveWriterHandoff(t *testing.T, ctx context.Context, socket, profile string, binding CoordinatorBinding,
@@ -1063,7 +1064,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		} else {
 			args = append(args, "--allow-managed-goal-pause")
 		}
-		if os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE") == "1" {
+		if os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE") == "1" || os.Getenv(productiveTaskWriter) == productiveReviewSuccessor {
 			pool := filepath.Join(filepath.Dir(manifest.ProjectRoot), "wt")
 			if err := os.Mkdir(pool, 0700); err != nil {
 				t.Fatal(err)

@@ -105,7 +105,8 @@ func (s *Store) FinishManagedWriterRetirementWithLockHeld(grant CoordinatorGrant
 	if recovery {
 		if err := insertMissionEvent(tx, grant.MissionID, "NATIVE_MANAGED_WRITER_ARCHIVE_RECOVERED", map[string]any{
 			"project_id": grant.ProjectID, "reservation_id": worker.ID, "original_grant_version": worker.GrantVersion,
-			"grant_version": grant.Version, "coordinator_session_id": grant.SessionID,
+			"provision_grant_version": worker.ProvisionGrantVersion,
+			"grant_version":           grant.Version, "coordinator_session_id": grant.SessionID,
 		}); err != nil {
 			return err
 		}

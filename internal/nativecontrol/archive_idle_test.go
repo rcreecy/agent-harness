@@ -57,6 +57,10 @@ func TestManagedWriterArchiveRejectsReportedOutstandingActivity(t *testing.T) {
 			if reason := outstandingArchiveActivity(client, testThread); reason != tc.want || strings.Contains(sent.String(), `thread/archive`) {
 				t.Fatalf("unexpected archive preflight: %s, calls: %s", reason, sent.String())
 			}
+			client = newRPCClient(strings.NewReader(strings.Join(tc.replies, "\n")+"\n"), &sent)
+			if reason := unusedWriterActivity(client, Inspection{Thread: &ThreadState{Status: "idle"}}, nil, testThread); reason != tc.want {
+				t.Fatalf("writer recovery did not refuse outstanding or unconfirmed activity: %s", reason)
+			}
 		})
 	}
 }
