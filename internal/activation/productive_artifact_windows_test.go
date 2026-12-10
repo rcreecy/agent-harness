@@ -1054,6 +1054,9 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if interrupt {
 		args = append(args, "--allow-reviewer-interruption")
 	}
+	if os.Getenv(snapshotReviewerPolicyProbe) == "capture" {
+		args = append(args, "--allow-team-artifact-admission")
+	}
 	writerProfile := ""
 	if productiveTaskWritableRecovery() || productiveTaskWriterEnabled() {
 		writerProfile = os.Getenv("CODEX_HOME")

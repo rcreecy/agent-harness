@@ -63,7 +63,28 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 	for i := range lanes {
 		var task core.Task
 		workstreamID := ""
-		if cleanupProbe && i == 0 {
+		if captureSnapshot && cleanupProbe && i == 0 {
+			stream, err := db.CoordinatorCreateWorkstream(grant, "capture-source-stream", "Capture source", "Review the captured artifact in the same workstream")
+			if err != nil {
+				t.Fatal(err)
+			}
+			workstreamID = stream.ID
+			definition, err := db.CoordinatorPublishTeamDefinition(grant, "capture-source", 0, []store.TeamStage{{
+				ID: "implement", Objective: "Preserve an exact fixture artifact", Role: core.RoleImplementation, Gate: store.CommittedArtifactGate,
+				Artifact: &store.TeamStageArtifact{Path: productiveArtifactPath, ExpectedSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(managedCleanupFixtureContent)))},
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			team, err := db.CoordinatorInstantiateTeam(grant, "capture-source-team", store.TeamInstanceInput{
+				Name: "capture-source", DefinitionName: definition.Name, DefinitionVersion: definition.Version,
+				Objective: "Exercise exact captured workspace review", WorkstreamID: workstreamID,
+			})
+			if err != nil || len(team.Stages) != 1 {
+				t.Fatalf("could not create the scoped capture task: %+v, %v", team, err)
+			}
+			task.ID, task.Version = team.Stages[0].TaskID, team.Stages[0].Version
+		} else if cleanupProbe && i == 0 {
 			_, task, err = db.AdmitCommittedArtifactTask(grant.ProjectID, grant.MissionID, "Preserve an exact fixture artifact",
 				core.RoleImplementation, productiveArtifactPath, fmt.Sprintf("%x", sha256.Sum256([]byte(managedCleanupFixtureContent))), nil)
 		} else if capacityProbe == "held-slot" {

@@ -30,20 +30,31 @@ func checkCaptureSnapshotReview(t *testing.T, ctx context.Context, harness, git 
 		ID      string `json:"task_id"`
 		Version int    `json:"admitted_version"`
 	}
-	admit := func(request string) {
+	admit := func(request, workstream string) {
 		t.Helper()
-		if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]string{
+		args := map[string]string{
 			"request_id": request, "objective": "Independently review the preserved writer artifact in your pinned snapshot",
 			"required_gate": store.IndependentReviewGate, "role": core.RoleReviewer,
-		}, &task); err != nil || task.ID == "" {
+		}
+		if workstream != "" {
+			args["workstream_id"] = workstream
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", args, &task); err != nil || task.ID == "" {
 			t.Fatalf("review admission was unconfirmed: %+v, %v", task, err)
 		}
 	}
-	admit("capture-review")
+	admit("capture-review", source.WorkstreamID)
 	target := task
-	admit("unrelated-review")
+	admit("unrelated-review", "")
 	const tool = "coordinator_prepare_capture_snapshot"
 	args := map[string]string{"request_id": "exact-capture-review", "source_workspace_id": source.ID, "review_task_id": target.ID}
+	if source.WorkstreamID != "" {
+		args["review_task_id"] = task.ID
+		if err := callProductiveCoordinator(ctx, control, tool, args, nil); err == nil {
+			t.Fatal("capture snapshot accepted a review task outside its named workstream")
+		}
+		args["review_task_id"] = target.ID
+	}
 	for field, value := range map[string]string{"revision": source.BaseRevision, "directory": grant.WorkspacePrepareRoot} {
 		args[field] = value
 		if err := callProductiveCoordinator(ctx, control, tool, args, nil); err == nil {
