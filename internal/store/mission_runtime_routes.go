@@ -36,7 +36,7 @@ func (s *Store) MissionRuntimePools(grant CoordinatorGrant, requestID string) ([
 	if err != nil || used >= limit {
 		return nil, err
 	}
-	tasks, err := readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, "", grant.SessionID, NativeRouteTaskLimit, grant.Version, !grant.WorkspaceWriters, true)
+	tasks, err := readyMissionRuntimeRoutes(tx, grant)
 	if err != nil {
 		return nil, err
 	}
@@ -54,10 +54,27 @@ func (s *Store) MissionRuntimePools(grant CoordinatorGrant, requestID string) ([
 const NativeRouteTaskLimit = 6
 const NativeRouteWorkerLimit = 4
 
+type runtimeRouteGrouping int
+
+const (
+	noRouteGrouping runtimeRouteGrouping = iota
+	groupSharedRoutes
+	groupWithManagedWriters
+)
+
+func readyMissionRuntimeRoutes(tx *sql.Tx, grant CoordinatorGrant) ([]core.Task, error) {
+	// Shared routes consume one candidate each. Managed writers, pinned
+	// reviewers and repair exclusions can offer different workers per task.
+	grouping := groupSharedRoutes
+	if grant.WorkspaceWriters {
+		grouping = groupWithManagedWriters
+	}
+	return readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, "", grant.SessionID,
+		NativeRouteTaskLimit, grant.Version, grouping, true)
+}
+
 func probeMissionRoutes(tx *sql.Tx, grant CoordinatorGrant, probe func([]string) (string, string, error), result map[string]any) ([]core.Task, string, error) {
-	// Compare one task per role and rejected-reviewer exclusion when workers
-	// share a route. Managed worktrees may have task-specific routes.
-	candidates, err := readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, "", grant.SessionID, NativeRouteTaskLimit, grant.Version, !grant.WorkspaceWriters, true)
+	candidates, err := readyMissionRuntimeRoutes(tx, grant)
 	if err != nil {
 		return nil, "", err
 	}

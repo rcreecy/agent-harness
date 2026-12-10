@@ -147,12 +147,18 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		for _, current := range lanes {
 			adoptIdleWorkspaceWriter(t, ctx, fresh, current.writer)
 		}
-		reviewTask, err := db.CoordinatorAdmitTask(replacement, "review-independent-lane", "Observe the reviewer despite an inherited writer pool", "TEST", core.RoleReviewer, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if _, err := db.CoordinatorSetTaskPriority(replacement, reviewTask.ID, reviewTask.Version, 8); err != nil {
-			t.Fatal(err)
+		var reviewTask core.Task
+		for i := range store.NativeRouteTaskLimit + 1 {
+			task, err := db.CoordinatorAdmitTask(replacement, fmt.Sprintf("review-independent-%d", i), "Observe the shared reviewer route", "TEST", core.RoleReviewer, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.CoordinatorSetTaskPriority(replacement, task.ID, task.Version, 8-i); err != nil {
+				t.Fatal(err)
+			}
+			if i == 0 {
+				reviewTask = task
+			}
 		}
 		var reviewer store.NativeWorkerReservation
 		if err := callProductiveCoordinator(ctx, fresh, "coordinator_provision_reviewer", map[string]string{"request_id": "new-reviewer-after-adoption"}, &reviewer); err != nil ||
@@ -190,7 +196,7 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 			snapshot.NativeDelivery.States["SUBMITTED_UNKNOWN"] != 1 {
 			t.Fatalf("unexpected ownership after independent reviewer dispatch: %+v, %v", snapshot.NativeDelivery, err)
 		}
-		t.Logf("replacement coordinator %s adopted four idle native writers and selected new reviewer assignment %s, queue %s",
+		t.Logf("replacement coordinator %s adopted four idle native writers, retained their routes despite a shared review backlog, and selected new reviewer assignment %s, queue %s",
 			replacement.SessionID, assignment.ID, queue)
 		t.Logf("coordinator provisioning budget used %d of %d attempts with %d remaining", resourceView.Budget.Used,
 			resourceView.Budget.Limit, resourceView.Budget.Remaining)

@@ -1,11 +1,63 @@
 package store
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 
 	"agent-harness/internal/core"
 )
+
+func TestManagedContinuationKeepsIndependentWriterInBoundedProbe(t *testing.T) {
+	f, grant := makeDispatchBatchFixture(t)
+	f.grant = grant
+	reviewer := f.provision(t, "general-reviewer", workerFixtureUUID, core.RoleReviewer)
+	for i := range NativeRouteTaskLimit + 1 {
+		task := f.admitReview(t, fmt.Sprintf("shared-review-%d", i))
+		if _, err := f.db.CoordinatorSetTaskPriority(grant, task.ID, task.Version, 20-i); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, task, err := f.db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "Independent implementation", "TEST", core.RoleImplementation, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := f.db.ReserveWorktree(grant.ProjectID, grant.MissionID, "", "repo", "pool", strings.Repeat("a", 40), "independent-worktree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = f.db.TransitionWorkspace(w, "PROVISIONING", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = f.db.TransitionWorkspace(w, "READY", w.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const writer = "ac0a93e2-7765-7062-85f5-969c8e486a4b"
+	reservation, err := f.db.ReserveWorkspaceWriter(grant, "independent-writer", w.ID, task.ID, task.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.FinishNativeWorker(grant, reservation.ID, NativeWorkerObserved, writer); err != nil {
+		t.Fatal(err)
+	}
+	pools, err := f.db.MissionRuntimePools(grant, "bounded-routes")
+	if err != nil || len(pools) != 2 || len(pools[0]) != 1 || pools[0][0] != reviewer.NativeSessionID ||
+		len(pools[1]) != 1 || pools[1][0] != writer {
+		t.Fatalf("shared review backlog crowded out the writer: %v, %v", pools, err)
+	}
+	decision, err := f.db.ContinueDelegatedNativeMissionWithProbe(grant, "bounded-routes", func(pool []string) (string, string, error) {
+		if len(pool) == 1 && pool[0] == writer {
+			return writer, "", nil
+		}
+		return "", "WAITING_ON_APPROVAL", nil
+	})
+	if err != nil || decision["task_id"] != task.ID || decision["target_session"] != writer ||
+		!strings.Contains(Marshal(decision["runtime_waits"]), "WAITING_ON_APPROVAL") {
+		t.Fatalf("blocked reviewer prevented independent continuation: %+v, %v", decision, err)
+	}
+}
 
 func TestRuntimeAwareContinuationSelectsAnIndependentReadyRole(t *testing.T) {
 	s, planning, _ := sessionAuthorityFixture(t)

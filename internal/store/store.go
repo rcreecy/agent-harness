@@ -1300,7 +1300,7 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 			var candidates []core.Task
 			var target string
 			if probe == nil {
-				candidates, err = readyDispatchTasks(tx, projectID, missionID, "", coordinator, 1, nativeGrantVersion(grant), false, coordinator != "")
+				candidates, err = readyDispatchTasks(tx, projectID, missionID, "", coordinator, 1, nativeGrantVersion(grant), noRouteGrouping, coordinator != "")
 			} else {
 				candidates, target, err = probeMissionRoutes(tx, *grant, probe, result)
 			}
@@ -1738,7 +1738,7 @@ func (s *Store) ReadyNativeTasks(projectID, missionID, taskID, coordinator strin
 	if coordinator == "" || limit < 1 || limit > 10 {
 		return nil, errors.New("native dispatch requires a coordinator and a limit from 1 through 10")
 	}
-	return readyDispatchTasks(s.db, projectID, missionID, taskID, coordinator, limit, 0, false, true)
+	return readyDispatchTasks(s.db, projectID, missionID, taskID, coordinator, limit, 0, noRouteGrouping, true)
 }
 
 func (s *Store) ReadyDelegatedNativeTasks(grant CoordinatorGrant, taskID string, limit int) ([]core.Task, error) {
@@ -1753,12 +1753,12 @@ func (s *Store) ReadyDelegatedNativeTasks(grant CoordinatorGrant, taskID string,
 	if err := requireCoordinatorDispatch(tx, grant, taskID); err != nil {
 		return nil, err
 	}
-	return readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, taskID, grant.SessionID, limit, nativeGrantVersion(&grant), false, true)
+	return readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, taskID, grant.SessionID, limit, nativeGrantVersion(&grant), noRouteGrouping, true)
 }
 
 func readyDispatchTasks(db interface {
 	Query(string, ...any) (*sql.Rows, error)
-}, projectID, missionID, taskID, coordinator string, limit, boundGrantVersion int, perRole, nativeDispatch bool) ([]core.Task, error) {
+}, projectID, missionID, taskID, coordinator string, limit, boundGrantVersion int, grouping runtimeRouteGrouping, nativeDispatch bool) ([]core.Task, error) {
 	query := `SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority,t.native_required,t.created_at
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
 		WHERE m.project_id=?1 AND m.status IN ('ACTIVE','BLOCKED') AND t.state='READY'
@@ -1786,9 +1786,10 @@ func readyDispatchTasks(db interface {
 		      AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.session_id=s.id AND a.state IN ('CLAIMED','ACTIVE','HANDOFF'))
 		  ))
 	`
-	if perRole {
+	if grouping != noRouteGrouping {
 		query = `WITH routes AS (
 			SELECT ready.*,row_number() OVER(PARTITION BY required_role,
+				CASE WHEN ?8 AND required_role='implementation' THEN ready.id END,
 				(SELECT sr.task_id FROM workspace_native_reviewers sr WHERE sr.task_id=ready.id LIMIT 1),
 				(SELECT s.id FROM native_task_repairs r JOIN assignments rejected ON rejected.id=r.assignment_id
 				JOIN sessions s ON s.id=rejected.session_id AND s.project_id=?1 AND s.status='ENROLLED'
@@ -1801,13 +1802,16 @@ func readyDispatchTasks(db interface {
 			FROM routes WHERE route_rank=1
 		)
 		SELECT id,mission_id,objective,state,version,required_gate,required_role,priority,native_required
-		FROM (SELECT * FROM ranked ORDER BY (role_rank=1) DESC,priority DESC,created_at,id LIMIT ?5)
+		FROM (SELECT * FROM ranked ORDER BY (NOT ?8 AND role_rank=1) DESC,priority DESC,created_at,id LIMIT ?5)
 		ORDER BY priority DESC,created_at,id`
 	} else {
 		query = `SELECT id,mission_id,objective,state,version,required_gate,required_role,priority,native_required FROM (` + query + `) ORDER BY priority DESC,created_at,id LIMIT ?5`
 	}
-	rows, err := db.Query(query,
-		projectID, missionID, taskID, coordinator, limit, boundGrantVersion, nativeDispatch)
+	args := []any{projectID, missionID, taskID, coordinator, limit, boundGrantVersion, nativeDispatch}
+	if grouping != noRouteGrouping {
+		args = append(args, grouping == groupWithManagedWriters)
+	}
+	rows, err := db.Query(query, args...)
 	if err != nil {
 		return nil, err
 	}
