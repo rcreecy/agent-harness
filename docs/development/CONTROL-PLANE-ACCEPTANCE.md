@@ -108,7 +108,7 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 
 ## Next gates
 
-1. Extend the verified single productive task to connected-coordinator dispatch and independent acceptance. NC-26 verified exact receipt, evidence and handoff. NC-23 closed connected planning.
+1. Complete the two-tool signed-in handoff through Codex's native approval surface. NC-52 confirmed the catalog and queue acknowledgement and stopped at a native approval or input wait. NC-26 verified the legacy four-call sequence and NC-23 closed connected planning. Exercise the new handoff through a connected Desktop coordinator before marking it operational.
 2. Establish authorized worker execution with exact runtime identity and workspace ownership. Verify receipt, review, interruption and recovery on those same assignments.
 3. Exercise concurrent workstreams and sustained continuation through real turns. Verify bounded reconciliation and complete the operational scenarios before claiming readiness.
 4. Bind a permitted deterministic verification recipe to an exact revision. The Windows `unelevated` standalone probe verified exit status and write denial with an empty profile. [NC-14](NATIVE-CONTROL-PROBE.md#nc-14--standalone-verification-command-sandbox)
