@@ -46,6 +46,8 @@ type CoordinatorGrant struct {
 	IntegrationRecipeSHA256 string `json:"integration_recipe_sha256,omitempty"`
 	AllowWorkspaceCapture   bool   `json:"allow_workspace_capture,omitempty"`
 	AllowIntegrationAccept  bool   `json:"allow_integration_accept,omitempty"`
+	WorkspacePrepareRoot    string `json:"workspace_prepare_root,omitempty"`
+	WorkspacePrepareBase    string `json:"workspace_prepare_base,omitempty"`
 }
 
 // CoordinatorGrant returns the persisted grant. A project without a grant has
@@ -79,6 +81,7 @@ func readCoordinatorGrant(db interface {
 		(grant.WorkspaceWriters && !validWorkspaceWriterGrant(grant)) ||
 		((grant.AllowManagedGoalPause || grant.AllowManagedRetirement || grant.AllowWorkspaceCapture) && !validWorkspaceWriterGrant(grant)) ||
 		(grant.AllowWorkspaceCleanup && !validWorkspaceCleanupGrant(grant)) ||
+		!validWorkspacePreparationGrant(grant) ||
 		!validIntegrationPreparationGrant(grant) || !validIntegrationCheckGrant(grant) || (grant.AllowIntegrationAccept && grant.IntegrationTarget == "") ||
 		(grant.AllowWriterInterrupt && (grant.WritableCodexProfile == "" || grant.CodexExecutable == "")) ||
 		(grant.CodexExecutable != "" && (grant.InitializeMission || len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) ||
@@ -190,11 +193,21 @@ func validWorkspaceWriterGrant(grant CoordinatorGrant) bool {
 		filepath.IsAbs(grant.ArtifactGitExecutable)
 }
 
+func validWorkspacePreparationGrant(grant CoordinatorGrant) bool {
+	return (grant.WorkspacePrepareRoot == "" && grant.WorkspacePrepareBase == "") ||
+		(validWorkspaceWriterGrant(grant) && len(grant.WorkspacePrepareRoot) <= 180 &&
+			filepath.IsAbs(grant.WorkspacePrepareRoot) && filepath.Clean(grant.WorkspacePrepareRoot) == grant.WorkspacePrepareRoot &&
+			reviewRevisionPattern.MatchString(grant.WorkspacePrepareBase))
+}
+
 func (g CoordinatorGrant) WriterArchiveRecoveryOnly() bool {
 	return g.WritableCodexProfile != "" && g.CodexExecutable == ""
 }
 
 func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
+	if !validWorkspacePreparationGrant(grant) {
+		return CoordinatorGrant{}, errors.New("workspace preparation requires a managed writer grant, an approved pool and exact base revision")
+	}
 	if !validIntegrationPreparationGrant(grant) || !validIntegrationCheckGrant(grant) || (grant.AllowIntegrationAccept && grant.IntegrationTarget == "") || (grant.AllowWorkspaceCapture && !validWorkspaceWriterGrant(grant)) {
 		return CoordinatorGrant{}, errors.New("invalid integration preparation target or authority")
 	}

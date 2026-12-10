@@ -33,6 +33,8 @@ func runCoordinator() error {
 	workerSocket := f.String("worker-socket", "", "explicitly authorize read-only reviewer provisioning via this local runtime socket")
 	writableProfile := f.String("writable-worker-profile", "", "delegate one MXC implementation worker using this private Codex profile")
 	workspaceWriters := f.Bool("workspace-writers", false, "delegate isolated managed worktree writers instead of a primary checkout writer")
+	workspacePool := f.String("workspace-pool", "", "delegate worktree preparation in this approved existing pool")
+	workspaceBase := f.String("workspace-base", "", "pin the exact commit for delegated worktree preparation")
 	recoverWriterProfile := f.String("recover-writer-profile", "", "reconcile an existing writer archive using this private profile, without native dispatch")
 	amendObjective := f.Bool("allow-objective-amendment", false, "explicitly authorize objective amendments in the selected existing mission")
 	interruptReviewer := f.Bool("allow-reviewer-interruption", false, "explicitly delegate interruption of exact in-progress turns for reviewers provisioned under this private runtime grant")
@@ -55,6 +57,9 @@ func runCoordinator() error {
 	}
 	if (*integrationRecipePath != "" || *integrationRecipeCustody) && operation != "enable" {
 		return errors.New("integration recipe delegation requires coordinator enable")
+	}
+	if (*workspacePool != "" || *workspaceBase != "") && (operation != "enable" || !*workspaceWriters || *workspacePool == "" || *workspaceBase == "") {
+		return errors.New("workspace preparation requires coordinator enable with --workspace-writers, --workspace-pool, and --workspace-base")
 	}
 	binding, err := activation.BindCoordinator(*root)
 	if err != nil {
@@ -160,6 +165,15 @@ func runCoordinator() error {
 				return err
 			}
 		}
+		if *workspacePool != "" {
+			if err := checkCoordinatorWorktreePool(binding.Manifest, *workspacePool, *writableProfile, *workerSocket); err != nil {
+				return err
+			}
+			g := committedArtifactGit{executable: *artifactGit, root: binding.Manifest.ProjectRoot}
+			if err := verifyWorkspaceBase(g, *workspaceBase); err != nil {
+				return err
+			}
+		}
 		workspace, err = binding.PrepareWorkspace(current.Version + 1)
 		if err != nil {
 			return err
@@ -181,6 +195,7 @@ func runCoordinator() error {
 				IntegrationTarget:      *integrationTarget,
 				AllowIntegrationAccept: *integrationAccept,
 				IntegrationRecipePath:  *integrationRecipePath, IntegrationRecipeSHA256: recipeDigest,
+				WorkspacePrepareRoot: *workspacePool, WorkspacePrepareBase: *workspaceBase,
 			}, *expected)
 		} else if *cleanupWorkspaces {
 			grant, err = db.IssueCoordinatorWorkspaceCleanupGrant(project, *mission, session, *expected, *artifactGit)
@@ -267,6 +282,11 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			return activation.ObservedProjectRuntime(binding.Database, grant.ProjectID)
 		}}
 	if grant.ArtifactGitExecutable != "" {
+		if grant.WorkspacePrepareRoot != "" {
+			server.PrepareWorkspace = func(request, workstream string) (store.Workspace, error) {
+				return prepareCoordinatorWorktree(db, binding, grant, request, workstream)
+			}
+		}
 		if grant.AllowWorkspaceCapture {
 			server.CaptureWorkspaceArtifact = func(workspace, task string, version int) (store.WorkspaceArtifactCapture, error) {
 				return prepareCoordinatorWorkspaceArtifact(db, binding, grant, workspace, task, version)

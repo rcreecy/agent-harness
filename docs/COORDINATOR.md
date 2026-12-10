@@ -37,7 +37,7 @@ For isolated native reviewer provisioning, an initialized mission can receive a 
 
 For the initial writable-worker workflow, use a standalone checkout dedicated to one Harness project and a separate private Codex profile with MXC. After verifying activation, add `--writable-worker-profile <absolute-private-Codex-profile>` with `--worker-socket`, `--dispatch-codex` and `--max-concurrency 1`. `coordinator_provision_implementation` allocates one idle writer with a paused Goal. The durable checkout fence limits assignment to that writer and survives grant revocation. `coordinator_retire_unused_writer` archives a worker before its first assignment or turn and releases the fence after native readback. Use a disposable checkout while verified release for used writers remains unavailable.
 
-For the managed-worktree trial, install separate pinned worktrees and add `--workspace-writers` and `--artifact-git <absolute-git-path>` to the writable grant. Set the project capacity independently within the grant ceiling. In the operator-controlled private Codex profile, configure the matching project’s `agent_harness` worker MCP declaration with only `task_delivery_status` and `task_complete_native_handoff` enabled. Keep native on-request approval. The worktree and its local ancestry must remain free of unreviewed Codex configuration.
+For the managed-worktree trial, add `--workspace-writers` and `--artifact-git <absolute-git-path>` to the writable grant. To delegate preparation, supply `--workspace-pool <existing-directory>` and `--workspace-base <full-commit-id>`. Use a short, dedicated Windows pool outside the primary checkout, Harness state, evidence, and private runtime, under exclusive Harness custody. The existing operator `workspace prepare` command remains available for recovery and setup. Set project capacity within the grant ceiling. In the operator-controlled private Codex profile, configure the matching project’s `agent_harness` worker MCP declaration with only `task_delivery_status` and `task_complete_native_handoff` enabled. Keep native on-request approval. The worktree and its local ancestry must remain free of unreviewed Codex configuration.
 
 Ask the coordinator to match each clean workspace ID to its ready implementation task and provision a writer. The coordinator tool `coordinator_provision_workspace_writer` binds the exact pair before requesting a native thread. After a lost response, replay the original inputs. Scheduled priority, hold, and release edits carry the routing version forward. Sandbox and the handoff tool catalog are checked again before dispatch. See the interruption grant below for stopping an exact turn. Managed reassignment and retirement remain open. [Workspace commands](CONTRACTS.md#cli-minimum-surface-by-milestone)
 
@@ -104,6 +104,13 @@ use a fresh reconciliation request when you want to dispatch eligible work.
 During upgrades, restart all coordinator and worker MCP processes and use the
 upgraded CLI before relying on workstream holds. Older binaries do not enforce
 them.
+For a grant with `workspace_preparation_delegated`, use
+`coordinator_workspace_prepare` with a stable request ID and the workstream ID
+when applicable. It uses the operator-approved pool and pinned revision. Read
+back a `READY` workspace and use its ID for `coordinator_provision_workspace_writer`.
+After an interrupted preparation, repeat the original request. Inspect a
+`QUARANTINED` result before allocating a replacement. The project may have up
+to four outstanding coordinator-prepared worktrees.
 Use the current task version for priority, hold and release commands. Limit
 those changes to the granted mission. Check coordinator_context's availability
 and recent provisioning attempts before asking for another native reviewer.

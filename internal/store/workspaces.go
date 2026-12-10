@@ -43,30 +43,121 @@ func (s *Store) ReserveWorktree(project, mission, workstream, repository, worksp
 	if err := validateBoundedIdentifier("workspace request", request); err != nil {
 		return Workspace{}, err
 	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Workspace{}, err
+	}
+	defer tx.Rollback()
+	w, _, err := reserveWorktree(tx, project, mission, workstream, repository, workspaceRoot, base, request)
+	if err != nil {
+		return Workspace{}, err
+	}
+	return w, tx.Commit()
+}
+
+// CoordinatorReserveWorktree is called under the dispatch lock. Its request
+// namespace is independent of the operator CLI and survives grant replacement.
+func (s *Store) CoordinatorReserveWorktree(grant CoordinatorGrant, workstream, repository, request string) (Workspace, error) {
+	if err := validateCoordinatorIdentifier("request", request); err != nil {
+		return Workspace{}, err
+	}
+	if grant.WorkspacePrepareRoot == "" || !validWorkspacePreparationGrant(grant) {
+		return Workspace{}, errors.New("coordinator grant does not delegate worktree preparation")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Workspace{}, err
+	}
+	defer tx.Rollback()
+	mission, err := requireCoordinatorGrant(tx, grant)
+	if err != nil {
+		return Workspace{}, err
+	}
+	if workstream != "" {
+		if err := validateCoordinatorIdentifier("workstream", workstream); err != nil {
+			return Workspace{}, err
+		}
+		var available bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workstreams WHERE id=? AND mission_id=?)`,
+			workstream, mission.MissionID).Scan(&available); err != nil {
+			return Workspace{}, err
+		}
+		if !available {
+			return Workspace{}, errors.New("workstream is not available in the granted mission")
+		}
+	}
+	w, err := scanWorkspace(tx.QueryRow(`SELECT `+workspaceColumns+` FROM workspaces WHERE id=(
+		SELECT workspace_id FROM coordinator_worktree_requests WHERE project_id=? AND mission_id=? AND request_id=?)`,
+		mission.ProjectID, mission.MissionID, request))
+	if err == nil {
+		if w.ProjectID != mission.ProjectID || w.MissionID != mission.MissionID || w.WorkstreamID != workstream || w.Repository != repository ||
+			filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot || w.BaseRevision != grant.WorkspacePrepareBase {
+			return Workspace{}, errors.New("workspace request is already bound to different inputs")
+		}
+		return w, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return Workspace{}, err
+	}
+	var outstanding int
+	if err := tx.QueryRow(`SELECT count(*) FROM coordinator_worktree_requests r JOIN workspaces w ON w.id=r.workspace_id
+		WHERE r.project_id=? AND w.state<>'REMOVED'`, mission.ProjectID).Scan(&outstanding); err != nil {
+		return Workspace{}, err
+	}
+	if outstanding >= instanceConcurrencyLimit {
+		return Workspace{}, errors.New("delegated worktree reservation limit reached")
+	}
+	w, fresh, err := reserveWorktree(tx, mission.ProjectID, mission.MissionID, workstream, repository, grant.WorkspacePrepareRoot, grant.WorkspacePrepareBase, core.NewID())
+	if err != nil {
+		return Workspace{}, err
+	}
+	if !fresh {
+		return Workspace{}, errors.New("duplicate workspace reservation identity")
+	}
+	if _, err := tx.Exec(`INSERT INTO coordinator_worktree_requests(project_id,mission_id,request_id,workspace_id) VALUES(?,?,?,?)`,
+		mission.ProjectID, mission.MissionID, request, w.ID); err != nil {
+		return Workspace{}, err
+	}
+	if err := insertMissionEvent(tx, mission.MissionID, "WORKSPACE_RESERVED", map[string]any{
+		"workspace_id": w.ID, "workstream_id": workstream, "grant_version": grant.Version, "request_id": request,
+	}); err != nil {
+		return Workspace{}, err
+	}
+	return w, tx.Commit()
+}
+
+func reserveWorktree(tx *sql.Tx, project, mission, workstream, repository, workspaceRoot, base, request string) (Workspace, bool, error) {
 	id := core.NewID()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	w := Workspace{ID: id, ProjectID: project, MissionID: mission, WorkstreamID: workstream, Strategy: "GIT_WORKTREE",
 		Repository: repository, Directory: filepath.Join(workspaceRoot, id), BaseRevision: base,
 		State: "RESERVED", Version: 1, CreatedAt: now, UpdatedAt: now}
-	_, err := s.db.Exec(`INSERT INTO workspaces(id,project_id,mission_id,workstream_id,strategy,repository,directory,base_revision,request_id,state,version,created_at,updated_at)
+	result, err := tx.Exec(`INSERT INTO workspaces(id,project_id,mission_id,workstream_id,strategy,repository,directory,base_revision,request_id,state,version,created_at,updated_at)
 		SELECT ?,m.project_id,m.id,NULLIF(?,''),'GIT_WORKTREE',?,?,?,?,'RESERVED',1,?,? FROM missions m
 		WHERE m.id=? AND m.project_id=? AND m.status='ACTIVE' ON CONFLICT(project_id,request_id) DO NOTHING`,
 		id, workstream, repository, w.Directory, base, request, now, now, mission, project)
 	if err != nil {
-		return Workspace{}, err
+		return Workspace{}, false, err
 	}
-	record, err := scanWorkspace(s.db.QueryRow("SELECT "+workspaceColumns+" FROM workspaces WHERE project_id=? AND request_id=?", project, request))
+	count, err := result.RowsAffected()
+	if err != nil {
+		return Workspace{}, false, err
+	}
+	if count == 1 {
+		return w, true, nil
+	}
+	record, err := scanWorkspace(tx.QueryRow("SELECT "+workspaceColumns+" FROM workspaces WHERE project_id=? AND request_id=?", project, request))
 	if errors.Is(err, sql.ErrNoRows) {
-		return Workspace{}, errors.New("workspace requires an active mission in the installed project")
+		return Workspace{}, false, errors.New("workspace requires an active mission in the installed project")
 	}
 	if err != nil {
-		return Workspace{}, err
+		return Workspace{}, false, err
 	}
 	if record.MissionID != mission || record.WorkstreamID != workstream || record.Repository != repository ||
 		filepath.Dir(record.Directory) != workspaceRoot || record.BaseRevision != base {
-		return Workspace{}, errors.New("workspace request is already bound to different inputs")
+		return Workspace{}, false, errors.New("workspace request is already bound to different inputs")
 	}
-	return record, nil
+	return record, false, nil
 }
 
 func (s *Store) Workspace(project, id string) (Workspace, error) {

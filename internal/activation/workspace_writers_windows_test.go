@@ -28,8 +28,11 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 	}
 	defer db.Close()
 	parent := filepath.Join(filepath.Dir(binding.Manifest.ProjectRoot), "wt")
-	if err := os.Mkdir(parent, 0700); err != nil {
-		t.Fatal(err)
+	prepareViaMCP := os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE") == "1"
+	if !prepareViaMCP {
+		if err := os.Mkdir(parent, 0700); err != nil {
+			t.Fatal(err)
+		}
 	}
 	type lane struct {
 		workspace store.Workspace
@@ -53,11 +56,15 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		current := &lanes[i]
 		current.task = task
 		request := fmt.Sprintf("worktree-lane-%d", i)
-		cmd := exec.CommandContext(ctx, harness, "workspace", "prepare", "--project-root", binding.Manifest.ProjectRoot,
-			"--workspace-root", parent, "--mission", grant.MissionID, "--base", base, "--git", git, "--request-id", request, "--confirm")
-		out, err := cmd.CombinedOutput()
-		if err != nil || json.Unmarshal(out, &current.workspace) != nil || current.workspace.State != "READY" {
-			t.Fatalf("worktree fixture could not be prepared: %q, %v", out, err)
+		if prepareViaMCP {
+			prepareWorkspaceWriterFixtureThroughMCP(t, ctx, control, binding.Database, current.task, request, base, &current.workspace)
+		} else {
+			cmd := exec.CommandContext(ctx, harness, "workspace", "prepare", "--project-root", binding.Manifest.ProjectRoot,
+				"--workspace-root", parent, "--mission", grant.MissionID, "--base", base, "--git", git, "--request-id", request, "--confirm")
+			out, err := cmd.CombinedOutput()
+			if err != nil || json.Unmarshal(out, &current.workspace) != nil || current.workspace.State != "READY" {
+				t.Fatalf("worktree fixture could not be prepared: %q, %v", out, err)
+			}
 		}
 		var preview struct {
 			Cleanup string
@@ -280,6 +287,43 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		drifted = false
 		checkRetireAcceptedManagedWriter(t, ctx, harness, git, binding, db, grant, control, target.writer, target.workspace, assignments[0], outboxes[0], queues[0], peer.writer, cleanupProbe)
 	}
+}
+
+func prepareWorkspaceWriterFixtureThroughMCP(t *testing.T, ctx context.Context, control *productiveTaskObserver, database string,
+	task core.Task, request, base string, workspace *store.Workspace,
+) {
+	t.Helper()
+	const tool = "coordinator_workspace_prepare"
+	if err := callProductiveCoordinator(ctx, control, tool, map[string]string{"request_id": request, "base_revision": base}, workspace); err == nil {
+		t.Fatal("preparation allowed a caller-selected revision")
+	}
+	args := map[string]string{"request_id": request}
+	if request == "worktree-lane-0" {
+		injector, err := sql.Open("sqlite", database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer injector.Close()
+		if _, err := injector.Exec(`CREATE TRIGGER fixture_worktree_prepare_loss BEFORE UPDATE OF state ON workspaces
+			WHEN NEW.state='READY' BEGIN SELECT RAISE(ABORT,'fixture interrupts provisioning finalization'); END`); err != nil {
+			t.Fatal(err)
+		}
+		if err := callProductiveCoordinator(ctx, control, tool, args, workspace); err == nil {
+			t.Fatal("MCP ignored interrupted workspace finalization")
+		}
+		if _, err := injector.Exec(`DROP TRIGGER fixture_worktree_prepare_loss`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := callProductiveCoordinator(ctx, control, tool, args, workspace); err != nil || workspace.State != "READY" ||
+		workspace.AdminID != workspace.ID || workspace.BaseRevision != base || workspace.MissionID != task.MissionID {
+		t.Fatalf("scoped MCP could not prepare worktree: %+v, %v", *workspace, err)
+	}
+	var replay store.Workspace
+	if err := callProductiveCoordinator(ctx, control, tool, args, &replay); err != nil || replay != *workspace {
+		t.Fatalf("workspace preparation replay changed its identity: %+v, %v", replay, err)
+	}
+	t.Logf("MCP prepared worktree %s at %s and replay recovered the same registration", workspace.ID, workspace.BaseRevision)
 }
 
 func checkWorkspaceArtifactCapacityContinuation(t *testing.T, ctx context.Context, binding CoordinatorBinding,

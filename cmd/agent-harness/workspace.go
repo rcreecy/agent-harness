@@ -183,6 +183,85 @@ func pathContains(root, path string) bool {
 	return err == nil && filepath.IsLocal(rel)
 }
 
+func checkCoordinatorWorktreePool(m activation.Manifest, pool, profile, socket string) error {
+	if !safeWorkspaceParent(m, pool) {
+		return errors.New("delegated worktrees require a direct local pool outside the checkout and protected directories")
+	}
+	for _, path := range []string{profile, filepath.Dir(socket)} {
+		if pathContains(pool, path) || pathContains(path, pool) {
+			return errors.New("delegated worktree pool overlaps its private runtime")
+		}
+	}
+	return nil
+}
+
+func prepareCoordinatorWorktree(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant, request, workstream string) (store.Workspace, error) {
+	m := binding.Manifest
+	var w store.Workspace
+	authorize := func() error {
+		current, err := activation.BindCoordinator(m.ProjectRoot)
+		if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID ||
+			current.Manifest.ProjectRoot != m.ProjectRoot || current.Manifest.StateRoot != m.StateRoot || current.Manifest.ArtifactRoot != m.ArtifactRoot {
+			return errors.New("worktree preparation binding changed")
+		}
+		if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+			return err
+		}
+		availability, err := db.CoordinatorMissionAvailability(grant)
+		if err != nil {
+			return err
+		}
+		if !availability.MutationsAvailable || availability.State != "ACTIVE" {
+			return errors.New("worktree preparation requires an active mission")
+		}
+		return checkCoordinatorWorktreePool(m, grant.WorkspacePrepareRoot, grant.WritableCodexProfile, grant.NativeSocket)
+	}
+	err := db.WithDispatchLock(func() error {
+		if err := authorize(); err != nil {
+			return err
+		}
+		var err error
+		w, err = db.CoordinatorReserveWorktree(grant, workstream, m.ProjectRoot, request)
+		return err
+	})
+	if err != nil {
+		return w, err
+	}
+	g := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: m.ProjectRoot}
+	err = db.WithWorkspaceLock(w.ID, func() error {
+		return db.WithDispatchLock(func() error {
+			if err := authorize(); err != nil {
+				return err
+			}
+			var err error
+			w, err = db.Workspace(grant.ProjectID, w.ID)
+			if err != nil || w.State != "RESERVED" && w.State != "PROVISIONING" {
+				return err
+			}
+			if w.Repository != m.ProjectRoot || w.Directory != filepath.Join(grant.WorkspacePrepareRoot, w.ID) ||
+				w.BaseRevision != grant.WorkspacePrepareBase || w.MissionID != grant.MissionID || w.WorkstreamID != workstream ||
+				w.Strategy != "GIT_WORKTREE" || !workspaceIDPattern.MatchString(w.ID) {
+				return errors.New("worktree preparation does not match the durable reservation")
+			}
+			return withWorktreePreparationCustody(g, grant.WorkspacePrepareRoot, func() error {
+				if err := authorize(); err != nil {
+					return err
+				}
+				if w.State == "PROVISIONING" {
+					w, err = reconcileWorktreeProvision(db, g, w)
+					return err
+				}
+				if err := verifyWorkspaceBase(g, w.BaseRevision); err != nil {
+					return err
+				}
+				w, err = provisionWorktreeWithCustody(db, g, w)
+				return err
+			})
+		})
+	})
+	return w, err
+}
+
 func provisionWorktree(db *store.Store, g committedArtifactGit, w store.Workspace) (store.Workspace, error) {
 	if _, err := os.Lstat(w.Directory); !errors.Is(err, os.ErrNotExist) {
 		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, "reserved path is already occupied or unavailable")
@@ -191,6 +270,29 @@ func provisionWorktree(db *store.Store, g committedArtifactGit, w store.Workspac
 	if err != nil {
 		return w, err
 	}
+	return addReservedWorktree(db, g, w)
+}
+
+func provisionWorktreeWithCustody(db *store.Store, g committedArtifactGit, w store.Workspace) (store.Workspace, error) {
+	w, err := db.TransitionWorkspace(w, "PROVISIONING", "", "")
+	if err != nil {
+		return w, err
+	}
+	if err := os.Mkdir(w.Directory, 0700); err != nil {
+		return db.TransitionWorkspace(w, "QUARANTINED", "", "reserved path is already occupied or unavailable")
+	}
+	err = withReadOnlyFileCustody([]string{w.Directory}, func() error {
+		if !nativecontrol.IsDirectLocalDirectory(w.Directory) {
+			return errors.New("reserved worktree path is not a direct local directory")
+		}
+		var err error
+		w, err = addReservedWorktree(db, g, w)
+		return err
+	})
+	return w, err
+}
+
+func addReservedWorktree(db *store.Store, g committedArtifactGit, w store.Workspace) (store.Workspace, error) {
 	// The lock reason ties the observed registration to the durable intent.
 	// A lost response is reconciled by readback without a second Git add.
 	if _, err := g.workspaceGit(4096, "worktree", "add", "--detach", "--lock", "--reason", workspaceLock(w),

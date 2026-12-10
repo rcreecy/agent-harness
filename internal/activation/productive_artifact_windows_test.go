@@ -1024,7 +1024,7 @@ func prepareProductiveArtifact(t *testing.T, ctx context.Context, git, workspace
 	return gitRun("rev-parse", "HEAD"), fmt.Sprintf("%x", sha256.Sum256(content))
 }
 
-func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, codex, socket, git string, manifest Manifest, plan store.CoordinatorGrant) store.CoordinatorGrant {
+func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, codex, socket, git string, manifest Manifest, plan store.CoordinatorGrant, base string) store.CoordinatorGrant {
 	t.Helper()
 	if err := writeManifest(filepath.Join(manifest.StateRoot, "manifest.json"), manifest); err != nil {
 		t.Fatal(err)
@@ -1048,6 +1048,13 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	}
 	if workspaceWriters {
 		args = append(args, "--workspace-writers", "--allow-managed-goal-pause")
+		if os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE") == "1" {
+			pool := filepath.Join(filepath.Dir(manifest.ProjectRoot), "wt")
+			if err := os.Mkdir(pool, 0700); err != nil {
+				t.Fatal(err)
+			}
+			args = append(args, "--workspace-pool", pool, "--workspace-base", base)
+		}
 		if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "1" {
 			args = append(args, "--integration-target", "refs/heads/agent-harness/integration-continuation", "--allow-integration-acceptance")
 		}

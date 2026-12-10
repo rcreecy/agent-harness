@@ -1,12 +1,65 @@
 package store
 
 import (
+	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"agent-harness/internal/core"
 )
+
+func TestCoordinatorWorktreeReservationIsScopedReplayableAndBounded(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	s, previous := f.db, f.grant
+	grant := previous
+	grant.WorkspaceWriters = true
+	grant.WritableCodexProfile = filepath.Join(t.TempDir(), "profile")
+	grant.ArtifactGitExecutable = grant.CodexExecutable
+	grant.WorkspacePrepareRoot = t.TempDir()
+	grant.WorkspacePrepareBase = strings.Repeat("a", 40)
+	grant = issueNativeWorkerFixture(t, s, grant)
+	lane, err := s.CoordinatorCreateWorkstream(grant, "lane", "Worktree lane", "Prepare one workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const request = "same-request"
+	operator, err := s.ReserveWorktree(grant.ProjectID, grant.MissionID, lane.ID,
+		"repo", grant.WorkspacePrepareRoot, grant.WorkspacePrepareBase, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CoordinatorReserveWorktree(previous, lane.ID, "repo", request); err == nil {
+		t.Fatal("displaced grant reserved a workspace")
+	}
+	if _, err := s.CoordinatorReserveWorktree(grant, "missing-lane", "repo", request); err == nil {
+		t.Fatal("unknown workstream reserved a workspace")
+	}
+	w, err := s.CoordinatorReserveWorktree(grant, lane.ID, "repo", request)
+	if err != nil || w.ID == operator.ID || w.WorkstreamID != lane.ID || filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot {
+		t.Fatalf("scoped reservation = %+v, %v", w, err)
+	}
+	if _, err := s.CoordinatorReserveWorktree(grant, "", "repo", request); err == nil {
+		t.Fatal("request replay rewrote workstream membership")
+	}
+	for i := 1; i < instanceConcurrencyLimit; i++ {
+		if _, err := s.CoordinatorReserveWorktree(grant, "", "repo", fmt.Sprintf("slot-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.CoordinatorReserveWorktree(grant, "", "repo", "over-limit"); err == nil {
+		t.Fatal("delegated worktree limit was bypassed")
+	}
+	f.reopen(t)
+	current := issueNativeWorkerFixture(t, f.db, grant)
+	if _, err := f.db.CoordinatorReserveWorktree(grant, lane.ID, "repo", request); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("stale preparation returned %v", err)
+	}
+	if replay, err := f.db.CoordinatorReserveWorktree(current, lane.ID, "repo", request); err != nil || replay != w {
+		t.Fatalf("replacement replay = %+v, %v", replay, err)
+	}
+}
 
 func TestCoordinatorWorkspaceInventorySurvivesMissionCompletion(t *testing.T) {
 	db, err := Open(filepath.Join(t.TempDir(), "workspaces.db"))

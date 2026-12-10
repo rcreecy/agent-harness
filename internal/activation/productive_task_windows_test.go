@@ -119,6 +119,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			"AGENT_HARNESS_MXC_CAPTURE_REPLACEMENT_PROBE="+os.Getenv("AGENT_HARNESS_MXC_CAPTURE_REPLACEMENT_PROBE"),
 			"AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE="+os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE"),
 			"AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE="+os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE"),
+			"AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE="+os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE"),
 			productiveTaskWriter+"="+os.Getenv(productiveTaskWriter),
 			"AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE="+profile,
 			"AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX="+os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX"),
@@ -355,7 +356,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if artifactGit == "" {
 		grant, err = db.IssueCoordinatorRuntimeGrant(plan.ProjectID, plan.MissionID, plan.SessionID, plan.Version, 1, codex, socket)
 	} else {
-		grant = prepareProductiveArtifactGrant(t, ctx, harness, codex, socket, artifactGit, fixture, plan)
+		grant = prepareProductiveArtifactGrant(t, ctx, harness, codex, socket, artifactGit, fixture, plan, artifactRevision)
 		control = connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), productiveTaskAnonymous(preflight))
 		t.Logf("native MCP caller %s accessed the workspace delegated to coordinator %s", control.threadID, grant.SessionID)
 		if approvalTrial {

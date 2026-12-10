@@ -6,6 +6,8 @@ Target: one trusted personal operator on CMDCNTR, local native Codex with existi
 
 Linked worktrees share repository configuration and Git state. Keep native writer routing conditional on verified protections for the primary checkout, sibling workspaces, worktree administration, shared refs and objects, hooks, profiles and Harness state. Workspace retirement must check the exact durable registration and independently reconcile writer and filesystem state. Keep ambiguous paths and valuable unpreserved changes in quarantine.
 
+Coordinator worktree preparation requires a standing managed writer grant with an exact base revision, approved Git executable, and a dedicated local pool outside the checkout, state, evidence and runtime. Use a repository and pool in exclusive Harness custody for this delegation. Windows file handles protect the inspected Git config, pool and destination against ordinary replacement during checkout. The scoped MCP request cannot select a filesystem path or revision. Native writer provisioning still checks the prepared worktree and its runtime policy separately.
+
 ## Boundaries
 
 - No direct inference/API endpoints, proxy, token extraction, auth cache copies, new paid provider or OAuth handling. Keep authentication with Codex. Verify mode with documented status; never log secrets. Do not alter approval/sandbox configuration to make tests pass.

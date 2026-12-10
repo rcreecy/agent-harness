@@ -805,6 +805,10 @@ CREATE TABLE IF NOT EXISTS workspaces (
   UNIQUE(project_id,request_id)
 );
 CREATE INDEX IF NOT EXISTS workspaces_by_project ON workspaces(project_id,created_at,id);
+CREATE TABLE IF NOT EXISTS coordinator_worktree_requests (
+  project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), request_id TEXT NOT NULL,
+  workspace_id TEXT NOT NULL UNIQUE REFERENCES workspaces(id), PRIMARY KEY(project_id,mission_id,request_id)
+);
 CREATE TABLE IF NOT EXISTS integration_candidates (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), request_id TEXT NOT NULL,
   target_ref TEXT NOT NULL, target_revision TEXT NOT NULL, left_workspace TEXT NOT NULL REFERENCES workspaces(id),

@@ -284,6 +284,13 @@ func (s *Server) coordinatorTools() []interface{} {
 				"request_id", "workspace_id", "task_id", "expected_version"),
 		})
 	}
+	if mission.State == core.MissionActive && s.Coordinator.WorkspacePrepareRoot != "" && s.PrepareWorkspace != nil {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_workspace_prepare",
+			"description": "Prepare a detached worktree from the operator-pinned revision in the approved pool. Supply a stable request ID and optional workstream ID. Repeat the request to recover interrupted preparation.",
+			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "workstream_id": "string"}, "request_id"),
+		})
+	}
 	return available
 }
 
@@ -459,6 +466,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"reviewer_provisioning_delegated":      available && mission.MutationsAvailable && grant.NativeSocket != "" && s.ProvisionReviewer != nil,
 			"writable_worker_delegated":            available && mission.MutationsAvailable && grant.WritableCodexProfile != "" && grant.CodexExecutable != "" && s.ProvisionImplementation != nil,
 			"workspace_writer_delegated":           available && mission.MutationsAvailable && grant.WorkspaceWriters && s.ProvisionWorkspaceWriter != nil,
+			"workspace_preparation_delegated":      available && mission.State == core.MissionActive && grant.WorkspacePrepareRoot != "" && s.PrepareWorkspace != nil,
 			"worker_status_available":              available && grant.NativeSocket != "" && s.InspectWorker != nil,
 			"reviewer_retirement_delegated":        available && grant.NativeSocket != "" && s.RetireReviewer != nil,
 			"unused_writer_retirement_delegated":   available && grant.WritableCodexProfile != "" && grant.CodexExecutable != "" && s.RetireUnusedWriter != nil,
@@ -907,6 +915,22 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = outcome
+	case "coordinator_workspace_prepare":
+		if grant.WorkspacePrepareRoot == "" || s.PrepareWorkspace == nil {
+			return nil, errors.New("worktree preparation is unavailable on this coordinator connection")
+		}
+		var args struct {
+			RequestID    string `json:"request_id"`
+			WorkstreamID string `json:"workstream_id"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.RequestID == "" {
+			return nil, errors.New("worktree preparation requires a request ID and optional workstream ID")
+		}
+		workspace, err := s.PrepareWorkspace(args.RequestID, args.WorkstreamID)
+		if err != nil {
+			return nil, err
+		}
+		result = workspace
 	case "coordinator_provision_workspace_writer":
 		if !grant.WorkspaceWriters || s.ProvisionWorkspaceWriter == nil {
 			return nil, errors.New("workspace writer provisioning is unavailable on this coordinator connection")

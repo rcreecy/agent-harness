@@ -18,6 +18,7 @@ import (
 	"strings"
 
 	"agent-harness/internal/activation"
+	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/store"
 )
 
@@ -50,6 +51,27 @@ const (
 
 func (g committedArtifactGit) workspaceGit(limit int64, args ...string) ([]byte, error) {
 	return g.scopedGit(g.root, "", "-", nil, limit, args...)
+}
+
+// The workspace pool and repository config must remain in custody across the
+// checkout. Refuse an existing indirect Git administrative pool before Git
+// can create or update a worktree registration under it.
+func withWorktreePreparationCustody(g committedArtifactGit, pool string, fn func() error) error {
+	admin := filepath.Join(g.root, ".git", "worktrees")
+	return withIntegrationGitConfig(g, func() error {
+		if _, err := directArtifactGitDirectory(g.root); err != nil {
+			return err
+		}
+		if err := os.Mkdir(admin, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		return withReadOnlyFileCustody([]string{pool, admin}, func() error {
+			if !nativecontrol.IsDirectLocalDirectory(admin) || !nativecontrol.IsDirectLocalDirectory(pool) {
+				return errors.New("worktree administrative root and pool must be direct local directories")
+			}
+			return fn()
+		})
+	})
 }
 
 func (g committedArtifactGit) workspaceRegistration(directory string) (workspaceRegistration, bool, error) {
