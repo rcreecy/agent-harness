@@ -550,8 +550,20 @@ func checkNativeCoordinatorReviewerInterrupt(t *testing.T, ctx context.Context, 
 	if state, err := db.AssignmentTaskState(grant.ProjectID, assignment); err != nil || state != core.Assigned {
 		t.Fatalf("interruption changed the assignment: %s, %v", state, err)
 	}
+	var view struct {
+		Interruptions []store.CoordinatorInterruption `json:"worker_interruptions"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &view); err != nil || len(view.Interruptions) != 1 {
+		t.Fatalf("coordinator did not discover the interruption: %+v, %v", view, err)
+	}
+	item := view.Interruptions[0]
+	if item.ReservationID != reviewer.ID || item.State != "OBSERVED" || item.TurnID != turn || item.CurrentAssignment == nil ||
+		item.CurrentAssignment.AssignmentID != assignment.ID || item.CurrentAssignment.TaskState != core.Assigned || item.CurrentAssignment.DeliveryState != "PENDING" {
+		t.Fatalf("interruption context diverged from the native and SQLite observations: %+v, assignment=%+v", item, item.CurrentAssignment)
+	}
 	t.Logf("native coordinator interrupted exact reviewer %s turn %s, replay preserved the result and assignment %s remained owned; paused Goal reported zero tokens",
 		reviewer.NativeSessionID, turn, assignment.ID)
+	t.Logf("coordinator context discovered the exact interruption and current assignment with PENDING delivery")
 }
 
 func checkNativeIndependentRoute(t *testing.T, ctx context.Context, socket string, binding CoordinatorBinding, grant store.CoordinatorGrant,

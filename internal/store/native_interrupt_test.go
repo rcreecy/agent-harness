@@ -67,6 +67,27 @@ func TestCoordinatorInterruptWriterRequiresOptInFenceAndAssignment(t *testing.T)
 	if state, err := f.db.AssignmentTaskState(f.grant.ProjectID, a); err != nil || state != core.Assigned {
 		t.Fatalf("writer interruption changed assignment: %v, %v", state, err)
 	}
+	original := f.grant
+	if err := f.db.EnrollSessionForProject("replacement", original.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := f.db.IssueCoordinatorGrant(original.ProjectID, original.MissionID, "replacement", original.Version, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.db.CoordinatorInterruptions(original); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("stale coordinator received interruption context: %v", err)
+	}
+	items, more, err := f.db.CoordinatorInterruptions(replacement)
+	if err != nil || more || len(items) != 1 {
+		t.Fatalf("replacement did not reconstruct interruption: %+v, %v, %v", items, more, err)
+	}
+	item := items[0]
+	if item.ReservationID != writer.ID || item.TurnID != fixtureInterruptTurn || item.State != "OBSERVED" ||
+		item.CurrentAssignment == nil || item.CurrentAssignment.AssignmentID != a.ID || item.CurrentAssignment.TaskState != core.Assigned ||
+		item.CurrentAssignment.DeliveryState != "PENDING" {
+		t.Fatalf("replacement readback had incorrect ownership or delivery: %+v, assignment=%+v", item, item.CurrentAssignment)
+	}
 }
 
 func TestCoordinatorInterruptReviewerRequiresExactCurrentOptIn(t *testing.T) {

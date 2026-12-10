@@ -71,6 +71,10 @@ the native runtime needs approval, surface the exact operation through the
 native approval flow. Confirm runtime outcomes separately from task state.
 Recover any unfinished_dispatch_requests listed by coordinator_context using
 their original IDs. Report delivery uncertainty and preserve existing owners.
+Read worker_interruptions for unresolved interruption attempts or observed
+interruptions with an assignment still owned. Report the recorded turn,
+current enrollment, task ownership and delivery separately. Task ownership
+describes the recorded owner at readback time. The turn record describes native activity.
 Use coordinator_task_admit within the delegated mission and preserve the same
 request ID if an admission reply is lost. To change concurrency, use the policy
 version returned in project_status and stay within the delegated ceiling.

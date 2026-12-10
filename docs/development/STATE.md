@@ -559,3 +559,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - An explicit writer interruption grant can stop the currently assigned writer's exact native turn. The private runtime adapter checks the profile, turn identity and paused or absent Goal. The interruption ledger preserves assignment ownership, receipt and checkout fence after replay or uncertain effects.
 - NC-44 confirmed native interruption twice after a worker produced the expected file and reached an approval wait. Independent readback confirmed `interrupted`. The final run retained assignment ownership and pending delivery. Reviewer regression, full suite, vet and module verification passed. External writer disposition and connected Desktop continuation remain open. [NC-44](COORDINATOR-MCP-PROBE.md#nc-44--interrupt-a-productive-writer-at-native-approval)
+
+## 2026-12-09 checkpoint — interruption discovery in coordinator context
+
+- A bound coordinator can discover up to eight relevant interruptions for its mission, including attempts from a prior grant. The response prioritizes unresolved attempts and reports current assignment and delivery state separately from the recorded turn. It never authorizes assignment release.
+- The anonymous Windows Codex `0.174.0-alpha.17` reviewer interruption probe returned the exact recorded turn, current assignment and `PENDING` delivery from the installed coordinator MCP. A SQLite regression reopened an interrupted writer, rotated the coordinator grant, denied the stale binding and reconstructed the same owner under the new binding. [NC-45](COORDINATOR-MCP-PROBE.md#nc-45--interruption-discovery-in-coordinator-context)

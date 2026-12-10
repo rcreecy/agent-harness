@@ -75,6 +75,10 @@ func TestNativeInterruptDispositionClearsDiagnosticsWithoutPermittingResubmissio
 	if len(items) != 1 || items[0]["turn_id"] != fixtureInterruptTurn || items[0]["request_id"] != request {
 		t.Fatalf("missing exact reconciliation target: %v", items)
 	}
+	pending, _, err := f.db.CoordinatorInterruptions(grant)
+	if err != nil || len(pending) != 1 || pending[0].RequestID != request || pending[0].CurrentAssignment != nil {
+		t.Fatalf("coordinator readback of unassigned interruption: %+v, %v", pending, err)
+	}
 	if err := f.db.ResumeDispatchWithManifest(grant.ProjectID, grant.SessionID, generation, nil); err == nil ||
 		!strings.Contains(err.Error(), "unresolved native interruptions") {
 		t.Fatalf("resumed before reconciliation: %v", err)
@@ -101,6 +105,10 @@ func TestNativeInterruptDispositionClearsDiagnosticsWithoutPermittingResubmissio
 	report, err = f.db.ReconcileReport(grant.ProjectID, "")
 	if err != nil || report["unresolved_native_interrupts"] != 0 {
 		t.Fatalf("disposed result still in report: %v, %v", report, err)
+	}
+	disposed, _, err := f.db.CoordinatorInterruptions(grant)
+	if err != nil || len(disposed) != 0 {
+		t.Fatalf("disposed uncertainty remained in coordinator recovery: %+v, %v", disposed, err)
 	}
 	if err := f.db.ResumeDispatchWithManifest(grant.ProjectID, grant.SessionID, generation, nil); err != nil {
 		t.Fatal(err)

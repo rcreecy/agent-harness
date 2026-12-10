@@ -273,6 +273,16 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 					context["recoverable_writer_retirement"] = worker
 				}
 			}
+			interruptions, more, err := s.Store.CoordinatorInterruptions(grant)
+			if err != nil {
+				context["interruptions_status"] = "UNKNOWN"
+			} else if len(interruptions) > 0 {
+				context["interruptions_status"] = "RECORDED"
+				context["worker_interruptions"] = interruptions
+				context["worker_interruptions_truncated"] = more
+			} else {
+				context["interruptions_status"] = "NONE"
+			}
 			if mission.MutationsAvailable && grant.CodexExecutable != "" && grant.NativeSocket != "" && s.RetryDirective != nil {
 				failures, err := s.Store.CoordinatorDefiniteDirectiveFailures(grant)
 				if err != nil {
