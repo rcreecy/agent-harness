@@ -33,6 +33,7 @@ func runCoordinator() error {
 	recoverWriterProfile := f.String("recover-writer-profile", "", "reconcile an existing writer archive using this private profile, without native dispatch")
 	amendObjective := f.Bool("allow-objective-amendment", false, "explicitly authorize objective amendments in the selected existing mission")
 	interruptReviewer := f.Bool("allow-reviewer-interruption", false, "explicitly delegate interruption of exact in-progress turns for reviewers provisioned under this private runtime grant")
+	interruptWriter := f.Bool("allow-writer-interruption", false, "delegate exact-turn interruption of the bound writable worker")
 	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
 	confirm := f.Bool("confirm", false, "explicitly authorize this delegation change")
 	if err := f.Parse(os.Args[3:]); err != nil {
@@ -88,6 +89,9 @@ func runCoordinator() error {
 		if *interruptReviewer && (*mission == "" || *workerSocket == "") {
 			return errors.New("reviewer interruption requires an initialized mission and --worker-socket")
 		}
+		if *interruptWriter && *writableProfile == "" {
+			return errors.New("writer interruption requires --writable-worker-profile")
+		}
 		if *recoverWriterProfile != "" {
 			if *mission == "" || *workerSocket == "" || *ceiling != 1 || *dispatchCodex != "" || *writableProfile != "" ||
 				*interruptReviewer || *amendObjective || *artifactGit != "" {
@@ -117,6 +121,7 @@ func runCoordinator() error {
 				ProjectID: project, MissionID: *mission, SessionID: session, MaxConcurrency: *ceiling,
 				CodexExecutable: *dispatchCodex, NativeSocket: *workerSocket, ArtifactGitExecutable: *artifactGit,
 				AllowObjectiveAmendment: *amendObjective, AllowReviewerInterrupt: *interruptReviewer, WritableCodexProfile: *writableProfile,
+				AllowWriterInterrupt: *interruptWriter,
 			}, *expected)
 		} else if *interruptReviewer {
 			grant, err = db.IssueCoordinatorReviewerInterruptGrant(store.CoordinatorGrant{
@@ -242,23 +247,33 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 				return activation.ProvisionDelegatedImplementation(current, grant, requestID)
 			}
 		}
-		if grant.AllowReviewerInterrupt {
-			server.InterruptReviewer = func(reservationID, turnID, requestID string) (store.NativeInterruptAttempt, error) {
-				checkEnrollment := func() error {
-					current, err := activation.BindCoordinator(root)
-					if err != nil {
-						return err
-					}
-					approved, err := current.ApprovedSession()
-					if err != nil || approved != grant.SessionID || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID {
-						return errors.New("reviewer interruption requires the bound coordinator")
-					}
-					return nil
+		if grant.AllowReviewerInterrupt || grant.AllowWriterInterrupt {
+			checkEnrollment := func() error {
+				current, err := activation.BindCoordinator(root)
+				if err != nil {
+					return err
 				}
-				return db.CoordinatorInterruptReviewer(grant, reservationID, turnID, requestID, checkEnrollment,
-					func(socket, thread, turn string) (nativecontrol.InterruptResult, error) {
-						return nativecontrol.InterruptTurn(context.Background(), socket, binding.Manifest.ProjectRoot, thread, turn)
-					})
+				approved, err := current.ApprovedSession()
+				if err != nil || approved != grant.SessionID || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID {
+					return errors.New("worker interruption requires the bound coordinator")
+				}
+				return nil
+			}
+			if grant.AllowReviewerInterrupt {
+				server.InterruptReviewer = func(reservationID, turnID, requestID string) (store.NativeInterruptAttempt, error) {
+					return db.CoordinatorInterruptReviewer(grant, reservationID, turnID, requestID, checkEnrollment,
+						func(socket, thread, turn string) (nativecontrol.InterruptResult, error) {
+							return nativecontrol.InterruptTurn(context.Background(), socket, binding.Manifest.ProjectRoot, thread, turn)
+						})
+				}
+			}
+			if grant.AllowWriterInterrupt {
+				server.InterruptWriter = func(reservationID, turnID, requestID string) (store.NativeInterruptAttempt, error) {
+					return db.CoordinatorInterruptWriter(grant, reservationID, turnID, requestID, checkEnrollment,
+						func(socket, thread, turn string) (nativecontrol.InterruptResult, error) {
+							return nativecontrol.InterruptWritableTurn(context.Background(), socket, binding.Manifest.ProjectRoot, grant.WritableCodexProfile, thread, turn)
+						})
+				}
 			}
 		}
 		if grant.CodexExecutable != "" {

@@ -42,7 +42,7 @@ func TestInterruptTurnConfirmsOnlyExactTerminalState(t *testing.T) {
 				goalEditReply(3, testThread, "Disposable", tc.goal, "100"),
 				turnReply(4, tc.activeTurn, "inProgress"), `{"id":5,"result":{}}`, tc.after,
 			}, "\n")), &sent)
-			result := interruptTurn(context.Background(), client, workspace, InterruptResult{State: Unknown, ThreadID: testThread, TurnID: testTurn})
+			result := interruptTurn(context.Background(), client, workspace, "", InterruptResult{State: Unknown, ThreadID: testThread, TurnID: testTurn})
 			if result.State != tc.state || result.Attempted != tc.attempted ||
 				(result.State == Observed && result.TurnStatus != "interrupted") ||
 				(result.State != Observed && result.Reason == "") ||
@@ -51,6 +51,16 @@ func TestInterruptTurnConfirmsOnlyExactTerminalState(t *testing.T) {
 				t.Fatalf("unexpected interruption result %+v, calls %s", result, sent.String())
 			}
 		})
+	}
+}
+
+func TestInterruptWritableTurnRejectsWrongProfileBeforeInspectingThread(t *testing.T) {
+	var sent bytes.Buffer
+	client := newRPCClient(strings.NewReader(initializeReply+"\n"), &sent)
+	result := interruptTurn(t.Context(), client, t.TempDir(), t.TempDir(), InterruptResult{State: Unknown, ThreadID: testThread, TurnID: testTurn})
+	if result.State != Mismatch || result.Reason != "workspace_write_profile_mismatch" || result.Attempted ||
+		strings.Contains(sent.String(), `"thread/read"`) || strings.Contains(sent.String(), `"turn/interrupt"`) {
+		t.Fatalf("wrong profile reached native thread: %+v, calls %s", result, sent.String())
 	}
 }
 

@@ -27,6 +27,22 @@ type InterruptResult struct {
 }
 
 func InterruptTurn(ctx context.Context, socketPath, workspace, threadID, turnID string) (InterruptResult, error) {
+	return interruptAtSocket(ctx, socketPath, workspace, "", threadID, turnID)
+}
+
+// InterruptWritableTurn verifies the private profile on the same connection
+// that can issue the interruption. The operation leaves the Goal unchanged.
+func InterruptWritableTurn(ctx context.Context, socketPath, workspace, profile, threadID, turnID string) (InterruptResult, error) {
+	if !validTurnIdentifier(threadID) || !validTurnIdentifier(turnID) {
+		return InterruptResult{}, errors.New("native interruption requires exact thread and turn UUIDs")
+	}
+	if err := validateWritablePaths(socketPath, workspace, profile); err != nil {
+		return InterruptResult{State: Mismatch, Reason: "workspace_write_paths_unavailable", ThreadID: threadID, TurnID: turnID}, nil
+	}
+	return interruptAtSocket(ctx, socketPath, workspace, filepath.Clean(profile), threadID, turnID)
+}
+
+func interruptAtSocket(ctx context.Context, socketPath, workspace, profile, threadID, turnID string) (InterruptResult, error) {
 	if !validTurnIdentifier(threadID) || !validTurnIdentifier(turnID) {
 		return InterruptResult{}, errors.New("native interruption requires exact thread and turn UUIDs")
 	}
@@ -56,12 +72,17 @@ func InterruptTurn(ctx context.Context, socketPath, workspace, threadID, turnID 
 		return result, nil
 	}
 	defer conn.CloseNow()
-	return interruptTurn(ctx, newSocketRPC(ctx, conn), workspace, result), nil
+	return interruptTurn(ctx, newSocketRPC(ctx, conn), workspace, profile, result), nil
 }
 
-func interruptTurn(ctx context.Context, client *rpcClient, workspace string, result InterruptResult) InterruptResult {
-	if _, err := client.initialize(); err != nil {
+func interruptTurn(ctx context.Context, client *rpcClient, workspace, profile string, result InterruptResult) InterruptResult {
+	home, err := client.initialize()
+	if err != nil {
 		result.Reason = "initialization_unavailable"
+		return result
+	}
+	if profile != "" && (!cleanLocalPath(home) || !sameLocalPath(filepath.Clean(home), profile)) {
+		result.State, result.Reason = Mismatch, "workspace_write_profile_mismatch"
 		return result
 	}
 	before := inspectThread(client, workspace, result.ThreadID)

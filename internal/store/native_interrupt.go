@@ -37,7 +37,7 @@ type NativeInterruptAttempt struct {
 func (s *Store) InterruptNativeTurn(grant CoordinatorGrant, requestID, sessionID, turnID string,
 	interrupt func(socketPath, threadID, turnID string) (nativecontrol.InterruptResult, error),
 ) (NativeInterruptAttempt, error) {
-	return s.interruptNativeTurn(grant, requestID, sessionID, turnID, "", nil, interrupt)
+	return s.interruptNativeTurn(grant, requestID, sessionID, turnID, "", "", nil, interrupt)
 }
 
 // CoordinatorInterruptReviewer accepts the Harness reservation in place of a
@@ -50,17 +50,34 @@ func (s *Store) CoordinatorInterruptReviewer(grant CoordinatorGrant, reservation
 	if !grant.AllowReviewerInterrupt || checkEnrollment == nil {
 		return NativeInterruptAttempt{}, errors.New("coordinator grant does not authorize reviewer interruption")
 	}
+	return s.coordinatorInterruptWorker(grant, reservationID, turnID, requestID, core.RoleReviewer, checkEnrollment, interrupt)
+}
+
+func (s *Store) CoordinatorInterruptWriter(grant CoordinatorGrant, reservationID, turnID, requestID string,
+	checkEnrollment func() error,
+	interrupt func(socketPath, threadID, turnID string) (nativecontrol.InterruptResult, error),
+) (NativeInterruptAttempt, error) {
+	if !grant.AllowWriterInterrupt || grant.WritableCodexProfile == "" || grant.CodexExecutable == "" || checkEnrollment == nil {
+		return NativeInterruptAttempt{}, errors.New("coordinator grant does not authorize writable worker interruption")
+	}
+	return s.coordinatorInterruptWorker(grant, reservationID, turnID, requestID, core.RoleImplementation, checkEnrollment, interrupt)
+}
+
+func (s *Store) coordinatorInterruptWorker(grant CoordinatorGrant, reservationID, turnID, requestID, role string,
+	checkEnrollment func() error,
+	interrupt func(socketPath, threadID, turnID string) (nativecontrol.InterruptResult, error),
+) (NativeInterruptAttempt, error) {
 	worker, _, err := s.CoordinatorNativeWorker(grant, reservationID)
 	if err != nil {
 		return NativeInterruptAttempt{}, err
 	}
-	if worker.Role != core.RoleReviewer || worker.State != NativeWorkerObserved {
-		return NativeInterruptAttempt{}, errors.New("reviewer interruption requires an observed reviewer reservation")
+	if worker.Role != role || worker.State != NativeWorkerObserved {
+		return NativeInterruptAttempt{}, errors.New("interruption requires an observed worker reservation with the delegated role")
 	}
-	return s.interruptNativeTurn(grant, requestID, worker.NativeSessionID, turnID, reservationID, checkEnrollment, interrupt)
+	return s.interruptNativeTurn(grant, requestID, worker.NativeSessionID, turnID, reservationID, role, checkEnrollment, interrupt)
 }
 
-func (s *Store) interruptNativeTurn(grant CoordinatorGrant, requestID, sessionID, turnID, reservationID string,
+func (s *Store) interruptNativeTurn(grant CoordinatorGrant, requestID, sessionID, turnID, reservationID, role string,
 	checkEnrollment func() error,
 	interrupt func(socketPath, threadID, turnID string) (nativecontrol.InterruptResult, error),
 ) (NativeInterruptAttempt, error) {
@@ -87,7 +104,7 @@ func (s *Store) interruptNativeTurn(grant CoordinatorGrant, requestID, sessionID
 			}
 		}
 		var err error
-		attempt, err = s.reserveNativeInterrupt(grant, requestID, sessionID, turnID, reservationID)
+		attempt, err = s.reserveNativeInterrupt(grant, requestID, sessionID, turnID, reservationID, role)
 		if err != nil || attempt.Replayed {
 			return err
 		}
@@ -110,7 +127,7 @@ func (s *Store) interruptNativeTurn(grant CoordinatorGrant, requestID, sessionID
 	return attempt, err
 }
 
-func (s *Store) reserveNativeInterrupt(grant CoordinatorGrant, requestID, sessionID, turnID, reservationID string) (NativeInterruptAttempt, error) {
+func (s *Store) reserveNativeInterrupt(grant CoordinatorGrant, requestID, sessionID, turnID, reservationID, role string) (NativeInterruptAttempt, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return NativeInterruptAttempt{}, err
@@ -136,7 +153,7 @@ func (s *Store) reserveNativeInterrupt(grant CoordinatorGrant, requestID, sessio
 			return NativeInterruptAttempt{}, errors.New("stored native interrupt attempt is invalid")
 		}
 		if reservationID != "" && (prior.ProvisionID != reservationID || prior.GrantVersion != grant.Version) {
-			return NativeInterruptAttempt{}, errors.New("native interrupt request is outside the current reviewer reservation")
+			return NativeInterruptAttempt{}, errors.New("native interrupt request is outside the current worker reservation")
 		}
 		prior.Replayed = true
 		return prior, nil
@@ -148,13 +165,28 @@ func (s *Store) reserveNativeInterrupt(grant CoordinatorGrant, requestID, sessio
 	err = tx.QueryRow(`SELECT p.id FROM sessions s JOIN native_worker_provisions p ON `+observedNativeWorkerBinding+`
 		WHERE s.id=? AND s.status='ENROLLED' AND p.project_id=? AND p.mission_id=? AND p.grant_version=?
 		AND p.coordinator_session_id=? AND p.role<>'coordinator'
-		AND (?6='' OR (p.id=?6 AND p.role='reviewer'))`,
-		sessionID, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, reservationID).Scan(&provisionID)
+		AND (?6='' OR (p.id=?6 AND p.role=?7))`,
+		sessionID, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, reservationID, role).Scan(&provisionID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return NativeInterruptAttempt{}, errors.New("native interruption requires an enrolled worker observed under the current runtime grant")
 	}
 	if err != nil {
 		return NativeInterruptAttempt{}, err
+	}
+	if role == core.RoleImplementation {
+		if err := requireWritableWorkerRoute(tx, grant.ProjectID, sessionID, &grant); err != nil {
+			return NativeInterruptAttempt{}, err
+		}
+		var assigned bool
+		err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM assignments a JOIN tasks t ON t.id=a.task_id AND t.generation=a.generation
+			WHERE a.session_id=? AND t.mission_id=? AND a.state IN ('CLAIMED','ACTIVE','HANDOFF'))`,
+			sessionID, grant.MissionID).Scan(&assigned)
+		if err != nil {
+			return NativeInterruptAttempt{}, err
+		}
+		if !assigned {
+			return NativeInterruptAttempt{}, errors.New("writable worker interruption requires a current mission assignment")
+		}
 	}
 	if reservationID != "" {
 		var unresolved bool
@@ -164,7 +196,7 @@ func (s *Store) reserveNativeInterrupt(grant CoordinatorGrant, requestID, sessio
 			return NativeInterruptAttempt{}, err
 		}
 		if unresolved {
-			return NativeInterruptAttempt{}, errors.New("reviewer interruption requires disposition of the worker's unresolved interruption")
+			return NativeInterruptAttempt{}, errors.New("interruption requires disposition of the worker's unresolved interruption")
 		}
 	}
 	if unresolved, err := unresolvedNativeGoalEffect(tx, grant.ProjectID, "", sessionID); err != nil {
@@ -215,7 +247,8 @@ func isDefiniteNativeInterruptPreflight(observation nativecontrol.InterruptResul
 		}
 	case nativecontrol.Mismatch:
 		switch observation.Reason {
-		case "interrupt_requires_active_persistent_thread", "interrupt_requires_paused_or_absent_goal", "expected_turn_is_not_active":
+		case "interrupt_requires_active_persistent_thread", "interrupt_requires_paused_or_absent_goal", "expected_turn_is_not_active",
+			"workspace_write_profile_mismatch", "workspace_write_paths_unavailable":
 			return true
 		}
 	}

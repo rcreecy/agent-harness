@@ -29,6 +29,11 @@ func productiveTaskWritableRecovery() bool {
 	return mode == "writable-worker" || mode == "writer-archive-recovery"
 }
 
+func productiveTaskWriterEnabled() bool {
+	mode := os.Getenv(productiveTaskWriter)
+	return mode == "1" || mode == "interrupt"
+}
+
 func checkProductiveWriterHandoff(t *testing.T, ctx context.Context, socket, profile string, binding CoordinatorBinding,
 	grant store.CoordinatorGrant, control, observer *productiveTaskObserver,
 ) {
@@ -98,9 +103,15 @@ func checkProductiveWriterHandoff(t *testing.T, ctx context.Context, socket, pro
 			if readErr != nil || dependentState["state"] != core.Pending {
 				t.Fatalf("dependent work was not gated on acceptance: %v, %v", dependentState["state"], readErr)
 			}
+			if grant.AllowWriterInterrupt {
+				interruptProductiveWriter(t, ctx, socket, binding, grant, control, db, writer, assignment, outbox, queue, observer.turnID)
+			}
 			t.Logf("observed native approval boundary on turn %s. Exact receipt remained SUBMITTED_UNKNOWN, writer task ASSIGNED and dependent PENDING. No approval response sent.", observer.turnID)
 			return
 		}
+	}
+	if grant.AllowWriterInterrupt {
+		t.Fatal("writer completed before the interruption trial reached a native approval wait")
 	}
 	if observer.started.ID != observer.completed.ID || observer.completed.Status != "completed" || observer.fileChanges != 1 {
 		t.Fatal("productive worker did not complete the exact assigned edit turn")
@@ -113,6 +124,41 @@ func checkProductiveWriterHandoff(t *testing.T, ctx context.Context, socket, pro
 	assignment.Generation, _ = state["generation"].(int)
 	evidence := productiveTaskStoreEvidence(t, ctx, binding.Database, grant.ProjectID, assignment, outbox, queue, "sha256:"+digest)
 	t.Logf("writer turn %s handed off with exact receipt %s and worker claim %s", observer.completed.ID, queue, evidence)
+}
+
+func interruptProductiveWriter(t *testing.T, ctx context.Context, socket string, binding CoordinatorBinding, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, db *store.Store, writer store.NativeWorkerReservation, assignment core.Assignment, outbox, queue, turn string,
+) {
+	t.Helper()
+	const method = "coordinator_interrupt_writer"
+	args := map[string]string{"reservation_id": writer.ID, "turn_id": turn, "request_id": "interrupt-exact-writer"}
+	var result, replay store.NativeInterruptAttempt
+	if err := callProductiveCoordinator(ctx, control, method, args, &result); err != nil ||
+		result.State != "OBSERVED" || result.Replayed || result.TurnID != turn || result.Observation == nil || result.Observation.TurnStatus != "interrupted" {
+		t.Fatalf("exact writer interruption was unconfirmed: %+v, %v", result, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, method, args, &replay); err != nil ||
+		!replay.Replayed || replay.TurnID != turn || replay.State != result.State {
+		t.Fatalf("writer interruption replay changed the result: %+v, %v", replay, err)
+	}
+	observed, err := nativecontrol.InspectWithTurn(ctx, socket, binding.Manifest.ProjectRoot, writer.NativeSessionID)
+	if err != nil || observed.State != nativecontrol.Observed || observed.Turn == nil || observed.Turn.ID != turn || observed.Turn.Status != "interrupted" ||
+		observed.Goal == nil || observed.Goal.Status != "paused" {
+		t.Fatalf("independent writer interruption readback disagreed: %+v, %v", observed, err)
+	}
+	state, err := db.AssignmentTaskState(grant.ProjectID, assignment)
+	if err != nil || state != core.Assigned {
+		t.Fatalf("interruption changed assignment ownership: %v, %v", state, err)
+	}
+	receipt, err := db.HistoricalDirectiveStatus(grant.ProjectID, assignment, outbox)
+	if err != nil || receipt["state"] != "SUBMITTED_UNKNOWN" || receipt["queued_message_id"] != queue {
+		t.Fatalf("interruption changed exact delivery state: %+v, %v", receipt, err)
+	}
+	if fenced, err := db.WritableWorkerFenceExists(grant.ProjectID); err != nil || !fenced {
+		t.Fatalf("interrupt released the checkout fence: %v, %v", fenced, err)
+	}
+	t.Logf("coordinator interrupted productive writer %s turn %s; native readback confirmed interrupted, replay retained the result, assignment %s and checkout remained owned",
+		writer.NativeSessionID, turn, assignment.ID)
 }
 
 func checkProductiveWriterFile(t *testing.T, path, contents string) {
@@ -682,9 +728,13 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		args = append(args, "--allow-reviewer-interruption")
 	}
 	writerProfile := ""
-	if productiveTaskWritableRecovery() || os.Getenv(productiveTaskWriter) == "1" {
+	if productiveTaskWritableRecovery() || productiveTaskWriterEnabled() {
 		writerProfile = os.Getenv("CODEX_HOME")
 		args = append(args, "--writable-worker-profile", writerProfile)
+	}
+	writerInterrupt := os.Getenv(productiveTaskWriter) == "interrupt"
+	if writerInterrupt {
+		args = append(args, "--allow-writer-interruption")
 	}
 	cmd := exec.CommandContext(ctx, harness, args...)
 	cmd.Dir = manifest.ProjectRoot
@@ -698,7 +748,8 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if err != nil || json.Unmarshal(output, &response) != nil || !response.Grant.Active || response.Grant.MissionID != plan.MissionID ||
 		response.Grant.ProjectID != plan.ProjectID || response.Grant.Version != plan.Version+1 || response.Grant.SessionID != plan.SessionID ||
 		response.Grant.NativeSocket != socket || response.Grant.CodexExecutable != codex || response.Grant.ArtifactGitExecutable != git ||
-		response.Grant.AllowReviewerInterrupt != interrupt || response.Grant.WritableCodexProfile != writerProfile {
+		response.Grant.AllowReviewerInterrupt != interrupt || response.Grant.AllowWriterInterrupt != writerInterrupt ||
+		response.Grant.WritableCodexProfile != writerProfile {
 		t.Fatalf("disposable artifact grant was not confirmed: %v", err)
 	}
 	return response.Grant

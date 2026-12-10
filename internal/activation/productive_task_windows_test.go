@@ -64,7 +64,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 	}
 	approvalTrial := trialSetting != ""
 	directTrial := trialSetting == "direct"
-	writerTrial := os.Getenv(productiveTaskWriter) == "1"
+	writerTrial := productiveTaskWriterEnabled()
 	if writerTrial && (approvalTrial || preflight != "" || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("productive writer test requires a signed-in isolated profile and artifact Git")
 	}
@@ -255,7 +255,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if productiveTaskAnonymous(preflight) {
 		args = append(args, "-c", `openai_base_url="http://127.0.0.1:0/v1"`, "-c", `chatgpt_base_url="http://127.0.0.1:0/backend-api/"`)
 	}
-	if productiveTaskWritableRecovery() || os.Getenv(productiveTaskWriter) == "1" {
+	if productiveTaskWritableRecovery() || productiveTaskWriterEnabled() {
 		args = append(args, "-c", `windows.sandbox="mxc"`, "-c", "sandbox_workspace_write.network_access=false",
 			"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true")
 	}
@@ -350,7 +350,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		checkNativeWriterArchiveRecovery(t, ctx, harness, binding, grant, control)
 		return
 	}
-	if os.Getenv(productiveTaskWriter) == "1" {
+	if productiveTaskWriterEnabled() {
 		checkProductiveWriterHandoff(t, ctx, socket, profile, binding, grant, control, observer)
 		return
 	}

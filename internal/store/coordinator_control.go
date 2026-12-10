@@ -36,6 +36,7 @@ type CoordinatorGrant struct {
 	ArtifactGitExecutable   string `json:"artifact_git_executable,omitempty"`
 	AllowReviewerInterrupt  bool   `json:"allow_reviewer_interrupt,omitempty"`
 	WritableCodexProfile    string `json:"writable_codex_profile,omitempty"`
+	AllowWriterInterrupt    bool   `json:"allow_writer_interrupt,omitempty"`
 }
 
 // CoordinatorGrant returns the persisted grant. A project without a grant has
@@ -66,6 +67,7 @@ func readCoordinatorGrant(db interface {
 		(grant.InitializeMission && grant.AllowObjectiveAmendment) ||
 		(grant.AllowReviewerInterrupt && grant.NativeSocket == "") ||
 		(grant.WritableCodexProfile != "" && !validWritableRuntimeGrant(grant)) ||
+		(grant.AllowWriterInterrupt && (grant.WritableCodexProfile == "" || grant.CodexExecutable == "")) ||
 		(grant.CodexExecutable != "" && (grant.InitializeMission || len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) ||
 		(grant.NativeSocket != "" && (grant.InitializeMission || len(grant.NativeSocket) > 4096 || !filepath.IsAbs(grant.NativeSocket))) ||
 		(grant.ArtifactGitExecutable != "" && (grant.InitializeMission || len(grant.ArtifactGitExecutable) > 4096 || !filepath.IsAbs(grant.ArtifactGitExecutable))) {
@@ -290,6 +292,7 @@ func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason stri
 		"artifact_verification_delegated":  grant.Active && grant.ArtifactGitExecutable != "",
 		"reviewer_interruption_delegated":  grant.Active && grant.AllowReviewerInterrupt,
 		"writable_worker_delegated":        grant.Active && grant.WritableCodexProfile != "" && grant.CodexExecutable != "",
+		"writer_interruption_delegated":    grant.Active && grant.AllowWriterInterrupt,
 	})
 }
 

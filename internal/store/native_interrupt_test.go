@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -11,6 +12,62 @@ import (
 
 const fixtureInterruptTurn = "a2345678-abcd-7abc-8abc-123456789abc"
 const fixtureSecondInterruptTurn = "b2345678-abcd-7abc-8abc-123456789abc"
+
+func TestCoordinatorInterruptWriterRequiresOptInFenceAndAssignment(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	opted := f.grant
+	opted.MaxConcurrency = 1
+	opted.AllowWriterInterrupt = true
+	opted.WritableCodexProfile = filepath.Join(t.TempDir(), "profile")
+	f.grant = issueNativeWorkerFixture(t, f.db, opted)
+	reviewer := f.provision(t, "reviewer", workerFixtureUUID, core.RoleReviewer)
+	writer := f.provision(t, "writer", "c2345678-abcd-7abc-8abc-123456789abc", core.RoleImplementation)
+	calls := 0
+	interrupt := func(_, thread, turn string) (nativecontrol.InterruptResult, error) {
+		calls++
+		return observedInterrupt(thread, turn), nil
+	}
+	approved := func() error { return nil }
+	for _, reservation := range []string{writer.ID, reviewer.ID, writer.NativeSessionID} {
+		if _, err := f.db.CoordinatorInterruptWriter(f.grant, reservation, fixtureInterruptTurn, "denied", approved, interrupt); err == nil || calls != 0 {
+			t.Fatalf("unassigned or out-of-scope writer reached native adapter: %v", err)
+		}
+	}
+	task, err := f.db.CoordinatorAdmitTask(f.grant, "obtain-writer", "Produce a fixture", "TEST", core.RoleImplementation, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, _, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(f.grant, task.ID, writer.NativeSessionID, task.Version, "claim")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unapproved := f.grant
+	unapproved.AllowWriterInterrupt = false
+	if _, err := f.db.CoordinatorInterruptWriter(unapproved, writer.ID, fixtureInterruptTurn, "denied", approved, interrupt); err == nil || calls != 0 {
+		t.Fatalf("unapproved writer interruption reached native adapter: %v", err)
+	}
+	if _, err := f.db.db.Exec(`DELETE FROM writable_worker_fences WHERE project_id=?`, f.grant.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.CoordinatorInterruptWriter(f.grant, writer.ID, fixtureInterruptTurn, "denied", approved, interrupt); err == nil || calls != 0 {
+		t.Fatalf("writer without checkout fence reached native adapter: %v", err)
+	}
+	if _, err := f.db.db.Exec(`INSERT INTO writable_worker_fences(project_id,reservation_id) VALUES(?,?)`, f.grant.ProjectID, writer.ID); err != nil {
+		t.Fatal(err)
+	}
+	result, err := f.db.CoordinatorInterruptWriter(f.grant, writer.ID, fixtureInterruptTurn, "authorized", approved, interrupt)
+	if err != nil || result.State != "OBSERVED" || result.ProvisionID != writer.ID || calls != 1 {
+		t.Fatalf("authorized writer interruption: %+v, %v, calls=%d", result, err, calls)
+	}
+	f.reopen(t)
+	replay, err := f.db.CoordinatorInterruptWriter(f.grant, writer.ID, fixtureInterruptTurn, "authorized", approved, interrupt)
+	if err != nil || !replay.Replayed || replay.State != result.State || calls != 1 {
+		t.Fatalf("interruption replay: %+v, %v, calls=%d", replay, err, calls)
+	}
+	if state, err := f.db.AssignmentTaskState(f.grant.ProjectID, a); err != nil || state != core.Assigned {
+		t.Fatalf("writer interruption changed assignment: %v, %v", state, err)
+	}
+}
 
 func TestCoordinatorInterruptReviewerRequiresExactCurrentOptIn(t *testing.T) {
 	f := newWorkerHoldFixture(t)
@@ -179,6 +236,8 @@ func TestNativeInterruptDefinitePreflightDeclineAllowsNewExplicitRequest(t *test
 	for _, decline := range []nativecontrol.InterruptResult{
 		{State: nativecontrol.Mismatch, Reason: "interrupt_requires_paused_or_absent_goal"},
 		{State: nativecontrol.Unknown, Reason: "control_socket_unavailable"},
+		{State: nativecontrol.Mismatch, Reason: "workspace_write_paths_unavailable"},
+		{State: nativecontrol.Mismatch, Reason: "workspace_write_profile_mismatch"},
 	} {
 		t.Run(decline.Reason, func(t *testing.T) {
 			f := newWorkerHoldFixture(t)
