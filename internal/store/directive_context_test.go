@@ -45,6 +45,9 @@ func TestWorkerDirectiveIncludesAllSupportedPrerequisites(t *testing.T) {
 		t.Fatal(err)
 	}
 	context := view["task_context"].(DirectiveTaskContext)
+	if view["receipt_digest"] != nil {
+		t.Fatal("pending directive exposed a receipt digest before queue acknowledgement")
+	}
 	if len(context.Prerequisites) != len(prerequisites) || context.PrereqsTruncated {
 		t.Fatalf("supported prerequisites were truncated: %+v", context)
 	}
@@ -62,5 +65,9 @@ func TestWorkerDirectiveIncludesAllSupportedPrerequisites(t *testing.T) {
 	view, err = s.DirectiveStatusForWorker(grant.ProjectID, a, outbox)
 	if err != nil || view["queued_message_id"] != "fixture-context-queue" || view["task_context_status"] != "UNAVAILABLE" || view["task_context"] != nil {
 		t.Fatalf("legacy prerequisite context hid the exact receipt or exposed incomplete context: %+v, %v", view, err)
+	}
+	wantReceipt := "sha256:" + hashDeliveryReceipt(grant.ProjectID, a.TaskID, a.ID, a.Generation, a.SessionID, outbox, "fixture-context-queue", "")
+	if view["receipt_digest"] != wantReceipt {
+		t.Fatalf("exact queue readback omitted its receipt digest: %v", view["receipt_digest"])
 	}
 }

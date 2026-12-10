@@ -30,6 +30,11 @@ func (s *Store) DirectiveStatusForWorker(projectID string, a core.Assignment, ou
 	if err != nil {
 		return nil, err
 	}
+	if queue := delivery["queued_message_id"]; queue != "" {
+		// This binds the cooperative receipt to the observed queue record.
+		// It is distinct from the digest of the produced artifact.
+		delivery["receipt_digest"] = "sha256:" + hashDeliveryReceipt(projectID, a.TaskID, a.ID, a.Generation, a.SessionID, outboxID, queue, "")
+	}
 	result := make(map[string]any, len(delivery)+1)
 	for field, value := range delivery {
 		result[field] = value
