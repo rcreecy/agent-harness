@@ -1,6 +1,7 @@
 package store
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -226,7 +227,18 @@ func TestNativeWorkerAmbiguousAndDefiniteOutcomesNeverEnrollOrRetry(t *testing.T
 
 func TestNativeWorkerProvisionFencesPauseAndAttempts(t *testing.T) {
 	s, planning, _ := sessionAuthorityFixture(t)
+	if _, err := s.CoordinatorNativeWorkerProvisionBudget(planning); err == nil {
+		t.Fatal("planning grant exposed a native provisioning budget")
+	}
 	grant := issueNativeWorkerFixture(t, s, planning)
+	readBudget := func(expected int) {
+		t.Helper()
+		budget, err := s.CoordinatorNativeWorkerProvisionBudget(grant)
+		if err != nil || budget != (NativeWorkerProvisionBudget{Limit: nativeWorkerAttemptLimit, Used: expected, Remaining: nativeWorkerAttemptLimit - expected}) {
+			t.Fatalf("provision budget after %d attempts: %+v, %v", expected, budget, err)
+		}
+	}
+	readBudget(0)
 	for i := 0; i < nativeWorkerAttemptLimit; i++ {
 		reservation, err := s.ReserveNativeWorker(grant, fmt.Sprintf("allowed-%d", i), core.RoleReviewer)
 		if err != nil {
@@ -235,6 +247,7 @@ func TestNativeWorkerProvisionFencesPauseAndAttempts(t *testing.T) {
 		if _, err := s.FinishNativeWorker(grant, reservation.ID, NativeWorkerFailedDefinite, ""); err != nil {
 			t.Fatal(err)
 		}
+		readBudget(i + 1)
 	}
 	if _, err := s.ReserveNativeWorker(grant, "over-budget", core.RoleReviewer); err == nil || !strings.Contains(err.Error(), "budget exhausted") {
 		t.Fatalf("over-budget native attempt = %v", err)
@@ -242,7 +255,12 @@ func TestNativeWorkerProvisionFencesPauseAndAttempts(t *testing.T) {
 	if err := s.PauseDispatch(); err != nil {
 		t.Fatal(err)
 	}
+	displaced := grant
 	grant = issueNativeWorkerFixture(t, s, grant)
+	if _, err := s.CoordinatorNativeWorkerProvisionBudget(displaced); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("displaced coordinator could read provisioning budget: %v", err)
+	}
+	readBudget(0)
 	if _, err := s.ReserveNativeWorker(grant, "while-paused", core.RoleReviewer); err == nil || !strings.Contains(err.Error(), "enabled runtime dispatch") {
 		t.Fatalf("native attempt while dispatch paused = %v", err)
 	}

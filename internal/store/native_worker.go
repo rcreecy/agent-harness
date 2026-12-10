@@ -26,6 +26,33 @@ const nativeWorkerColumns = `id, project_id, mission_id, grant_version, coordina
 const nativeWorkerReadbackLimit = 10
 const nativeWorkerAttemptLimit = 4
 
+const countNativeWorkerAttempts = `SELECT count(*) FROM native_worker_provisions p
+	LEFT JOIN workspace_writer_runtime_routes r ON r.reservation_id=p.id
+	WHERE p.project_id=? AND p.mission_id=? AND COALESCE(r.provision_grant_version,p.grant_version)=?`
+
+type NativeWorkerProvisionBudget struct {
+	Limit     int `json:"limit"`
+	Used      int `json:"used"`
+	Remaining int `json:"remaining"`
+}
+
+func (s *Store) CoordinatorNativeWorkerProvisionBudget(grant CoordinatorGrant) (NativeWorkerProvisionBudget, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return NativeWorkerProvisionBudget{}, err
+	}
+	defer tx.Rollback()
+	if err := requireNativeWorkerGrant(tx, grant); err != nil {
+		return NativeWorkerProvisionBudget{}, err
+	}
+	budget := NativeWorkerProvisionBudget{Limit: nativeWorkerAttemptLimit}
+	if err := tx.QueryRow(countNativeWorkerAttempts, grant.ProjectID, grant.MissionID, grant.Version).Scan(&budget.Used); err != nil {
+		return NativeWorkerProvisionBudget{}, err
+	}
+	budget.Remaining = max(0, budget.Limit-budget.Used)
+	return budget, nil
+}
+
 // These predicates are shared by advisory selection and the atomic native
 // claim. The session row is named s by the surrounding query.
 const noUnresolvedNativeGoalForRoute = `NOT EXISTS(SELECT 1 FROM idempotency original
@@ -309,8 +336,7 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 		EXISTS(SELECT 1 FROM native_worker_provisions p WHERE project_id=? AND mission_id=? AND state IN ('PENDING','UNKNOWN')
 			AND NOT EXISTS(SELECT 1 FROM workspace_native_writers w WHERE w.reservation_id=p.id)
 			AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.reservation_id=p.id)),
-		(SELECT count(*) FROM native_worker_provisions p LEFT JOIN workspace_writer_runtime_routes r ON r.reservation_id=p.id
-			WHERE p.project_id=? AND p.mission_id=? AND COALESCE(r.provision_grant_version,p.grant_version)=?)`,
+		(`+countNativeWorkerAttempts+`)`,
 		grant.ProjectID, grant.MissionID, grant.ProjectID, grant.MissionID, grant.Version).Scan(&mode, &unresolved, &attempts); err != nil {
 		return NativeWorkerReservation{}, err
 	}

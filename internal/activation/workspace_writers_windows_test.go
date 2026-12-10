@@ -155,6 +155,13 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 			reviewer.State != store.NativeWorkerObserved {
 			t.Fatalf("replacement did not provision the independent reviewer: %+v, %v", reviewer, err)
 		}
+		var resourceView struct {
+			Budget store.NativeWorkerProvisionBudget `json:"worker_provision_budget"`
+		}
+		if err := callProductiveCoordinator(ctx, fresh, "coordinator_context", map[string]any{}, &resourceView); err != nil ||
+			resourceView.Budget != (store.NativeWorkerProvisionBudget{Limit: 4, Used: 1, Remaining: 3}) {
+			t.Fatalf("adoption consumed fresh provisioning capacity: %+v, %v", resourceView, err)
+		}
 		const dispatchRequest = "dispatch-with-five-ready-workers"
 		pools, err := db.MissionRuntimePools(replacement, dispatchRequest)
 		if err != nil || len(pools) != len(lanes)+1 {
@@ -181,6 +188,8 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		}
 		t.Logf("replacement coordinator %s adopted four idle native writers and selected new reviewer assignment %s, queue %s",
 			replacement.SessionID, assignment.ID, queue)
+		t.Logf("coordinator provisioning budget used %d of %d attempts with %d remaining", resourceView.Budget.Used,
+			resourceView.Budget.Limit, resourceView.Budget.Remaining)
 		return
 	}
 	if capacityProbe == "1" || capacityProbe == "replacement" {

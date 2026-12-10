@@ -124,6 +124,11 @@ If a prior batch already has a reservation, use
 coordinator_review_continuation_status with the evidence ID to recover its
 linked receipts. Report each delivery state and preserve existing ownership
 while reconciling an uncertain send.
+Read worker_provision_budget before requesting new workers. It reports used
+and remaining allocation attempts for the current grant. An adopted idle
+writer keeps its original allocation charge. Keep assignment capacity and
+provisioning budget separate when reporting available work. Verify dispatch
+availability before provisioning, even when attempts remain.
 If coordinator_context lists pending_artifact_continuations, use its task ID,
 handoff version and Git revision to repeat coordinator_verify_and_continue.
 These requests already have recorded acceptance. An unstarted_prior_grant

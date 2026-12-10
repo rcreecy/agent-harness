@@ -1005,6 +1005,14 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			} else if len(requests) > 0 {
 				context["recent_worker_requests"] = requests
 			}
+			if mission.MutationsAvailable && grant.NativeSocket != "" && (s.ProvisionReviewer != nil || s.ProvisionWorkspaceWriter != nil) {
+				budget, err := s.Store.CoordinatorNativeWorkerProvisionBudget(grant)
+				if err != nil {
+					context["worker_provision_budget_status"] = "UNKNOWN"
+				} else {
+					context["worker_provision_budget"] = budget
+				}
+			}
 			if s.AdoptUnassignedWriter != nil && mission.MutationsAvailable {
 				items, more, err := s.Store.CoordinatorUnassignedWriterRecoveries(grant)
 				if err != nil {
