@@ -25,6 +25,7 @@ import (
 const productiveArtifactPath = "review-fixture.txt"
 const productiveThreeWorkstreams = "worktree-three-lanes"
 const productiveReviewSuccessor = "review-successor"
+const productiveReplacementSuccessor = "review-successor-replacement"
 const productiveCaptureReview = "capture-review"
 
 func productiveTaskWritableRecovery() bool {
@@ -39,7 +40,7 @@ func productiveTaskWriterEnabled() bool {
 
 func productiveWorktreeWriters() bool {
 	mode := os.Getenv(productiveTaskWriter)
-	return mode == "worktrees" || mode == "worktree-blocker" || mode == "worktree-interrupt" || mode == "worktree-repair" || mode == "worktree-coordinator-replacement" || mode == productiveThreeWorkstreams || mode == productiveReviewSuccessor || mode == productiveCaptureReview
+	return mode == "worktrees" || mode == "worktree-blocker" || mode == "worktree-interrupt" || mode == "worktree-repair" || mode == "worktree-coordinator-replacement" || mode == productiveThreeWorkstreams || mode == productiveReviewSuccessor || mode == productiveReplacementSuccessor || mode == productiveCaptureReview
 }
 
 func checkProductiveWriterHandoff(t *testing.T, ctx context.Context, socket, profile string, binding CoordinatorBinding,

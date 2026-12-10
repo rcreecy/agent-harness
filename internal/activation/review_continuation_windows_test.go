@@ -17,12 +17,16 @@ import (
 	"agent-harness/internal/store"
 )
 
+const reviewSuccessorFile = "successor.txt"
+const reviewSuccessorText = "The reviewed draft released this isolated successor.\n"
+
 func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
 	grant store.CoordinatorGrant, control *productiveTaskObserver, revision string, productive bool) {
 	t.Helper()
 	mode := os.Getenv("AGENT_HARNESS_REVIEW_CONTINUATION_PROBE")
-	replacementTrial := !productive && (mode == "replacement" || mode == "replacement-reserved")
-	reservedTrial := mode == "replacement-reserved"
+	productiveReplacement := productive && os.Getenv(productiveTaskWriter) == productiveReplacementSuccessor
+	replacementTrial := productiveReplacement || !productive && (mode == "replacement" || mode == "replacement-reserved")
+	reservedTrial := !productive && mode == "replacement-reserved"
 	db, err := store.Open(binding.Database)
 	if err != nil {
 		t.Fatal(err)
@@ -36,11 +40,10 @@ func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, g
 	if err != nil {
 		t.Fatal(err)
 	}
-	const outputFile, outputText = "successor.txt", "The reviewed draft released this isolated successor.\n"
 	role, objective := core.RoleReviewer, "Read the approved draft"
 	if productive {
 		role = core.RoleImplementation
-		objective = fmt.Sprintf("Use apply_patch first to create %s in your cwd with the exact contents %q. Then use Agent Harness task_delivery_status with the provided IDs. No shell or networking.", outputFile, outputText)
+		objective = fmt.Sprintf("Use apply_patch first to create %s in your cwd with the exact contents %q. Then use Agent Harness task_delivery_status with the provided IDs. No shell or networking.", reviewSuccessorFile, reviewSuccessorText)
 	}
 	_, next, err := db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, objective, store.IndependentReviewGate, role, []string{task.ID})
 	if err != nil {
@@ -48,7 +51,7 @@ func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, g
 	}
 	worker := reviewer
 	var observer *productiveTaskObserver
-	if productive {
+	if productive && !productiveReplacement {
 		var workspace store.Workspace
 		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", map[string]string{"request_id": "approved-successor-workspace"}, &workspace); err != nil || workspace.State != "READY" {
 			t.Fatalf("prepare successor workspace: %+v, %v", workspace, err)
@@ -64,7 +67,7 @@ func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, g
 		}
 		t.Cleanup(func() { _ = observer.conn.CloseNow() })
 		observer.threadID = worker.NativeSessionID
-		observer.writerArtifact = filepath.Join(workspace.Directory, outputFile)
+		observer.writerArtifact = filepath.Join(workspace.Directory, reviewSuccessorFile)
 		if err := observer.attach(ctx, workspace.Directory); err != nil {
 			t.Fatal(err)
 		}
@@ -167,7 +170,7 @@ func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, g
 		t.Fatal(err)
 	}
 	if replacementTrial {
-		checkReviewReplacement(t, ctx, harness, git, binding, db, grant, control, task.ID, next.ID, evidence, reservedTrial)
+		checkReviewReplacement(t, ctx, harness, git, binding, db, grant, control, task.ID, next.ID, evidence, revision, reservedTrial, productiveReplacement)
 		return
 	}
 	// A stale activation snapshot cannot submit any fresh capacity slot.
@@ -240,8 +243,8 @@ func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, g
 		if observer.started.ID == "" || observer.fileChanges != 1 {
 			t.Fatalf("successor did not produce the exact file in an observed native turn: %s", worker.NativeSessionID)
 		}
-		checkProductiveWriterFile(t, observer.writerArtifact, outputText)
-		if _, err := os.Lstat(filepath.Join(binding.Manifest.ProjectRoot, outputFile)); !errors.Is(err, os.ErrNotExist) {
+		checkProductiveWriterFile(t, observer.writerArtifact, reviewSuccessorText)
+		if _, err := os.Lstat(filepath.Join(binding.Manifest.ProjectRoot, reviewSuccessorFile)); !errors.Is(err, os.ErrNotExist) {
 			t.Fatal("successor output crossed into the primary checkout")
 		}
 		var status WorkerStatus
@@ -254,7 +257,7 @@ func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, g
 	}
 }
 func checkReviewReplacement(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
-	db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver, taskID, nextID, evidence string, reserved bool,
+	db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver, taskID, nextID, evidence, revision string, reserved, productive bool,
 ) {
 	t.Helper()
 	wantTask, wantLive := core.Ready, 0
@@ -290,10 +293,18 @@ func checkReviewReplacement(t *testing.T, ctx context.Context, harness, git stri
 	if err := writeManifest(filepath.Join(current.Manifest.StateRoot, "manifest.json"), current.Manifest); err != nil {
 		t.Fatal(err)
 	}
-	rotate := exec.CommandContext(ctx, harness, "coordinator", "enable", "--project-root", binding.Manifest.ProjectRoot,
-		"--mission", grant.MissionID, "--expected-version", fmt.Sprint(grant.Version+1), "--max-concurrency", fmt.Sprint(grant.MaxConcurrency),
+	rotateArgs := []string{"coordinator", "enable", "--project-root", binding.Manifest.ProjectRoot,
+		"--mission", grant.MissionID, "--expected-version", fmt.Sprint(grant.Version + 1), "--max-concurrency", fmt.Sprint(grant.MaxConcurrency),
 		"--dispatch-codex", grant.CodexExecutable, "--worker-socket", grant.NativeSocket, "--artifact-git", git,
-		"--writable-worker-profile", grant.WritableCodexProfile, "--workspace-writers", "--confirm")
+		"--writable-worker-profile", grant.WritableCodexProfile, "--workspace-writers", "--confirm"}
+	if productive {
+		pool := filepath.Join(filepath.Dir(binding.Manifest.ProjectRoot), "wt")
+		if err := os.Mkdir(pool, 0700); err != nil {
+			t.Fatal(err)
+		}
+		rotateArgs = append(rotateArgs, "--workspace-pool", pool, "--workspace-base", revision)
+	}
+	rotate := exec.CommandContext(ctx, harness, rotateArgs...)
 	var replacement struct{ Grant store.CoordinatorGrant }
 	if out, err := rotate.CombinedOutput(); err != nil || json.Unmarshal(out, &replacement) != nil || replacement.Grant.Version != grant.Version+2 ||
 		replacement.Grant.SessionID != native.ThreadID {
@@ -311,7 +322,7 @@ func checkReviewReplacement(t *testing.T, ctx context.Context, harness, git stri
 		t.Fatal("displaced connection still read approval continuation receipts")
 	}
 	grant = replacement.Grant
-	fresh := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
+	fresh := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), !productive)
 	var inventory struct {
 		Pending []store.PendingReviewContinuation `json:"pending_review_continuations"`
 		Status  string                            `json:"pending_review_continuations_status"`
@@ -352,7 +363,10 @@ func checkReviewReplacement(t *testing.T, ctx context.Context, harness, git stri
 		return
 	}
 	var worker store.NativeWorkerReservation
-	if err := callProductiveCoordinator(ctx, fresh, "coordinator_provision_reviewer", map[string]string{"request_id": "replacement-successor"}, &worker); err != nil || worker.State != store.NativeWorkerObserved {
+	var observer *productiveTaskObserver
+	if productive {
+		worker, observer = provisionReplacementReviewSuccessor(t, ctx, binding, db, grant, fresh, nextID)
+	} else if err := callProductiveCoordinator(ctx, fresh, "coordinator_provision_reviewer", map[string]string{"request_id": "replacement-successor"}, &worker); err != nil || worker.State != store.NativeWorkerObserved {
 		t.Fatalf("replacement could not provision an eligible successor: %+v, %v", worker, err)
 	}
 	if err := callProductiveCoordinator(ctx, fresh, operation, args, &batch); err != nil || len(batch.Results) != 2 || batch.RequestID != store.ReviewCapacityRequestID(evidence) {
@@ -373,4 +387,78 @@ func checkReviewReplacement(t *testing.T, ctx context.Context, harness, git stri
 	}
 	t.Logf("replacement coordinator %s grant %d recovered unstarted approval %s, dispatched successor assignment %s with outbox %s and queue %s, and replay preserved the exact batch",
 		grant.SessionID, grant.Version, evidence, assignment.ID, outbox, queue)
+	if productive {
+		observeReplacementReviewSuccessor(t, ctx, binding, fresh, worker, observer, assignment, queue)
+	}
+}
+
+func provisionReplacementReviewSuccessor(t *testing.T, ctx context.Context, binding CoordinatorBinding, db *store.Store,
+	grant store.CoordinatorGrant, control *productiveTaskObserver, task string,
+) (store.NativeWorkerReservation, *productiveTaskObserver) {
+	t.Helper()
+	var workspace store.Workspace
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", map[string]string{"request_id": "review-replacement-workspace"}, &workspace); err != nil || workspace.State != "READY" {
+		t.Fatalf("replacement did not prepare the successor worktree: %+v, %v", workspace, err)
+	}
+	status, err := db.StatusForProject(task, grant.ProjectID)
+	version, _ := status["version"].(int)
+	if err != nil || version < 1 || status["state"] != core.Ready {
+		t.Fatalf("replacement could not read the released successor version: %+v, %v", status, err)
+	}
+	var worker store.NativeWorkerReservation
+	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_workspace_writer", map[string]any{
+		"request_id": "replacement-successor", "workspace_id": workspace.ID, "task_id": task, "expected_version": version,
+	}, &worker); err != nil || worker.State != store.NativeWorkerObserved || worker.WorkspaceID != workspace.ID {
+		t.Fatalf("replacement did not provision the exact successor writer: %+v, %v", worker, err)
+	}
+	observer, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, grant.WritableCodexProfile, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = observer.conn.CloseNow() })
+	observer.threadID, observer.writerArtifact = worker.NativeSessionID, filepath.Join(workspace.Directory, reviewSuccessorFile)
+	if err := observer.attach(ctx, workspace.Directory); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(observer.writerArtifact); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("replacement successor output existed before dispatch")
+	}
+	return worker, observer
+}
+
+func observeReplacementReviewSuccessor(t *testing.T, ctx context.Context, binding CoordinatorBinding, control *productiveTaskObserver,
+	worker store.NativeWorkerReservation, observer *productiveTaskObserver, assignment core.Assignment, queue string,
+) {
+	t.Helper()
+	for {
+		if _, err := observer.receive(ctx); err != nil {
+			if !errors.Is(err, errProductiveNativeApproval) && !errors.Is(err, errProductiveNativeApprovalWait) {
+				t.Fatal(err)
+			}
+			break
+		}
+		if observer.completed.ID != "" {
+			t.Fatal("replacement successor ended before the approval boundary")
+		}
+	}
+	if observer.started.ID == "" || observer.fileChanges != 1 {
+		t.Fatal("replacement successor did not produce one exact file change")
+	}
+	checkProductiveWriterFile(t, observer.writerArtifact, reviewSuccessorText)
+	if _, err := os.Lstat(filepath.Join(binding.Manifest.ProjectRoot, reviewSuccessorFile)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("replacement successor changed the primary checkout")
+	}
+	var inventory NativeAssignmentInventory
+	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]any{}, &inventory); err != nil || len(inventory.Assignments) != 1 || inventory.Truncated {
+		t.Fatalf("replacement could not observe the successor assignment: %+v, %v", inventory, err)
+	}
+	row := inventory.Assignments[0]
+	if row.TaskID != assignment.TaskID || row.AssignmentID != assignment.ID || row.Generation < 1 || !row.CurrentGrant || row.Enrollment != core.SessionEnrolled ||
+		row.NativeSessionID != worker.NativeSessionID || row.TurnID != observer.started.ID || row.TurnStatus != "inProgress" ||
+		row.WorkspaceID != worker.WorkspaceID || row.Execution != "WAITING_ON_APPROVAL" || row.NativeInteraction != "NATIVE_CLIENT_REQUIRED" ||
+		row.DeliveryState != "SUBMITTED_UNKNOWN" {
+		t.Fatalf("replacement did not correlate the waiting productive successor: %+v", row)
+	}
+	t.Logf("replacement's signed-in successor %s produced exact isolated bytes in worktree %s, turn %s and queue %s, then waited for native approval",
+		worker.NativeSessionID, worker.WorkspaceID, row.TurnID, queue)
 }

@@ -270,7 +270,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		coordinatorWorkspace := filepath.Join(manifest.StateRoot, "coordinator-2")
 		trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, coordinatorWorkspace)
 		if mode := os.Getenv(productiveTaskRecovery); mode == "coordinator-replacement" || mode == "writer-archive-recovery" ||
-			os.Getenv(productiveTaskWriter) == "worktree-coordinator-replacement" {
+			os.Getenv(productiveTaskWriter) == "worktree-coordinator-replacement" || os.Getenv(productiveTaskWriter) == productiveReplacementSuccessor {
 			replacementWorkspace := filepath.Join(manifest.StateRoot, "coordinator-4")
 			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, replacementWorkspace)
 		}
@@ -419,7 +419,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 			checkProductiveCaptureReview(t, ctx, binding, grant, control)
 			return
 		}
-		if os.Getenv(productiveTaskWriter) == productiveReviewSuccessor {
+		if mode := os.Getenv(productiveTaskWriter); mode == productiveReviewSuccessor || mode == productiveReplacementSuccessor {
 			checkNativeReviewContinuation(t, ctx, harness, artifactGit, binding, grant, control, artifactRevision, true)
 			return
 		}
