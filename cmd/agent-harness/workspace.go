@@ -62,14 +62,18 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 	}
 	g := committedArtifactGit{executable: *git, root: m.ProjectRoot}
 	var w store.Workspace
-	if operation == "prepare" {
+	if operation == "prepare" || operation == "prepare-snapshot" {
 		if !*confirm || *id != "" || *request == "" || *mission == "" || !safeWorkspaceParent(m, *parent) {
 			return errors.New("workspace preparation requires confirmation, a request ID, active mission and direct, separate workspace root")
 		}
 		if err := verifyWorkspaceBase(g, *base); err != nil {
 			return err
 		}
-		w, err = db.ReserveWorktree(m.ProjectID, *mission, *workstream, m.ProjectRoot, *parent, *base, *request)
+		reserve := db.ReserveWorktree
+		if operation == "prepare-snapshot" {
+			reserve = db.ReserveRevisionSnapshot
+		}
+		w, err = reserve(m.ProjectID, *mission, *workstream, m.ProjectRoot, *parent, *base, *request)
 		*id = w.ID
 	} else if operation != "preview" && operation != "reconcile" && operation != "retire" && operation != "preserve-candidate" {
 		return errors.New("unknown workspace operation")
@@ -89,7 +93,8 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if w.Strategy != "GIT_WORKTREE" || w.ID != filepath.Base(w.Directory) || !sameArtifactPath(m.ProjectRoot, w.Repository) ||
+		if (w.Strategy != "GIT_WORKTREE" && w.Strategy != "READ_ONLY_SNAPSHOT") ||
+			w.ID != filepath.Base(w.Directory) || !sameArtifactPath(m.ProjectRoot, w.Repository) ||
 			(operation != "preserve-candidate" && !safeWorkspaceParent(m, filepath.Dir(w.Directory))) {
 			return errors.New("workspace is outside its installed project or approved directory boundary")
 		}
@@ -109,6 +114,10 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 	var candidate store.WorkspaceCandidate
 	err = db.WithWorkspaceLock(*id, func() error {
 		if err := read(); err != nil {
+			return err
+		}
+		if w.Strategy == "READ_ONLY_SNAPSHOT" {
+			w, err = manageRevisionSnapshot(db, g, w, operation, *confirm)
 			return err
 		}
 		switch {
@@ -148,6 +157,9 @@ func previewWorkspaceCleanup(db *store.Store, git committedArtifactGit, w store.
 	}
 	if blocked != "" {
 		return blocked, nil
+	}
+	if w.Strategy == "READ_ONLY_SNAPSHOT" {
+		return previewRevisionSnapshot(git, w)
 	}
 	return inspectWorkspaceCleanup(git, w)
 }

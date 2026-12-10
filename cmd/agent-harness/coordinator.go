@@ -358,16 +358,19 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 				return nil, err
 			}
 			m := binding.Manifest
-			if w.Strategy != "GIT_WORKTREE" || w.ID != filepath.Base(w.Directory) || !sameArtifactPath(m.ProjectRoot, w.Repository) || !safeWorkspaceParent(m, filepath.Dir(w.Directory)) {
+			if (w.Strategy != "GIT_WORKTREE" && w.Strategy != "READ_ONLY_SNAPSHOT") ||
+				w.ID != filepath.Base(w.Directory) || !sameArtifactPath(m.ProjectRoot, w.Repository) || !safeWorkspaceParent(m, filepath.Dir(w.Directory)) {
 				return nil, errors.New("workspace is outside its installed project or approved directory boundary")
 			}
 			git := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: m.ProjectRoot}
 			outcome := obligation
-			if outcome == "" || capture.Revision != "" {
+			if w.Strategy == "READ_ONLY_SNAPSHOT" && outcome == "" {
+				outcome, err = previewRevisionSnapshot(git, w)
+			} else if outcome == "" || capture.Revision != "" {
 				outcome, err = inspectPreservedWorkspaceCleanup(git, w, capture)
-				if err != nil {
-					return nil, err
-				}
+			}
+			if err != nil {
+				return nil, err
 			}
 			if err := checkBinding(); err != nil {
 				return nil, err
@@ -375,7 +378,11 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			if current, currentObligation, currentCapture, err := db.CoordinatorWorkspaceCleanup(grant, id); err != nil || current != w || currentObligation != obligation || currentCapture != capture {
 				return nil, errors.New("workspace changed during cleanup inspection")
 			}
-			return map[string]any{"workspace_id": id, "state": w.State, "version": w.Version, "cleanup": outcome, "retry_at": w.RetryAt, "cleanup_attempts": w.Attempts, "reason": w.Reason}, nil
+			result := map[string]any{"workspace_id": id, "state": w.State, "version": w.Version, "cleanup": outcome, "retry_at": w.RetryAt, "cleanup_attempts": w.Attempts, "reason": w.Reason}
+			if w.Strategy == "READ_ONLY_SNAPSHOT" {
+				result["cleanup_authority"] = "OPERATOR_CONFIRMATION"
+			}
+			return result, nil
 		}
 		verify := func(taskID string, version int, revision string, continuation bool) (map[string]any, error) {
 			current, err := activation.BindCoordinator(root)

@@ -1,0 +1,185 @@
+package main
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"time"
+
+	"agent-harness/internal/nativecontrol"
+	"agent-harness/internal/store"
+)
+
+func inspectRevisionSnapshot(g committedArtifactGit, w store.Workspace) (string, error) {
+	if _, err := os.Lstat(w.Directory); errors.Is(err, os.ErrNotExist) {
+		if w.State == "CLEANUP_PENDING" || w.State == "CLEANUP_RETRY" || w.State == "REMOVED" {
+			return "ABSENT_CONFIRMED", nil
+		}
+		return "SNAPSHOT_DIRECTORY_MISSING", nil
+	} else if err != nil {
+		return "", err
+	}
+	if !nativecontrol.IsDirectLocalDirectory(w.Directory) {
+		return "SNAPSHOT_DIRECTORY_INDIRECT", nil
+	}
+	identity, err := snapshotDirectoryIdentity(w.Directory)
+	if err != nil {
+		return "", err
+	}
+	if w.AdminID == "" || w.AdminID != identity {
+		return "SNAPSHOT_DIRECTORY_IDENTITY_UNCONFIRMED", nil
+	}
+	if err := verifyWorkspaceBase(g, w.BaseRevision); err != nil {
+		return "SNAPSHOT_BASE_UNAVAILABLE", nil
+	}
+	disposition, err := compareWorkspaceFiles(g, w, w.BaseRevision, true)
+	if err != nil || disposition != "ELIGIBLE" {
+		return "SNAPSHOT_CONTENTS_UNCONFIRMED", nil
+	}
+	if _, err := os.Lstat(filepath.Join(w.Directory, ".git")); !errors.Is(err, os.ErrNotExist) {
+		return "SNAPSHOT_CONTENTS_UNCONFIRMED", nil
+	}
+	return "ELIGIBLE", nil
+}
+
+func previewRevisionSnapshot(g committedArtifactGit, w store.Workspace) (string, error) {
+	switch w.State {
+	case "PROVISIONING":
+		return "RECONCILE_PROVISIONING", nil
+	case "QUARANTINED":
+		if _, err := os.Lstat(w.Directory); errors.Is(err, os.ErrNotExist) {
+			return "OPERATOR_ABSENCE_CONFIRMATION", nil
+		}
+		return "QUARANTINED", nil
+	}
+	return inspectRevisionSnapshot(g, w)
+}
+
+func manageRevisionSnapshot(db *store.Store, g committedArtifactGit, w store.Workspace, operation string, confirm bool) (store.Workspace, error) {
+	if operation != "prepare-snapshot" && operation != "reconcile" && operation != "retire" {
+		return w, errors.New("operation is unavailable for a revision snapshot")
+	}
+	if w.State == "REMOVED" {
+		return w, nil
+	}
+	root, err := os.OpenRoot(filepath.Dir(w.Directory))
+	if err != nil {
+		return w, err
+	}
+	defer root.Close()
+	if operation == "retire" || w.State == "CLEANUP_PENDING" || w.State == "CLEANUP_RETRY" {
+		obligation, err := db.WorkspaceCleanupObligation(w)
+		if err != nil {
+			return w, err
+		}
+		if obligation != "" {
+			return w, errors.New("snapshot has a retention or ownership obligation")
+		}
+	}
+	switch {
+	case w.State == "QUARANTINED":
+		if operation == "retire" {
+			if _, err := root.Lstat(w.ID); errors.Is(err, os.ErrNotExist) {
+				return db.TransitionWorkspace(w, "REMOVED", w.AdminID, "operator confirmed custody and snapshot path is absent")
+			}
+		}
+		return w, nil
+	case operation == "prepare-snapshot" && w.State == "RESERVED":
+		return provisionRevisionSnapshot(db, g, w, root)
+	case w.State == "RESERVED" && operation == "retire":
+		if _, err := root.Lstat(w.ID); !errors.Is(err, os.ErrNotExist) {
+			return db.TransitionWorkspace(w, "QUARANTINED", "", "unused snapshot reservation has an unconfirmed path")
+		}
+		return db.TransitionWorkspace(w, "REMOVED", "", "unused snapshot reservation has no directory")
+	case w.State == "PROVISIONING":
+		if operation == "retire" {
+			return w, errors.New("reconcile the interrupted snapshot provisioning before retirement")
+		}
+		if w.AdminID == "" {
+			return db.TransitionWorkspace(w, "QUARANTINED", "", "snapshot creation was interrupted before directory ownership was recorded")
+		}
+		disposition, err := inspectRevisionSnapshot(g, w)
+		if err != nil {
+			return w, err
+		}
+		if disposition != "ELIGIBLE" {
+			return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, disposition)
+		}
+		return db.TransitionWorkspace(w, "READY", w.AdminID, "")
+	case operation == "retire" || operation == "reconcile" && (w.State == "CLEANUP_PENDING" || w.State == "CLEANUP_RETRY"):
+		return retireRevisionSnapshot(db, g, w, root, confirm)
+	}
+	return w, nil
+}
+
+func provisionRevisionSnapshot(db *store.Store, g committedArtifactGit, w store.Workspace, root *os.Root) (store.Workspace, error) {
+	w, err := db.TransitionWorkspace(w, "PROVISIONING", "", "")
+	if err != nil {
+		return w, err
+	}
+	if err := root.Mkdir(w.ID, 0700); err != nil {
+		return db.TransitionWorkspace(w, "QUARANTINED", "", "snapshot directory creation could not be confirmed")
+	}
+	if !nativecontrol.IsDirectLocalDirectory(w.Directory) {
+		return db.TransitionWorkspace(w, "QUARANTINED", "", "snapshot directory is indirect")
+	}
+	identity, err := snapshotDirectoryIdentity(w.Directory)
+	if err != nil {
+		return db.TransitionWorkspace(w, "QUARANTINED", "", "snapshot directory identity could not be recorded")
+	}
+	w, err = db.RecordRevisionSnapshotDirectory(w, identity)
+	if err != nil {
+		return w, err
+	}
+	if err := materializeIntegrationSnapshot(g, w.Directory, w.BaseRevision); err != nil {
+		return db.TransitionWorkspace(w, "QUARANTINED", identity, "snapshot materialization could not be verified")
+	}
+	current, err := snapshotDirectoryIdentity(w.Directory)
+	if err != nil || current != identity {
+		return db.TransitionWorkspace(w, "QUARANTINED", identity, "snapshot identity changed during materialization")
+	}
+	return db.TransitionWorkspace(w, "READY", identity, "")
+}
+
+func retireRevisionSnapshot(db *store.Store, g committedArtifactGit, w store.Workspace, root *os.Root, authorized bool) (store.Workspace, error) {
+	disposition, err := inspectRevisionSnapshot(g, w)
+	if err != nil {
+		return w, err
+	}
+	if disposition == "ABSENT_CONFIRMED" {
+		return db.TransitionWorkspace(w, "REMOVED", w.AdminID, "exact snapshot directory is absent")
+	}
+	if !authorized {
+		return w, nil
+	}
+	if disposition != "ELIGIBLE" {
+		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, disposition)
+	}
+	if due, err := time.Parse(time.RFC3339Nano, w.RetryAt); w.RetryAt != "" && (err != nil || time.Now().Before(due)) {
+		return w, nil
+	}
+	if w.Attempts >= 3 {
+		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, "snapshot cleanup retry budget exhausted")
+	}
+	w, err = db.TransitionWorkspace(w, "CLEANUP_PENDING", w.AdminID, "")
+	if err != nil {
+		return w, err
+	}
+	disposition, err = inspectRevisionSnapshot(g, w)
+	if err != nil {
+		return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "snapshot could not be inspected immediately before removal")
+	}
+	if disposition == "ABSENT_CONFIRMED" {
+		return db.TransitionWorkspace(w, "REMOVED", w.AdminID, "exact snapshot directory is absent")
+	}
+	if disposition != "ELIGIBLE" {
+		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, disposition)
+	}
+	if err := root.RemoveAll(w.ID); err != nil {
+		return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "snapshot removal could not be confirmed")
+	}
+	if _, err := root.Lstat(w.ID); !errors.Is(err, os.ErrNotExist) {
+		return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "snapshot directory absence could not be confirmed")
+	}
+	return db.TransitionWorkspace(w, "REMOVED", w.AdminID, "exact snapshot directory is absent")
+}

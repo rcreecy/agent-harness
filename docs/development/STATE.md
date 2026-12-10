@@ -849,3 +849,7 @@ Do not mark a requirement verified solely because the specification exists or a 
 ### Revision snapshot reservation and cleanup
 
 - NC-96 closed the interval in which an integration check could create a disposable directory before SQLite recorded custody. Installed MXC and real Git confirmed failure and success verdicts, absence after cleanup and exact scoped evidence replay. This proof applies to transient verification recipe snapshots. Native reviewers still provision against the registered project workspace. [NC-96](WORKSPACE-RECONCILIATION.md#nc-96--reserve-integration-snapshot-custody-before-creation)
+
+### Standalone pinned revision snapshot
+
+- GIT-07 added a durable Windows revision snapshot strategy. It recovers exact workspace identity and bytes, and tracks uncertain creation or unpreserved contents. Operator retirement rechecks local Git object availability and directory absence. Native reviewer-session binding and automated maintenance remain open. [GIT-07](WORKSPACE-RECONCILIATION.md#git-07--durable-revision-snapshot-lifecycle)
