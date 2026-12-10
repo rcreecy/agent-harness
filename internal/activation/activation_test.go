@@ -1290,7 +1290,7 @@ func TestCoordinatorReplacementRevokesOldAuthority(t *testing.T) {
 		t.Fatal(err)
 	}
 	wakeState := "submitted_unknown"
-	inspectWake := func(_ context.Context, session, id string) (scheduler.Result, error) {
+	inspectWake := func(_ context.Context, _ Manifest, session, id string) (scheduler.Result, error) {
 		if session != old.SessionID || id != m.CanaryScheduleID {
 			t.Fatalf("wake inspection used wrong binding: %q, %q", session, id)
 		}

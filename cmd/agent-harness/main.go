@@ -468,10 +468,15 @@ func runActivate() {
 	requestID := f.String("request-id", "", "idempotent continuation request id")
 	everyMinutes := f.Int("every-minutes", 0, "bounded recurring mission wake interval")
 	durationHours := f.Int("duration-hours", 0, "bounded mission wake lease duration")
+	projectScheduler := f.Bool("project-scheduler-namespace", false, "use a dedicated scheduler directory for the activation wake")
 	expectedGeneration := f.Int("expected-generation", 0, "current paused dispatch generation")
 	limit := f.Int("limit", 1, "maximum tasks to reconcile (1-10)")
 	confirm := f.Bool("confirm", false, "explicit operator confirmation")
 	_ = f.Parse(os.Args[3:])
+	if *projectScheduler && subcommand != "canary-start" {
+		fmt.Fprintln(os.Stderr, "--project-scheduler-namespace requires canary-start")
+		os.Exit(2)
+	}
 	m, err := activation.Load(*root)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
@@ -502,7 +507,11 @@ func runActivate() {
 		}
 		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "evidence", "manifest": updated}))
 	case "canary-start":
-		updated, result, err := activation.StartCanary(m, *confirm)
+		start := activation.StartCanary
+		if *projectScheduler {
+			start = activation.StartProjectCanary
+		}
+		updated, result, err := start(m, *confirm)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

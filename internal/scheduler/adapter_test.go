@@ -2,10 +2,34 @@ package scheduler
 
 import (
 	"context"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestProjectAdapterUsesExactNamespaceForReadback(t *testing.T) {
+	if runtime.GOOS != "windows" {
+		t.Skip("Windows scheduler directory")
+	}
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	a, err := NewProjectAdapter("thread-1", "project-1")
+	if err != nil || a.localAppData == "" || a.localAppData == os.Getenv("LOCALAPPDATA") {
+		t.Fatalf("scheduler scope followed the lab environment: %v", err)
+	}
+	want := filepath.Join(a.localAppData, "CodexAgentScheduler", "agent-harness-project-1")
+	a.run = func(_ context.Context, args []string) ([]byte, error) {
+		if args[len(args)-2] != "-DataRoot" || args[len(args)-1] != want {
+			t.Fatalf("wrong scheduler namespace: %v", args)
+		}
+		return []byte(`{"ok":true,"schedule":{"id":"sch_1","status":"canceled","revision":1}}`), nil
+	}
+	if _, err := a.InspectWake(t.Context(), "sch_1"); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestAdapterEmitsFixedDirective(t *testing.T) {
 	var got []string

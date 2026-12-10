@@ -49,36 +49,38 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 }
 
 type Manifest struct {
-	SchemaVersion        int      `json:"schema_version"`
-	ProjectID            string   `json:"project_id"`
-	ProjectRoot          string   `json:"project_root"`
-	Profile              string   `json:"profile"`
-	StateRoot            string   `json:"state_root"`
-	ArtifactRoot         string   `json:"artifact_root"`
-	CoordinatorSession   string   `json:"coordinator_session,omitempty"`
-	ApprovedSessions     []string `json:"approved_sessions"`
-	RollbackOwner        string   `json:"rollback_owner,omitempty"`
-	DispatchMode         string   `json:"dispatch_mode"`
-	Autostart            bool     `json:"autostart"`
-	NativeDelivery       string   `json:"native_delivery,omitempty"`
-	Scheduler            string   `json:"scheduler,omitempty"`
-	CanaryVerified       bool     `json:"canary_verified"`
-	CanaryScheduleID     string   `json:"canary_schedule_id,omitempty"`
-	CanaryEvidence       string   `json:"canary_evidence,omitempty"`
-	TaskCanaryTaskID     string   `json:"task_canary_task_id,omitempty"`
-	TaskCanaryAssignID   string   `json:"task_canary_assignment_id,omitempty"`
-	TaskCanaryOutboxID   string   `json:"task_canary_outbox_id,omitempty"`
-	TaskCanaryQueueID    string   `json:"task_canary_queue_id,omitempty"`
-	TaskCanaryWakeID     string   `json:"task_canary_wake_id,omitempty"`
-	TaskCanaryVerified   bool     `json:"task_canary_verified"`
-	LoopScheduleID       string   `json:"loop_schedule_id,omitempty"`
-	LoopScheduleRevision int      `json:"loop_schedule_revision,omitempty"`
-	LoopMissionID        string   `json:"loop_mission_id,omitempty"`
-	LoopEveryMinutes     int      `json:"loop_every_minutes,omitempty"`
-	LoopExpiresAt        string   `json:"loop_expires_at,omitempty"`
-	PolicyVersion        int      `json:"policy_version"`
-	Revision             int      `json:"revision"`
-	UpdatedAt            string   `json:"updated_at"`
+	SchemaVersion          int      `json:"schema_version"`
+	ProjectID              string   `json:"project_id"`
+	ProjectRoot            string   `json:"project_root"`
+	Profile                string   `json:"profile"`
+	StateRoot              string   `json:"state_root"`
+	ArtifactRoot           string   `json:"artifact_root"`
+	CoordinatorSession     string   `json:"coordinator_session,omitempty"`
+	ApprovedSessions       []string `json:"approved_sessions"`
+	RollbackOwner          string   `json:"rollback_owner,omitempty"`
+	DispatchMode           string   `json:"dispatch_mode"`
+	Autostart              bool     `json:"autostart"`
+	NativeDelivery         string   `json:"native_delivery,omitempty"`
+	Scheduler              string   `json:"scheduler,omitempty"`
+	CanaryVerified         bool     `json:"canary_verified"`
+	CanaryScheduleID       string   `json:"canary_schedule_id,omitempty"`
+	CanaryProjectNamespace bool     `json:"canary_project_namespace,omitempty"`
+	CanaryNamespacePinned  bool     `json:"canary_namespace_pinned,omitempty"`
+	CanaryEvidence         string   `json:"canary_evidence,omitempty"`
+	TaskCanaryTaskID       string   `json:"task_canary_task_id,omitempty"`
+	TaskCanaryAssignID     string   `json:"task_canary_assignment_id,omitempty"`
+	TaskCanaryOutboxID     string   `json:"task_canary_outbox_id,omitempty"`
+	TaskCanaryQueueID      string   `json:"task_canary_queue_id,omitempty"`
+	TaskCanaryWakeID       string   `json:"task_canary_wake_id,omitempty"`
+	TaskCanaryVerified     bool     `json:"task_canary_verified"`
+	LoopScheduleID         string   `json:"loop_schedule_id,omitempty"`
+	LoopScheduleRevision   int      `json:"loop_schedule_revision,omitempty"`
+	LoopMissionID          string   `json:"loop_mission_id,omitempty"`
+	LoopEveryMinutes       int      `json:"loop_every_minutes,omitempty"`
+	LoopExpiresAt          string   `json:"loop_expires_at,omitempty"`
+	PolicyVersion          int      `json:"policy_version"`
+	Revision               int      `json:"revision"`
+	UpdatedAt              string   `json:"updated_at"`
 }
 
 type Enrollment struct {
@@ -289,12 +291,16 @@ func SelfEnroll(m Manifest, sessionID, role string) (Enrollment, error) {
 }
 
 func Approve(m Manifest, code string) (Manifest, Enrollment, error) {
-	return approveEnrollment(m, code, func(ctx context.Context, coordinator, id string) (scheduler.Result, error) {
-		return scheduler.NewVerifiedAdapter(coordinator).InspectWake(ctx, id)
+	return approveEnrollment(m, code, func(ctx context.Context, current Manifest, coordinator, id string) (scheduler.Result, error) {
+		adapter, err := activationCanaryAdapter(current, coordinator)
+		if err != nil {
+			return scheduler.Result{}, err
+		}
+		return adapter.InspectWake(ctx, id)
 	})
 }
 
-func approveEnrollment(m Manifest, code string, inspectWake func(context.Context, string, string) (scheduler.Result, error)) (Manifest, Enrollment, error) {
+func approveEnrollment(m Manifest, code string, inspectWake func(context.Context, Manifest, string, string) (scheduler.Result, error)) (Manifest, Enrollment, error) {
 	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
 	if err != nil {
 		return m, Enrollment{}, err
@@ -336,9 +342,12 @@ func approveEnrollment(m Manifest, code string, inspectWake func(context.Context
 				replacedCoordinator = current.CoordinatorSession
 			}
 			if replacedCoordinator != "" {
+				if current.CanaryNamespacePinned && current.CanaryScheduleID == "" {
+					return errors.New("recover the pending activation wake before coordinator replacement")
+				}
 				if current.CanaryScheduleID != "" && !current.CanaryVerified {
 					ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-					wake, err := inspectWake(ctx, replacedCoordinator, current.CanaryScheduleID)
+					wake, err := inspectWake(ctx, current, replacedCoordinator, current.CanaryScheduleID)
 					cancel()
 					if err != nil || wake.ID != current.CanaryScheduleID ||
 						!slices.Contains([]string{"failed", "canceled", "expired", "completed_unknown"}, wake.Status) {
@@ -353,6 +362,8 @@ func approveEnrollment(m Manifest, code string, inspectWake func(context.Context
 				}
 				current.CanaryVerified, current.TaskCanaryVerified = false, false
 				current.CanaryScheduleID, current.CanaryEvidence = "", ""
+				current.CanaryProjectNamespace = false
+				current.CanaryNamespacePinned = false
 				current.TaskCanaryTaskID, current.TaskCanaryAssignID, current.TaskCanaryOutboxID = "", "", ""
 				current.TaskCanaryQueueID, current.TaskCanaryWakeID = "", ""
 				if current.DispatchMode == "ACTIVE" || current.DispatchMode == "CANARY" {
@@ -558,6 +569,22 @@ func StartCanary(m Manifest, confirm bool) (Manifest, scheduler.Result, error) {
 	return updateWakeCanary(m, startCanary)
 }
 
+func StartProjectCanary(m Manifest, confirm bool) (Manifest, scheduler.Result, error) {
+	if !confirm {
+		return m, scheduler.Result{}, errors.New("explicit confirmation is required")
+	}
+	return updateWakeCanary(m, func(current Manifest) (Manifest, scheduler.Result, error) {
+		return startCanaryWithNamespace(current, true)
+	})
+}
+
+func activationCanaryAdapter(m Manifest, session string) (scheduler.Adapter, error) {
+	if m.CanaryProjectNamespace {
+		return scheduler.NewProjectAdapter(session, m.ProjectID)
+	}
+	return scheduler.NewVerifiedAdapter(session), nil
+}
+
 // ReconcileCanceledCanary clears an unverified wake only after the scheduler
 // confirms its exact registration was canceled. It never starts another wake.
 func ReconcileCanceledCanary(m Manifest, confirm bool) (Manifest, scheduler.Result, error) {
@@ -565,7 +592,11 @@ func ReconcileCanceledCanary(m Manifest, confirm bool) (Manifest, scheduler.Resu
 		return m, scheduler.Result{}, errors.New("explicit confirmation is required")
 	}
 	return updateWakeCanary(m, func(current Manifest) (Manifest, scheduler.Result, error) {
-		return reconcileCanceledCanary(current, scheduler.NewVerifiedAdapter(current.CoordinatorSession).InspectWake)
+		adapter, err := activationCanaryAdapter(current, current.CoordinatorSession)
+		if err != nil {
+			return current, scheduler.Result{}, err
+		}
+		return reconcileCanceledCanary(current, adapter.InspectWake)
 	})
 }
 
@@ -586,6 +617,8 @@ func reconcileCanceledCanary(m Manifest, inspect func(context.Context, string) (
 	}
 	updated := m
 	updated.CanaryScheduleID = ""
+	updated.CanaryProjectNamespace = false
+	updated.CanaryNamespacePinned = false
 	updated.CanaryEvidence = ""
 	if updated.DispatchMode == "CANARY" {
 		updated.DispatchMode = "MANUAL"
@@ -620,6 +653,10 @@ func updateWakeCanary(m Manifest, update func(Manifest) (Manifest, scheduler.Res
 }
 
 func startCanary(m Manifest) (Manifest, scheduler.Result, error) {
+	return startCanaryWithNamespace(m, false)
+}
+
+func startCanaryWithNamespace(m Manifest, projectNamespace bool) (Manifest, scheduler.Result, error) {
 	if m.NativeDelivery != "PASS" || m.Scheduler != "PASS" {
 		return m, scheduler.Result{}, errors.New("canary blocked: capability evidence is incomplete")
 	}
@@ -646,6 +683,9 @@ func startCanary(m Manifest) (Manifest, scheduler.Result, error) {
 	if m.CanaryScheduleID != "" && !m.CanaryVerified {
 		return m, scheduler.Result{}, errors.New("canary already pending; verify or reconcile the existing registration")
 	}
+	if m.CanaryNamespacePinned && m.CanaryScheduleID == "" {
+		return m, scheduler.Result{}, errors.New("activation wake registration is unconfirmed; reconcile its scheduler effect before retry")
+	}
 	if m.TaskCanaryOutboxID != "" {
 		db, err := store.OpenReadOnly(filepath.Join(m.StateRoot, "agent-harness.db"))
 		if err != nil {
@@ -662,11 +702,31 @@ func startCanary(m Manifest) (Manifest, scheduler.Result, error) {
 	spec := scheduler.TriggerSpec{Instance: instance, Project: m.ProjectID, Mission: "activation-canary", TriggerID: "activation-canary-" + fmt.Sprint(m.Revision+1), Generation: 1, Thread: m.CoordinatorSession, Earliest: nowUTC.Add(10 * time.Second), Expires: nowUTC.Add(5 * time.Minute)}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	result, err := scheduler.NewVerifiedAdapter(m.CoordinatorSession).EnsureWake(ctx, spec)
+	candidate := m
+	candidate.CanaryProjectNamespace = projectNamespace
+	adapter, err := activationCanaryAdapter(candidate, m.CoordinatorSession)
+	if err != nil {
+		return m, scheduler.Result{}, err
+	}
+	if projectNamespace {
+		candidate.CanaryNamespacePinned = true
+		candidate.CanaryScheduleID, candidate.CanaryEvidence = "", ""
+		candidate.CanaryVerified = false
+		candidate.DispatchMode = "CANARY"
+		candidate.Revision++
+		candidate.UpdatedAt = now()
+		if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), candidate); err != nil {
+			return m, scheduler.Result{}, err
+		}
+		m = candidate
+		spec.TriggerID = "activation-canary-" + fmt.Sprint(m.Revision+1)
+	}
+	result, err := adapter.EnsureWake(ctx, spec)
 	if err != nil {
 		return m, result, err
 	}
 	m.CanaryScheduleID = result.ID
+	m.CanaryProjectNamespace = projectNamespace
 	m.CanaryVerified = false
 	m.CanaryEvidence = ""
 	m.TaskCanaryTaskID = ""
@@ -914,7 +974,11 @@ func verifyCanary(m Manifest, evidence string) (Manifest, scheduler.Result, erro
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	result, err := scheduler.NewVerifiedAdapter(m.CoordinatorSession).InspectWake(ctx, m.CanaryScheduleID)
+	adapter, err := activationCanaryAdapter(m, m.CoordinatorSession)
+	if err != nil {
+		return m, scheduler.Result{}, err
+	}
+	result, err := adapter.InspectWake(ctx, m.CanaryScheduleID)
 	if err != nil {
 		return m, result, err
 	}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -55,9 +56,11 @@ type Result struct {
 type CommandRunner func(context.Context, []string) ([]byte, error)
 
 type Adapter struct {
-	run         CommandRunner
-	coordinator string
-	verified    bool
+	run          CommandRunner
+	coordinator  string
+	verified     bool
+	localAppData string
+	dataRoot     string
 }
 
 const approvedScriptPath = `C:\tools\agent-scheduler\agent-scheduler.ps1`
@@ -68,6 +71,22 @@ func NewAdapter() Adapter { return Adapter{} }
 // coordinator. It does not create a scheduler registration by itself.
 func NewVerifiedAdapter(coordinator string) Adapter {
 	return Adapter{coordinator: coordinator, verified: coordinator != ""}
+}
+
+// NewProjectAdapter isolates scheduler records under the actual user profile,
+// independently of any process-local Harness installation directory.
+func NewProjectAdapter(coordinator, project string) (Adapter, error) {
+	if !validID(project) || project == "." || project == ".." {
+		return Adapter{}, errors.New("invalid scheduler project namespace")
+	}
+	root, err := schedulerLocalAppData()
+	if err != nil {
+		return Adapter{}, err
+	}
+	a := NewVerifiedAdapter(coordinator)
+	a.localAppData = root
+	a.dataRoot = filepath.Join(root, "CodexAgentScheduler", "agent-harness-"+project)
+	return a, nil
 }
 
 func (a Adapter) EnsureWake(ctx context.Context, spec TriggerSpec) (Result, error) {
@@ -113,6 +132,9 @@ func (a Adapter) Cancel(ctx context.Context, registrationID string, expectedRevi
 }
 
 func (a Adapter) invoke(ctx context.Context, args []string) (Result, error) {
+	if a.dataRoot != "" {
+		args = append(args, "-DataRoot", a.dataRoot)
+	}
 	if _, ok := ctx.Deadline(); !ok {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, 30*time.Second)
@@ -122,6 +144,9 @@ func (a Adapter) invoke(ctx context.Context, args []string) (Result, error) {
 	if runner == nil {
 		runner = func(ctx context.Context, args []string) ([]byte, error) {
 			cmd := exec.CommandContext(ctx, "powershell.exe", args...)
+			if a.localAppData != "" {
+				cmd.Env = append(cmd.Environ(), "LOCALAPPDATA="+a.localAppData)
+			}
 			var output cappedBuffer
 			cmd.Stdout = &output
 			cmd.Stderr = &output
