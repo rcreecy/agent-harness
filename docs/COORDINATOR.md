@@ -111,6 +111,17 @@ back a `READY` workspace and use its ID for `coordinator_provision_workspace_wri
 After an interrupted preparation, repeat the original request. Inspect a
 `QUARANTINED` result before allocating a replacement. The project may have up
 to four outstanding coordinator-prepared worktrees.
+
+Use `coordinator_teams` to recover team instances and current stage tasks.
+`coordinator_team_publish` publishes a workflow revision. Use expected version
+zero for its first revision and the current version for a later revision.
+`coordinator_team_instantiate` takes an exact definition revision, one bounded
+objective, a stable request ID, an optional workstream and optional prerequisites
+from the same mission. A repeated request returns the same team and its current
+stage states. Use `coordinator_team_definition` to read the pinned definition.
+Stage roles use the current implementation and reviewer routes. A TEST stage
+requires a cooperative acceptance route. Use `INDEPENDENT_REVIEW` for an
+implementation task that requires an operator-attested independent review.
 Use the current task version for priority, hold and release commands. Limit
 those changes to the granted mission. Check coordinator_context's availability
 and recent provisioning attempts before asking for another native reviewer.

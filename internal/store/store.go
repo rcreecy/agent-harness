@@ -854,6 +854,18 @@ CREATE UNIQUE INDEX IF NOT EXISTS task_workstream_scope ON tasks(id,mission_id);
 CREATE TABLE IF NOT EXISTS task_workstreams (task_id TEXT PRIMARY KEY NOT NULL, mission_id TEXT NOT NULL, workstream_id TEXT NOT NULL, FOREIGN KEY(task_id,mission_id) REFERENCES tasks(id,mission_id), FOREIGN KEY(workstream_id,mission_id) REFERENCES workstreams(id,mission_id));
 CREATE INDEX IF NOT EXISTS task_workstreams_workstream ON task_workstreams(workstream_id,mission_id);
 CREATE TABLE IF NOT EXISTS workstream_holds (workstream_id TEXT PRIMARY KEY NOT NULL REFERENCES workstreams(id), held INTEGER NOT NULL CHECK(held IN (0,1)), version INTEGER NOT NULL CHECK(version>0));
+CREATE TABLE IF NOT EXISTS team_definitions (
+  project_id TEXT NOT NULL, name TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>0), definition TEXT NOT NULL,
+  PRIMARY KEY(project_id,name,version));
+CREATE TABLE IF NOT EXISTS team_instances (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id),
+  name TEXT NOT NULL, definition_name TEXT NOT NULL, definition_version INTEGER NOT NULL,
+  workstream_id TEXT, request_id TEXT NOT NULL, input TEXT NOT NULL,
+  UNIQUE(mission_id,request_id), FOREIGN KEY(project_id,definition_name,definition_version) REFERENCES team_definitions(project_id,name,version),
+  FOREIGN KEY(workstream_id,mission_id) REFERENCES workstreams(id,mission_id));
+CREATE TABLE IF NOT EXISTS team_stage_tasks (
+  team_id TEXT NOT NULL REFERENCES team_instances(id), stage_id TEXT NOT NULL, task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+  PRIMARY KEY(team_id,stage_id));
 CREATE TABLE IF NOT EXISTS task_dependencies (task_id TEXT NOT NULL REFERENCES tasks(id), prerequisite_id TEXT NOT NULL REFERENCES tasks(id), PRIMARY KEY(task_id,prerequisite_id), CHECK(task_id<>prerequisite_id));
 CREATE INDEX IF NOT EXISTS task_dependencies_prerequisite ON task_dependencies(prerequisite_id,task_id);
 CREATE TABLE IF NOT EXISTS task_blockers (task_id TEXT NOT NULL REFERENCES tasks(id), blocked_version INTEGER NOT NULL, previous_state TEXT NOT NULL, cause TEXT NOT NULL, detail TEXT NOT NULL, unblock_condition TEXT NOT NULL, opened_at TEXT NOT NULL, resolved_at TEXT, resolution TEXT, PRIMARY KEY(task_id,blocked_version));
@@ -1212,7 +1224,7 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 			var candidates []core.Task
 			var target string
 			if probe == nil {
-				candidates, err = readyDispatchTasks(tx, projectID, missionID, "", coordinator, 1, nativeGrantVersion(grant), false)
+				candidates, err = readyDispatchTasks(tx, projectID, missionID, "", coordinator, 1, nativeGrantVersion(grant), false, coordinator != "")
 			} else {
 				candidates, target, err = probeMissionRoutes(tx, *grant, probe, result)
 			}
@@ -1576,6 +1588,9 @@ func (s *Store) QueueTaskDirectiveWithPayload(a core.Assignment, projectID strin
 	if err := requireWorkstreamDispatchAvailable(tx, a.TaskID); err != nil {
 		return "", "", err
 	}
+	if err := requireTeamNativeDispatch(tx, a.TaskID); err != nil {
+		return "", "", err
+	}
 	if nativeRequired {
 		return "", "", errTaskRequiresNativeDispatch
 	}
@@ -1640,7 +1655,7 @@ func (s *Store) ReadyNativeTasks(projectID, missionID, taskID, coordinator strin
 	if coordinator == "" || limit < 1 || limit > 10 {
 		return nil, errors.New("native dispatch requires a coordinator and a limit from 1 through 10")
 	}
-	return readyDispatchTasks(s.db, projectID, missionID, taskID, coordinator, limit, 0, false)
+	return readyDispatchTasks(s.db, projectID, missionID, taskID, coordinator, limit, 0, false, true)
 }
 
 func (s *Store) ReadyDelegatedNativeTasks(grant CoordinatorGrant, taskID string, limit int) ([]core.Task, error) {
@@ -1655,12 +1670,12 @@ func (s *Store) ReadyDelegatedNativeTasks(grant CoordinatorGrant, taskID string,
 	if err := requireCoordinatorDispatch(tx, grant, taskID); err != nil {
 		return nil, err
 	}
-	return readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, taskID, grant.SessionID, limit, nativeGrantVersion(&grant), false)
+	return readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, taskID, grant.SessionID, limit, nativeGrantVersion(&grant), false, true)
 }
 
 func readyDispatchTasks(db interface {
 	Query(string, ...any) (*sql.Rows, error)
-}, projectID, missionID, taskID, coordinator string, limit, boundGrantVersion int, perRole bool) ([]core.Task, error) {
+}, projectID, missionID, taskID, coordinator string, limit, boundGrantVersion int, perRole, nativeDispatch bool) ([]core.Task, error) {
 	query := `SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority,t.native_required,t.created_at
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
 		WHERE m.project_id=?1 AND m.status IN ('ACTIVE','BLOCKED') AND t.state='READY'
@@ -1668,6 +1683,7 @@ func readyDispatchTasks(db interface {
 		  AND (t.native_required=0 OR ?6>0)
 		  AND ` + noQuarantinedNativeDirective + `
 		  AND ` + noWorkstreamHold + `
+		  AND (?7=0 OR ` + teamAllowsNativeDispatch + `)
 		  AND (?4='' OR EXISTS (
 		    SELECT 1 FROM sessions s WHERE s.project_id=m.project_id AND s.status='ENROLLED' AND s.role=t.required_role
 		      AND (t.required_role<>'coordinator' OR s.id=?4)
@@ -1690,7 +1706,7 @@ func readyDispatchTasks(db interface {
 		query = `SELECT * FROM (SELECT ready.*,row_number() OVER(PARTITION BY required_role ORDER BY priority DESC,created_at,id) AS role_rank FROM (` + query + `) ready) WHERE role_rank=1`
 	}
 	rows, err := db.Query(`SELECT id,mission_id,objective,state,version,required_gate,required_role,priority,native_required FROM (`+query+`) ORDER BY priority DESC,created_at,id LIMIT ?5`,
-		projectID, missionID, taskID, coordinator, limit, boundGrantVersion)
+		projectID, missionID, taskID, coordinator, limit, boundGrantVersion, nativeDispatch)
 	if err != nil {
 		return nil, err
 	}
@@ -2472,6 +2488,9 @@ func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 		return core.Assignment{}, "", "", core.ErrStaleVersion
 	}
 	if err := requireWorkstreamDispatchAvailable(tx, taskID); err != nil {
+		return core.Assignment{}, "", "", err
+	}
+	if err := requireTeamNativeDispatch(tx, taskID); err != nil {
 		return core.Assignment{}, "", "", err
 	}
 	if err := requireWorkerDispatchAvailable(tx, projectID, sessionID); err != nil {

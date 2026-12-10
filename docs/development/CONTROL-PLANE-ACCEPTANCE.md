@@ -61,10 +61,10 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 | V-CLEANUP-03 | Partial | Real Git fixture quarantined an ignored file, an assume-unchanged tracked file with altered bytes, an NTFS named data stream and unexpected administrative state. An actual Windows open handle caused durable backoff. A pinned detached candidate survived source loss and exact replay. General used-work retirement and broader Windows failure cases remain open. |
 | V-CLEANUP-04 | Partial | Real Git fixture refused an unowned workspace request and preserved an unrelated linked worktree. Additional path, ownership and interference cases remain open. |
 | V-CLEANUP-05 | Partial | Quarantine remained visible while a clean peer was removed. Productive peer execution and recovery of preserved work remain open. |
-| V-TEAM-01 | Open | Create, validate, instantiate, modify, suspend, resume and retire a versioned development team. |
+| V-TEAM-01 | Partial | NC-74 published, instantiated and read back a pinned workflow over installed App Server MCP. SQLite verified publication of the next revision and reconstruction under a replacement grant. Team lifecycle controls and productive execution remain open. |
 | V-TEAM-02 | Open | Technical writing workflow with independent editorial review and revision. |
-| V-TEAM-03 | Open | Concurrent development and writing with exact artifact and dependency handoffs. |
-| V-TEAM-04 | Open | Unauthorized permissions in agent and team definitions are refused. |
+| V-TEAM-03 | Partial | SQLite verified a writing team prerequisite released after acceptance of the development team's verification task. Productive concurrency and exact artifact handoff remain open. |
+| V-TEAM-04 | Partial | Workflow admission rejected cycles, coordinator roles and gates without their required policy. An independent-review stage refused direct acceptance. Versioned agent definitions and their privilege tests remain open. |
 | V-END-TO-END-01 | Open | From one connected Desktop chat, plan three streams, provision and run changes, interrupt and continue peers, review real deliverables, remediate integration failure, replace coordinator, recover and complete, verify cleanup and report evidence. Classify every intervention. |
 | V-ENDURANCE-01 | Open | Sustained bounded productive assignment, review, remediation, integration, retirement and workspace reuse or recreation. Capture actual duration, transitions, inference, interventions, idle time and residuals. |
 

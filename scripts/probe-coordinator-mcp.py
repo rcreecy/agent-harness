@@ -20,6 +20,7 @@ DELEGATED = {
     "coordinator_workstreams", "coordinator_workstream_create", "coordinator_workstream_set_hold",
     "coordinator_integration_candidates",
     "coordinator_workspace_history",
+    "coordinator_teams", "coordinator_team_definition", "coordinator_team_publish", "coordinator_team_instantiate",
 }
 READ_TOOLS = {"project_status", "status_get", "task_get", "knowledge_query"}
 
@@ -261,6 +262,31 @@ def run_probe(root, source, report, pending, amend, verify_artifact):
                     "effective_limit": updated["assignment_capacity"]["effective_limit"],
                     "live_assignments": updated["assignment_capacity"]["live_assignments"],
                 }
+                definition = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_publish", {
+                    "name": "reviewed-work", "expected_version": 0,
+                    "stages": [
+                        {"id": "implement", "objective": "Prepare the disposable result", "role": "implementation", "gate": "TEST"},
+                        {"id": "verify", "objective": "Check the disposable result", "role": "reviewer", "gate": "TEST",
+                         "prerequisites": ["implement"]},
+                    ],
+                })
+                request = {
+                    "request_id": "native-team", "name": "feature-one", "definition_name": "reviewed-work",
+                    "definition_version": definition["version"], "workstream_id": lane_id, "objective": "Exercise workflow admission",
+                }
+                team = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_instantiate", request)
+                replay = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_instantiate", request)
+                exact = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_definition", {
+                    "name": "reviewed-work", "version": 1,
+                })
+                inventory = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_teams")
+                report["native_team_readback"] = {
+                    "team": team, "confirmed": (
+                        exact == definition and team == replay and team["workstream_id"] == lane_id
+                        and inventory["teams"] == [team] and inventory["definitions"] == [{"name": "reviewed-work", "version": 1}]
+                        and {stage["stage_id"]: stage["state"] for stage in team["stages"]} == {"implement": "READY", "verify": "PENDING"}
+                    ),
+                }
             if amend:
                 new_objective = "Verify authorized objective amendment readback"
                 write_fixture(exe, worker, workspace, lab_env, "coordinator_amend_objective", {
@@ -372,6 +398,7 @@ def main():
         or report["workstream_readback"] != {"items": [], "truncated": False}
         or (pending and not all(report[k] for k in ("catalog_stable_after_initialization", "native_readback_after_initialization")))
         or (pending and not report["native_workstream_hold"]["readback_confirmed"])
+        or (pending and not report["native_team_readback"]["confirmed"])
         or (pending and any(report["native_planning_readback"][key] != expected for key, expected in
                             {"state": "READY", "priority": 4, "effective_limit": 1, "live_assignments": 0}.items()))
         or (amend and not report["native_objective_readback"])

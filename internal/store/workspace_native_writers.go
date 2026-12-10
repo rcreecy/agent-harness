@@ -46,6 +46,9 @@ func readWorkspaceWriter(db interface {
 }
 
 func reserveWorkspaceWriter(tx *sql.Tx, grant CoordinatorGrant, reservation, workspace, task string, version int) error {
+	if err := requireTeamNativeDispatch(tx, task); err != nil {
+		return err
+	}
 	if err := requireWorkstreamDispatchAvailable(tx, task); err != nil {
 		return err
 	}

@@ -34,6 +34,16 @@ func (s *Server) coordinatorTools() []interface{} {
 		"name": "coordinator_workspace_history", "description": "Read recent recorded retention, provisioning and cleanup events for one workspace in the delegated mission, including removed workspaces.",
 		"inputSchema": objectSchemaRequired(map[string]string{"workspace_id": "string"}, "workspace_id"),
 	})
+	available = append(available,
+		map[string]interface{}{
+			"name": "coordinator_teams", "description": "List project team definition versions and team instances in the delegated mission, with current stage task states.",
+			"inputSchema": objectSchemaRequired(map[string]string{}),
+		},
+		map[string]interface{}{
+			"name": "coordinator_team_definition", "description": "Read the exact published workflow for a team definition version in this project.",
+			"inputSchema": objectSchemaRequired(map[string]string{"name": "string", "version": "integer"}, "name", "version"),
+		},
+	)
 	available = append(available, map[string]interface{}{
 		"name": "coordinator_integration_candidates", "description": "Read recent integration candidates and historical dispositions in the delegated mission. Target freshness is unobserved by this inventory.",
 		"inputSchema": objectSchemaRequired(map[string]string{}),
@@ -200,7 +210,30 @@ func (s *Server) coordinatorTools() []interface{} {
 	admitSchema["properties"].(map[string]interface{})["prerequisites"] = map[string]interface{}{
 		"type": "array", "items": map[string]string{"type": "string"}, "maxItems": 32,
 	}
+	publishTeamSchema := objectSchemaRequired(map[string]string{"name": "string", "expected_version": "integer", "stages": "array"},
+		"name", "expected_version", "stages")
+	teamStageSchema := objectSchemaRequired(map[string]string{"id": "string", "objective": "string", "role": "string", "gate": "string"},
+		"id", "objective", "role", "gate")
+	teamStageSchema["properties"].(map[string]interface{})["prerequisites"] = map[string]interface{}{
+		"type": "array", "items": map[string]string{"type": "string"}, "maxItems": 11,
+	}
+	publishTeamSchema["properties"].(map[string]interface{})["stages"] = map[string]interface{}{
+		"type": "array", "minItems": 1, "maxItems": 12, "items": teamStageSchema,
+	}
+	instantiateTeamSchema := objectSchemaRequired(map[string]string{"request_id": "string", "name": "string", "definition_name": "string",
+		"definition_version": "integer", "objective": "string", "workstream_id": "string"}, "request_id", "name", "definition_name", "definition_version", "objective")
+	instantiateTeamSchema["properties"].(map[string]interface{})["prerequisites"] = map[string]interface{}{
+		"type": "array", "items": map[string]string{"type": "string"}, "maxItems": 16,
+	}
 	available = append(available,
+		map[string]interface{}{
+			"name": "coordinator_team_publish", "description": "Publish a versioned team workflow. Stages use existing implementation or reviewer routes and TEST or protected independent review gates. Expected version zero creates a definition.",
+			"inputSchema": publishTeamSchema,
+		},
+		map[string]interface{}{
+			"name": "coordinator_team_instantiate", "description": "Admit a pinned team workflow atomically into the delegated mission. TEST stages require a cooperative route. External prerequisites in the same mission gate root stages. Equivalent replay returns the existing team.",
+			"inputSchema": instantiateTeamSchema,
+		},
 		map[string]interface{}{
 			"name":        "coordinator_workstream_create",
 			"description": "Create one named workstream in the delegated mission using a stable request ID. Attach tasks using the returned workstream ID.",
@@ -404,6 +437,56 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			}
 			result = response
 		}
+	case "coordinator_teams":
+		var args struct{}
+		if err := decoder.Decode(&args); err != nil {
+			return nil, errors.New("coordinator_teams takes no arguments")
+		}
+		teams, err := s.Store.CoordinatorTeams(grant)
+		if err != nil {
+			return nil, err
+		}
+		result = teams
+	case "coordinator_team_definition":
+		var args struct {
+			Name    string `json:"name"`
+			Version int    `json:"version"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.Name == "" || args.Version < 1 {
+			return nil, errors.New("team definition requires its name and exact version")
+		}
+		definition, err := s.Store.CoordinatorTeamDefinition(grant, args.Name, args.Version)
+		if err != nil {
+			return nil, err
+		}
+		result = definition
+	case "coordinator_team_publish":
+		var args struct {
+			Name            string            `json:"name"`
+			ExpectedVersion *int              `json:"expected_version"`
+			Stages          []store.TeamStage `json:"stages"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.ExpectedVersion == nil {
+			return nil, errors.New("team publication requires a name, expected version, and stages")
+		}
+		definition, err := s.Store.CoordinatorPublishTeamDefinition(grant, args.Name, *args.ExpectedVersion, args.Stages)
+		if err != nil {
+			return nil, err
+		}
+		result = definition
+	case "coordinator_team_instantiate":
+		var args struct {
+			RequestID string `json:"request_id"`
+			store.TeamInstanceInput
+		}
+		if err := decoder.Decode(&args); err != nil {
+			return nil, errors.New("invalid team instantiation arguments")
+		}
+		team, err := s.Store.CoordinatorInstantiateTeam(grant, args.RequestID, args.TeamInstanceInput)
+		if err != nil {
+			return nil, err
+		}
+		result = team
 	case "coordinator_workspace_history":
 		var args struct {
 			WorkspaceID string `json:"workspace_id"`

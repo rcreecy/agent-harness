@@ -737,3 +737,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 ### Retained workspace history
 
 - The coordinator can read up to 16 provisioning, pin and cleanup events for an exact workspace, including after removal. New transition events record the version, attempts and retry deadline. Old events retain their available fields. A scope check uses the current grant and the workspace's durable mission. NC-73 observed all seven events for one removed worktree through installed App Server MCP. [NC-73](WORKSPACE-RECONCILIATION.md#nc-73--removed-workspace-history)
+
+### Versioned team workflow admission
+
+- Project-scoped team definitions are append-only and instances pin one exact version. The coordinator can publish, instantiate and recover a team through MCP. Instantiation admits the entire bounded DAG into the existing workstream and dependency machinery in one transaction. A same-mission external dependency can gate another team's roots. Existing roles, authority, and protected acceptance checks still apply.
+- NC-74 exercised publication, admission, exact replay and inventory through installed App Server MCP. SQLite regressions exercised version pinning, grant replacement, cross-team dependency release, independent-review gate refusal, cycle/role rejection and rollback after a late-stage fault. Independent review identified the encoded-size boundary and the unsupported native TEST acceptance path. The implementation enforces both at admission. Team lifecycle controls, versioned agent definitions, reference development and writing teams, and productive artifact handoff remain open. [NC-74](COORDINATOR-MCP-PROBE.md#nc-74--versioned-team-workflow-admission)

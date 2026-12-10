@@ -575,15 +575,8 @@ func (s *Store) CoordinatorAdmitTaskInWorkstream(grant CoordinatorGrant, request
 			return core.Task{}, errors.New("workstream is not in the granted mission")
 		}
 	}
-	nativeRequired := grant.NativeSocket != "" && grant.CodexExecutable != "" &&
-		(role == core.RoleReviewer || (role == core.RoleImplementation && grant.WritableCodexProfile != ""))
-	if err := admitTask(tx, mission, &task, nativeRequired); err != nil {
+	if err := admitCoordinatorTask(tx, mission, grant, &task, workstreamID); err != nil {
 		return core.Task{}, err
-	}
-	if workstreamID != "" {
-		if _, err := tx.Exec(`INSERT INTO task_workstreams(task_id,mission_id,workstream_id) VALUES(?,?,?)`, task.ID, mission.MissionID, workstreamID); err != nil {
-			return core.Task{}, err
-		}
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := tx.Exec(`INSERT INTO idempotency(scope,request_id,payload_hash,response,created_at) VALUES(?,?,?,?,?)`,
@@ -594,6 +587,22 @@ func (s *Store) CoordinatorAdmitTaskInWorkstream(grant CoordinatorGrant, request
 		return core.Task{}, err
 	}
 	return task, nil
+}
+
+func admitCoordinatorTask(tx *sql.Tx, mission core.Mission, grant CoordinatorGrant, task *core.Task, workstreamID string) error {
+	if err := admitTask(tx, mission, task, requiresDelegatedNativeTask(grant, task.RequiredRole)); err != nil {
+		return err
+	}
+	if workstreamID != "" {
+		_, err := tx.Exec(`INSERT INTO task_workstreams(task_id,mission_id,workstream_id) VALUES(?,?,?)`, task.ID, mission.MissionID, workstreamID)
+		return err
+	}
+	return nil
+}
+
+func requiresDelegatedNativeTask(grant CoordinatorGrant, role string) bool {
+	return grant.NativeSocket != "" && grant.CodexExecutable != "" &&
+		(role == core.RoleReviewer || (role == core.RoleImplementation && grant.WritableCodexProfile != ""))
 }
 
 func validateCoordinatorIdentifier(name, value string) error {
