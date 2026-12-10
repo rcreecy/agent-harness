@@ -487,6 +487,43 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 	if err != nil {
 		t.Fatal(err)
 	}
+	if strategy == "ARTIFACT_DIRECTORY" {
+		replacement, fresh := replaceArtifactCoordinator(t, ctx, harness, git, binding, db, grant)
+		var ignored store.DirectoryDeliverable
+		captureArgs := map[string]any{"workspace_id": w.ID, "expected_version": w.Version, "sha256": fileDigest}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_capture_directory_deliverable", captureArgs, &ignored); err == nil {
+			t.Fatal("displaced coordinator retained artifact capture authority")
+		}
+		grant, control = replacement, fresh
+		var inventory struct {
+			Pending []store.PendingNativeReview `json:"pending_native_reviews"`
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &inventory); err != nil ||
+			len(inventory.Pending) != 1 || inventory.Pending[0].EvidenceID != id {
+			t.Fatalf("replacement did not rediscover the pending report: %+v, %v", inventory, err)
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_review_artifact", map[string]string{"task_id": task.ID, "evidence_id": id}, &report); err != nil ||
+			report.DirectoryCapture == nil || report.DirectoryCapture.WorkspaceID != w.ID || report.DirectoryCapture.WorkspaceVersion != w.Version ||
+			report.DirectoryCapture.SHA256 != fileDigest || report.DirectoryCapture.WriterReservationID != worker.ID {
+			t.Fatalf("replacement did not recover the exact capture reference: %+v, %v", report, err)
+		}
+		routeDB, err := sql.Open("sqlite", binding.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer routeDB.Close()
+		if _, err := routeDB.Exec("UPDATE workspace_writer_runtime_routes SET socket_path=? WHERE reservation_id=?", grant.NativeSocket+".fixture", worker.ID); err != nil {
+			t.Fatal(err)
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_capture_directory_deliverable", captureArgs, &ignored); err == nil {
+			t.Fatal("current grant captured bytes from a mismatched recorded writer route")
+		}
+		if _, err := routeDB.Exec("UPDATE workspace_writer_runtime_routes SET socket_path=? WHERE reservation_id=?", grant.NativeSocket, worker.ID); err != nil {
+			t.Fatal(err)
+		}
+		t.Logf("replacement coordinator %s grant %d recovered pending capture for workspace %s report %s and writer %s",
+			grant.SessionID, grant.Version, w.ID, id, worker.ID)
+	}
 	var attester store.NativeWorkerReservation
 	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_reviewer", map[string]string{"request_id": "scratch-fixture-attester"}, &attester); err != nil ||
 		attester.NativeSessionID == "" {
@@ -538,6 +575,11 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 		archived.Execution != "OBSERVED_ARCHIVED" {
 		t.Fatalf("scratch writer archive was unconfirmed: %s, %v", store.Marshal(archived), err)
 	}
+	var archiveReplay WorkerStatus
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_completed_managed_writer", map[string]string{"reservation_id": worker.ID}, &archiveReplay); err != nil ||
+		archiveReplay.Execution != "ARCHIVE_RECORDED" {
+		t.Fatalf("directory archive did not replay from durable history: %+v, %v", archiveReplay, err)
+	}
 	inject, err := sql.Open("sqlite", binding.Database)
 	if err != nil {
 		t.Fatal(err)
@@ -562,6 +604,17 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 		t.Fatalf("scratch cleanup lost the exact report: %+v, %v", stored, err)
 	}
 	if strategy == "ARTIFACT_DIRECTORY" {
+		audit, err := sql.Open("sqlite", binding.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer audit.Close()
+		var effects int
+		if err := audit.QueryRow(`SELECT count(*) FROM events WHERE kind IN ('DIRECTORY_DELIVERABLE_PRESERVED','NATIVE_DIRECTORY_WRITER_ARCHIVE_DELEGATED','NATIVE_DIRECTORY_WRITER_ARCHIVE_CONFIRMED')
+			AND json_extract(payload,'$.result.workspace_id')=? AND json_extract(payload,'$.result.coordinator_session_id')=?
+			AND json_extract(payload,'$.result.grant_version')=?`, w.ID, grant.SessionID, grant.Version).Scan(&effects); err != nil || effects != 3 {
+			t.Fatalf("replacement effects were not attributed once: %d, %v", effects, err)
+		}
 		var retained struct {
 			Artifact store.DirectoryDeliverable
 			Base64   string
@@ -591,6 +644,53 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 	}
 	t.Logf("%s %s bound native worker %s to exact turn %s and queue %s. Fixture handoff %s survived independently confirmed archive and physical removal.",
 		strategy, w.ID, worker.NativeSessionID, active.Observation.Turn.ID, queue, id)
+}
+
+func replaceArtifactCoordinator(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, db *store.Store,
+	grant store.CoordinatorGrant,
+) (store.CoordinatorGrant, *productiveTaskObserver) {
+	t.Helper()
+	root := binding.Manifest.ProjectRoot
+	native, err := nativecontrol.ProvisionPaused(ctx, grant.NativeSocket, root)
+	if err != nil || native.State != nativecontrol.Observed || native.ThreadID == grant.SessionID {
+		t.Fatalf("artifact replacement identity was not observed: %+v, %v", native, err)
+	}
+	enrollment, err := SelfEnroll(binding.Manifest, native.ThreadID, core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Approve(binding.Manifest, enrollment.Code); err != nil {
+		t.Fatal(err)
+	}
+	current, err := BindCoordinator(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The anonymous lab supplies the same activation prerequisites used at
+	// its initial setup. Real coordinator enrollment invalidates both canaries.
+	current.Manifest.DispatchMode = "ACTIVE"
+	current.Manifest.CanaryVerified, current.Manifest.TaskCanaryVerified = true, true
+	current.Manifest.NativeDelivery, current.Manifest.Scheduler = "PASS", "PASS"
+	if err := writeManifest(filepath.Join(current.Manifest.StateRoot, "manifest.json"), current.Manifest); err != nil {
+		t.Fatal(err)
+	}
+	version, err := db.CoordinatorGrant(grant.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var issued struct {
+		Grant     store.CoordinatorGrant
+		Workspace string `json:"coordinator_workspace"`
+	}
+	out, err := exec.CommandContext(ctx, harness, "coordinator", "enable", "--project-root", root, "--mission", grant.MissionID,
+		"--expected-version", fmt.Sprint(version.Version), "--max-concurrency", fmt.Sprint(grant.MaxConcurrency), "--dispatch-codex", grant.CodexExecutable,
+		"--worker-socket", grant.NativeSocket, "--writable-worker-profile", grant.WritableCodexProfile, "--workspace-writers", "--artifact-git", git,
+		"--workspace-pool", grant.WorkspacePrepareRoot, "--workspace-base", grant.WorkspacePrepareBase, "--allow-artifact-workspace",
+		"--allow-managed-writer-retirement", "--allow-workspace-cleanup", "--confirm").CombinedOutput()
+	if err != nil || json.Unmarshal(out, &issued) != nil || issued.Grant.SessionID != native.ThreadID {
+		t.Fatalf("artifact replacement grant failed: %s, %v", out, err)
+	}
+	return issued.Grant, connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, issued.Workspace, true)
 }
 
 func callScratchWorkspaceCleanup(ctx context.Context, control *productiveTaskObserver, w store.Workspace) (store.Workspace, error) {

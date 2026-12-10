@@ -37,16 +37,24 @@ func verifyNativeReviewArtifacts(db *sql.DB) error {
 }
 
 type NativeReviewArtifact struct {
-	TaskID              string `json:"task_id"`
-	Version             int    `json:"task_version"`
-	EvidenceID          string `json:"evidence_id"`
+	TaskID              string                     `json:"task_id"`
+	Version             int                        `json:"task_version"`
+	EvidenceID          string                     `json:"evidence_id"`
+	SHA256              string                     `json:"sha256"`
+	Text                string                     `json:"text"`
+	DecisionState       string                     `json:"decision_state"`
+	WorkerSessionID     string                     `json:"worker_session_id"`
+	SnapshotWorkspaceID string                     `json:"snapshot_workspace_id,omitempty"`
+	SnapshotRevision    string                     `json:"snapshot_revision,omitempty"`
+	AttestedRevision    string                     `json:"attested_revision,omitempty"`
+	DirectoryCapture    *DirectoryCaptureReference `json:"directory_capture,omitempty"`
+}
+
+type DirectoryCaptureReference struct {
+	WorkspaceID         string `json:"workspace_id"`
+	WorkspaceVersion    int    `json:"workspace_version"`
 	SHA256              string `json:"sha256"`
-	Text                string `json:"text"`
-	DecisionState       string `json:"decision_state"`
-	WorkerSessionID     string `json:"worker_session_id"`
-	SnapshotWorkspaceID string `json:"snapshot_workspace_id,omitempty"`
-	SnapshotRevision    string `json:"snapshot_revision,omitempty"`
-	AttestedRevision    string `json:"attested_revision,omitempty"`
+	WriterReservationID string `json:"writer_reservation_id"`
 }
 
 type PendingNativeReview struct {
@@ -119,6 +127,25 @@ func (s *Store) CoordinatorNativeReviewArtifact(grant CoordinatorGrant, task, ev
 	artifact, err := readNativeReviewArtifact(tx, grant.ProjectID, grant.MissionID, task, evidence)
 	if err != nil {
 		return NativeReviewArtifact{}, err
+	}
+	if grant.AllowArtifactWorkspace && artifact.DecisionState == "AWAITING_OPERATOR_ATTESTATION" {
+		var ref DirectoryCaptureReference
+		var directory string
+		err := tx.QueryRow(`SELECT w.id,w.version,w.directory,ww.reservation_id FROM workspace_native_writers ww
+			JOIN evidence e ON e.assignment_id=ww.assignment_id AND e.task_id=ww.task_id
+			JOIN workspaces w ON w.id=ww.workspace_id AND w.project_id=? AND w.mission_id=?
+			JOIN workspace_writer_runtime_routes route ON route.reservation_id=ww.reservation_id AND route.socket_path=? AND route.profile_path=?
+			WHERE e.id=? AND e.task_id=? AND w.strategy='ARTIFACT_DIRECTORY' AND w.state='READY'`,
+			grant.ProjectID, grant.MissionID, grant.NativeSocket, grant.WritableCodexProfile, evidence, task).Scan(&ref.WorkspaceID, &ref.WorkspaceVersion, &directory, &ref.WriterReservationID)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return NativeReviewArtifact{}, err
+		}
+		if err == nil && directoryWorkspaceInGrant(grant, Workspace{Strategy: "ARTIFACT_DIRECTORY", Directory: directory}) {
+			ref.SHA256 = directoryDeliverableReportDigest(artifact.Text)
+			if ref.SHA256 != "" {
+				artifact.DirectoryCapture = &ref
+			}
+		}
 	}
 	if s.readOnlyBeforeSnapshotReviewers {
 		return artifact, nil

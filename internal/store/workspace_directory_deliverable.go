@@ -39,7 +39,7 @@ func (s *Store) PreserveDirectoryDeliverable(grant CoordinatorGrant, w Workspace
 		return DirectoryDeliverable{}, errors.New("artifact capture requires the current delegated directory")
 	}
 	var task, evidence string
-	err = tx.QueryRow(nativeDirectiveBindings+` SELECT t.id,e.id `+directoryHandoffRows, w.ID, grant.Version, grant.SessionID).Scan(&task, &evidence)
+	err = tx.QueryRow(nativeDirectiveBindings+` SELECT t.id,e.id `+directoryHandoffRows, w.ID, grant.NativeSocket, grant.WritableCodexProfile).Scan(&task, &evidence)
 	if err != nil {
 		return DirectoryDeliverable{}, errors.New("artifact capture requires the current settled native handoff")
 	}
@@ -50,13 +50,26 @@ func (s *Store) PreserveDirectoryDeliverable(grant CoordinatorGrant, w Workspace
 	if !reportPinsDirectoryDeliverable(report.Text, digest) {
 		return DirectoryDeliverable{}, errors.New("preserved file must match the exact digest pinned by the submitted report")
 	}
-	if _, err := tx.Exec(`INSERT INTO workspace_directory_deliverables(workspace_id,evidence_id,sha256,body,recorded_at)
-		VALUES(?,?,?,?,?) ON CONFLICT(workspace_id) DO NOTHING`, w.ID, evidence, digest, body, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+	write, err := tx.Exec(`INSERT INTO workspace_directory_deliverables(workspace_id,evidence_id,sha256,body,recorded_at)
+		VALUES(?,?,?,?,?) ON CONFLICT(workspace_id) DO NOTHING`, w.ID, evidence, digest, body, time.Now().UTC().Format(time.RFC3339Nano))
+	if err != nil {
 		return DirectoryDeliverable{}, err
 	}
 	observed, err := readDirectoryDeliverable(tx, w.ID)
 	if err != nil || observed.SHA256 != digest || observed.EvidenceID != evidence {
 		return DirectoryDeliverable{}, errors.New("artifact directory already has a different or invalid preserved deliverable")
+	}
+	count, err := write.RowsAffected()
+	if err != nil {
+		return DirectoryDeliverable{}, err
+	}
+	if count == 1 {
+		if err := insertMissionEvent(tx, w.MissionID, "DIRECTORY_DELIVERABLE_PRESERVED", map[string]any{
+			"project_id": w.ProjectID, "workspace_id": w.ID, "task_id": task, "evidence_id": evidence, "sha256": digest,
+			"grant_version": grant.Version, "coordinator_session_id": grant.SessionID,
+		}); err != nil {
+			return DirectoryDeliverable{}, err
+		}
 	}
 	return observed, tx.Commit()
 }
@@ -65,6 +78,7 @@ const directoryHandoffRows = `FROM workspaces w
 	JOIN coordinator_worktree_requests cr ON cr.workspace_id=w.id AND cr.project_id=w.project_id AND cr.mission_id=w.mission_id
 	JOIN workspace_native_writers ww ON ww.workspace_id=w.id
 	JOIN native_worker_provisions p ON p.id=ww.reservation_id AND p.project_id=w.project_id AND p.mission_id=w.mission_id
+	JOIN workspace_writer_runtime_routes route ON route.reservation_id=p.id
 	JOIN sessions s ON s.id=p.native_session_id AND s.project_id=p.project_id AND s.role='implementation' AND s.status='ENROLLED'
 	JOIN assignments a ON a.id=ww.assignment_id AND a.session_id=s.id AND a.task_id=ww.task_id AND a.state='HANDOFF'
 	JOIN tasks t ON t.id=a.task_id AND t.generation=a.generation AND t.mission_id=w.mission_id AND t.state='VERIFYING'
@@ -73,7 +87,9 @@ const directoryHandoffRows = `FROM workspaces w
 	JOIN native_handoffs h ON h.outbox_id=r.outbox_id
 	JOIN directive_bindings d ON d.id=h.outbox_id AND d.project_id=w.project_id AND d.mission_id=w.mission_id
 		AND d.task_id=t.id AND d.assignment_id=a.id AND d.generation=a.generation AND d.state='DELIVERED'
-	WHERE w.id=? AND p.grant_version=? AND p.coordinator_session_id=? AND p.state='OBSERVED'
+	WHERE w.id=? AND route.socket_path=? AND route.profile_path=? AND p.state='OBSERVED'
+	AND NOT EXISTS(SELECT 1 FROM writable_worker_retirements retirement WHERE retirement.reservation_id=p.id)
+	AND NOT EXISTS(SELECT 1 FROM assignments other WHERE other.session_id=s.id AND other.id<>a.id AND other.state IN ('CLAIMED','ACTIVE','HANDOFF'))
 	AND NOT EXISTS(SELECT 1 FROM directive_bindings other WHERE other.assignment_id=a.id AND other.id<>d.id)
 	AND ` + noUnresolvedNativeInterruptForRoute + ` AND ` + noUnresolvedNativeGoalForRoute
 
@@ -91,7 +107,7 @@ func (s *Store) DirectoryDeliverableWriter(grant CoordinatorGrant, workspace str
 		return "", errors.New("artifact capture requires the current delegated directory")
 	}
 	var worker string
-	err = tx.QueryRow(nativeDirectiveBindings+` SELECT s.id `+directoryHandoffRows, workspace, grant.Version, grant.SessionID).Scan(&worker)
+	err = tx.QueryRow(nativeDirectiveBindings+` SELECT s.id `+directoryHandoffRows, workspace, grant.NativeSocket, grant.WritableCodexProfile).Scan(&worker)
 	return worker, err
 }
 
