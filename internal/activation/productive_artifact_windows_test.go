@@ -201,6 +201,31 @@ func checkNativeCoordinatorWritableWorker(t *testing.T, ctx context.Context, bin
 		"objective": "Inert native writable routing fixture. No changes.", "required_gate": "TEST", "role": core.RoleImplementation}, &task); err != nil || task.ID == "" {
 		t.Fatalf("writable task admission failed: %+v, %v", task, err)
 	}
+	var hold store.WorkerDispatchHold
+	if err := callProductiveCoordinator(ctx, control, "coordinator_set_worker_dispatch_hold", map[string]any{
+		"reservation_id": worker.ID, "expected_version": 0, "held": true,
+	}, &hold); err != nil || !hold.Held || hold.Version != 1 || hold.SessionID != worker.NativeSessionID {
+		t.Fatalf("writer dispatch hold was not recorded: %+v, %v", hold, err)
+	}
+	var storedHold store.WorkerDispatchHold
+	if err := callProductiveCoordinator(ctx, control, "coordinator_worker_dispatch_hold", map[string]string{"reservation_id": worker.ID}, &storedHold); err != nil || storedHold != hold {
+		t.Fatalf("writer dispatch hold readback diverged: %+v, %v", storedHold, err)
+	}
+	var wait struct {
+		Decision struct {
+			Action   string         `json:"action"`
+			Dispatch map[string]any `json:"dispatch"`
+		} `json:"decision"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_reconcile", map[string]string{"request_id": "held-writer-dispatch"}, &wait); err != nil ||
+		wait.Decision.Action != "WAIT" || len(wait.Decision.Dispatch) != 0 {
+		t.Fatalf("held writer was offered a dispatch: %+v, %v", wait, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_set_worker_dispatch_hold", map[string]any{
+		"reservation_id": worker.ID, "expected_version": storedHold.Version, "held": false,
+	}, &hold); err != nil || hold.Held || hold.Version != 2 {
+		t.Fatalf("writer hold was not released: %+v, %v", hold, err)
+	}
 	var dispatch map[string]any
 	if err := callProductiveCoordinator(ctx, control, "coordinator_reconcile", map[string]string{"request_id": "dispatch-one-writer"}, &dispatch); err != nil {
 		t.Fatal(err)
@@ -216,6 +241,7 @@ func checkNativeCoordinatorWritableWorker(t *testing.T, ctx context.Context, bin
 		t.Fatalf("single assignment policy was not observed: %+v, %v", view.AssignmentCapacity, err)
 	}
 	t.Logf("native MCP provisioned writer %s at reservation %s and queued %s for one durable assignment %s", worker.NativeSessionID, worker.ID, queue, assignment.ID)
+	t.Logf("native MCP held writer %s, observed WAIT, and released its hold at version %d before the single queue submission", worker.NativeSessionID, hold.Version)
 }
 
 func checkNativeCoordinatorReplacement(t *testing.T, ctx context.Context, socket, profile, harness string, binding CoordinatorBinding,

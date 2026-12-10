@@ -539,3 +539,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - NC-41 used an isolated signed-in App Server. The real coordinator MCP provisioned a writable implementation worker and submitted one durable assignment. The exact turn created one file, and independent bounded readback verified its bytes.
 - A separate coordinator status read confirmed `WAITING_ON_APPROVAL` for the exact in-progress turn. The correlated receipt remained `SUBMITTED_UNKNOWN`, the task stayed `ASSIGNED`, and the dependent stayed `PENDING`. The probe ended without answering the approval. Productive handoff and independent Git integration remain unverified. [NC-41](COORDINATOR-MCP-PROBE.md#nc-41--productive-writer-dispatch-to-native-approval)
+
+## 2026-12-09 checkpoint — isolated writer dispatch hold
+
+- Coordinator MCP can hold or release future dispatch for the exact observed implementation reservation under the current writable runtime grant. The versioned hold fences selection, fresh claims and fresh retries. An existing assignment keeps its owner and the checkout and native turn keep their current state.
+- NC-42 observed `held → WAIT → released → one native queue acknowledgment` in the isolated anonymous App Server. Store regressions covered reopen, stale release, retry denial and preserved checkpoint authority. Full Go tests, vet and module verification passed. Productive Desktop adjustment remains open. [NC-42](COORDINATOR-MCP-PROBE.md#nc-42--scoped-writer-dispatch-hold-and-release)

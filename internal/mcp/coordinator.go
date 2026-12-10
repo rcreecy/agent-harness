@@ -33,7 +33,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	if s.Coordinator.NativeSocket != "" && s.InspectWorker != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_worker_status",
-			"description": "Inspect current enrollment, thread activity, approval flags, Goal budget, and latest turn metadata when available for one reviewer allocated by this grant.",
+			"description": "Inspect current enrollment, thread activity, approval flags, Goal budget, and latest turn metadata when available for one worker allocated by this grant.",
 			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
 		})
 	}
@@ -62,7 +62,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	if workerDispatchDelegated {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_worker_dispatch_hold",
-			"description": "Read the durable dispatch hold and its version for a reviewer provisioned under this private runtime grant.",
+			"description": "Read the durable dispatch hold and its version for a worker provisioned under this private runtime grant.",
 			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
 		})
 	}
@@ -160,7 +160,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	if workerDispatchDelegated {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_set_worker_dispatch_hold",
-			"description": "Hold or release future Harness dispatch to this reviewer at the current hold version. Existing work and the native Goal retain their current state.",
+			"description": "Hold or release future Harness dispatch to an enrolled reviewer or the grant's isolated writable worker at the current hold version. Existing work and the native Goal retain their current state.",
 			"inputSchema": objectSchemaRequired(map[string]string{
 				"reservation_id": "string", "expected_version": "integer", "held": "boolean",
 			}, "reservation_id", "expected_version", "held"),
@@ -309,13 +309,13 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		result = attempt
 	case "coordinator_worker_dispatch_hold":
 		if grant.NativeSocket == "" || grant.CodexExecutable == "" {
-			return nil, errors.New("reviewer dispatch hold requires a delegated private native dispatch runtime")
+			return nil, errors.New("worker dispatch hold requires a delegated private native dispatch runtime")
 		}
 		var args struct {
 			ReservationID string `json:"reservation_id"`
 		}
 		if err := decoder.Decode(&args); err != nil || args.ReservationID == "" {
-			return nil, errors.New("reviewer dispatch hold requires the provisioning reservation ID")
+			return nil, errors.New("worker dispatch hold requires the provisioning reservation ID")
 		}
 		hold, err := s.Store.CoordinatorWorkerDispatchHold(grant, args.ReservationID)
 		if err != nil {
@@ -324,7 +324,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		result = hold
 	case "coordinator_set_worker_dispatch_hold":
 		if grant.NativeSocket == "" || grant.CodexExecutable == "" {
-			return nil, errors.New("reviewer dispatch hold requires a delegated private native dispatch runtime")
+			return nil, errors.New("worker dispatch hold requires a delegated private native dispatch runtime")
 		}
 		var args struct {
 			ReservationID   string `json:"reservation_id"`
@@ -332,7 +332,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			Held            *bool  `json:"held"`
 		}
 		if err := decoder.Decode(&args); err != nil || args.ReservationID == "" || args.ExpectedVersion == nil || args.Held == nil {
-			return nil, errors.New("reviewer dispatch hold requires the reservation ID, expected version, and held state")
+			return nil, errors.New("worker dispatch hold requires the reservation ID, expected version, and held state")
 		}
 		hold, err := s.Store.CoordinatorSetWorkerDispatchHold(grant, args.ReservationID, *args.ExpectedVersion, *args.Held)
 		if err != nil {

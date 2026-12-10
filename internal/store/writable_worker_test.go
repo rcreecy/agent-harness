@@ -6,7 +6,64 @@ import (
 	"testing"
 
 	"agent-harness/internal/core"
+	"agent-harness/internal/nativequeue"
 )
+
+func TestWritableWorkerDispatchHoldPreservesCheckoutAndAssignment(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	opted := f.grant
+	opted.MaxConcurrency = 1
+	opted.WritableCodexProfile = filepath.Join(t.TempDir(), "profile")
+	f.grant = issueNativeWorkerFixture(t, f.db, opted)
+	writer := f.provision(t, "writer", "c2345678-abcd-7abc-8abc-123456789abc", core.RoleImplementation)
+	task, err := f.db.CoordinatorAdmitTask(f.grant, "ready", "Produce a bounded fixture", "TEST", core.RoleImplementation, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold, err := f.db.CoordinatorSetWorkerDispatchHold(f.grant, writer.ID, 0, true)
+	if err != nil || !hold.Held || hold.Version != 1 || hold.Role != core.RoleImplementation || hold.SessionID != writer.NativeSessionID {
+		t.Fatalf("hold the exact writer: %+v, %v", hold, err)
+	}
+	f.reopen(t)
+	if got, err := f.db.CoordinatorWorkerDispatchHold(f.grant, writer.ID); err != nil || got != hold {
+		t.Fatalf("hold after restart: %+v, %v", got, err)
+	}
+	if pool, err := f.db.UnassignedBoundNativeWorkers(f.grant, core.RoleImplementation); err != nil || len(pool) != 0 {
+		t.Fatalf("held writer appeared in the pool: %v, %v", pool, err)
+	}
+	if _, _, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(f.grant, task.ID, writer.NativeSessionID, task.Version, "held"); !errors.Is(err, errWorkerDispatchHeld) {
+		t.Fatalf("held native claim: %v", err)
+	}
+	if _, err := f.db.ReserveNativeWorker(f.grant, "second-writer", core.RoleImplementation); err == nil {
+		t.Fatal("holding the writer allowed another checkout owner")
+	}
+	if _, err := f.db.CoordinatorSetWorkerDispatchHold(f.grant, writer.ID, 0, false); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("stale release: %v", err)
+	}
+	hold, err = f.db.CoordinatorSetWorkerDispatchHold(f.grant, writer.ID, hold.Version, false)
+	if err != nil || hold.Held || hold.Version != 2 {
+		t.Fatalf("release the hold: %+v, %v", hold, err)
+	}
+	a, outbox, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(f.grant, task.ID, writer.NativeSessionID, task.Version, "released")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.CoordinatorSetWorkerDispatchHold(f.grant, writer.ID, hold.Version, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.WithDispatchLock(func() error {
+		_, proof := nativequeue.Queue(t.Context(), filepath.Join(t.TempDir(), "never-created.exe"), writer.NativeSessionID, "inert fixture")
+		return f.db.RecordDefiniteDirectiveFailure(f.grant.ProjectID, a, outbox, proof)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.reserveRetry(outbox, "held-retry"); !errors.Is(err, errWorkerDispatchHeld) {
+		t.Fatalf("held writer retry: %v", err)
+	}
+	if _, err := f.db.CheckpointForSession(f.grant.ProjectID, a, "fixture handoff"); err != nil {
+		t.Fatalf("hold revoked active ownership: %v", err)
+	}
+}
 
 func TestUnusedWriterRetirementKeepsFenceUntilObservedCompletion(t *testing.T) {
 	f := newWorkerHoldFixture(t)

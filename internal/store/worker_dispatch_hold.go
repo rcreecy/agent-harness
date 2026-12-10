@@ -13,7 +13,7 @@ import (
 
 var errWorkerDispatchHeld = errors.New("worker is held from new harness dispatch")
 
-// WorkerDispatchHold applies to new work on an observed reviewer. Version 0
+// WorkerDispatchHold applies to new work on an observed worker. Version 0
 // denotes the default, available state before any change has been recorded.
 type WorkerDispatchHold struct {
 	ReservationID string `json:"reservation_id"`
@@ -51,7 +51,7 @@ func (s *Store) CoordinatorWorkerDispatchHold(grant CoordinatorGrant, reservatio
 	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
 		return WorkerDispatchHold{}, err
 	}
-	return readBoundReviewerDispatchHold(tx, grant, reservationID)
+	return readBoundWorkerDispatchHold(tx, grant, reservationID)
 }
 
 // CoordinatorSetWorkerDispatchHold fences future harness work. It leaves any
@@ -70,7 +70,7 @@ func (s *Store) CoordinatorSetWorkerDispatchHold(grant CoordinatorGrant, reserva
 		if err := requireCoordinatorDispatch(tx, grant, ""); err != nil {
 			return err
 		}
-		current, err := readBoundReviewerDispatchHold(tx, grant, reservationID)
+		current, err := readBoundWorkerDispatchHold(tx, grant, reservationID)
 		if err != nil {
 			return err
 		}
@@ -104,7 +104,7 @@ func (s *Store) CoordinatorSetWorkerDispatchHold(grant CoordinatorGrant, reserva
 	return result, err
 }
 
-func readBoundReviewerDispatchHold(tx *sql.Tx, grant CoordinatorGrant, reservationID string) (WorkerDispatchHold, error) {
+func readBoundWorkerDispatchHold(tx *sql.Tx, grant CoordinatorGrant, reservationID string) (WorkerDispatchHold, error) {
 	if err := validateCoordinatorIdentifier("reservation", reservationID); err != nil {
 		return WorkerDispatchHold{}, err
 	}
@@ -116,11 +116,12 @@ func readBoundReviewerDispatchHold(tx *sql.Tx, grant CoordinatorGrant, reservati
 		FROM sessions s JOIN native_worker_provisions p ON `+observedNativeWorkerBinding+`
 		LEFT JOIN worker_dispatch_holds h ON h.reservation_id=p.id
 		WHERE p.id=? AND p.project_id=? AND p.mission_id=? AND p.grant_version=? AND p.coordinator_session_id=?
-		AND p.role='reviewer' AND s.status='ENROLLED'`,
-		reservationID, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID).
+		AND s.status='ENROLLED' AND (p.role='reviewer' OR (p.role='implementation' AND ? AND EXISTS(
+			SELECT 1 FROM writable_worker_fences f WHERE f.project_id=p.project_id AND f.reservation_id=p.id)))`,
+		reservationID, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, grant.WritableCodexProfile != "").
 		Scan(&hold.ReservationID, &hold.SessionID, &hold.Role, &hold.Held, &hold.Version, &hold.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !nativequeue.ValidThreadID(hold.SessionID)) {
-		return WorkerDispatchHold{}, errors.New("worker dispatch hold requires an observed, enrolled reviewer within the current runtime grant")
+		return WorkerDispatchHold{}, errors.New("worker dispatch hold requires an observed, enrolled worker within the current runtime grant")
 	}
 	if err != nil {
 		return WorkerDispatchHold{}, err
