@@ -119,6 +119,9 @@ func unavailableNativeDispatchTarget(inspection nativecontrol.Inspection) string
 	if runtimeSocketUnavailable(inspection) {
 		return "NATIVE_RUNTIME_UNAVAILABLE"
 	}
+	if inspection.State == nativecontrol.Mismatch && inspection.Reason == "workspace_write_resume_policy_mismatch" {
+		return "NATIVE_WORKSPACE_WRITE_POLICY_MISMATCH"
+	}
 	if inspection.State != nativecontrol.Observed || inspection.Thread == nil {
 		return "NATIVE_TARGET_UNCONFIRMED"
 	}

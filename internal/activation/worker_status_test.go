@@ -132,6 +132,10 @@ func TestWorkerExecutionClassificationUsesThreadActivity(t *testing.T) {
 }
 
 func TestNativeDispatchRequiresConfirmedEligibleRuntime(t *testing.T) {
+	mismatch := nativecontrol.Inspection{State: nativecontrol.Mismatch, Reason: "workspace_write_resume_policy_mismatch"}
+	if got := unavailableNativeDispatchTarget(mismatch); got != "NATIVE_WORKSPACE_WRITE_POLICY_MISMATCH" {
+		t.Fatalf("workspace sandbox mismatch was not actionable: %s", got)
+	}
 	for _, test := range []struct{ state, thread, goal, want string }{
 		{"UNKNOWN", "idle", "paused", "NATIVE_TARGET_UNCONFIRMED"},
 		{"OBSERVED", "active", "paused", "OBSERVED_ACTIVE"},
