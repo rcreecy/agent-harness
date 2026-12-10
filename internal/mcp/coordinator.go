@@ -120,7 +120,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	}
 	if s.ObserveWorkspaceStorage != nil {
 		available = append(available, map[string]interface{}{
-			"name": "coordinator_workspace_storage", "description": "Read bounded worktree logical file sizes, local volume free space, and the oldest outstanding workspace in this mission. No deletion or reclaimable-space estimate.",
+			"name": "coordinator_workspace_storage", "description": "Read bounded managed workspace logical file sizes, local volume free space, and the oldest outstanding workspace in this mission. No deletion or reclaimable-space estimate.",
 			"inputSchema": objectSchemaRequired(map[string]string{}),
 		})
 	}

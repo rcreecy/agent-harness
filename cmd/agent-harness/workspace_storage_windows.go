@@ -19,6 +19,7 @@ import (
 type workspaceStorage struct {
 	WorkspaceID  string  `json:"workspace_id"`
 	State        string  `json:"state"`
+	Strategy     string  `json:"strategy"`
 	Status       string  `json:"storage_status"`
 	LogicalBytes *int64  `json:"observed_regular_file_bytes,omitempty"`
 	FreeBytes    *uint64 `json:"volume_free_bytes_available,omitempty"`
@@ -49,32 +50,41 @@ func observeCoordinatorWorkspaceStorage(db *store.Store, binding activation.Coor
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
 	for _, w := range items[:min(workspaceLimit, len(items))] {
-		row := workspaceStorage{WorkspaceID: w.ID, State: w.State, Status: "UNCONFIRMED"}
+		row := workspaceStorage{WorkspaceID: w.ID, State: w.State, Strategy: w.Strategy, Status: "UNCONFIRMED"}
 		if ctx.Err() != nil {
 			result.Workspaces = append(result.Workspaces, row)
 			continue
 		}
 		m := binding.Manifest
-		if w.Strategy != "GIT_WORKTREE" || w.ID != filepath.Base(w.Directory) || !sameArtifactPath(m.ProjectRoot, w.Repository) ||
+		if w.ID != filepath.Base(w.Directory) || !sameArtifactPath(m.ProjectRoot, w.Repository) ||
 			!safeWorkspaceParent(m, filepath.Dir(w.Directory)) || !nativecontrol.IsDirectLocalDirectory(w.Directory) {
 			result.Workspaces = append(result.Workspaces, row)
 			continue
 		}
-		git := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: m.ProjectRoot}
-		admin, err := verifiedWorkspaceAdmin(git, w)
-		if err != nil || admin != w.AdminID || w.AdminID != w.ID {
-			result.Workspaces = append(result.Workspaces, row)
-			continue
-		}
-		owner, err := directGitPointer(filepath.Join(m.ProjectRoot, ".git", "worktrees", admin, "agent-harness-owner"))
-		if err != nil || owner != workspaceLock(w) {
-			result.Workspaces = append(result.Workspaces, row)
-			continue
+		if w.Strategy == "GIT_WORKTREE" {
+			git := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: m.ProjectRoot}
+			admin, err := verifiedWorkspaceAdmin(git, w)
+			if err != nil || admin != w.AdminID || w.AdminID != w.ID {
+				result.Workspaces = append(result.Workspaces, row)
+				continue
+			}
+			owner, err := directGitPointer(filepath.Join(m.ProjectRoot, ".git", "worktrees", admin, "agent-harness-owner"))
+			if err != nil || owner != workspaceLock(w) {
+				result.Workspaces = append(result.Workspaces, row)
+				continue
+			}
 		}
 		if grant.WritableCodexProfile != "" && (pathContains(grant.WritableCodexProfile, w.Directory) || pathContains(w.Directory, grant.WritableCodexProfile)) {
 			result.Workspaces = append(result.Workspaces, row)
 			continue
 		}
+		size, err := countManagedWorkspaceFileBytes(ctx, w)
+		if err != nil {
+			result.Workspaces = append(result.Workspaces, row)
+			continue
+		}
+		row.LogicalBytes = &size
+		row.Status = "OBSERVED_LOGICAL_BYTES"
 		volumeRoot := filepath.VolumeName(w.Directory) + `\`
 		volume, err := windows.UTF16PtrFromString(volumeRoot)
 		if err == nil && nativecontrol.IsDirectLocalDirectory(volumeRoot) {
@@ -82,10 +92,6 @@ func observeCoordinatorWorkspaceStorage(db *store.Store, binding activation.Coor
 			if err := windows.GetDiskFreeSpaceEx(volume, &free, nil, nil); err == nil {
 				row.FreeBytes = &free
 			}
-		}
-		if size, err := countWorkspaceFileBytes(ctx, w.Directory); err == nil {
-			row.LogicalBytes = &size
-			row.Status = "OBSERVED_LOGICAL_BYTES"
 		}
 		result.Workspaces = append(result.Workspaces, row)
 	}
@@ -105,6 +111,24 @@ func observeCoordinatorWorkspaceStorage(db *store.Store, binding activation.Coor
 		return nil, errors.New("oldest outstanding workspace changed during storage observation")
 	}
 	return result, nil
+}
+
+func countManagedWorkspaceFileBytes(ctx context.Context, w store.Workspace) (int64, error) {
+	if w.Strategy == "GIT_WORKTREE" {
+		return countWorkspaceFileBytes(ctx, w.Directory)
+	}
+	switch w.Strategy {
+	case "READ_ONLY_SNAPSHOT", "SCRATCH_DIRECTORY", "ARTIFACT_DIRECTORY":
+		var size int64
+		err := nativecontrol.WithDirectoryIdentity(w.Directory, w.AdminID, func() error {
+			var err error
+			size, err = countWorkspaceFileBytes(ctx, w.Directory)
+			return err
+		})
+		return size, err
+	default:
+		return 0, errors.New("workspace strategy has no supported storage observation")
+	}
 }
 
 func countWorkspaceFileBytes(ctx context.Context, root string) (int64, error) {

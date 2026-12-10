@@ -459,6 +459,29 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 	if got := cleanup(dirty); got.State != "QUARANTINED" || got.Attempts != 0 {
 		t.Fatalf("scratch cleanup failed to preserve a populated directory: %+v", got)
 	}
+	var storage struct {
+		Workspaces []struct {
+			ID       string `json:"workspace_id"`
+			Strategy string `json:"strategy"`
+			Status   string `json:"storage_status"`
+			Bytes    *int64 `json:"observed_regular_file_bytes"`
+		}
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_storage", map[string]string{}, &storage); err != nil || len(storage.Workspaces) != 2 {
+		t.Fatalf("directory storage inventory: %+v, %v", storage, err)
+	}
+	for _, row := range storage.Workspaces {
+		want := int64(0)
+		if row.ID == dirty.ID {
+			want = 11
+		} else if row.ID != clean.ID {
+			t.Fatalf("unexpected directory: %+v", row)
+		}
+		if row.Strategy != strategy || row.Status != "OBSERVED_LOGICAL_BYTES" || row.Bytes == nil || *row.Bytes != want {
+			t.Fatalf("directory storage measurement: %+v, expected %d", row, want)
+		}
+	}
+	t.Logf("scoped MCP observed %s storage: empty peer 0 bytes and quarantined peer 11 bytes", strategy)
 	if got := cleanup(clean); got.State != "REMOVED" || got.Attempts != 1 {
 		t.Fatalf("scratch peer did not retire: %+v", got)
 	}
