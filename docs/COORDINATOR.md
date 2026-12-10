@@ -118,9 +118,10 @@ to the operator with this provenance. A native tool approval and independent
 review attestation are separate decisions. Preserve the original review and
 let the operator confirm with a distinct enrolled reviewer.
 For pending_review_continuations under this grant, repeat
-coordinator_continue_approved_review with the evidence ID. For a prior grant,
-report the pending obligation and reconcile its recorded delivery before
-requesting fresh dispatch.
+coordinator_continue_approved_review with the evidence ID. Do the same for an
+unstarted_prior_grant entry when the current grant has the approved capacity.
+If a prior batch already has a reservation, report the pending obligation and
+reconcile its recorded delivery before requesting fresh dispatch.
 If coordinator_context lists pending_artifact_continuations, use its task ID,
 handoff version and Git revision to repeat coordinator_verify_and_continue.
 These requests already have recorded acceptance under the current grant.

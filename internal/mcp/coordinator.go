@@ -34,7 +34,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	}
 	if s.FillApprovedReviewCapacity != nil {
 		available = append(available, map[string]interface{}{
-			"name": "coordinator_continue_approved_review", "description": "Recover the exact bounded native dispatch batch authorized by an independent review approval. Replay the same evidence ID after a lost response.",
+			"name": "coordinator_continue_approved_review", "description": "Recover the bounded native dispatch authorized by an independent review approval. A replacement with the same approved capacity can recover an unstarted prior-grant continuation. A prior-grant batch that was already reserved remains fenced. Replay the same evidence ID after a lost response.",
 			"inputSchema": objectSchemaRequired(map[string]string{"evidence_id": "string"}, "evidence_id"),
 		})
 	}

@@ -6,6 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
+
+	"agent-harness/internal/core"
 )
 
 const reviewCapacityPrefix = "review-capacity-"
@@ -18,6 +21,7 @@ type PendingReviewContinuation struct {
 	TaskID     string `json:"task_id"`
 	EvidenceID string `json:"evidence_id"`
 	PriorGrant bool   `json:"prior_grant,omitempty"`
+	Unstarted  bool   `json:"unstarted_prior_grant,omitempty"`
 }
 
 func requireReviewContinuationGrant(tx *sql.Tx, grant CoordinatorGrant) error {
@@ -43,7 +47,9 @@ func (s *Store) CoordinatorPendingReviewContinuations(grant CoordinatorGrant) ([
 		return nil, false, err
 	}
 	const limit = 8
-	rows, err := tx.Query(`SELECT c.task_id,c.evidence_id,c.coordinator_session_id<>?3 OR c.grant_version<>?4`+acceptedReviewContinuation+`
+	rows, err := tx.Query(`SELECT c.task_id,c.evidence_id,c.coordinator_session_id<>?3 OR c.grant_version<>?4,
+		(c.coordinator_session_id<>?3 OR c.grant_version<>?4) AND NOT EXISTS(SELECT 1 FROM mission_dispatch_batches b
+			WHERE b.project_id=?1 AND b.mission_id=?2 AND b.request_id=c.request_id)`+acceptedReviewContinuation+`
 		AND NOT EXISTS(SELECT 1 FROM mission_dispatch_batches b WHERE b.project_id=?1 AND b.mission_id=?2
 			AND b.request_id=c.request_id AND b.coordinator_session_id=c.coordinator_session_id AND b.grant_version=c.grant_version
 			AND b.artifact_evidence_id=c.evidence_id AND b.stop_reason<>'')
@@ -58,7 +64,7 @@ func (s *Store) CoordinatorPendingReviewContinuations(grant CoordinatorGrant) ([
 			return pending, true, nil
 		}
 		var item PendingReviewContinuation
-		if err := rows.Scan(&item.TaskID, &item.EvidenceID, &item.PriorGrant); err != nil {
+		if err := rows.Scan(&item.TaskID, &item.EvidenceID, &item.PriorGrant, &item.Unstarted); err != nil {
 			return nil, false, err
 		}
 		pending = append(pending, item)
@@ -71,12 +77,39 @@ func reviewCapacityAuthorized(tx *sql.Tx, grant CoordinatorGrant, request, evide
 		return err
 	}
 	var capacity int
-	err := tx.QueryRow(`SELECT c.capacity_limit`+acceptedReviewContinuation+`
-		AND c.coordinator_session_id=?3 AND c.grant_version=?4 AND c.request_id=?5 AND c.evidence_id=?6`,
-		grant.ProjectID, grant.MissionID, grant.SessionID, grant.Version, request, evidence).Scan(&capacity)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && capacity != grant.MaxConcurrency) {
+	var owner string
+	var version int
+	err := tx.QueryRow(`SELECT c.capacity_limit,c.coordinator_session_id,c.grant_version`+acceptedReviewContinuation+`
+		AND c.request_id=?3 AND c.evidence_id=?4`, grant.ProjectID, grant.MissionID, request, evidence).Scan(&capacity, &owner, &version)
+	if errors.Is(err, sql.ErrNoRows) {
 		return errors.New("review capacity request has no matching approved continuation")
 	}
+	if err != nil {
+		return err
+	}
+	if owner == grant.SessionID && version == grant.Version && capacity == grant.MaxConcurrency {
+		return nil
+	}
+	if version >= grant.Version || capacity != grant.MaxConcurrency {
+		return errors.New("review continuation requires the same approved capacity under a current grant")
+	}
+	// Rebind only before reservation. A reserved batch may already own native
+	// side effects, even when its results are still empty.
+	result, err := tx.Exec(`UPDATE review_continuations SET coordinator_session_id=?1,grant_version=?2
+		WHERE request_id=?3 AND evidence_id=?4 AND coordinator_session_id=?5 AND grant_version=?6
+		AND NOT EXISTS(SELECT 1 FROM mission_dispatch_batches WHERE project_id=?7 AND mission_id=?8 AND request_id=?3)`,
+		grant.SessionID, grant.Version, request, evidence, owner, version, grant.ProjectID, grant.MissionID)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return errors.New("prior review continuation already has a dispatch reservation")
+	}
+	_, err = tx.Exec(`INSERT INTO events(id,kind,task_id,payload,created_at)
+		SELECT ?,'REVIEW_CONTINUATION_REBOUND',task_id,?,? FROM review_continuations WHERE evidence_id=?`,
+		core.NewID(), Marshal(map[string]any{"project_id": grant.ProjectID, "mission_id": grant.MissionID, "evidence_id": evidence,
+			"request_id": request, "prior_session_id": owner, "prior_grant_version": version,
+			"coordinator_session_id": grant.SessionID, "grant_version": grant.Version}), time.Now().UTC().Format(time.RFC3339Nano), evidence)
 	return err
 }
 

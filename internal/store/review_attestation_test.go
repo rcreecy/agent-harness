@@ -112,14 +112,50 @@ func TestReviewContinuationRollsBackAndFencesGrantReplacement(t *testing.T) {
 		t.Fatalf("accepted report remained in the pending inventory: %+v, %t, %v", pending, more, err)
 	}
 	items, more, err := db.CoordinatorPendingReviewContinuations(replacement)
-	if err != nil || more || len(items) != 1 || items[0] != (PendingReviewContinuation{TaskID: task.ID, EvidenceID: evidence, PriorGrant: true}) {
+	if err != nil || more || len(items) != 1 || items[0] != (PendingReviewContinuation{TaskID: task.ID, EvidenceID: evidence, PriorGrant: true, Unstarted: true}) {
 		t.Fatalf("replacement did not discover prior approval as history: %+v, %v", items, err)
 	}
 	if _, err := db.ReserveReviewDispatchBatch(grant, evidence); err == nil {
 		t.Fatal("displaced grant retained dispatch authority")
 	}
+	changedCapacity := replacement
+	changedCapacity.MaxConcurrency = 1
+	changedCapacity = issueNativeWorkerFixture(t, db, changedCapacity)
+	if _, err := db.ReserveReviewDispatchBatch(changedCapacity, evidence); err == nil {
+		t.Fatal("replacement changed the approved capacity")
+	}
+	replacement.Version = changedCapacity.Version
+	replacement = issueNativeWorkerFixture(t, db, replacement)
+	if _, err := db.db.Exec(`CREATE TRIGGER refuse_review_rebind_batch BEFORE INSERT ON mission_dispatch_batches
+		WHEN NEW.request_id LIKE 'review-capacity-%' BEGIN SELECT RAISE(ABORT,'fixture refused replacement batch'); END`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := db.ReserveReviewDispatchBatch(replacement, evidence); err == nil {
-		t.Fatal("replacement inherited a prior grant's dispatch authority")
+		t.Fatal("fixture did not interrupt replacement reservation")
+	}
+	var originalVersion, rebound int
+	if err := db.db.QueryRow(`SELECT grant_version FROM review_continuations WHERE evidence_id=?`, evidence).Scan(&originalVersion); err != nil || originalVersion != grant.Version {
+		t.Fatalf("interrupted replacement advanced continuation authority: %d, %v", originalVersion, err)
+	}
+	if err := db.db.QueryRow(`SELECT count(*) FROM events WHERE kind='REVIEW_CONTINUATION_REBOUND' AND task_id=?`, task.ID).Scan(&rebound); err != nil || rebound != 0 {
+		t.Fatalf("interrupted reservation published a rebind event: %d, %v", rebound, err)
+	}
+	if _, err := db.db.Exec(`DROP TRIGGER refuse_review_rebind_batch`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ReserveReviewDispatchBatch(replacement, evidence); err != nil {
+		t.Fatalf("replacement did not reserve the unstarted continuation: %v", err)
+	}
+	if err := db.db.QueryRow(`SELECT count(*) FROM events WHERE kind='REVIEW_CONTINUATION_REBOUND' AND task_id=?`, task.ID).Scan(&rebound); err != nil || rebound != 1 {
+		t.Fatalf("replacement did not record its exact continuation rebind: %d, %v", rebound, err)
+	}
+	nextGrant := issueNativeWorkerFixture(t, db, replacement)
+	items, more, err = db.CoordinatorPendingReviewContinuations(nextGrant)
+	if err != nil || more || len(items) != 1 || items[0].Unstarted || !items[0].PriorGrant {
+		t.Fatalf("reserved continuation was advertised as unstarted: %+v, %t, %v", items, more, err)
+	}
+	if _, err := db.ReserveReviewDispatchBatch(nextGrant, evidence); err == nil {
+		t.Fatal("replacement adopted a reserved batch with potentially unresolved effects")
 	}
 	if _, err := db.db.Exec(`DROP TABLE workspace_native_reviewers`); err != nil {
 		t.Fatal(err)
@@ -129,7 +165,7 @@ func TestReviewContinuationRollsBackAndFencesGrantReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer readOnly.Close()
-	report, err := readOnly.CoordinatorNativeReviewArtifact(replacement, task.ID, evidence)
+	report, err := readOnly.CoordinatorNativeReviewArtifact(nextGrant, task.ID, evidence)
 	if err != nil || report.SnapshotWorkspaceID != "" || report.Text != preview.Text || report.WorkerSessionID != writer {
 		t.Fatalf("older read-only schema lost the submitted report: %+v, %v", report, err)
 	}

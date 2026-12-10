@@ -13,12 +13,14 @@ import (
 	"testing"
 
 	"agent-harness/internal/core"
+	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/store"
 )
 
 func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
 	grant store.CoordinatorGrant, control *productiveTaskObserver, revision string, productive bool) {
 	t.Helper()
+	replacementTrial := !productive && os.Getenv("AGENT_HARNESS_REVIEW_CONTINUATION_PROBE") == "replacement"
 	db, err := store.Open(binding.Database)
 	if err != nil {
 		t.Fatal(err)
@@ -123,7 +125,8 @@ func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, g
 	evidence := handoff["evidence_id"]
 	args := map[string]string{"evidence_id": evidence}
 	const operation = "coordinator_continue_approved_review"
-	if err := callProductiveCoordinator(ctx, control, operation, args, nil); err == nil {
+	var unapproved store.MissionDispatchBatch
+	if err := callProductiveCoordinator(ctx, control, operation, args, &unapproved); err == nil {
 		t.Fatal("worker claim authorized continuation before approval")
 	}
 	var submitted store.NativeReviewArtifact
@@ -135,8 +138,13 @@ func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, g
 		t.Fatal(err)
 	}
 	defer inject.Close()
-	if _, err := inject.Exec(`CREATE TRIGGER fixture_fail_review_batch BEFORE UPDATE OF results ON mission_dispatch_batches
-		WHEN OLD.request_id LIKE 'review-capacity-%' AND OLD.results='[]' BEGIN SELECT RAISE(ABORT,'fixture interrupted review bookkeeping'); END`); err != nil {
+	trigger := `CREATE TRIGGER fixture_fail_review_batch BEFORE UPDATE OF results ON mission_dispatch_batches
+		WHEN OLD.request_id LIKE 'review-capacity-%' AND OLD.results='[]' BEGIN SELECT RAISE(ABORT,'fixture interrupted review bookkeeping'); END`
+	if replacementTrial {
+		trigger = `CREATE TRIGGER fixture_fail_review_batch BEFORE INSERT ON mission_dispatch_batches
+			WHEN NEW.request_id LIKE 'review-capacity-%' BEGIN SELECT RAISE(ABORT,'fixture interrupted before reservation'); END`
+	}
+	if _, err := inject.Exec(trigger); err != nil {
 		t.Fatal(err)
 	}
 	cmd := exec.CommandContext(ctx, harness, "task", "approve-review", "--project-root", binding.Manifest.ProjectRoot, "--task", task.ID,
@@ -155,6 +163,10 @@ func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, g
 	}
 	if _, err := inject.Exec(`DROP TRIGGER fixture_fail_review_batch`); err != nil {
 		t.Fatal(err)
+	}
+	if replacementTrial {
+		checkUnstartedReviewReplacement(t, ctx, harness, git, binding, db, grant, control, task.ID, next.ID, evidence)
+		return
 	}
 	// A stale activation snapshot cannot submit any fresh capacity slot.
 	current, err := BindCoordinator(binding.Manifest.ProjectRoot)
@@ -232,4 +244,85 @@ func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, g
 		}
 		t.Logf("signed-in successor %s produced its exact isolated file in turn %s and reached native approval", worker.NativeSessionID, observer.started.ID)
 	}
+}
+func checkUnstartedReviewReplacement(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
+	db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver, taskID, nextID, evidence string,
+) {
+	t.Helper()
+	if status, err := db.StatusForProject(nextID, grant.ProjectID); err != nil || status["state"] != core.Ready {
+		t.Fatalf("approval did not release the successor before dispatch: %+v, %v", status, err)
+	}
+	if snapshot, err := db.ProjectSnapshot(grant.ProjectID); err != nil || snapshot.AssignmentCapacity["live_assignments"] != 0 {
+		t.Fatalf("approval fault left an unexpected live assignment: %+v, %v", snapshot.AssignmentCapacity, err)
+	}
+	native, err := nativecontrol.ProvisionPaused(ctx, grant.NativeSocket, binding.Manifest.ProjectRoot)
+	if err != nil || native.State != nativecontrol.Observed || native.ThreadID == grant.SessionID {
+		t.Fatalf("replacement coordinator identity was not observed: %+v, %v", native, err)
+	}
+	entry, err := SelfEnroll(binding.Manifest, native.ThreadID, core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Approve(binding.Manifest, entry.Code); err != nil {
+		t.Fatal(err)
+	}
+	current, err := BindCoordinator(binding.Manifest.ProjectRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Enrollment invalidates activation. Use the same disposable activation
+	// fixtures as the original grant to exercise the actual replacement path.
+	current.Manifest.DispatchMode = "ACTIVE"
+	current.Manifest.CanaryVerified, current.Manifest.TaskCanaryVerified = true, true
+	current.Manifest.NativeDelivery, current.Manifest.Scheduler = "PASS", "PASS"
+	if err := writeManifest(filepath.Join(current.Manifest.StateRoot, "manifest.json"), current.Manifest); err != nil {
+		t.Fatal(err)
+	}
+	rotate := exec.CommandContext(ctx, harness, "coordinator", "enable", "--project-root", binding.Manifest.ProjectRoot,
+		"--mission", grant.MissionID, "--expected-version", fmt.Sprint(grant.Version+1), "--max-concurrency", fmt.Sprint(grant.MaxConcurrency),
+		"--dispatch-codex", grant.CodexExecutable, "--worker-socket", grant.NativeSocket, "--artifact-git", git,
+		"--writable-worker-profile", grant.WritableCodexProfile, "--workspace-writers", "--confirm")
+	var replacement struct{ Grant store.CoordinatorGrant }
+	if out, err := rotate.CombinedOutput(); err != nil || json.Unmarshal(out, &replacement) != nil || replacement.Grant.Version != grant.Version+2 ||
+		replacement.Grant.SessionID != native.ThreadID {
+		t.Fatalf("rotate the approved review grant: %s, %v", out, err)
+	}
+	const operation = "coordinator_continue_approved_review"
+	args := map[string]string{"evidence_id": evidence}
+	var batch store.MissionDispatchBatch
+	if err := callProductiveCoordinator(ctx, control, operation, args, &batch); err == nil {
+		t.Fatal("displaced connection could reserve the approval continuation")
+	}
+	grant = replacement.Grant
+	fresh := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
+	var inventory struct {
+		Pending []store.PendingReviewContinuation `json:"pending_review_continuations"`
+		Status  string                            `json:"pending_review_continuations_status"`
+	}
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_context", map[string]any{}, &inventory); err != nil || len(inventory.Pending) != 1 ||
+		inventory.Pending[0] != (store.PendingReviewContinuation{TaskID: taskID, EvidenceID: evidence, PriorGrant: true, Unstarted: true}) {
+		t.Fatalf("replacement did not discover the unstarted continuation: %+v, %v", inventory, err)
+	}
+	var worker store.NativeWorkerReservation
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_provision_reviewer", map[string]string{"request_id": "replacement-successor"}, &worker); err != nil || worker.State != store.NativeWorkerObserved {
+		t.Fatalf("replacement could not provision an eligible successor: %+v, %v", worker, err)
+	}
+	if err := callProductiveCoordinator(ctx, fresh, operation, args, &batch); err != nil || len(batch.Results) != 2 || batch.RequestID != store.ReviewCapacityRequestID(evidence) {
+		t.Fatalf("replacement did not reserve and dispatch the unstarted continuation: %+v, %v", batch, err)
+	}
+	assignment, outbox, queue := productiveTaskDispatch(t, batch.Results[0], nextID, worker.NativeSessionID)
+	var replay store.MissionDispatchBatch
+	if err := callProductiveCoordinator(ctx, fresh, operation, args, &replay); err != nil || store.Marshal(batch) != store.Marshal(replay) {
+		t.Fatalf("replacement continuation replay changed its outcome: %+v, %v", replay, err)
+	}
+	if snapshot, err := db.ProjectSnapshot(grant.ProjectID); err != nil || snapshot.AssignmentCapacity["live_assignments"] != 1 ||
+		snapshot.NativeDelivery.States["SUBMITTED_UNKNOWN"] != 1 {
+		t.Fatalf("replacement did not retain exactly one successor queue receipt: %+v, %v", snapshot.NativeDelivery, err)
+	}
+	inventory.Pending = nil
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_context", map[string]any{}, &inventory); err != nil || len(inventory.Pending) != 0 || inventory.Status == "UNKNOWN" {
+		t.Fatalf("replacement continuation remained pending after dispatch: %+v, %v", inventory, err)
+	}
+	t.Logf("replacement coordinator %s grant %d recovered unstarted approval %s, dispatched successor assignment %s with outbox %s and queue %s, and replay preserved the exact batch",
+		grant.SessionID, grant.Version, evidence, assignment.ID, outbox, queue)
 }
