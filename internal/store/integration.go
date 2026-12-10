@@ -130,8 +130,8 @@ func (s *Store) reserveIntegrationCandidate(c IntegrationCandidate, grant *Coord
 	}
 	rightWorkspace, rightRevision := c.RightWorkspace, c.RightRevision
 	if c.RightWorkspace == "" {
-		if c.RightRevision != "" || c.State != "PENDING" || c.Revision != c.LeftRevision || c.Revision == c.TargetRevision {
-			return IntegrationCandidate{}, errors.New("single-workspace integration requires the exact preserved revision")
+		if c.RightRevision != "" || (c.State == "PENDING" && c.Revision == c.TargetRevision) {
+			return IntegrationCandidate{}, errors.New("invalid single-workspace integration revision")
 		}
 		rightWorkspace, rightRevision = c.LeftWorkspace, c.LeftRevision
 	} else if c.RightRevision == "" {
@@ -395,9 +395,10 @@ type IntegrationInput struct {
 	WorkstreamID string `json:"workstream_id,omitempty"`
 	TaskID       string `json:"task_id,omitempty"`
 	Revision     string `json:"revision"`
+	BaseRevision string `json:"base_revision"`
 }
 
-func (s *Store) CoordinatorIntegrationInputs(grant CoordinatorGrant, repository, base string) ([]IntegrationInput, bool, error) {
+func (s *Store) CoordinatorIntegrationInputs(grant CoordinatorGrant, repository, base string, otherBase bool) ([]IntegrationInput, bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, false, err
@@ -407,12 +408,12 @@ func (s *Store) CoordinatorIntegrationInputs(grant CoordinatorGrant, repository,
 		return nil, false, err
 	}
 	const limit = 16
-	rows, err := tx.Query(`SELECT w.id,COALESCE(w.workstream_id,''),COALESCE(a.task_id,''),c.revision
+	rows, err := tx.Query(`SELECT w.id,COALESCE(w.workstream_id,''),COALESCE(a.task_id,''),c.revision,w.base_revision
 		FROM workspaces w JOIN workspace_candidates c ON c.workspace_id=w.id
 		LEFT JOIN workspace_artifact_captures a ON a.workspace_id=w.id
-		WHERE w.project_id=? AND w.mission_id=? AND w.repository=? COLLATE NOCASE AND w.base_revision=?
+		WHERE w.project_id=? AND w.mission_id=? AND w.repository=? COLLATE NOCASE AND ((w.base_revision=?)<>?)
 		AND c.state='PRESERVED' AND c.revision<>w.base_revision AND c.git_ref='refs/agent-harness/candidates/'||w.id
-		ORDER BY c.verified_at DESC,w.id LIMIT ?`, grant.ProjectID, grant.MissionID, repository, base, limit+1)
+		ORDER BY c.verified_at DESC,w.id LIMIT ?`, grant.ProjectID, grant.MissionID, repository, base, otherBase, limit+1)
 	if err != nil {
 		return nil, false, err
 	}
@@ -423,7 +424,7 @@ func (s *Store) CoordinatorIntegrationInputs(grant CoordinatorGrant, repository,
 			return inputs, true, nil
 		}
 		var input IntegrationInput
-		if err := rows.Scan(&input.WorkspaceID, &input.WorkstreamID, &input.TaskID, &input.Revision); err != nil {
+		if err := rows.Scan(&input.WorkspaceID, &input.WorkstreamID, &input.TaskID, &input.Revision, &input.BaseRevision); err != nil {
 			return nil, false, err
 		}
 		inputs = append(inputs, input)

@@ -187,3 +187,4 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 | B handoff and retirement, successor action and complete cleanup | Untested in this trial | NC-122 used a fixture predecessor and confirmed a productive successor edit. The connected trial recorded zero interventions and wakes because dispatch never began. |
 
 No acceptance scenario changed status. The exact resume sequence and no-duplicate rules are in [STATE](STATE.md#2026-12-10-connected-desktop-productive-trial-checkpoint).
+| Staggered acceptance dependency (AH-024) | Verified with fixture writer output and installed Windows verifier | The combined candidate retained prior accepted bytes, verified and promoted the exact revision, rejected ref drift, and released its dependent. Connected execution and retirement remain open. | [Evidence](STATE.md#staggered-integration-after-the-target-moves) |

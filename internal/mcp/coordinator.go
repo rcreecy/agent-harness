@@ -82,7 +82,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	})
 	if mission.MutationsAvailable && s.Coordinator.IntegrationTarget != "" && s.ObserveIntegrationInputs != nil {
 		available = append(available, map[string]interface{}{
-			"name": "coordinator_integration_inputs", "description": "Observe the delegated Git target revision and list recent workspaces in this mission with a recorded preserved change on that base. Preparation rechecks their refs and ancestry.",
+			"name": "coordinator_integration_inputs", "description": "Observe the delegated Git target revision and list recent workspaces in this mission with recorded preserved changes. Other-base inputs require ancestry validation during single-workspace preparation.",
 			"inputSchema": objectSchemaRequired(map[string]string{}),
 		})
 	}

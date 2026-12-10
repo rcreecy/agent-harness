@@ -161,6 +161,11 @@ func TestCoordinatorAcceptsExactPromotedArtifactPair(t *testing.T) {
 }
 
 func TestCoordinatorAcceptsExactPromotedArtifactSingle(t *testing.T) {
+	t.Run("unchanged target", func(t *testing.T) { acceptPromotedArtifactSingle(t, false) })
+	t.Run("advanced target", func(t *testing.T) { acceptPromotedArtifactSingle(t, true) })
+}
+
+func acceptPromotedArtifactSingle(t *testing.T, advanced bool) {
 	f := newWorkspaceFixture(t)
 	project := f.binding.Manifest.ProjectID
 	const session = "single-integration-coordinator"
@@ -174,6 +179,16 @@ func TestCoordinatorAcceptsExactPromotedArtifactSingle(t *testing.T) {
 	const ref = "refs/heads/agent-harness/single-artifact"
 	fixtureGitRun(t, f.git, f.repo, "update-ref", ref, f.base)
 	input, producer := prepareIntegrationArtifactInput(t, f, "feature.txt", "independent feature")
+	targetBase := f.base
+	if advanced {
+		peer := preserveIntegrationFixture(t, f, "prior-accepted-work", "prior.txt", "accepted prior work")
+		candidate, found, err := f.db.WorkspaceCandidate(peer)
+		if err != nil || !found {
+			t.Fatalf("prior workspace candidate: %+v, %v", candidate, err)
+		}
+		targetBase = candidate.Revision
+		fixtureGitRun(t, f.git, f.repo, "update-ref", ref, targetBase, f.base)
+	}
 	_, successor, err := f.db.AdmitTaskForMission(project, f.mission, "Document the accepted feature", "TEST", core.RoleImplementation, []string{producer.ID})
 	if err != nil {
 		t.Fatal(err)
@@ -197,19 +212,38 @@ func TestCoordinatorAcceptsExactPromotedArtifactSingle(t *testing.T) {
 		return coordinatorArtifactMCP(t, s, "tools/call", map[string]any{"name": tool, "arguments": args})
 	}
 	const request = "single-preserved-workspace"
-	args := map[string]any{"request_id": request, "left_workspace_id": input.ID, "target_revision": f.base}
+	args := map[string]any{"request_id": request, "left_workspace_id": input.ID, "target_revision": targetBase}
 	args["right_workspace_id"] = input.ID
 	if out := call("coordinator_integration_prepare", args); !strings.Contains(out, `"error":`) {
 		t.Fatalf("accepted a duplicate as a two-workspace candidate: %s", out)
 	}
 	delete(args, "right_workspace_id")
+	if advanced {
+		tree := fixtureGitRun(t, f.git, f.repo, "rev-parse", f.base+"^{tree}")
+		unrelated := fixtureGitRun(t, f.git, f.repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit-tree", tree, "-m", "Unrelated target")
+		fixtureGitRun(t, f.git, f.repo, "update-ref", ref, unrelated, targetBase)
+		args["target_revision"] = unrelated
+		if out := call("coordinator_integration_prepare", args); !strings.Contains(out, "does not descend from the workspace base") {
+			t.Fatalf("unrelated target accepted: %s", out)
+		}
+		fixtureGitRun(t, f.git, f.repo, "update-ref", ref, targetBase, unrelated)
+		args["target_revision"] = targetBase
+	}
 	prepared := call("coordinator_integration_prepare", args)
 	if strings.Contains(prepared, `"error":`) || strings.Contains(prepared, "right_workspace_id") || strings.Contains(prepared, "right_revision") {
 		t.Fatalf("single input was not reported with exact arity: %s", prepared)
 	}
 	c, found, err := f.db.IntegrationRequest(project, request)
-	if err != nil || !found || c.State != "READY" || c.Revision == f.base || c.LeftWorkspace != input.ID || c.Revision != c.LeftRevision || c.RightWorkspace != "" {
+	if err != nil || !found || c.State != "READY" || c.Revision == targetBase || c.LeftWorkspace != input.ID || (c.Revision != c.LeftRevision) != advanced || c.RightWorkspace != "" {
 		t.Fatalf("unexpected durable candidate: %+v, %v", c, err)
+	}
+	if advanced {
+		if got := fixtureGitRun(t, f.git, f.repo, "rev-list", "--parents", "-n", "1", c.Revision); got != c.Revision+" "+targetBase+" "+c.LeftRevision {
+			t.Fatalf("unexpected integration parents: %s", got)
+		}
+		if got := fixtureGitRun(t, f.git, f.repo, "show", c.Revision+":prior.txt"); got != "accepted prior work" {
+			t.Fatalf("advanced target's file changed: %q", got)
+		}
 	}
 	if got := fixtureGitRun(t, f.git, f.repo, "rev-parse", c.Ref()); got != c.Revision {
 		t.Fatalf("candidate ref = %s, expected %s", got, c.Revision)
@@ -258,20 +292,20 @@ func TestCoordinatorAcceptsExactPromotedArtifactSingle(t *testing.T) {
 		cli("verify", "--evidence", verification, "--pass")
 	}
 	assertState(successor, core.Pending)
-	cli("promote", "--target", ref, "--base", f.base, "--confirm-exclusive-git-custody")
-	fixtureGitRun(t, f.git, f.repo, "update-ref", ref, f.base, c.Revision)
+	cli("promote", "--target", ref, "--base", targetBase, "--confirm-exclusive-git-custody")
+	fixtureGitRun(t, f.git, f.repo, "update-ref", ref, targetBase, c.Revision)
 	if out := accept(); !strings.Contains(out, "no longer points to the promoted revision") {
 		t.Fatalf("accepted after the target moved: %s", out)
 	}
 	assertState(successor, core.Pending)
-	fixtureGitRun(t, f.git, f.repo, "update-ref", ref, c.Revision, f.base)
+	fixtureGitRun(t, f.git, f.repo, "update-ref", ref, c.Revision, targetBase)
 	accepted := accept()
 	if strings.Contains(accepted, `"error":`) || strings.Contains(accepted, "right_evidence_id") || !strings.Contains(accepted, "left_evidence_id") || !strings.Contains(accepted, verification) {
 		t.Fatalf("acceptance did not return one linked evidence ID: %s", accepted)
 	}
 	assertState(producer, core.Accepted)
 	assertState(successor, core.Ready)
-	fixtureGitRun(t, f.git, f.repo, "update-ref", ref, f.base, c.Revision)
+	fixtureGitRun(t, f.git, f.repo, "update-ref", ref, targetBase, c.Revision)
 	if replay := accept(); replay != accepted {
 		t.Fatalf("durable acceptance replay changed after subsequent branch movement: %s", replay)
 	}

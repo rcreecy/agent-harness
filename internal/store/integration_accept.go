@@ -119,7 +119,7 @@ func integrationArtifactInputs(tx *sql.Tx, c IntegrationCandidate) ([]WorkspaceA
 			break
 		}
 		w, err := scanWorkspace(tx.QueryRow(`SELECT `+workspaceColumns+` FROM workspaces WHERE id=? AND project_id=? AND mission_id=?`, workspace, c.ProjectID, c.MissionID))
-		if err != nil || w.BaseRevision != c.TargetRevision {
+		if err != nil || (w.BaseRevision != c.TargetRevision && (c.RightWorkspace != "" || c.Revision == c.LeftRevision)) {
 			return inputs, errors.New("integration requires the exact captured workspaces at its pinned base")
 		}
 		captured, found, err := readWorkspaceArtifactCapture(tx, w)

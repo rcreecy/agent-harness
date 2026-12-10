@@ -252,7 +252,11 @@ func observeCoordinatorIntegrationInputs(db *store.Store, binding activation.Coo
 	if err != nil || base == "" {
 		return nil, errors.New("delegated integration target has no confirmed direct local revision")
 	}
-	inputs, more, err := db.CoordinatorIntegrationInputs(grant, g.root, base)
+	inputs, more, err := db.CoordinatorIntegrationInputs(grant, g.root, base, false)
+	if err != nil {
+		return nil, err
+	}
+	other, otherMore, err := db.CoordinatorIntegrationInputs(grant, g.root, base, true)
 	if err != nil {
 		return nil, err
 	}
@@ -267,6 +271,7 @@ func observeCoordinatorIntegrationInputs(db *store.Store, binding activation.Coo
 		return nil, err
 	}
 	return map[string]any{"target_ref": grant.IntegrationTarget, "target_revision": base, "inputs": inputs, "truncated": more,
+		"other_base_inputs": other, "other_base_inputs_truncated": otherMore, "other_base_ancestry_status": "UNVERIFIED",
 		"input_ref_status": "RECORDED_PRESERVATION", "target_revision_status": "OBSERVED"}, nil
 }
 
@@ -302,11 +307,12 @@ func prepareIntegrationCandidate(db *store.Store, g committedArtifactGit, reques
 		if err := confirmIntegrationTarget(g, requested); err != nil {
 			return err
 		}
-		requested.LeftRevision, err = preservedIntegrationInput(db, g, requested, requested.LeftWorkspace)
+		left, err := preservedIntegrationInput(db, g, requested, requested.LeftWorkspace)
 		if err != nil {
 			return err
 		}
-		if requested.RightWorkspace == "" {
+		requested.LeftRevision = left.Revision
+		if requested.RightWorkspace == "" && left.BaseRevision == requested.TargetRevision {
 			requested.Revision, requested.State = requested.LeftRevision, "PENDING"
 			var reserved store.IntegrationCandidate
 			if err := authority.effect(func() error {
@@ -318,9 +324,16 @@ func prepareIntegrationCandidate(db *store.Store, g committedArtifactGit, reques
 			result, err = preserveIntegration(g, reserved, authority)
 			return err
 		}
-		requested.RightRevision, err = preservedIntegrationInput(db, g, requested, requested.RightWorkspace)
-		if err != nil {
-			return err
+		first, second := requested.LeftRevision, requested.TargetRevision
+		if requested.RightWorkspace != "" {
+			right, err := preservedIntegrationInput(db, g, requested, requested.RightWorkspace)
+			if err != nil {
+				return err
+			}
+			requested.RightRevision = right.Revision
+			second = right.Revision
+		} else {
+			first, second = requested.TargetRevision, requested.LeftRevision
 		}
 		var tree []byte
 		err = authority.effect(func() error {
@@ -329,7 +342,7 @@ func prepareIntegrationCandidate(db *store.Store, g committedArtifactGit, reques
 					return err
 				}
 				var mergeErr error
-				tree, mergeErr = g.workspaceGit(64<<10, "merge-tree", "--write-tree", "--no-messages", "--merge-base="+requested.TargetRevision, requested.LeftRevision, requested.RightRevision)
+				tree, mergeErr = g.workspaceGit(64<<10, "merge-tree", "--write-tree", "--no-messages", "--merge-base="+left.BaseRevision, first, second)
 				return mergeErr
 			})
 		})
@@ -355,7 +368,7 @@ func prepareIntegrationCandidate(db *store.Store, g committedArtifactGit, reques
 		err = authority.effect(func() error {
 			var commitErr error
 			commit, commitErr = g.workspaceGit(66, "-c", "user.name=Agent Harness", "-c", "user.email=agent-harness@localhost", "-c", "commit.gpgSign=false",
-				"commit-tree", oid, "-p", requested.LeftRevision, "-p", requested.RightRevision, "-m", "Prepare Agent Harness combined integration candidate")
+				"commit-tree", oid, "-p", first, "-p", second, "-m", "Prepare Agent Harness combined integration candidate")
 			return commitErr
 		})
 		if err != nil {
@@ -382,23 +395,44 @@ func prepareIntegrationCandidate(db *store.Store, g committedArtifactGit, reques
 	return result, err
 }
 
-func preservedIntegrationInput(db *store.Store, g committedArtifactGit, request store.IntegrationCandidate, id string) (string, error) {
+type preservedIntegrationWorkspace struct {
+	store.WorkspaceCandidate
+	BaseRevision string
+}
+
+func preservedIntegrationInput(db *store.Store, g committedArtifactGit, request store.IntegrationCandidate, id string) (preservedIntegrationWorkspace, error) {
 	w, err := db.Workspace(request.ProjectID, id)
-	if err != nil || w.MissionID != request.MissionID || !sameArtifactPath(w.Repository, g.root) || w.BaseRevision != request.TargetRevision {
-		return "", errors.New("integration input requires the same repository, mission and pinned target base")
+	if err != nil || w.MissionID != request.MissionID || !sameArtifactPath(w.Repository, g.root) || !artifactGitOID.MatchString(w.BaseRevision) ||
+		(request.RightWorkspace != "" && w.BaseRevision != request.TargetRevision) {
+		return preservedIntegrationWorkspace{}, errors.New("integration input requires the same repository, mission and pinned target base")
+	}
+	if w.BaseRevision != request.TargetRevision {
+		if _, err := g.workspaceGit(0, "merge-base", "--is-ancestor", w.BaseRevision, request.TargetRevision); err != nil {
+			return preservedIntegrationWorkspace{}, errors.New("integration target does not descend from the workspace base")
+		}
 	}
 	c, found, err := db.WorkspaceCandidate(w)
-	if err != nil || !found || c.State != "PRESERVED" || c.Ref != "refs/agent-harness/candidates/"+id || c.Revision == request.TargetRevision {
-		return "", errors.New("integration input requires an exact preserved workspace candidate")
+	if err != nil || !found || c.State != "PRESERVED" || c.Ref != "refs/agent-harness/candidates/"+id || c.Revision == request.TargetRevision || c.Revision == w.BaseRevision {
+		return preservedIntegrationWorkspace{}, errors.New("integration input requires an exact preserved workspace candidate")
 	}
 	ref, err := workspaceCandidateRef(g, c.Ref)
 	if err != nil || ref != c.Revision || !artifactGitOID.MatchString(ref) {
-		return "", errors.New("workspace candidate reference could not be confirmed")
+		return preservedIntegrationWorkspace{}, errors.New("workspace candidate reference could not be confirmed")
 	}
-	if _, err := g.workspaceGit(0, "merge-base", "--is-ancestor", request.TargetRevision, c.Revision); err != nil {
-		return "", errors.New("integration input does not descend from the target commit")
+	if _, err := g.workspaceGit(0, "merge-base", "--is-ancestor", w.BaseRevision, c.Revision); err != nil {
+		return preservedIntegrationWorkspace{}, errors.New("integration input does not descend from the workspace base")
 	}
-	return c.Revision, nil
+	if w.BaseRevision != request.TargetRevision {
+		if _, err := g.workspaceGit(0, "merge-base", "--is-ancestor", c.Revision, request.TargetRevision); err == nil {
+			return preservedIntegrationWorkspace{}, errors.New("preserved integration input is already in the target history")
+		} else {
+			var exit *exec.ExitError
+			if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+				return preservedIntegrationWorkspace{}, err
+			}
+		}
+	}
+	return preservedIntegrationWorkspace{WorkspaceCandidate: c, BaseRevision: w.BaseRevision}, nil
 }
 
 func checkIntegrationGitConfig(g committedArtifactGit) error {
@@ -434,16 +468,20 @@ func preserveIntegration(g committedArtifactGit, c store.IntegrationCandidate, a
 		!integrationTargetRef.MatchString(c.TargetRef) || !artifactGitOID.MatchString(c.TargetRevision) {
 		return c, errors.New("recorded integration identity is invalid")
 	}
-	if c.RightWorkspace == "" {
-		if c.Revision != c.LeftRevision || c.Revision == c.TargetRevision {
+	if c.RightWorkspace == "" && c.Revision == c.LeftRevision {
+		if c.Revision == c.TargetRevision {
 			return c, errors.New("single-workspace integration does not match its preserved input")
 		}
 		if _, err := g.workspaceGit(0, "merge-base", "--is-ancestor", c.TargetRevision, c.Revision); err != nil {
 			return c, errors.New("single-workspace integration does not descend from its pinned target")
 		}
 	} else {
+		first, second := c.LeftRevision, c.RightRevision
+		if c.RightWorkspace == "" {
+			first, second = c.TargetRevision, c.LeftRevision
+		}
 		parents, err := g.workspaceGit(200, "rev-list", "--parents", "-n", "1", c.Revision)
-		if err != nil || strings.TrimSpace(string(parents)) != c.Revision+" "+c.LeftRevision+" "+c.RightRevision {
+		if err != nil || strings.TrimSpace(string(parents)) != c.Revision+" "+first+" "+second {
 			return c, errors.New("recorded integration commit does not match its exact inputs")
 		}
 	}

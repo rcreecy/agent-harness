@@ -371,8 +371,8 @@ func TestCoordinatorPreparesIntegrationThroughMCP(t *testing.T) {
 	fixtureGitRun(t, f.git, f.repo, "update-ref", target, pending.LeftRevision, f.base)
 	requireError(replacement, "differs from the pinned revision")
 	if out := call(replacement, inputTool, noArgs); !strings.Contains(out, pending.LeftRevision) || !strings.Contains(out, `\"inputs\":[]`) ||
-		strings.Contains(out, left.ID) || strings.Contains(out, right.ID) {
-		t.Fatalf("input discovery returned candidates on an obsolete base: %s", out)
+		!strings.Contains(out, left.ID) || !strings.Contains(out, right.ID) || !strings.Contains(out, "other_base_inputs") || !strings.Contains(out, "UNVERIFIED") {
+		t.Fatalf("input discovery failed to expose other-base candidates as unverified: %s", out)
 	}
 	if ref, err := workspaceCandidateRef(committedArtifactGit{executable: f.git, root: f.repo}, fenced.Ref()); err != nil || ref != "" {
 		t.Fatalf("blocked or stale target permitted an exact candidate ref: %q, %v", ref, err)
