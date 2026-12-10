@@ -605,6 +605,9 @@ func recordCommittedArtifactAcceptance(tx *sql.Tx, current CommittedArtifactVeri
 	if current.Path != observation.Path || current.ExpectedSHA256 != observation.SHA256 {
 		return "", errors.New("observed Git blob does not match the committed artifact policy")
 	}
+	if err := requireCapturedArtifactReview(tx, current); err != nil {
+		return "", err
+	}
 	a := current.Assignment
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	evidenceID, err := insertEvidence(tx, a, CommittedArtifactGate, "OBSERVED", "PASS", "sha256:"+observation.SHA256, "LOCAL", now)

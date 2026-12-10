@@ -49,6 +49,18 @@ func checkCaptureSnapshotReview(t *testing.T, ctx context.Context, harness, git 
 	const tool = "coordinator_prepare_capture_snapshot"
 	args := map[string]string{"request_id": "exact-capture-review", "source_workspace_id": source.ID, "review_task_id": target.ID}
 	if source.WorkstreamID != "" {
+		dependent, err := db.CoordinatorAdmitTaskInWorkstream(grant, "cyclic-capture-review", "Review after the source is accepted",
+			store.IndependentReviewGate, core.RoleReviewer, []string{capture.TaskID}, source.WorkstreamID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		args["review_task_id"] = dependent.ID
+		if err := callProductiveCoordinator(ctx, control, tool, args, nil); err == nil {
+			t.Fatalf("capture snapshot did not reject its source-dependent reviewer: %v", err)
+		}
+		args["review_task_id"] = target.ID
+	}
+	if source.WorkstreamID != "" {
 		args["review_task_id"] = task.ID
 		if err := callProductiveCoordinator(ctx, control, tool, args, nil); err == nil {
 			t.Fatal("capture snapshot accepted a review task outside its named workstream")
@@ -81,6 +93,15 @@ func checkCaptureSnapshotReview(t *testing.T, ctx context.Context, harness, git 
 	}
 	if err := callProductiveCoordinator(ctx, control, tool, args, &replay); err != nil || replay != snapshot {
 		t.Fatalf("capture snapshot replay changed its workspace: %+v, %v", replay, err)
+	}
+	writerTarget, err := db.CommittedArtifactTarget(grant.ProjectID, capture.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writerObservation := store.CommittedArtifactObservation{Path: capture.Path, Revision: capture.Revision, SHA256: capture.SHA256, Size: int64(len(managedCleanupFixtureContent))}
+	if _, err := db.AcceptCommittedArtifact(writerTarget, writerObservation, func() error { return nil }); err == nil ||
+		!strings.Contains(err.Error(), "awaiting its independent review acceptance") {
+		t.Fatalf("source acceptance bypassed its pending snapshot review: %v", err)
 	}
 	args["review_task_id"] = task.ID
 	if err := callProductiveCoordinator(ctx, control, tool, args, nil); err == nil {
@@ -151,6 +172,9 @@ func checkCaptureSnapshotReview(t *testing.T, ctx context.Context, harness, git 
 		}
 		ref(capture.Revision, source.BaseRevision)
 	})
+	if _, err := db.AcceptCommittedArtifact(writerTarget, writerObservation, func() error { return nil }); err != nil {
+		t.Fatalf("settled exact snapshot review did not release the writer acceptance gate: %v", err)
+	}
 }
 
 func checkAcceptedSnapshotCleanup(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, db *store.Store,

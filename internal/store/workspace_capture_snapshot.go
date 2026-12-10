@@ -8,6 +8,59 @@ import (
 	"agent-harness/internal/core"
 )
 
+// Reserving a capture review makes that review an acceptance obligation for
+// the source assignment. The binding survives snapshot removal and replay.
+func requireCapturedArtifactReview(tx *sql.Tx, target CommittedArtifactVerificationTarget) error {
+	rows, err := tx.Query(`SELECT r.review_task_id,t.generation,t.state,c.revision,
+		EXISTS(SELECT 1 FROM workspaces w JOIN workspace_native_reviewers n ON n.workspace_id=w.id
+			JOIN assignments a ON a.id=n.assignment_id
+			JOIN native_worker_provisions p ON p.id=n.reservation_id AND p.native_session_id=a.session_id
+			WHERE w.id=r.workspace_id AND w.project_id=r.project_id AND w.mission_id=r.mission_id
+			AND w.strategy='READ_ONLY_SNAPSHOT' AND w.base_revision=c.revision
+			AND n.task_id=t.id AND a.task_id=t.id AND p.project_id=r.project_id AND p.mission_id=r.mission_id
+			AND p.role='reviewer'
+			AND a.generation=t.generation AND a.state='RELEASED')
+		FROM workspace_artifact_captures f JOIN workspace_candidates c ON c.workspace_id=f.workspace_id
+		JOIN coordinator_capture_snapshot_requests r ON r.source_workspace_id=f.workspace_id
+		JOIN tasks t ON t.id=r.review_task_id AND t.mission_id=r.mission_id
+		WHERE f.task_id=? AND f.assignment_id=? AND f.generation=? AND r.project_id=? AND r.mission_id=?`,
+		target.TaskID, target.Assignment.ID, target.Assignment.Generation, target.ProjectID, target.MissionID)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	// A removed unused snapshot can have a replacement for the same task.
+	// Count such a task once, and require a settled review on an exact route.
+	obligations := make(map[string]bool)
+	for rows.Next() {
+		var task, state, revision string
+		var generation int
+		var bound bool
+		if err := rows.Scan(&task, &generation, &state, &revision, &bound); err != nil {
+			return err
+		}
+		obligations[task] = obligations[task] || (bound && state == core.Accepted)
+		if bound && state == core.Accepted {
+			accepted, err := readTaskAcceptance(tx, task, generation, IndependentReviewGate)
+			if err != nil {
+				return err
+			}
+			if accepted.Assurance != OperatorAttestedAssurance || accepted.Revision != revision {
+				return errors.New("captured artifact needs an operator-attested review of its exact revision")
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, accepted := range obligations {
+		if !accepted {
+			return errors.New("captured artifact is awaiting its independent review acceptance")
+		}
+	}
+	return nil
+}
+
 // CoordinatorCaptureSnapshotSource reads only a preserved capture in the active
 // granted mission. The actuator separately verifies the Git ref and bytes.
 func (s *Store) CoordinatorCaptureSnapshotSource(grant CoordinatorGrant, sourceID string) (Workspace, WorkspaceArtifactCapture, error) {
@@ -95,6 +148,22 @@ func (s *Store) CoordinatorReserveCaptureSnapshot(grant CoordinatorGrant, reques
 	stage, _, err := readTaskTeamStage(tx, reviewTaskID)
 	if err != nil || stage != nil && stage.MaxReviewRepairs != 0 {
 		return Workspace{}, errors.New("capture snapshot requires a stage compatible with the exact snapshot reviewer route")
+	}
+	var cycle bool
+	err = tx.QueryRow(`WITH RECURSIVE dependencies(id) AS (
+		SELECT ?1
+		UNION SELECT d.prerequisite_id FROM task_dependencies d JOIN dependencies p ON p.id=d.task_id
+		UNION SELECT r.review_task_id FROM coordinator_capture_snapshot_requests r
+		JOIN workspace_artifact_captures c ON c.workspace_id=r.source_workspace_id
+		JOIN tasks t ON t.id=c.task_id AND t.generation=c.generation
+		JOIN dependencies p ON p.id=c.task_id
+		WHERE r.project_id=?3 AND r.mission_id=?4 AND t.state<>'ACCEPTED'
+	) SELECT EXISTS(SELECT 1 FROM dependencies WHERE id=?2)`, reviewTaskID, capture.TaskID, grant.ProjectID, grant.MissionID).Scan(&cycle)
+	if err != nil {
+		return Workspace{}, err
+	}
+	if cycle {
+		return Workspace{}, errors.New("capture review would create a dependency cycle with the source task")
 	}
 	var outstanding int
 	var duplicate bool
