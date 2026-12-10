@@ -99,6 +99,90 @@ func TestCoordinatorArtifactGrantVerifiesOnlyCurrentScopedHandoff(t *testing.T) 
 	}
 }
 
+func TestArtifactContinuationRequiresAtomicAcceptanceIntent(t *testing.T) {
+	s := openCommittedArtifactFixture(t)
+	const project, coordinator = "lab", "coordinator"
+	if err := s.EnrollSessionForProject(coordinator, project); err != nil {
+		t.Fatal(err)
+	}
+	old, oldObservation := coordinatorArtifactHandoff(t, s, project, "old-reviewer")
+	newTarget, observation := coordinatorArtifactHandoff(t, s, project, "new-reviewer")
+	if _, err := s.AcceptCommittedArtifact(old, oldObservation, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	executable := artifactExecutableFixture(t)
+	oldGrant, err := s.IssueCoordinatorArtifactGrant(project, old.MissionID, coordinator, 0, 1, executable, "", executable, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CoordinatorAcceptedArtifact(oldGrant, old.TaskID, old.Version, oldObservation.Revision); err == nil {
+		t.Fatal("standalone acceptance acquired continuation intent")
+	}
+	grant, err := s.IssueCoordinatorArtifactGrant(project, newTarget.MissionID, coordinator, oldGrant.Version, 1, executable, "", executable, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	drift := errors.New("fixture HEAD moved")
+	if _, err := s.CoordinatorAcceptArtifactForContinuation(grant, newTarget, observation, func() error { return drift }); !errors.Is(err, drift) {
+		t.Fatalf("missing HEAD race guard: %v", err)
+	}
+	if got, err := s.CoordinatorAcceptedArtifact(grant, newTarget.TaskID, newTarget.Version, observation.Revision); err != nil || got != nil {
+		t.Fatalf("rollback left evidence or runnable continuation: %+v, %v", got, err)
+	}
+	id, err := s.CoordinatorAcceptArtifactForContinuation(grant, newTarget, observation, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := s.CoordinatorAcceptedArtifact(grant, newTarget.TaskID, newTarget.Version, observation.Revision)
+	if err != nil || got["evidence_id"] != id {
+		t.Fatalf("lost-response readback: %+v, %v", got, err)
+	}
+	if _, err := s.CoordinatorAcceptedArtifact(grant, newTarget.TaskID, newTarget.Version, strings.Repeat("c", 40)); err == nil {
+		t.Fatal("accepted a different revision on replay")
+	}
+	replacement, err := s.IssueCoordinatorArtifactGrant(project, newTarget.MissionID, coordinator, grant.Version, 1, executable, "", executable, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CoordinatorAcceptedArtifact(replacement, newTarget.TaskID, newTarget.Version, observation.Revision); err == nil {
+		t.Fatal("grant rotation transferred continuation intent")
+	}
+}
+
+func TestCompletedArtifactContinuationRecoversLinkedDispatch(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	worker := f.provision(t, "reviewer", workerFixtureUUID, core.RoleReviewer)
+	task := f.admitReview(t, "continue")
+	const request = "fixture-linked-continuation"
+	decision, err := f.db.ContinueDelegatedNativeMission(f.grant, request)
+	if err != nil || decision["task_id"] != task.ID {
+		t.Fatalf("select dispatch: %+v, %v", decision, err)
+	}
+	a, outbox, _, err := f.db.ClaimAndQueueMissionDispatch(f.grant.ProjectID, task.ID, worker.NativeSessionID, task.Version,
+		"fixture-claim", &f.grant, MissionDispatch{MissionID: f.grant.MissionID, RequestID: request, Coordinator: f.grant.SessionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetOutboxSubmittedUnknown(outbox, "fixture-native-queue"); err != nil {
+		t.Fatal(err)
+	}
+	// Inject a later terminal decision without finalizing the linked request.
+	if _, err := f.db.db.Exec(`UPDATE missions SET status='COMPLETED' WHERE id=?`, f.grant.MissionID); err != nil {
+		t.Fatal(err)
+	}
+	f.reopen(t)
+	recovered, err := f.db.CoordinatorCompletedArtifactContinuation(f.grant, request)
+	if err != nil || !strings.Contains(Marshal(recovered), "fixture-native-queue") || !strings.Contains(Marshal(recovered), a.ID) {
+		t.Fatalf("readback lost the linked native result: %+v, %v", recovered, err)
+	}
+	if _, err := f.db.db.Exec(`DELETE FROM mission_dispatch_links WHERE mission_id=? AND request_id=?`, f.grant.MissionID, request); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.CoordinatorCompletedArtifactContinuation(f.grant, request); err == nil {
+		t.Fatal("bare selection was accepted as a recorded dispatch")
+	}
+}
+
 func TestCoordinatorArtifactHandoffsExcludeUnavailableBindingsAndPolicies(t *testing.T) {
 	s := openCommittedArtifactFixture(t)
 	const project, coordinator = "lab", "coordinator"

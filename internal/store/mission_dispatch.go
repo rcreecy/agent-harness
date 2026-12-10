@@ -132,9 +132,13 @@ func (s *Store) RecoverMissionDispatch(projectID string, scope MissionDispatch) 
 		return nil, err
 	}
 	defer tx.Rollback()
+	return recoverMissionDispatch(tx, projectID, scope)
+}
+
+func recoverMissionDispatch(tx *sql.Tx, projectID string, scope MissionDispatch) (map[string]any, error) {
 	var a core.Assignment
 	var outbox, role string
-	err = tx.QueryRow(`SELECT a.id,a.task_id,a.session_id,a.generation,l.outbox_id,t.required_role
+	err := tx.QueryRow(`SELECT a.id,a.task_id,a.session_id,a.generation,l.outbox_id,t.required_role
 		FROM mission_dispatch_links l LEFT JOIN assignments a ON a.id=l.assignment_id
 		LEFT JOIN tasks t ON t.id=a.task_id AND t.mission_id=l.mission_id
 		WHERE l.mission_id=? AND l.request_id=?`,

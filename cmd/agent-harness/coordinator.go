@@ -195,7 +195,7 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			return activation.ObservedProjectRuntime(binding.Database, grant.ProjectID)
 		}}
 	if grant.ArtifactGitExecutable != "" {
-		server.VerifyArtifact = func(taskID string, version int, revision string) (map[string]any, error) {
+		verify := func(taskID string, version int, revision string, continuation bool) (map[string]any, error) {
 			current, err := activation.BindCoordinator(root)
 			if err != nil {
 				return nil, err
@@ -213,8 +213,19 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			}
 			reader := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: current.Manifest.ProjectRoot}
 			return reader.verify(target, version, revision, func(observation store.CommittedArtifactObservation, confirmHead func() error) (string, error) {
+				if continuation {
+					return db.CoordinatorAcceptArtifactForContinuation(grant, target, observation, confirmHead)
+				}
 				return db.CoordinatorAcceptCommittedArtifact(grant, target, observation, confirmHead)
 			})
+		}
+		server.VerifyArtifact = func(taskID string, version int, revision string) (map[string]any, error) {
+			return verify(taskID, version, revision, false)
+		}
+		if grant.CodexExecutable != "" {
+			server.VerifyArtifactForContinuation = func(taskID string, version int, revision string) (map[string]any, error) {
+				return verify(taskID, version, revision, true)
+			}
 		}
 	}
 	if grant.CodexExecutable != "" {

@@ -569,3 +569,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - Explicit operator repair on a paused instance can authorize one new generation of a quarantined native-routed task. The exact prior directive must be settled and the old session's Goal and interruption effects must be reconciled. The original assignment and receipt stay in history. Newly unresolved prior-session effects still fence the retry.
 - NC-46 interrupted an inert native reviewer, used the real repair CLI twice to read one authorization, then queued a distinct generation through installed coordinator MCP. Initial ownership, activation and safe operator disposition were fixtures. The subsequent task execution and native receipt were unconfirmed. [NC-46](COORDINATOR-MCP-PROBE.md#nc-46--operator-authorized-native-task-repair)
+
+## 2026-12-09 checkpoint — one continuation after committed-artifact acceptance
+
+- The coordinator can verify a pinned committed artifact and reconcile once in the same call when both authorities are delegated. An exact grant-bound continuation marker commits with acceptance. Replaying the original handoff reads the stored result and uses the same continuation request. Standalone acceptance cannot authorize this operation retroactively.
+- NC-47 exercised real Git verification, a native successor queue acknowledgement, identical readback from a fresh connection and terminal mission completion after a second fixture handoff. It used anonymous Codex, fixture activation and cooperative handoffs. Unattended wakes and productive continuation remain open. [NC-47](COORDINATOR-MCP-PROBE.md#nc-47--verify-a-committed-artifact-and-continue-once)

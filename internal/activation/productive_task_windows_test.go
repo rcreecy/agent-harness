@@ -71,7 +71,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 	if os.Getenv(productiveTaskArtifactGit) != "" && !directTrial && preflight != "anonymous" && !writerTrial {
 		t.Fatal("artifact continuation requires anonymous preflight or the direct native approval trial")
 	}
-	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt" && mode != "coordinator-replacement" && mode != "writable-worker" && mode != "writer-archive-recovery") || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
+	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt" && mode != "coordinator-replacement" && mode != "writable-worker" && mode != "writer-archive-recovery" && mode != "artifact-continuation") || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("recovery probes require the anonymous artifact preflight")
 	}
 	if os.Getenv(productiveTaskProcess) != "1" {
@@ -394,6 +394,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 			}
 			if os.Getenv(productiveTaskRecovery) == "coordinator-replacement" {
 				checkNativeCoordinatorReplacement(t, ctx, socket, profile, harness, binding, grant, control, reviewer)
+				return
+			}
+			if os.Getenv(productiveTaskRecovery) == "artifact-continuation" {
+				checkNativeArtifactContinuation(t, ctx, socket, profile, binding, grant, control, reviewer, artifactRevision, artifactDigest)
 				return
 			}
 			checkProductiveReviewerRetirement(t, ctx, control, reviewer)

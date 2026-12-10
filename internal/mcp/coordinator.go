@@ -2,8 +2,10 @@ package mcp
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 
 	"agent-harness/internal/core"
 	"agent-harness/internal/store"
@@ -95,6 +97,15 @@ func (s *Server) coordinatorTools() []interface{} {
 				"task_id": "string", "expected_version": "integer", "revision": "string",
 			}, "task_id", "expected_version"),
 		})
+		if s.Coordinator.CodexExecutable != "" && s.DispatchMission != nil && s.VerifyArtifactForContinuation != nil {
+			available = append(available, map[string]interface{}{
+				"name":        "coordinator_verify_and_continue",
+				"description": "Verify a handed-off committed artifact, then reconcile the mission once. Requires both artifact verification and native dispatch grants. Repeat the original task version and revision after an uncertain result.",
+				"inputSchema": objectSchemaRequired(map[string]string{
+					"task_id": "string", "expected_version": "integer", "revision": "string",
+				}, "task_id", "expected_version"),
+			})
+		}
 	}
 	if s.Coordinator.AllowObjectiveAmendment {
 		available = append(available, map[string]interface{}{
@@ -231,6 +242,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"worker_dispatch_hold_delegated":       available && mission.MutationsAvailable && grant.NativeSocket != "" && grant.CodexExecutable != "",
 			"objective_amendment_delegated":        available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
 			"artifact_verification_delegated":      artifactVerificationDelegated,
+			"verify_and_continue_delegated":        artifactVerificationDelegated && dispatchDelegated && s.VerifyArtifactForContinuation != nil,
 		}
 		if available {
 			context["mission_state"] = mission.State
@@ -504,7 +516,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = resolved
-	case "coordinator_verify_artifact":
+	case "coordinator_verify_artifact", "coordinator_verify_and_continue":
 		if grant.ArtifactGitExecutable == "" || s.VerifyArtifact == nil {
 			return nil, errors.New("committed artifact verification is unavailable on this coordinator connection")
 		}
@@ -515,6 +527,17 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		}
 		if err := decoder.Decode(&args); err != nil || args.TaskID == "" || args.ExpectedVersion < 1 {
 			return nil, errors.New("artifact verification requires a task ID and current version")
+		}
+		if name == "coordinator_verify_and_continue" {
+			if grant.CodexExecutable == "" || s.DispatchMission == nil || s.VerifyArtifactForContinuation == nil {
+				return nil, errors.New("verification and continuation requires native dispatch delegation")
+			}
+			outcome, err := s.verifyAndContinue(grant, args.TaskID, args.ExpectedVersion, args.Revision)
+			if err != nil {
+				return nil, err
+			}
+			result = outcome
+			break
 		}
 		outcome, err := s.VerifyArtifact(args.TaskID, args.ExpectedVersion, args.Revision)
 		if err != nil {
@@ -594,4 +617,46 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		return nil, errors.New("unknown coordinator operation")
 	}
 	return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(result)}}, "isError": false}, nil
+}
+
+func (s *Server) verifyAndContinue(grant store.CoordinatorGrant, taskID string, version int, revision string) (map[string]any, error) {
+	accepted, err := s.Store.CoordinatorAcceptedArtifact(grant, taskID, version, revision)
+	if err != nil {
+		return nil, err
+	}
+	if accepted == nil {
+		_, verifyErr := s.VerifyArtifactForContinuation(taskID, version, revision)
+		accepted, err = s.Store.CoordinatorAcceptedArtifact(grant, taskID, version, revision)
+		if err != nil {
+			return nil, err
+		}
+		if accepted == nil && verifyErr != nil {
+			return nil, verifyErr
+		}
+	}
+	evidence, _ := accepted["evidence_id"].(string)
+	if evidence == "" {
+		return nil, errors.New("artifact acceptance could not be confirmed")
+	}
+	request := fmt.Sprintf("artifact-accepted-%x", sha256.Sum256([]byte(evidence)))
+	result := map[string]any{"acceptance": accepted, "continuation_request_id": request}
+	continuation, err := s.Store.CoordinatorCompletedArtifactContinuation(grant, request)
+	if err == nil && continuation == nil {
+		continuation, err = s.DispatchMission(request)
+		if err != nil {
+			if completed, readErr := s.Store.CoordinatorCompletedArtifactContinuation(grant, request); readErr == nil && completed != nil {
+				continuation, err = completed, nil
+			}
+		}
+	}
+	if err != nil {
+		result["continuation_status"] = "UNCONFIRMED"
+		return result, nil
+	}
+	if continuation["mission_state"] == core.MissionCompleted {
+		result["continuation_status"], result["mission_state"] = "MISSION_ALREADY_COMPLETED", core.MissionCompleted
+		return result, nil
+	}
+	result["continuation_status"], result["continuation"] = "RECORDED", continuation
+	return result, nil
 }

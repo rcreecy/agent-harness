@@ -1001,3 +1001,82 @@ func verifyProductiveArtifactAndDependency(t *testing.T, ctx context.Context, db
 	t.Logf("native MCP caller %s in the workspace delegated to coordinator %s verified revision %s with independent evidence %s and released dependent %s",
 		control.threadID, grant.SessionID, revision, verified.EvidenceID, dependentID)
 }
+
+func checkNativeArtifactContinuation(t *testing.T, ctx context.Context, socket, profile string, binding CoordinatorBinding, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, reviewer store.NativeWorkerReservation, revision, digest string,
+) {
+	t.Helper()
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	admitHandoff := func(dependencies []string) core.Task {
+		t.Helper()
+		_, task, err := db.AdmitCommittedArtifactTask(grant.ProjectID, grant.MissionID, "Verify pinned disposable artifact", core.RoleReviewer,
+			productiveArtifactPath, digest, dependencies)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	first := admitHandoff(nil)
+	next := admitHandoff([]string{first.ID})
+	handoff := func(task core.Task, assignment core.Assignment, outbox, queue string) map[string]any {
+		t.Helper()
+		state, err := db.StatusForProject(task.ID, grant.ProjectID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		assignment.Generation, _ = state["generation"].(int)
+		if _, err := db.AcknowledgeDirectiveDelivery(grant.ProjectID, task.ID, assignment.ID, assignment.Generation,
+			reviewer.NativeSessionID, outbox, queue, "sha256:fixture", "fixture-ack-"+task.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.CheckpointForSession(grant.ProjectID, assignment, "fixture handoff"); err != nil {
+			t.Fatal(err)
+		}
+		state, err = db.StatusForProject(task.ID, grant.ProjectID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return map[string]any{"task_id": task.ID, "expected_version": state["version"], "revision": revision}
+	}
+	a, outbox, _, err := db.ClaimAndQueueDelegatedTaskDirective(grant, first.ID, reviewer.NativeSessionID, first.Version, "fixture-initial-assignment")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetOutboxSubmittedUnknown(outbox, "fixture-initial-queue"); err != nil {
+		t.Fatal(err)
+	}
+	args := handoff(first, a, outbox, "fixture-initial-queue")
+	const operation = "coordinator_verify_and_continue"
+	var response struct {
+		Acceptance   map[string]any `json:"acceptance"`
+		Continuation map[string]any `json:"continuation"`
+		Status       string         `json:"continuation_status"`
+	}
+	if err := callProductiveCoordinator(ctx, control, operation, args, &response); err != nil ||
+		response.Status != "RECORDED" || response.Acceptance["revision"] != revision || response.Acceptance["state"] != core.Accepted {
+		t.Fatalf("verification and continuation did not reach the successor: %+v, %v", response, err)
+	}
+	b, nextOutbox, queue := productiveTaskDispatch(t, response.Continuation, next.ID, reviewer.NativeSessionID)
+	fresh := connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), true)
+	initial := store.Marshal(response)
+	if err := callProductiveCoordinator(ctx, fresh, operation, args, &response); err != nil || store.Marshal(response) != initial {
+		t.Fatalf("fresh coordinator replay changed verification or queue result: %+v, %v", response, err)
+	}
+	var terminal map[string]any
+	terminalArgs := handoff(next, b, nextOutbox, queue)
+	if err := callProductiveCoordinator(ctx, fresh, operation, terminalArgs, &terminal); err != nil ||
+		!strings.Contains(store.Marshal(terminal), `"action":"COMPLETE"`) {
+		t.Fatalf("last accepted task did not reconcile to mission completion: %+v, %v", terminal, err)
+	}
+	var terminalReplay map[string]any
+	if err := callProductiveCoordinator(ctx, fresh, operation, terminalArgs, &terminalReplay); err != nil ||
+		store.Marshal(terminalReplay) != store.Marshal(terminal) {
+		t.Fatalf("completed mission lost exact continuation readback: %+v, %v", terminalReplay, err)
+	}
+	t.Logf("native MCP verified %s and queued one successor %s as %s; fresh connection replayed the same receipt, then final verification reached COMPLETE",
+		first.ID, next.ID, queue)
+}

@@ -47,6 +47,8 @@ For the isolated writer, add `--allow-writer-interruption` to its writable runti
 
 For an existing mission with operator-admitted `COMMITTED_ARTIFACT` tasks, add `--artifact-git <approved-absolute-git-path>` when enabling its grant. `coordinator_context` reports pending handoffs with their task IDs and current versions. `coordinator_verify_artifact` checks the current handoff against its pinned policy. It records the current Git HEAD, or checks an exact revision if supplied. The tool has no inputs for changing Git, the artifact path, or the expected digest.
 
+When both artifact verification and native dispatch are delegated, `coordinator_verify_and_continue` verifies the handoff, then reconciles the mission once. It reports acceptance separately from the continuation outcome. A queue receipt leaves delivery unconfirmed until the worker acknowledges it. Repeat the same handoff version and revision under the same grant after a lost reply.
+
 Run `coordinator status --project-root <project-root>` during maintenance to read the current grant version. Approving a replacement retires the old coordinator's enrollment and revokes its grant. Stop any recurring wake and reconcile recorded canaries before replacement. Read the new grant version after approval and grant the replacement access to the existing mission. Use its returned workspace for a fresh chat. Repeat native activation checks for the replacement before enabling dispatch.
 
 An unfinished unused-writer archive can be recovered before enabling dispatch. With an operator-granted archive recovery workspace, use `coordinator_context` to discover the recorded reservation and ask the coordinator to verify its native archive. A verified archive releases the checkout. Unconfirmed readback leaves it fenced. [Writer recovery procedure](OPERATIONS.md#reconcile-and-resume-an-activated-instance)
@@ -119,6 +121,7 @@ requires intervention and what evidence would resolve the gap.
 - “Interrupt the reviewer working on build verification. Tell me whether Codex stopped the turn and who still owns the assignment.” This requires the interruption opt-in and a paused or absent native Goal.
 - “Stop the writer’s current turn. Report whether Codex confirmed the interruption and what remains assigned.” This requires the writer interruption opt-in.
 - “Verify the handed-off committed artifact against its pinned policy. Report the observed revision and whether dependent work is ready.” This requires the artifact verification grant for the current mission.
+- “Verify the handed-off artifact and continue the mission once if authorized. Report the acceptance evidence and the dispatch result separately.”
 - “Reconcile the mission once and tell me which eligible task was submitted, if any.”
 - “Check the failed submission and retry it once if Codex never started the queue process.” The same-assignment retry requires the exact recorded pre-launch failure and a current bound native dispatch grant.
 - “I’m replacing the coordinator. Reconstruct our progress from Agent Harness and tell me what you can confirm.”

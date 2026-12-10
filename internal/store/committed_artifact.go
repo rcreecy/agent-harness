@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -49,6 +50,106 @@ type CommittedArtifactObservation struct {
 type CommittedArtifactHandoff struct {
 	TaskID  string `json:"task_id"`
 	Version int    `json:"expected_version"`
+}
+
+// CoordinatorAcceptedArtifact reads the exact acceptance after a completed
+// verification, including when the original MCP reply was lost. The version
+// is the original handoff version, and no Git or native runtime is called.
+func (s *Store) CoordinatorAcceptedArtifact(grant CoordinatorGrant, taskID string, version int, revision string) (map[string]any, error) {
+	if err := validateCoordinatorIdentifier("task", taskID); err != nil {
+		return nil, err
+	}
+	if version < 1 || (revision != "" && !reviewRevisionPattern.MatchString(revision)) {
+		return nil, errors.New("artifact continuation requires the handoff version and an optional full Git revision")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+		return nil, err
+	}
+	if grant.ArtifactGitExecutable == "" {
+		return nil, errors.New("committed artifact verification is unavailable on this grant")
+	}
+	var generation, acceptedVersion int
+	var state string
+	err = tx.QueryRowContext(ctx, `SELECT t.generation,t.version,t.state FROM tasks t JOIN missions m ON m.id=t.mission_id
+		WHERE t.id=? AND m.project_id=? AND m.id=? AND t.required_gate=?`,
+		taskID, grant.ProjectID, grant.MissionID, CommittedArtifactGate).Scan(&generation, &acceptedVersion, &state)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, errors.New("no committed artifact task in the granted mission matches the request")
+	}
+	if err != nil {
+		return nil, err
+	}
+	if state != core.Accepted {
+		return nil, nil
+	}
+	if acceptedVersion-1 != version {
+		return nil, core.ErrStaleVersion
+	}
+	acceptance, err := readTaskAcceptance(tx, taskID, generation, CommittedArtifactGate)
+	if err != nil {
+		return nil, err
+	}
+	if acceptance.Status != "RECORDED" || (revision != "" && acceptance.Revision != revision) {
+		return nil, errors.New("recorded artifact acceptance does not match the exact handoff and revision")
+	}
+	var requested bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM committed_artifact_continuations c
+		WHERE c.task_id=? AND c.evidence_id=? AND c.coordinator_session_id=? AND c.grant_version=?)`,
+		taskID, acceptance.EvidenceID, grant.SessionID, grant.Version).Scan(&requested); err != nil {
+		return nil, err
+	}
+	if !requested {
+		return nil, errors.New("the recorded artifact was accepted without continuation authority under this grant")
+	}
+	return map[string]any{"task_id": taskID, "state": core.Accepted, "evidence_id": acceptance.EvidenceID,
+		"revision": acceptance.Revision, "assurance": acceptance.Assurance}, nil
+}
+
+// CoordinatorCompletedArtifactContinuation recovers a recorded decision on
+// a completed mission, where the regular actuator no longer accepts requests.
+func (s *Store) CoordinatorCompletedArtifactContinuation(grant CoordinatorGrant, requestID string) (map[string]any, error) {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	mission, err := requireCoordinatorGrantBinding(tx, grant)
+	if err != nil || mission.status != core.MissionCompleted {
+		return nil, err
+	}
+	var raw string
+	err = tx.QueryRow(`SELECT response FROM idempotency WHERE scope=? AND request_id=? AND payload_hash=?
+		AND length(CAST(response AS BLOB))<=16384`, "mission_continue/"+grant.MissionID, requestID,
+		hashMissionContinuation(grant.ProjectID, grant.MissionID)).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return map[string]any{"mission_state": core.MissionCompleted}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var decision map[string]any
+	if json.Unmarshal([]byte(raw), &decision) != nil || decision["project_id"] != grant.ProjectID ||
+		decision["mission_id"] != grant.MissionID || decision["coordinator_session"] != grant.SessionID {
+		return nil, errors.New("recorded artifact continuation could not be verified")
+	}
+	if decision["action"] == "DISPATCH" && decision["dispatch"] == nil {
+		found, err := recoverMissionDispatch(tx, grant.ProjectID, MissionDispatch{
+			MissionID: grant.MissionID, RequestID: requestID, Coordinator: grant.SessionID,
+		})
+		if err != nil || found == nil {
+			return nil, errors.New("completed mission has an unconfirmed artifact dispatch")
+		}
+		decision["dispatch"] = map[string]any{"project_id": grant.ProjectID, "mission_id": grant.MissionID,
+			"limit": 1, "considered": 1, "results": []map[string]any{found}}
+	}
+	return map[string]any{"ok": true, "operation": "mission_continue", "decision": decision}, nil
 }
 
 const committedArtifactHandoffBinding = `
@@ -212,16 +313,20 @@ func readCommittedArtifactTarget(tx *sql.Tx, projectID, missionID, taskID string
 // dependents in one transaction. confirmHead must verify that the observed
 // revision is still HEAD before the transaction commits.
 func (s *Store) AcceptCommittedArtifact(target CommittedArtifactVerificationTarget, observation CommittedArtifactObservation, confirmHead func() error) (string, error) {
-	return s.acceptCommittedArtifact(nil, target, observation, confirmHead)
+	return s.acceptCommittedArtifact(nil, target, observation, confirmHead, false)
 }
 
 // CoordinatorAcceptCommittedArtifact rechecks delegated verification authority
 // and the exact handoff in the transaction that commits the observation.
 func (s *Store) CoordinatorAcceptCommittedArtifact(grant CoordinatorGrant, target CommittedArtifactVerificationTarget, observation CommittedArtifactObservation, confirmHead func() error) (string, error) {
-	return s.acceptCommittedArtifact(&grant, target, observation, confirmHead)
+	return s.acceptCommittedArtifact(&grant, target, observation, confirmHead, false)
 }
 
-func (s *Store) acceptCommittedArtifact(grant *CoordinatorGrant, target CommittedArtifactVerificationTarget, observation CommittedArtifactObservation, confirmHead func() error) (string, error) {
+func (s *Store) CoordinatorAcceptArtifactForContinuation(grant CoordinatorGrant, target CommittedArtifactVerificationTarget, observation CommittedArtifactObservation, confirmHead func() error) (string, error) {
+	return s.acceptCommittedArtifact(&grant, target, observation, confirmHead, true)
+}
+
+func (s *Store) acceptCommittedArtifact(grant *CoordinatorGrant, target CommittedArtifactVerificationTarget, observation CommittedArtifactObservation, confirmHead func() error, continuation bool) (string, error) {
 	if target.Version < 1 || confirmHead == nil || !reviewRevisionPattern.MatchString(observation.Revision) ||
 		!reviewDigestPattern.MatchString(observation.SHA256) || observation.Size < 0 || observation.Size > MaxArtifactBytes {
 		return "", errors.New("committed artifact acceptance requires a bounded Git observation, task version, and HEAD confirmation")
@@ -244,6 +349,11 @@ func (s *Store) acceptCommittedArtifact(grant *CoordinatorGrant, target Committe
 		}
 		if target.ProjectID != grant.ProjectID || target.MissionID != grant.MissionID {
 			return "", errors.New("committed artifact target is outside the granted mission")
+		}
+		if continuation {
+			if err := requireCoordinatorDispatch(tx, *grant, target.TaskID); err != nil {
+				return "", err
+			}
 		}
 		missionID = grant.MissionID
 	}
@@ -279,6 +389,12 @@ func (s *Store) acceptCommittedArtifact(grant *CoordinatorGrant, target Committe
 	}
 	if err := acceptAssignment(tx, &current.ProjectID, a, evidenceID, nil, "", true); err != nil {
 		return "", err
+	}
+	if continuation {
+		if _, err := tx.Exec(`INSERT INTO committed_artifact_continuations(task_id,evidence_id,coordinator_session_id,grant_version)
+			VALUES(?,?,?,?)`, current.TaskID, evidenceID, grant.SessionID, grant.Version); err != nil {
+			return "", err
+		}
 	}
 	if err := confirmHead(); err != nil {
 		return "", err
