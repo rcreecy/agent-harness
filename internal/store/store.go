@@ -900,6 +900,10 @@ INSERT OR IGNORE INTO runtime_state(key,value) VALUES('dispatch_mode','ENABLED')
 INSERT OR IGNORE INTO runtime_state(key,value) VALUES('generation','1');
 CREATE TABLE IF NOT EXISTS artifact_manifest (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT, relative_path TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL, UNIQUE(project_id,relative_path));
 CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, kind TEXT NOT NULL, task_id TEXT, assignment_id TEXT, generation INTEGER, payload TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS workspace_history_events ON events(
+  CASE WHEN json_valid(payload) THEN coalesce(json_extract(payload,'$.workspace_id'),json_extract(payload,'$.result.workspace_id')) END,
+  created_at DESC,id DESC)
+WHERE kind IN ('WORKSPACE_TRANSITION','WORKSPACE_RESERVED','WORKSPACE_RETENTION_CHANGED');
 CREATE INDEX IF NOT EXISTS task_acceptance_events ON events(task_id,generation,kind,assignment_id)
   WHERE kind='TASK_ACCEPTED' OR kind='REVIEW_ATTESTED';
 CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);

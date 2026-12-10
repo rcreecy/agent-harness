@@ -371,6 +371,14 @@ func checkUnusedWorktreeCleanupThroughMCP(t *testing.T, ctx context.Context, con
 			t.Fatalf("removed workspace resource still exists: %s, %v", path, err)
 		}
 	}
+	var history store.WorkspaceHistory
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_history", map[string]string{"workspace_id": w.ID}, &history); err != nil ||
+		history.State != "REMOVED" || history.Attempts != 1 || len(history.Events) != 7 || history.Events[0].To != "REMOVED" ||
+		history.Events[0].CleanupAttempts == nil || *history.Events[0].CleanupAttempts != 1 ||
+		history.Events[3].Pinned == nil || !*history.Events[3].Pinned {
+		t.Fatalf("removed worktree history = %+v, %v", history, err)
+	}
+	t.Logf("MCP read %d retained events after removal of worktree %s", len(history.Events), w.ID)
 	t.Logf("MCP retired unused worktree %s with one attempt and verified both directory and Git registration absence", w.ID)
 }
 

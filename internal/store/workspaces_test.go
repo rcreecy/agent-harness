@@ -71,6 +71,13 @@ func TestCoordinatorWorktreeReservationIsScopedReplayableAndBounded(t *testing.T
 	if replay, err := f.db.CoordinatorReserveWorktree(current, lane.ID, "repo", request); err != nil || replay != w {
 		t.Fatalf("replacement replay = %+v, %v", replay, err)
 	}
+	if _, err := f.db.db.Exec(`UPDATE events SET payload=json_remove(payload,'$.result.project_id')
+		WHERE kind='WORKSPACE_RESERVED' AND json_extract(payload,'$.result.workspace_id')=?`, w.ID); err != nil {
+		t.Fatal(err)
+	}
+	if history, err := f.db.CoordinatorWorkspaceHistory(current, w.ID); err != nil || len(history.Events) != 1 || history.Events[0].Kind != "WORKSPACE_RESERVED" {
+		t.Fatalf("legacy delegated workspace history = %+v, %v", history, err)
+	}
 }
 
 func TestCoordinatorWorkspaceInventorySurvivesMissionCompletion(t *testing.T) {
@@ -175,6 +182,31 @@ func TestWorkspaceRetentionFencesCleanupAcrossReopen(t *testing.T) {
 	}
 	if _, err := reopened.CoordinatorSetWorkspaceRetention(cleanup, pending.ID, pending.Version, true); err == nil {
 		t.Fatal("retention pin accepted after a cleanup attempt began")
+	}
+	removed, err := reopened.TransitionWorkspace(pending, "REMOVED", pending.AdminID, "absence observed")
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := reopened.CoordinatorWorkspaceHistory(cleanup, removed.ID)
+	if err != nil || history.State != "REMOVED" || history.Attempts != 1 || len(history.Events) != 6 || history.Truncated ||
+		history.Events[0].To != "REMOVED" || history.Events[0].Reason != "absence observed" || history.Events[0].CleanupAttempts == nil ||
+		*history.Events[0].CleanupAttempts != 1 || history.Events[3].Pinned == nil || !*history.Events[3].Pinned {
+		t.Fatalf("removed workspace history = %+v, %v", history, err)
+	}
+	if _, err := reopened.CoordinatorWorkspaceHistory(grant, removed.ID); err == nil {
+		t.Fatal("displaced grant read removed workspace history")
+	}
+	if _, err := reopened.db.Exec(`INSERT INTO events(id,kind,payload,created_at) VALUES('malformed-history-fixture','WORKSPACE_TRANSITION','{','2026-12-09T00:00:00Z')`); err != nil {
+		t.Fatalf("malformed legacy payload could not coexist with the history index: %v", err)
+	}
+	for i := 0; i < 16; i++ {
+		if _, err := reopened.db.Exec(`INSERT INTO events(id,kind,payload,created_at) VALUES(?,'WORKSPACE_TRANSITION',?,'2026-12-09T00:00:00Z')`,
+			core.NewID(), Marshal(map[string]string{"project_id": removed.ProjectID, "workspace_id": removed.ID, "from": "READY", "to": "CLEANUP_PENDING"})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if history, err := reopened.CoordinatorWorkspaceHistory(cleanup, removed.ID); err != nil || !history.Truncated || len(history.Events) != 16 {
+		t.Fatalf("history did not enforce its recent event bound: %+v, %v", history, err)
 	}
 }
 

@@ -31,6 +31,10 @@ func (s *Server) coordinatorTools() []interface{} {
 		"inputSchema": objectSchemaRequired(map[string]string{}),
 	})
 	available = append(available, map[string]interface{}{
+		"name": "coordinator_workspace_history", "description": "Read recent recorded retention, provisioning and cleanup events for one workspace in the delegated mission, including removed workspaces.",
+		"inputSchema": objectSchemaRequired(map[string]string{"workspace_id": "string"}, "workspace_id"),
+	})
+	available = append(available, map[string]interface{}{
 		"name": "coordinator_integration_candidates", "description": "Read recent integration candidates and historical dispositions in the delegated mission. Target freshness is unobserved by this inventory.",
 		"inputSchema": objectSchemaRequired(map[string]string{}),
 	})
@@ -400,6 +404,18 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			}
 			result = response
 		}
+	case "coordinator_workspace_history":
+		var args struct {
+			WorkspaceID string `json:"workspace_id"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.WorkspaceID == "" {
+			return nil, errors.New("workspace history requires the workspace ID")
+		}
+		history, err := s.Store.CoordinatorWorkspaceHistory(grant, args.WorkspaceID)
+		if err != nil {
+			return nil, err
+		}
+		result = history
 	case "coordinator_workspace_set_retention":
 		if !grant.AllowWorkspaceCleanup || s.CleanupWorkspace == nil {
 			return nil, errors.New("workspace retention is unavailable on this coordinator connection")

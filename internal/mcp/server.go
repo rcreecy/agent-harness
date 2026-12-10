@@ -200,7 +200,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			"coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock", "coordinator_reconcile", "coordinator_fill_capacity", "coordinator_provision_reviewer", "coordinator_provision_implementation",
 			"coordinator_workstreams", "coordinator_workstream_create", "coordinator_workstream_set_hold", "coordinator_worker_status", "coordinator_retry_prelaunch", "coordinator_provision_workspace_writer", "coordinator_workspace_prepare",
 			"coordinator_worker_dispatch_hold", "coordinator_set_worker_dispatch_hold", "coordinator_verify_artifact", "coordinator_verify_and_continue", "coordinator_set_mission_paused",
-			"coordinator_retire_reviewer", "coordinator_interrupt_reviewer", "coordinator_interrupt_writer", "coordinator_retire_unused_writer", "coordinator_pause_managed_writer_goal", "coordinator_workspace_cleanup_preview", "coordinator_workspace_cleanup", "coordinator_workspace_set_retention", "coordinator_retire_completed_managed_writer":
+			"coordinator_retire_reviewer", "coordinator_interrupt_reviewer", "coordinator_interrupt_writer", "coordinator_retire_unused_writer", "coordinator_pause_managed_writer_goal", "coordinator_workspace_cleanup_preview", "coordinator_workspace_cleanup", "coordinator_workspace_set_retention", "coordinator_workspace_history", "coordinator_retire_completed_managed_writer":
 			return s.callCoordinatorTool(p.Name, argsRaw)
 		}
 		if s.Coordinator != nil && !coordinatorReadTool(p.Name) {

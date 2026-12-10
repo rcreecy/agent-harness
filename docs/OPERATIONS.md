@@ -105,6 +105,9 @@ Before removal starts, ask the coordinator to retain or release a workspace.
 version. `coordinator_context` reports pins, and the preview returns
 `RETENTION_PINNED` for a pinned workspace. Releasing a pin makes the workspace
 subject to the ordinary cleanup checks. It does not initiate removal.
+Use `coordinator_workspace_history` with the workspace ID to read recent
+provisioning, retention and cleanup records, including after removal. The
+tool returns up to 16 recorded events and identifies a truncated result.
 
 To preserve an exact committed deliverable in a retained disposable worktree, use `workspace preserve-candidate` with the observed detached HEAD and custody confirmation. The resulting local ref keeps the commit reachable even if its checkout disappears. The ref covers committed content. Use the workspace preview and keep changed worktrees for separate preservation and integration. [Git update-ref](https://git-scm.com/docs/git-update-ref)
 

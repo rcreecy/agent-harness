@@ -733,3 +733,7 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - The cleanup-delegated coordinator can pin or release an exact workspace before cleanup starts. The pin is versioned, audited, visible in inventory and cleanup preview, and fenced in SQLite. CLI and MCP cleanup both honor it. Regular retention expiry and scheduled maintenance remain open.
 - NC-72 exercised pin, denied cleanup, explicit release and confirmed removal through installed Codex MCP. Regression reopened the database, rejected stale versions, direct cleanup transitions and changes after cleanup began. The 100-worktree regression with the stronger blob checks completed in 2m36.208s with zero managed residuals and an untouched unrelated checkout. It used pristine worktrees. [NC-72](WORKSPACE-RECONCILIATION.md#nc-72--durable-worktree-retention-pin)
+
+### Retained workspace history
+
+- The coordinator can read up to 16 provisioning, pin and cleanup events for an exact workspace, including after removal. New transition events record the version, attempts and retry deadline. Old events retain their available fields. A scope check uses the current grant and the workspace's durable mission. NC-73 observed all seven events for one removed worktree through installed App Server MCP. [NC-73](WORKSPACE-RECONCILIATION.md#nc-73--removed-workspace-history)

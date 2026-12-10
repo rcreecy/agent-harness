@@ -156,6 +156,8 @@ The full source-backed design review is in [RESEARCH-REVIEW.md](../RESEARCH-REVI
 
 | R-089 | 2026-12-09 | AH-022/V-CLEANUP-01/05 | Can scoped retention preserve work independently of model memory? | Retention reopen and legacy-schema store tests, anonymous App Server probe and pristine Git endurance | A pin survived reopening and fenced removal. Explicit release restored ordinary checks. Completed 100 pristine Git cycles with zero managed residuals. | Installed unsigned Codex, real Git and SQLite | VERIFIED for explicit pin and release | Endurance used pristine worktrees. Time-based retention and productive cleanup remain open. | Exercise accepted deliverables and scheduled maintenance. [NC-72](WORKSPACE-RECONCILIATION.md#nc-72--durable-worktree-retention-pin) |
 
+| R-090 | 2026-12-09 | AH-022/V-CLEANUP-02 | Can a coordinator recover the reason and attempt history after a worktree is gone? | Exact scoped history read in the installed App Server and reopened SQLite regression | Seven retained events after confirmed removal, including retention and the single cleanup attempt. A replacement grant read a legacy reservation. | Installed unsigned Codex, real Git and SQLite | VERIFIED for bounded exact history | The response contains up to 16 recorded events and no live Git or runtime observation. | Exercise history in productive Desktop recovery. [NC-73](WORKSPACE-RECONCILIATION.md#nc-73--removed-workspace-history) |
+
 ## Entry format
 
 `ID | date | requirement/test ID | question | source/version or command | observed result | classification (documented/observed/inferred/fixture) | capability disposition | limitations | next action`

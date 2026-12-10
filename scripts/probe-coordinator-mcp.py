@@ -19,6 +19,7 @@ DELEGATED = {
     "coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock",
     "coordinator_workstreams", "coordinator_workstream_create", "coordinator_workstream_set_hold",
     "coordinator_integration_candidates",
+    "coordinator_workspace_history",
 }
 READ_TOOLS = {"project_status", "status_get", "task_get", "knowledge_query"}
 

@@ -128,7 +128,7 @@ func (s *Store) CoordinatorReserveWorktree(grant CoordinatorGrant, workstream, r
 		return Workspace{}, err
 	}
 	if err := insertMissionEvent(tx, mission.MissionID, "WORKSPACE_RESERVED", map[string]any{
-		"workspace_id": w.ID, "workstream_id": workstream, "grant_version": grant.Version, "request_id": request,
+		"project_id": mission.ProjectID, "workspace_id": w.ID, "workstream_id": workstream, "grant_version": grant.Version, "request_id": request,
 	}); err != nil {
 		return Workspace{}, err
 	}
@@ -215,11 +215,7 @@ func (s *Store) CoordinatorWorkspaceCleanup(grant CoordinatorGrant, id string) (
 	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
 		return Workspace{}, "", WorkspaceArtifactCapture{}, err
 	}
-	w, err := scanWorkspace(tx.QueryRow("SELECT "+s.workspaceReadColumns()+" FROM workspaces WHERE id=? AND project_id=? AND mission_id=?",
-		id, grant.ProjectID, grant.MissionID))
-	if errors.Is(err, sql.ErrNoRows) {
-		return Workspace{}, "", WorkspaceArtifactCapture{}, errors.New("workspace is not recorded in the delegated mission")
-	}
+	w, err := readScopedWorkspace(tx, s.workspaceReadColumns(), grant, id)
 	if err != nil {
 		return Workspace{}, "", WorkspaceArtifactCapture{}, err
 	}
@@ -232,6 +228,15 @@ func (s *Store) CoordinatorWorkspaceCleanup(grant CoordinatorGrant, id string) (
 		}
 	}
 	return w, obligation, capture, err
+}
+
+func readScopedWorkspace(tx *sql.Tx, columns string, grant CoordinatorGrant, id string) (Workspace, error) {
+	w, err := scanWorkspace(tx.QueryRow(`SELECT `+columns+` FROM workspaces WHERE id=? AND project_id=? AND mission_id=?`,
+		id, grant.ProjectID, grant.MissionID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Workspace{}, errors.New("workspace is not recorded in the delegated mission")
+	}
+	return w, err
 }
 
 func (s *Store) WorkspaceCleanupObligation(w Workspace) (string, error) {
@@ -257,11 +262,7 @@ func (s *Store) CoordinatorSetWorkspaceRetention(grant CoordinatorGrant, id stri
 		if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
 			return err
 		}
-		w, err := scanWorkspace(tx.QueryRow(`SELECT `+workspaceColumns+` FROM workspaces WHERE id=? AND project_id=? AND mission_id=?`,
-			id, grant.ProjectID, grant.MissionID))
-		if errors.Is(err, sql.ErrNoRows) {
-			return errors.New("workspace is not recorded in the delegated mission")
-		}
+		w, err := readScopedWorkspace(tx, workspaceColumns, grant, id)
 		if err != nil {
 			return err
 		}
@@ -435,7 +436,8 @@ func (s *Store) transitionWorkspace(w Workspace, state, admin, reason string, ca
 		return Workspace{}, core.ErrStaleVersion
 	}
 	if _, err := tx.Exec(`INSERT INTO events(id,kind,payload,created_at) VALUES(?,'WORKSPACE_TRANSITION',?,?)`, core.NewID(),
-		Marshal(map[string]string{"project_id": w.ProjectID, "workspace_id": w.ID, "from": w.State, "to": state, "reason": reason}), now); err != nil {
+		Marshal(map[string]any{"project_id": w.ProjectID, "workspace_id": w.ID, "from": w.State, "to": state, "reason": reason,
+			"version": w.Version + 1, "cleanup_attempts": attempts, "retry_at": retry}), now); err != nil {
 		return Workspace{}, err
 	}
 	if err := tx.Commit(); err != nil {
