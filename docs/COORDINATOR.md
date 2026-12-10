@@ -84,6 +84,8 @@ their original IDs. Report delivery uncertainty and preserve existing owners.
 If coordinator_context lists pending_artifact_continuations, use its task ID,
 handoff version and Git revision to repeat coordinator_verify_and_continue.
 These requests already have recorded acceptance under the current grant.
+For an entry with integration_candidate_id, repeat
+coordinator_integration_accept_and_continue with that ID and exact revision.
 Read worker_interruptions for unresolved interruption attempts or observed
 interruptions with an assignment still owned. Report the recorded turn,
 current enrollment, task ownership and delivery separately. Task ownership
@@ -123,6 +125,10 @@ any remaining approval or reconciliation before promotion.
 After operator promotion, use coordinator_integration_accept if acceptance
 is delegated and the candidate contains the two captured handoffs. Report
 both evidence IDs and eligible dependents.
+Use coordinator_integration_accept_and_continue when the operator wants
+eligible native successors dispatched in the same operation and managed
+continuation is delegated. Report the recorded queue state separately from
+the accepted work.
 Begin with a concise status and continue only through supported, authorized
 operations. If a necessary operation is unavailable, report which action
 requires intervention and what evidence would resolve the gap.

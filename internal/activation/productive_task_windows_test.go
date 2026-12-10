@@ -117,6 +117,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			"AGENT_HARNESS_MXC_RETIREMENT_PROBE="+os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE"),
 			"AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE="+os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE"),
 			"AGENT_HARNESS_MXC_CAPTURE_REPLACEMENT_PROBE="+os.Getenv("AGENT_HARNESS_MXC_CAPTURE_REPLACEMENT_PROBE"),
+			"AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE="+os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE"),
 			"AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE="+os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE"),
 			productiveTaskWriter+"="+os.Getenv(productiveTaskWriter),
 			"AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE="+profile,
@@ -369,6 +370,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		return
 	}
 	if os.Getenv(productiveTaskRecovery) == "workspace-writers" {
+		if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "1" {
+			checkNativeIntegrationContinuation(t, ctx, harness, artifactGit, binding, grant, control, artifactRevision)
+			return
+		}
 		checkNativeCoordinatorWorkspaceWriters(t, ctx, harness, artifactGit, binding, grant, control, artifactRevision)
 		return
 	}

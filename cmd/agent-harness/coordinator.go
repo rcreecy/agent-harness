@@ -274,8 +274,8 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		}
 		if grant.IntegrationTarget != "" {
 			if grant.AllowIntegrationAccept {
-				server.AcceptIntegration = func(id, revision string) (store.IntegrationAcceptance, error) {
-					return acceptCoordinatorIntegration(db, binding, grant, id, revision)
+				server.AcceptIntegration = func(id, revision string, continueAfter bool) (store.IntegrationAcceptance, error) {
+					return acceptCoordinatorIntegration(db, binding, grant, id, revision, continueAfter)
 				}
 			}
 			server.ObserveIntegrationInputs = func() (map[string]any, error) {
@@ -388,6 +388,9 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			return activation.FillDelegatedCapacity(binding, grant, requestID, limit)
 		}
 		server.FillAcceptedCapacity = func(evidenceID string, limit int) (store.MissionDispatchBatch, error) {
+			if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+				return store.MissionDispatchBatch{}, err
+			}
 			return activation.FillAcceptedArtifactCapacity(binding, grant, evidenceID, limit)
 		}
 	}

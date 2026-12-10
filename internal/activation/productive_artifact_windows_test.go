@@ -1048,6 +1048,9 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	}
 	if workspaceWriters {
 		args = append(args, "--workspace-writers", "--allow-managed-goal-pause")
+		if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "1" {
+			args = append(args, "--integration-target", "refs/heads/agent-harness/integration-continuation", "--allow-integration-acceptance")
+		}
 		if os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE") == "1" {
 			for i := range args {
 				if args[i] == "--max-concurrency" {

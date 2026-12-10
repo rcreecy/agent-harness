@@ -818,6 +818,7 @@ CREATE TABLE IF NOT EXISTS integration_acceptances (
   left_evidence TEXT NOT NULL REFERENCES evidence(id), right_evidence TEXT NOT NULL REFERENCES evidence(id),
   verification_evidence TEXT NOT NULL, created_at TEXT NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS integration_acceptances_by_right_evidence ON integration_acceptances(right_evidence);
 CREATE TABLE IF NOT EXISTS integration_check_evidence (
   candidate_id TEXT PRIMARY KEY REFERENCES integration_candidates(id), id TEXT NOT NULL UNIQUE,
   candidate_revision TEXT NOT NULL, recipe_sha256 TEXT NOT NULL, executable_sha256 TEXT NOT NULL,

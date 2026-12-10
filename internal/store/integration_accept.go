@@ -15,6 +15,45 @@ type IntegrationAcceptance struct {
 	VerificationEvidence string `json:"integration_verification_evidence"`
 }
 
+// CoordinatorIntegrationContinuation returns the capacity reserved atomically
+// with this acceptance under the current grant. Historical acceptance remains
+// readable after replacement; its continuation authority does not transfer.
+func (s *Store) CoordinatorIntegrationContinuation(grant CoordinatorGrant, id, revision string) (int, string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, "", err
+	}
+	defer tx.Rollback()
+	c, err := integrationAcceptanceCandidate(tx, grant, id, revision)
+	if err != nil {
+		return 0, "", err
+	}
+	accepted, err := readIntegrationAcceptance(tx, c)
+	if err != nil {
+		return 0, "", err
+	}
+	var capacity int
+	var version int
+	var session string
+	err = tx.QueryRow(`SELECT c.capacity_limit,c.grant_version,c.coordinator_session_id FROM committed_artifact_continuations c
+		JOIN committed_artifact_verifications v ON v.task_id=c.task_id AND v.evidence_id=c.evidence_id
+		JOIN tasks t ON t.id=c.task_id WHERE t.mission_id=? AND t.state='ACCEPTED' AND v.revision=?
+		AND c.evidence_id=? AND c.request_id=?`, c.MissionID, c.Revision, accepted.RightEvidence, ArtifactCapacityRequestID(accepted.RightEvidence)).Scan(&capacity, &version, &session)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "NO_RESERVED_CONTINUATION", nil
+	}
+	if err != nil {
+		return 0, "", err
+	}
+	if version != grant.Version || session != grant.SessionID {
+		return 0, "CONTINUATION_BOUND_TO_PRIOR_GRANT", nil
+	}
+	if !grant.WorkspaceWriters || capacity < 1 || capacity > grant.MaxConcurrency {
+		return 0, "", errors.New("recorded integration continuation exceeds the current grant")
+	}
+	return capacity, "", nil
+}
+
 func readIntegrationAcceptance(tx *sql.Tx, c IntegrationCandidate) (IntegrationAcceptance, error) {
 	result := IntegrationAcceptance{CandidateID: c.ID, Revision: c.Revision}
 	err := tx.QueryRow(`SELECT left_evidence,right_evidence,verification_evidence FROM integration_acceptances WHERE candidate_id=?`, c.ID).
@@ -95,7 +134,7 @@ func (s *Store) CoordinatorIntegratedArtifactInputs(grant CoordinatorGrant, c In
 // AcceptCoordinatorIntegratedArtifacts updates both task gates and creates
 // one durable linkage to the verified, operator-promoted combined revision.
 func (s *Store) AcceptCoordinatorIntegratedArtifacts(grant CoordinatorGrant, c IntegrationCandidate,
-	observations [2]CommittedArtifactObservation, confirmTarget func() error) (IntegrationAcceptance, error) {
+	observations [2]CommittedArtifactObservation, confirmTarget func() error, continueAfter bool) (IntegrationAcceptance, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -112,6 +151,14 @@ func (s *Store) AcceptCoordinatorIntegratedArtifacts(grant CoordinatorGrant, c I
 	}
 	if err := requireIntegrationPreparation(tx, grant, c); err != nil {
 		return IntegrationAcceptance{}, err
+	}
+	if continueAfter {
+		if !grant.WorkspaceWriters || grant.NativeSocket == "" {
+			return IntegrationAcceptance{}, errors.New("integration continuation requires a managed native dispatch grant")
+		}
+		if err := requireCoordinatorDispatch(tx, grant, ""); err != nil {
+			return IntegrationAcceptance{}, err
+		}
 	}
 	if confirmTarget == nil {
 		return IntegrationAcceptance{}, errors.New("integration acceptance requires a Git target confirmation")
@@ -138,6 +185,11 @@ func (s *Store) AcceptCoordinatorIntegratedArtifacts(grant CoordinatorGrant, c I
 	if _, err := tx.Exec(`INSERT INTO integration_acceptances(candidate_id,left_evidence,right_evidence,verification_evidence,created_at)
 		VALUES(?,?,?,?,?)`, c.ID, evidence[0], evidence[1], c.Evidence, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return IntegrationAcceptance{}, err
+	}
+	if continueAfter {
+		if err := recordArtifactContinuation(tx, grant, inputs[1].TaskID, evidence[1]); err != nil {
+			return IntegrationAcceptance{}, err
+		}
 	}
 	if err := insertMissionEvent(tx, c.MissionID, "INTEGRATION_ARTIFACTS_ACCEPTED", map[string]any{
 		"project_id": c.ProjectID, "candidate_id": c.ID, "candidate_revision": c.Revision, "verification_evidence": c.Evidence,

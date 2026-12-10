@@ -79,6 +79,9 @@ func TestCoordinatorAcceptsExactPromotedArtifactPair(t *testing.T) {
 		}
 	}
 	refuse("exact promoted candidate")
+	if out := coordinatorArtifactMCP(t, s, "tools/call", map[string]any{"name": "coordinator_integration_accept_and_continue", "arguments": args}); !strings.Contains(out, "requires a delegated managed native capacity route") {
+		t.Fatalf("acceptance-only grant exposed continuation: %s", out)
+	}
 	cli := func(op string, extras ...string) {
 		t.Helper()
 		if err := runIntegration(op, append([]string{"--project-root", f.repo, "--git", f.git, "--id", combined.ID,

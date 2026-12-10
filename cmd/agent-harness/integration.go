@@ -577,7 +577,7 @@ func checkIntegrationTargetUnattached(g committedArtifactGit, ref string) error 
 }
 
 func acceptCoordinatorIntegration(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant,
-	id, revision string) (store.IntegrationAcceptance, error) {
+	id, revision string, continueAfter bool) (store.IntegrationAcceptance, error) {
 	if !workspaceIDPattern.MatchString(id) || !artifactGitOID.MatchString(revision) {
 		return store.IntegrationAcceptance{}, errors.New("integration acceptance requires an exact candidate UUID and full revision")
 	}
@@ -637,11 +637,14 @@ func acceptCoordinatorIntegration(db *store.Store, binding activation.Coordinato
 						return err
 					}
 					return stillHeld()
-				})
+				}, continueAfter)
 				return err
 			})
 		})
 	})
+	if err == nil {
+		err = checkCoordinatorEffectBinding(binding, grant)
+	}
 	return result, err
 }
 

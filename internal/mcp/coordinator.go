@@ -59,6 +59,12 @@ func (s *Server) coordinatorTools() []interface{} {
 			"name": "coordinator_integration_accept", "description": "Verify both pinned handoff files in the exact operator-promoted revision, accept the matching tasks together and release eligible dependents. Can replay an existing acceptance after mission completion.",
 			"inputSchema": objectSchemaRequired(map[string]string{"candidate_id": "string", "candidate_revision": "string"}, "candidate_id", "candidate_revision"),
 		})
+		if s.Coordinator.WorkspaceWriters && s.FillAcceptedCapacity != nil {
+			available = append(available, map[string]interface{}{
+				"name": "coordinator_integration_accept_and_continue", "description": "Accept both captured artifacts after exact operator promotion and fill eligible managed native capacity. Replay the same inputs to recover an unfinished continuation.",
+				"inputSchema": objectSchemaRequired(map[string]string{"candidate_id": "string", "candidate_revision": "string"}, "candidate_id", "candidate_revision"),
+			})
+		}
 	}
 	if s.Coordinator.ArtifactGitExecutable != "" && s.PreviewWorkspaceCleanup != nil {
 		available = append(available, map[string]interface{}{
@@ -345,9 +351,13 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = check
-	case "coordinator_integration_accept":
+	case "coordinator_integration_accept", "coordinator_integration_accept_and_continue":
 		if !grant.AllowIntegrationAccept || s.AcceptIntegration == nil {
 			return nil, errors.New("integration acceptance is unavailable on this coordinator connection")
+		}
+		continueAfter := name == "coordinator_integration_accept_and_continue"
+		if continueAfter && (!grant.WorkspaceWriters || s.FillAcceptedCapacity == nil) {
+			return nil, errors.New("integration continuation requires a delegated managed native capacity route")
 		}
 		var args struct {
 			ID       string `json:"candidate_id"`
@@ -356,11 +366,24 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		if err := decoder.Decode(&args); err != nil || args.ID == "" || args.Revision == "" {
 			return nil, errors.New("integration acceptance requires the candidate ID and revision")
 		}
-		acceptance, err := s.AcceptIntegration(args.ID, args.Revision)
+		acceptance, err := s.AcceptIntegration(args.ID, args.Revision, continueAfter)
 		if err != nil {
 			return nil, err
 		}
 		result = acceptance
+		if continueAfter {
+			response := map[string]any{"acceptance": acceptance, "continuation_status": "UNCONFIRMED"}
+			capacity, disposition, err := s.Store.CoordinatorIntegrationContinuation(grant, args.ID, args.Revision)
+			if err == nil && capacity == 0 {
+				response["continuation_status"] = disposition
+			} else if err == nil {
+				response["continuation_request_id"] = store.ArtifactCapacityRequestID(acceptance.RightEvidence)
+				if batch, err := s.FillAcceptedCapacity(acceptance.RightEvidence, capacity); err == nil {
+					response["continuation_status"], response["capacity_batch"] = "RECORDED", batch
+				}
+			}
+			result = response
+		}
 	case "coordinator_workspace_cleanup":
 		if !grant.AllowWorkspaceCleanup || s.CleanupWorkspace == nil {
 			return nil, errors.New("workspace cleanup is unavailable on this coordinator connection")
@@ -447,6 +470,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"integration_inputs_available":         available && mission.MutationsAvailable && grant.IntegrationTarget != "" && s.ObserveIntegrationInputs != nil,
 			"integration_check_delegated":          available && mission.MutationsAvailable && grant.IntegrationRecipeSHA256 != "" && s.CheckIntegration != nil,
 			"integration_acceptance_delegated":     available && mission.MutationsAvailable && grant.AllowIntegrationAccept && s.AcceptIntegration != nil,
+			"integration_continuation_delegated":   available && mission.MutationsAvailable && grant.AllowIntegrationAccept && grant.WorkspaceWriters && s.AcceptIntegration != nil && s.FillAcceptedCapacity != nil,
 			"verify_and_continue_delegated":        artifactVerificationDelegated && dispatchDelegated && s.VerifyArtifactForContinuation != nil,
 		}
 		if available {

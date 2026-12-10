@@ -61,6 +61,7 @@ type PendingArtifactContinuation struct {
 	Revision      string `json:"revision"`
 	EvidenceID    string `json:"evidence_id"`
 	CapacityLimit int    `json:"capacity_limit,omitempty"`
+	IntegrationID string `json:"integration_candidate_id,omitempty"`
 }
 
 func ArtifactContinuationRequestID(evidenceID string) string {
@@ -134,9 +135,11 @@ func (s *Store) CoordinatorPendingArtifactContinuations(grant CoordinatorGrant) 
 	if grant.ArtifactGitExecutable == "" {
 		return nil, false, errors.New("artifact continuation discovery requires verification authority")
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT c.task_id,t.version-1,v.revision,c.evidence_id,c.capacity_limit FROM committed_artifact_continuations c
+	rows, err := tx.QueryContext(ctx, `SELECT c.task_id,t.version-1,v.revision,c.evidence_id,c.capacity_limit,COALESCE(i2.id,'') FROM committed_artifact_continuations c
 		JOIN committed_artifact_verifications v ON v.task_id=c.task_id AND v.evidence_id=c.evidence_id
 		JOIN tasks t ON t.id=c.task_id JOIN missions m ON m.id=t.mission_id
+		LEFT JOIN integration_acceptances ia ON ia.right_evidence=c.evidence_id
+		LEFT JOIN integration_candidates i2 ON i2.id=ia.candidate_id AND i2.project_id=m.project_id AND i2.mission_id=m.id
 		WHERE m.project_id=?1 AND m.id=?2 AND c.coordinator_session_id=?3 AND c.grant_version=?4
 		AND t.state='ACCEPTED' AND t.required_gate=?5 AND t.version>1
 		AND c.request_id IS NOT NULL AND ((c.capacity_limit=0 AND m.status<>?8 AND NOT EXISTS(SELECT 1 FROM idempotency i
@@ -157,7 +160,7 @@ func (s *Store) CoordinatorPendingArtifactContinuations(grant CoordinatorGrant) 
 	var pending []PendingArtifactContinuation
 	for rows.Next() {
 		var item PendingArtifactContinuation
-		if err := rows.Scan(&item.TaskID, &item.Version, &item.Revision, &item.EvidenceID, &item.CapacityLimit); err != nil {
+		if err := rows.Scan(&item.TaskID, &item.Version, &item.Revision, &item.EvidenceID, &item.CapacityLimit, &item.IntegrationID); err != nil {
 			return nil, false, err
 		}
 		if validateCoordinatorIdentifier("task", item.TaskID) != nil || !reviewRevisionPattern.MatchString(item.Revision) ||
@@ -222,7 +225,8 @@ func (s *Store) CoordinatorAcceptedArtifact(grant CoordinatorGrant, taskID strin
 	}
 	var capacity int
 	err = tx.QueryRowContext(ctx, `SELECT capacity_limit FROM committed_artifact_continuations c
-		WHERE c.task_id=? AND c.evidence_id=? AND c.coordinator_session_id=? AND c.grant_version=?`,
+		WHERE c.task_id=? AND c.evidence_id=? AND c.coordinator_session_id=? AND c.grant_version=?
+		AND NOT EXISTS(SELECT 1 FROM integration_acceptances i WHERE i.right_evidence=c.evidence_id)`,
 		taskID, acceptance.EvidenceID, grant.SessionID, grant.Version).Scan(&capacity)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errors.New("the recorded artifact was accepted without continuation authority under this grant")
@@ -502,14 +506,7 @@ func (s *Store) acceptCommittedArtifact(grant *CoordinatorGrant, target Committe
 		return "", err
 	}
 	if continuation {
-		capacity := 0
-		request := ArtifactContinuationRequestID(evidenceID)
-		if grant.WorkspaceWriters {
-			capacity = grant.MaxConcurrency
-			request = ArtifactCapacityRequestID(evidenceID)
-		}
-		if _, err := tx.Exec(`INSERT INTO committed_artifact_continuations(task_id,evidence_id,coordinator_session_id,grant_version,request_id,capacity_limit)
-			VALUES(?,?,?,?,?,?)`, current.TaskID, evidenceID, grant.SessionID, grant.Version, request, capacity); err != nil {
+		if err := recordArtifactContinuation(tx, *grant, current.TaskID, evidenceID); err != nil {
 			return "", err
 		}
 	}
@@ -520,6 +517,18 @@ func (s *Store) acceptCommittedArtifact(grant *CoordinatorGrant, target Committe
 		return "", err
 	}
 	return evidenceID, nil
+}
+
+func recordArtifactContinuation(tx *sql.Tx, grant CoordinatorGrant, taskID, evidenceID string) error {
+	capacity := 0
+	request := ArtifactContinuationRequestID(evidenceID)
+	if grant.WorkspaceWriters {
+		capacity = grant.MaxConcurrency
+		request = ArtifactCapacityRequestID(evidenceID)
+	}
+	_, err := tx.Exec(`INSERT INTO committed_artifact_continuations(task_id,evidence_id,coordinator_session_id,grant_version,request_id,capacity_limit)
+		VALUES(?,?,?,?,?,?)`, taskID, evidenceID, grant.SessionID, grant.Version, request, capacity)
+	return err
 }
 
 func recordCommittedArtifactAcceptance(tx *sql.Tx, current CommittedArtifactVerificationTarget, observation CommittedArtifactObservation, grant *CoordinatorGrant) (string, error) {
