@@ -120,6 +120,9 @@ combined revision awaiting independent verification.
 When integration_check_delegated is available, use coordinator_integration_check
 with the exact candidate ID and revision. Report the observed evidence and
 any remaining approval or reconciliation before promotion.
+After operator promotion, use coordinator_integration_accept if acceptance
+is delegated and the candidate contains the two captured handoffs. Report
+both evidence IDs and eligible dependents.
 Begin with a concise status and continue only through supported, authorized
 operations. If a necessary operation is unavailable, report which action
 requires intervention and what evidence would resolve the gap.

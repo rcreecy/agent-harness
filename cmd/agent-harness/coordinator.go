@@ -43,6 +43,7 @@ func runCoordinator() error {
 	captureWorkspaces := f.Bool("allow-workspace-capture", false, "delegate capture of approved managed writer handoffs under exclusive private runtime custody")
 	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
 	integrationTarget := f.String("integration-target", "", "delegate candidate preparation for this exact dedicated Harness local branch using --artifact-git")
+	integrationAccept := f.Bool("allow-integration-acceptance", false, "delegate task acceptance from an exact operator-promoted integration revision")
 	integrationRecipePath := f.String("integration-recipe", "", "delegate the exact locally approved JSON verification recipe")
 	integrationRecipeCustody := f.Bool("confirm-integration-snapshot-custody", false, "confirm exclusive Harness custody of the recipe snapshot parent while the grant is active")
 	confirm := f.Bool("confirm", false, "explicitly authorize this delegation change")
@@ -102,6 +103,9 @@ func runCoordinator() error {
 		if *integrationTarget != "" && (!store.IsIntegrationPreparationRef(*integrationTarget) || *mission == "" || *artifactGit == "" ||
 			*recoverWriterProfile != "" || (*cleanupWorkspaces && !*workspaceWriters)) {
 			return errors.New("integration preparation requires an open mission, approved artifact Git and an exact dedicated Harness local branch")
+		}
+		if *integrationAccept && *integrationTarget == "" {
+			return errors.New("integration acceptance delegation requires an exact integration target")
 		}
 		var recipeDigest string
 		if *integrationRecipePath != "" || *integrationRecipeCustody {
@@ -175,6 +179,7 @@ func runCoordinator() error {
 				AllowWorkspaceCleanup:  *cleanupWorkspaces,
 				AllowWorkspaceCapture:  *captureWorkspaces,
 				IntegrationTarget:      *integrationTarget,
+				AllowIntegrationAccept: *integrationAccept,
 				IntegrationRecipePath:  *integrationRecipePath, IntegrationRecipeSHA256: recipeDigest,
 			}, *expected)
 		} else if *cleanupWorkspaces {
@@ -185,6 +190,7 @@ func runCoordinator() error {
 				CodexExecutable: *dispatchCodex, NativeSocket: *workerSocket, ArtifactGitExecutable: *artifactGit,
 				AllowObjectiveAmendment: *amendObjective,
 				IntegrationTarget:       *integrationTarget,
+				AllowIntegrationAccept:  *integrationAccept,
 				IntegrationRecipePath:   *integrationRecipePath, IntegrationRecipeSHA256: recipeDigest,
 			}, *expected)
 		} else if *integrationTarget != "" {
@@ -192,7 +198,8 @@ func runCoordinator() error {
 				ProjectID: project, MissionID: *mission, SessionID: session, MaxConcurrency: *ceiling,
 				CodexExecutable: *dispatchCodex, NativeSocket: *workerSocket, ArtifactGitExecutable: *artifactGit,
 				AllowObjectiveAmendment: *amendObjective, IntegrationTarget: *integrationTarget,
-				IntegrationRecipePath: *integrationRecipePath, IntegrationRecipeSHA256: recipeDigest,
+				AllowIntegrationAccept: *integrationAccept,
+				IntegrationRecipePath:  *integrationRecipePath, IntegrationRecipeSHA256: recipeDigest,
 			}, *expected)
 		} else if *artifactGit != "" {
 			grant, err = db.IssueCoordinatorArtifactGrant(project, *mission, session, *expected, *ceiling, *dispatchCodex, *workerSocket, *artifactGit, *amendObjective)
@@ -266,6 +273,11 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			}
 		}
 		if grant.IntegrationTarget != "" {
+			if grant.AllowIntegrationAccept {
+				server.AcceptIntegration = func(id, revision string) (store.IntegrationAcceptance, error) {
+					return acceptCoordinatorIntegration(db, binding, grant, id, revision)
+				}
+			}
 			server.ObserveIntegrationInputs = func() (map[string]any, error) {
 				return observeCoordinatorIntegrationInputs(db, binding, grant)
 			}

@@ -1,0 +1,197 @@
+package main
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"agent-harness/internal/activation"
+	"agent-harness/internal/core"
+	"agent-harness/internal/store"
+)
+
+func TestCoordinatorAcceptsExactPromotedArtifactPair(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	project := f.binding.Manifest.ProjectID
+	const session = "integration-acceptance-coordinator"
+	enrollment, err := activation.SelfEnroll(f.binding.Manifest, session, core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := activation.Approve(f.binding.Manifest, enrollment.Code); err != nil {
+		t.Fatal(err)
+	}
+	const ref = "refs/heads/agent-harness/artifact-acceptance"
+	fixtureGitRun(t, f.git, f.repo, "update-ref", ref, f.base)
+	left, first := prepareIntegrationArtifactInput(t, f, "one.txt", "first")
+	right, second := prepareIntegrationArtifactInput(t, f, "two.txt", "second")
+	_, dependent, err := f.db.AdmitTaskForMission(project, f.mission, "Consume both validated files", "TEST", core.RoleImplementation,
+		[]string{first.ID, second.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	combined := prepareIntegrationCheckFixture(t, f, ref, "combined-worker-artifacts", left, right)
+	verification := "fixture-independent-combined-test"
+	proposal := store.CoordinatorGrant{ProjectID: project, MissionID: f.mission, SessionID: session,
+		MaxConcurrency: 2, ArtifactGitExecutable: f.git, IntegrationTarget: ref}
+	preparation, err := f.db.IssueCoordinatorIntegrationGrant(proposal, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := f.db.CoordinatorIntegrationAcceptance(preparation, combined.ID, combined.Revision); err == nil || !strings.Contains(err.Error(), "delegation") {
+		t.Fatalf("existing preparation grant acquired acceptance authority: %v", err)
+	}
+	proposal.AllowIntegrationAccept = true
+	grant, err := f.db.IssueCoordinatorIntegrationGrant(proposal, preparation.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := f.binding.PrepareWorkspace(grant.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(workspace)
+	s, err := openCoordinatorMCP(f.repo, grant.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Store.Close() })
+	const tool = "coordinator_integration_accept"
+	args := map[string]any{"candidate_id": combined.ID, "candidate_revision": combined.Revision}
+	call := func() string {
+		return coordinatorArtifactMCP(t, s, "tools/call", map[string]any{"name": tool, "arguments": args})
+	}
+	refuse := func(reason string) {
+		t.Helper()
+		if reply := call(); !strings.Contains(reply, `"error":`) || !strings.Contains(reply, reason) {
+			t.Fatalf("expected %q: %s", reason, reply)
+		}
+	}
+	assertState := func(task core.Task, expected string) {
+		t.Helper()
+		if state, err := f.db.StatusForProject(task.ID, project); err != nil || state["state"] != expected {
+			t.Fatalf("task %s expected %s: %+v, %v", task.ID, expected, state, err)
+		}
+	}
+	refuse("exact promoted candidate")
+	cli := func(op string, extras ...string) {
+		t.Helper()
+		if err := runIntegration(op, append([]string{"--project-root", f.repo, "--git", f.git, "--id", combined.ID,
+			"--revision", combined.Revision, "--confirm"}, extras...), io.Discard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if codex := os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX"); codex != "" {
+		exe := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+		binary, err := os.ReadFile(exe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const check = `$ErrorActionPreference='Stop'; $r=$env:AGENT_HARNESS_CHECK_SNAPSHOT; if (([IO.File]::ReadAllText([IO.Path]::Combine($r,'one.txt')) -eq 'first') -and ([IO.File]::ReadAllText([IO.Path]::Combine($r,'two.txt')) -eq 'second')) { exit 0 }; exit 7`
+		cli("check", "--snapshot-root", f.parent, "--confirm-snapshot-custody", "--codex", codex, "--recipe-exe", exe,
+			"--recipe-exe-sha256", fmt.Sprintf("%x", sha256.Sum256(binary)), "--recipe-arg=-NoProfile", "--recipe-arg=-NonInteractive", "--recipe-arg=-Command",
+			"--recipe-arg="+check, "--failure-exit-code", "7")
+		record, found, err := f.db.IntegrationCheckEvidence(combined)
+		if err != nil || !found || record.ExitCode != 0 {
+			t.Fatalf("installed native verification did not supply passing evidence: %+v, %v", record, err)
+		}
+		verification = record.ID
+	} else {
+		cli("verify", "--evidence", verification, "--pass")
+	}
+	refuse("exact promoted candidate")
+	cli("promote", "--target", ref, "--base", f.base, "--confirm-exclusive-git-custody")
+	args["candidate_revision"] = combined.LeftRevision
+	refuse("exact promoted candidate")
+	args["candidate_revision"] = combined.Revision
+	fixtureGitRun(t, f.git, f.repo, "update-ref", ref, f.base, combined.Revision)
+	refuse("no longer points to the promoted revision")
+	fixtureGitRun(t, f.git, f.repo, "update-ref", ref, combined.Revision, f.base)
+	g := committedArtifactGit{executable: f.git, root: f.repo}
+	if err := holdIntegrationRefs(g, combined, func(stillHeld func() error) error {
+		for _, name := range []string{ref, combined.Ref()} {
+			if _, err := g.workspaceGit(2048, "update-ref", "--no-deref", name, f.base, combined.Revision); err == nil {
+				return fmt.Errorf("ordinary Git update escaped the verification lock for %s", name)
+			}
+		}
+		return stillHeld()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	inject, err := sql.Open("sqlite", f.binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inject.Close()
+	if _, err := inject.Exec(`CREATE TRIGGER fail_second_artifact BEFORE INSERT ON committed_artifact_verifications
+		WHEN NEW.task_id='` + second.ID + `' BEGIN SELECT RAISE(ABORT,'fixture interrupts second acceptance'); END`); err != nil {
+		t.Fatal(err)
+	}
+	refuse("fixture interrupts second acceptance")
+	assertState(first, core.Verifying)
+	assertState(second, core.Verifying)
+	assertState(dependent, core.Pending)
+	if _, err := inject.Exec(`DROP TRIGGER fail_second_artifact`); err != nil {
+		t.Fatal(err)
+	}
+	accepted := call()
+	if strings.Contains(accepted, `"error":`) || !strings.Contains(accepted, "left_evidence_id") ||
+		!strings.Contains(accepted, "right_evidence_id") || !strings.Contains(accepted, verification) {
+		t.Fatalf("acceptance did not return linked evidence: %s", accepted)
+	}
+	assertState(first, core.Accepted)
+	assertState(second, core.Accepted)
+	assertState(dependent, core.Ready)
+	fixtureGitRun(t, f.git, f.repo, "update-ref", ref, f.base, combined.Revision)
+	if replay := call(); replay != accepted {
+		t.Fatalf("durable acceptance replay changed after subsequent branch movement: %s", replay)
+	}
+	if got := fixtureGitRun(t, f.git, f.repo, "rev-parse", "HEAD"); got != f.base {
+		t.Fatal("acceptance moved the primary checkout")
+	}
+	t.Logf("accepted both inputs and released %s for promoted revision %s: %s", dependent.ID, combined.Revision, accepted)
+}
+
+func prepareIntegrationArtifactInput(t *testing.T, f workspaceFixture, path, content string) (store.Workspace, core.Task) {
+	t.Helper()
+	w := f.prepare(t, "capture-"+path)
+	project := f.binding.Manifest.ProjectID
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
+	_, task, err := f.db.AdmitCommittedArtifactTask(project, f.mission, "Capture "+path, core.RoleImplementation, path, digest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := "fixture-" + path
+	if err := f.db.EnrollSessionForProjectRole(worker, project, core.RoleImplementation); err != nil {
+		t.Fatal(err)
+	}
+	a, outbox, _, err := f.db.ClaimAndQueueTaskDirective(task.ID, worker, project, task.Version, "claim-"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := "fixture-queue-" + path
+	if err := f.db.SetOutboxSubmittedUnknown(outbox, queue); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.CompleteNativeHandoff(store.NativeHandoff{ProjectID: project, Assignment: a, OutboxID: outbox, QueueID: queue,
+		Receipt: "sha256:fixture", Payload: "fixture output", Kind: "TEST", Outcome: "PASS", Digest: "sha256:" + digest}); err != nil {
+		t.Fatal(err)
+	}
+	target, err := f.db.CommittedArtifactTarget(project, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(w.Directory, path), []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runArtifactCandidate([]string{"--project-root", f.repo, "--git", f.git, "--task", task.ID, "--workspace", w.ID,
+		"--base", f.base, "--expected-version", fmt.Sprint(target.Version), "--confirm"}, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	return w, task
+}

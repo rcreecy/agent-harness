@@ -813,6 +813,11 @@ CREATE TABLE IF NOT EXISTS integration_candidates (
   evidence TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE(project_id,request_id)
 );
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_integration_promotion ON integration_candidates(project_id,target_ref COLLATE NOCASE) WHERE state='PROMOTING';
+CREATE TABLE IF NOT EXISTS integration_acceptances (
+  candidate_id TEXT PRIMARY KEY REFERENCES integration_candidates(id),
+  left_evidence TEXT NOT NULL REFERENCES evidence(id), right_evidence TEXT NOT NULL REFERENCES evidence(id),
+  verification_evidence TEXT NOT NULL, created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS integration_check_evidence (
   candidate_id TEXT PRIMARY KEY REFERENCES integration_candidates(id), id TEXT NOT NULL UNIQUE,
   candidate_revision TEXT NOT NULL, recipe_sha256 TEXT NOT NULL, executable_sha256 TEXT NOT NULL,

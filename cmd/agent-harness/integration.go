@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -572,6 +574,133 @@ func checkIntegrationTargetUnattached(g committedArtifactGit, ref string) error 
 		}
 	}
 	return nil
+}
+
+func acceptCoordinatorIntegration(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant,
+	id, revision string) (store.IntegrationAcceptance, error) {
+	if !workspaceIDPattern.MatchString(id) || !artifactGitOID.MatchString(revision) {
+		return store.IntegrationAcceptance{}, errors.New("integration acceptance requires an exact candidate UUID and full revision")
+	}
+	if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+		return store.IntegrationAcceptance{}, err
+	}
+	c, replay, err := db.CoordinatorIntegrationAcceptance(grant, id, revision)
+	if err != nil || replay.CandidateID != "" {
+		return replay, err
+	}
+	g := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: binding.Manifest.ProjectRoot}
+	confirm := func() error {
+		if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+			return err
+		}
+		target, err := workspaceCandidateRef(g, c.TargetRef)
+		if err != nil || target != c.Revision {
+			return errors.New("integration target no longer points to the promoted revision")
+		}
+		ref, err := workspaceCandidateRef(g, c.Ref())
+		if err != nil || ref != c.Revision {
+			return errors.New("integration candidate ref no longer matches the promoted revision")
+		}
+		return nil
+	}
+	var result store.IntegrationAcceptance
+	err = db.WithIntegrationTargetLock(c.ProjectID, c.TargetRef, func() error {
+		return db.WithIntegrationRequestLock(c.ProjectID, c.RequestID, func() error {
+			current, recorded, err := db.CoordinatorIntegrationAcceptance(grant, id, revision)
+			if err != nil {
+				return err
+			}
+			if recorded.CandidateID != "" {
+				result = recorded
+				return nil
+			}
+			if current != c {
+				return errors.New("integration candidate changed before artifact acceptance")
+			}
+			if err := confirm(); err != nil {
+				return err
+			}
+			inputs, err := db.CoordinatorIntegratedArtifactInputs(grant, c)
+			if err != nil {
+				return err
+			}
+			var observations [2]store.CommittedArtifactObservation
+			for i, capture := range inputs {
+				observations[i], err = g.observe(c.Revision, capture.Path)
+				if err != nil {
+					return err
+				}
+			}
+			return holdIntegrationRefs(g, c, func(stillHeld func() error) error {
+				result, err = db.AcceptCoordinatorIntegratedArtifacts(grant, c, observations, func() error {
+					if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+						return err
+					}
+					return stillHeld()
+				})
+				return err
+			})
+		})
+	})
+	return result, err
+}
+
+// Hold a verify-only Git transaction open during the bounded SQLite write.
+// The input lock covers both exact refs and never requests a ref update.
+func holdIntegrationRefs(g committedArtifactGit, c store.IntegrationCandidate, run func(func() error) error) error {
+	if !store.IsIntegrationPreparationRef(c.TargetRef) || !workspaceIDPattern.MatchString(c.ID) || !artifactGitOID.MatchString(c.Revision) {
+		return errors.New("invalid integration ref verification identity")
+	}
+	args, err := g.scopedGitArgs(g.root, "", "-")
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	cmd := g.artifactGitProcess(ctx, g.root, "", append(args, "update-ref", "--stdin")...)
+	in, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return err
+	}
+	defer out.Close()
+	if err := cmd.Start(); err != nil {
+		return err
+	}
+	finished := false
+	defer func() {
+		if !finished {
+			_ = in.Close()
+			_ = cmd.Wait()
+		}
+	}()
+	readback := bufio.NewScanner(out)
+	readback.Buffer(make([]byte, 256), 1024)
+	commands := "start\noption no-deref\nverify " + c.TargetRef + " " + c.Revision + "\noption no-deref\nverify " + c.Ref() + " " + c.Revision + "\nprepare\n"
+	if _, err := io.WriteString(in, commands); err != nil || !readback.Scan() || readback.Text() != "start: ok" ||
+		!readback.Scan() || readback.Text() != "prepare: ok" {
+		return errors.New("could not lock the exact promoted branch and candidate refs for acceptance")
+	}
+	prepared := time.Now()
+	runErr := run(func() error {
+		if ctx.Err() != nil || time.Since(prepared) >= 5*time.Second {
+			return errors.New("integration ref verification exceeded the bounded acceptance window")
+		}
+		return nil
+	})
+	_, writeErr := io.WriteString(in, "abort\n")
+	_ = in.Close()
+	aborted := readback.Scan() && readback.Text() == "abort: ok"
+	waitErr := cmd.Wait()
+	finished = true
+	if writeErr != nil || waitErr != nil || !aborted {
+		return errors.Join(runErr, errors.New("integration ref verification lock release was unconfirmed; read back acceptance before retry"))
+	}
+	return runErr
 }
 
 func abandonIntegrationPromotion(db *store.Store, g committedArtifactGit, c store.IntegrationCandidate, evidence string) (store.IntegrationCandidate, error) {

@@ -45,6 +45,7 @@ type CoordinatorGrant struct {
 	IntegrationRecipePath   string `json:"integration_recipe_path,omitempty"`
 	IntegrationRecipeSHA256 string `json:"integration_recipe_sha256,omitempty"`
 	AllowWorkspaceCapture   bool   `json:"allow_workspace_capture,omitempty"`
+	AllowIntegrationAccept  bool   `json:"allow_integration_accept,omitempty"`
 }
 
 // CoordinatorGrant returns the persisted grant. A project without a grant has
@@ -78,7 +79,7 @@ func readCoordinatorGrant(db interface {
 		(grant.WorkspaceWriters && !validWorkspaceWriterGrant(grant)) ||
 		((grant.AllowManagedGoalPause || grant.AllowManagedRetirement || grant.AllowWorkspaceCapture) && !validWorkspaceWriterGrant(grant)) ||
 		(grant.AllowWorkspaceCleanup && !validWorkspaceCleanupGrant(grant)) ||
-		!validIntegrationPreparationGrant(grant) || !validIntegrationCheckGrant(grant) ||
+		!validIntegrationPreparationGrant(grant) || !validIntegrationCheckGrant(grant) || (grant.AllowIntegrationAccept && grant.IntegrationTarget == "") ||
 		(grant.AllowWriterInterrupt && (grant.WritableCodexProfile == "" || grant.CodexExecutable == "")) ||
 		(grant.CodexExecutable != "" && (grant.InitializeMission || len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) ||
 		(grant.NativeSocket != "" && (grant.InitializeMission || len(grant.NativeSocket) > 4096 || !filepath.IsAbs(grant.NativeSocket))) ||
@@ -194,7 +195,7 @@ func (g CoordinatorGrant) WriterArchiveRecoveryOnly() bool {
 }
 
 func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
-	if !validIntegrationPreparationGrant(grant) || !validIntegrationCheckGrant(grant) || (grant.AllowWorkspaceCapture && !validWorkspaceWriterGrant(grant)) {
+	if !validIntegrationPreparationGrant(grant) || !validIntegrationCheckGrant(grant) || (grant.AllowIntegrationAccept && grant.IntegrationTarget == "") || (grant.AllowWorkspaceCapture && !validWorkspaceWriterGrant(grant)) {
 		return CoordinatorGrant{}, errors.New("invalid integration preparation target or authority")
 	}
 	for _, field := range []struct{ name, value string }{{"project", grant.ProjectID}, {"session", grant.SessionID}} {
@@ -343,6 +344,7 @@ func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason stri
 		"workspace_cleanup_delegated":      grant.Active && grant.AllowWorkspaceCleanup,
 		"workspace_capture_delegated":      grant.Active && grant.AllowWorkspaceCapture,
 		"integration_preparation_target":   grant.IntegrationTarget,
+		"integration_acceptance_delegated": grant.Active && grant.AllowIntegrationAccept,
 		"integration_recipe_sha256":        grant.IntegrationRecipeSHA256,
 		"reviewer_interruption_delegated":  grant.Active && grant.AllowReviewerInterrupt,
 		"writable_worker_delegated":        grant.Active && grant.WritableCodexProfile != "" && grant.CodexExecutable != "",

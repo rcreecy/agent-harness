@@ -207,6 +207,14 @@ func (g committedArtifactGit) scopedGit(worktree, index, workspaceAdmin string, 
 func (g committedArtifactGit) scopedGitRead(worktree, index, workspaceAdmin string, input io.Reader, limit int64,
 	read func(io.Reader) ([]byte, error), args ...string,
 ) ([]byte, error) {
+	fixed, err := g.scopedGitArgs(worktree, index, workspaceAdmin)
+	if err != nil {
+		return nil, err
+	}
+	return g.executeGit(g.root, index, input, limit, read, append(fixed, args...)...)
+}
+
+func (g committedArtifactGit) scopedGitArgs(worktree, index, workspaceAdmin string) ([]string, error) {
 	if err := nativecontrol.ValidateExecutable(g.executable); err != nil {
 		return nil, errors.New("artifact verification requires an approved direct local Git executable")
 	}
@@ -243,7 +251,7 @@ func (g committedArtifactGit) scopedGitRead(worktree, index, workspaceAdmin stri
 			"-c", "core.splitIndex=false", "-c", "core.sparseCheckout=false", "-c", "gc.auto=0",
 			"-c", "commit.gpgSign=false", "-c", "user.name=Agent Harness", "-c", "user.email=agent-harness@localhost")
 	}
-	return g.executeGit(g.root, index, input, limit, read, append(fixed, args...)...)
+	return fixed, nil
 }
 
 func (g committedArtifactGit) execute(directory string, limit int64, args ...string) ([]byte, error) {
@@ -259,19 +267,8 @@ func (g committedArtifactGit) executeGit(directory, index string, input io.Reade
 ) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, g.executable, args...)
-	cmd.Dir = directory
+	cmd := g.artifactGitProcess(ctx, directory, index, args...)
 	cmd.Stdin = input
-	for _, name := range []string{"SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP"} {
-		if value, ok := os.LookupEnv(name); ok {
-			cmd.Env = append(cmd.Env, name+"="+value)
-		}
-	}
-	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=",
-		"GIT_CEILING_DIRECTORIES="+directory, "GIT_ATTR_NOSYSTEM=1")
-	if index != "" {
-		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+index)
-	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return nil, err
@@ -295,6 +292,22 @@ func (g committedArtifactGit) executeGit(directory, index string, input io.Reade
 		return nil, fmt.Errorf("bounded Git artifact observation failed: %w", waitErr)
 	}
 	return data, nil
+}
+
+func (g committedArtifactGit) artifactGitProcess(ctx context.Context, directory, index string, args ...string) *exec.Cmd {
+	cmd := exec.CommandContext(ctx, g.executable, args...)
+	cmd.Dir = directory
+	for _, name := range []string{"SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP"} {
+		if value, ok := os.LookupEnv(name); ok {
+			cmd.Env = append(cmd.Env, name+"="+value)
+		}
+	}
+	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=",
+		"GIT_CEILING_DIRECTORIES="+directory, "GIT_ATTR_NOSYSTEM=1")
+	if index != "" {
+		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+index)
+	}
+	return cmd
 }
 
 func directArtifactGitDirectory(root string) (string, error) {

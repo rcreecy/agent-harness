@@ -497,6 +497,35 @@ func (s *Store) acceptCommittedArtifact(grant *CoordinatorGrant, target Committe
 	if current != target {
 		return "", errors.New("committed artifact handoff or policy changed")
 	}
+	evidenceID, err := recordCommittedArtifactAcceptance(tx, current, observation, grant)
+	if err != nil {
+		return "", err
+	}
+	if continuation {
+		capacity := 0
+		request := ArtifactContinuationRequestID(evidenceID)
+		if grant.WorkspaceWriters {
+			capacity = grant.MaxConcurrency
+			request = ArtifactCapacityRequestID(evidenceID)
+		}
+		if _, err := tx.Exec(`INSERT INTO committed_artifact_continuations(task_id,evidence_id,coordinator_session_id,grant_version,request_id,capacity_limit)
+			VALUES(?,?,?,?,?,?)`, current.TaskID, evidenceID, grant.SessionID, grant.Version, request, capacity); err != nil {
+			return "", err
+		}
+	}
+	if err := confirmHead(); err != nil {
+		return "", err
+	}
+	if err := tx.Commit(); err != nil {
+		return "", err
+	}
+	return evidenceID, nil
+}
+
+func recordCommittedArtifactAcceptance(tx *sql.Tx, current CommittedArtifactVerificationTarget, observation CommittedArtifactObservation, grant *CoordinatorGrant) (string, error) {
+	if !reviewRevisionPattern.MatchString(observation.Revision) || observation.Size < 0 || observation.Size > MaxArtifactBytes {
+		return "", errors.New("committed artifact requires a bounded exact Git observation")
+	}
 	if current.Path != observation.Path || current.ExpectedSHA256 != observation.SHA256 {
 		return "", errors.New("observed Git blob does not match the committed artifact policy")
 	}
@@ -518,24 +547,6 @@ func (s *Store) acceptCommittedArtifact(grant *CoordinatorGrant, target Committe
 		return "", err
 	}
 	if err := acceptAssignment(tx, &current.ProjectID, a, evidenceID, nil, "", true); err != nil {
-		return "", err
-	}
-	if continuation {
-		capacity := 0
-		request := ArtifactContinuationRequestID(evidenceID)
-		if grant.WorkspaceWriters {
-			capacity = grant.MaxConcurrency
-			request = ArtifactCapacityRequestID(evidenceID)
-		}
-		if _, err := tx.Exec(`INSERT INTO committed_artifact_continuations(task_id,evidence_id,coordinator_session_id,grant_version,request_id,capacity_limit)
-			VALUES(?,?,?,?,?,?)`, current.TaskID, evidenceID, grant.SessionID, grant.Version, request, capacity); err != nil {
-			return "", err
-		}
-	}
-	if err := confirmHead(); err != nil {
-		return "", err
-	}
-	if err := tx.Commit(); err != nil {
 		return "", err
 	}
 	return evidenceID, nil
