@@ -798,3 +798,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - The operator can opt in during independent review approval to share the exact text with any direct dependent assignment in the same mission. The worker read is bounded to 16 KiB, pinned to the accepted digest and checked against the live assignment and exact outbox. Legacy approvals remain unshared. Native approval settings and filesystem scope are unchanged.
 - NC-85 exercised exact file delivery through the installed two-tool worker connection. Store regressions covered both accepted writing inputs, stale scope, unshared acceptance and digest drift. The signed-in editorial workflow and automatic capture from its worker worktree remain open. [NC-85](WORKSPACE-RECONCILIATION.md#nc-85--approved-editorial-text-handoff-to-a-native-assignment)
+
+### Native editorial handoff without manual file transfer
+
+- An exact worker handoff can include bounded review text. Harness stores the text atomically with the receipt, checkpoint and claim. The mission coordinator can inspect it in MCP. The operator can explicitly approve its exact digest and share it with direct dependents. Read-only editors can submit reports through the same flow. Backup and restore verify the submitted bytes against the evidence digest.
+- NC-86 exercised installed Windows App Server MCP, the approval CLI with real Git HEAD verification, and exact dependent readback. It used anonymous fixture calls and fixture operator approval. Connected Desktop model-authored editorial work and approval remain open. [NC-86](WORKSPACE-RECONCILIATION.md#nc-86--native-submission-and-approval-of-editorial-text)

@@ -148,7 +148,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			map[string]interface{}{"name": "task_writer_heartbeat", "description": "Record a bounded heartbeat for the exact local MCP runtime that claimed an assignment; this never authorizes takeover.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id")},
 			map[string]interface{}{"name": "task_delivery_status", "description": "Read exact live delivery, required gate and prerequisite references. Supply an optional prerequisite_artifact_id to read one bounded text artifact explicitly shared with this dependent assignment.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "prerequisite_artifact_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id")},
 			map[string]interface{}{"name": "task_delivery_ack", "description": "Record a bounded observed native receipt for a submitted task directive; this is cooperative same-user evidence, not authentication.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "queued_message_id": "string", "receipt_digest": "string", "request_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id", "queued_message_id", "receipt_digest", "request_id")},
-			map[string]interface{}{"name": "task_complete_native_handoff", "description": "Record the matching cooperative delivery receipt, checkpoint and worker claim atomically after work. Requires a receipt awaiting acknowledgement from task_delivery_status. Repeat the same inputs after a lost response. This operation grants no independent assurance or task acceptance.", "inputSchema": nativeHandoffSchema()},
+			map[string]interface{}{"name": "task_complete_native_handoff", "description": "Record the exact delivery receipt, checkpoint and worker claim atomically. For an INDEPENDENT_REVIEW PASS claim with review_text up to 16 KiB, omit digest to have Harness compute SHA-256. Other claims require a digest. Repeat the same inputs after a lost response. Independent acceptance is separate.", "inputSchema": nativeHandoffSchema()},
 			map[string]interface{}{"name": "status_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "task_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "observation_get", "description": "Read the latest metadata-only hook observation for a registered session and project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string"}, "project_id", "session_id")},
@@ -200,7 +200,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		case "coordinator_context", "coordinator_integration_candidates", "coordinator_integration_inputs", "coordinator_integration_prepare", "coordinator_integration_check", "coordinator_integration_accept", "coordinator_integration_accept_and_continue", "coordinator_workspace_capture_artifact", "coordinator_initialize", "coordinator_amend_objective", "coordinator_task_admit", "coordinator_set_concurrency",
 			"coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock", "coordinator_reconcile", "coordinator_fill_capacity", "coordinator_provision_reviewer", "coordinator_provision_implementation",
 			"coordinator_workstreams", "coordinator_workstream_create", "coordinator_workstream_set_hold", "coordinator_worker_status", "coordinator_retry_prelaunch", "coordinator_provision_workspace_writer", "coordinator_workspace_prepare",
-			"coordinator_teams", "coordinator_team_definition", "coordinator_team_publish", "coordinator_team_publish_reference", "coordinator_team_instantiate", "coordinator_team_set_state",
+			"coordinator_teams", "coordinator_team_definition", "coordinator_team_publish", "coordinator_team_publish_reference", "coordinator_team_instantiate", "coordinator_team_set_state", "coordinator_review_artifact",
 			"coordinator_worker_dispatch_hold", "coordinator_set_worker_dispatch_hold", "coordinator_verify_artifact", "coordinator_verify_and_continue", "coordinator_set_mission_paused",
 			"coordinator_retire_reviewer", "coordinator_interrupt_reviewer", "coordinator_interrupt_writer", "coordinator_retire_unused_writer", "coordinator_pause_managed_writer_goal", "coordinator_workspace_cleanup_preview", "coordinator_workspace_cleanup", "coordinator_workspace_set_retention", "coordinator_workspace_history", "coordinator_retire_completed_managed_writer":
 			return s.callCoordinatorTool(p.Name, argsRaw)
@@ -348,11 +348,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 					if s.ReviewArtifactRoot == nil || strings.TrimSpace(artifact) == "" {
 						return nil, errors.New("prerequisite artifact read requires an installed project and exact artifact ID")
 					}
-					root, err := s.ReviewArtifactRoot()
-					if err != nil {
-						return nil, err
-					}
-					result, err := s.Store.ReadSharedReviewArtifact(project, assignment, outboxID, artifact, root)
+					result, err := s.Store.ReadSharedReviewArtifact(project, assignment, outboxID, artifact, s.ReviewArtifactRoot)
 					if err != nil {
 						return nil, err
 					}
@@ -368,10 +364,12 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			receiptDigest, _ := p.Arguments["receipt_digest"].(string)
 			if p.Name == "task_complete_native_handoff" {
 				arg := func(key string) string { return p.Arguments[key].(string) }
+				reviewText, _ := p.Arguments["review_text"].(string)
+				digest, _ := p.Arguments["digest"].(string)
 				result, err := s.Store.CompleteNativeHandoff(store.NativeHandoff{
 					ProjectID: project, Assignment: core.Assignment{TaskID: taskID, ID: assignmentID, Generation: generation, SessionID: sessionID},
 					OutboxID: outboxID, QueueID: queuedMessageID, Receipt: receiptDigest,
-					Payload: arg("payload"), Kind: arg("kind"), Outcome: arg("outcome"), Digest: arg("digest"),
+					Payload: arg("payload"), Kind: arg("kind"), Outcome: arg("outcome"), Digest: digest, ReviewText: reviewText,
 				})
 				if err != nil {
 					return nil, err
@@ -508,6 +506,11 @@ func validateArguments(tool string, args map[string]interface{}) error {
 			allowed[key] = true
 		}
 	} else if tool == "task_complete_native_handoff" {
+		allowed["review_text"] = true
+		allowed["digest"] = true
+		if args["review_text"] == nil || args["review_text"] == "" {
+			required["digest"] = true
+		}
 		for _, key := range nativeHandoffFields {
 			required[key] = true
 			allowed[key] = true
@@ -570,13 +573,15 @@ func objectSchema(properties map[string]string) map[string]interface{} {
 }
 
 var nativeHandoffFields = []string{"project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id",
-	"queued_message_id", "receipt_digest", "payload", "kind", "outcome", "digest"}
+	"queued_message_id", "receipt_digest", "payload", "kind", "outcome"}
 
 func nativeHandoffSchema() map[string]interface{} {
-	fields := make(map[string]string, len(nativeHandoffFields))
+	fields := make(map[string]string, len(nativeHandoffFields)+2)
 	for _, key := range nativeHandoffFields {
 		fields[key] = "string"
 	}
+	fields["review_text"] = "string"
+	fields["digest"] = "string"
 	return objectSchemaRequired(fields, nativeHandoffFields...)
 }
 

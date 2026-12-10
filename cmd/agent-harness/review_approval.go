@@ -25,6 +25,7 @@ func runReviewApproval() error {
 	reviewer := f.String("reviewer", "", "distinct enrolled reviewer session")
 	revision := f.String("revision", "", "reviewed commit ID")
 	file := f.String("review-file", "", "artifact path relative to the installed artifact root")
+	submitted := f.Bool("submitted-artifact", false, "use the exact text submitted with the specified native handoff evidence")
 	digest := f.String("review-sha256", "", "reviewed artifact SHA-256")
 	explanation := f.String("explanation", "", "operator observation of the review provenance")
 	git := f.String("git", "", "absolute approved Git executable")
@@ -33,21 +34,12 @@ func runReviewApproval() error {
 	if err := f.Parse(os.Args[3:]); err != nil {
 		return err
 	}
-	if !*confirm || *task == "" || *version < 1 || *evidence == "" || *reviewer == "" || *file == "" || *digest == "" || *explanation == "" {
+	if !*confirm || *task == "" || *version < 1 || *evidence == "" || *reviewer == "" || (*file != "") == *submitted || *digest == "" || *explanation == "" {
 		return errors.New("review approval requires task, version, evidence, reviewer, artifact, digest, explanation and confirmation")
 	}
 	binding, err := activation.BindCoordinator(*root)
 	if err != nil {
 		return err
-	}
-	artifacts, err := binding.ReviewArtifactRoot()
-	if err != nil {
-		return err
-	}
-	if *share {
-		if err := store.VerifyShareableReviewText(artifacts, *file, *digest); err != nil {
-			return err
-		}
 	}
 	db, err := store.Open(binding.Database)
 	if err != nil {
@@ -62,12 +54,25 @@ func runReviewApproval() error {
 	if status["version"] != *version || status["required_gate"] != store.IndependentReviewGate {
 		return errors.New("task version or review gate changed")
 	}
-	artifact, err := db.RegisterReviewedArtifact(project, *task, artifacts, *file, *digest)
-	if err != nil {
-		return err
+	artifactID := *evidence
+	if !*submitted {
+		artifacts, err := binding.ReviewArtifactRoot()
+		if err != nil {
+			return err
+		}
+		if *share {
+			if err := store.VerifyShareableReviewText(artifacts, *file, *digest); err != nil {
+				return err
+			}
+		}
+		artifact, err := db.RegisterReviewedArtifact(project, *task, artifacts, *file, *digest)
+		if err != nil {
+			return err
+		}
+		artifactID, _ = artifact["artifact_id"].(string)
 	}
-	artifactID, _ := artifact["artifact_id"].(string)
-	review := store.ReviewAttestation{Revision: *revision, ArtifactID: artifactID, ReviewerSessionID: *reviewer, Explanation: *explanation, ShareWithDependents: *share}
+	review := store.ReviewAttestation{Revision: *revision, ArtifactID: artifactID, ReviewerSessionID: *reviewer, Explanation: *explanation,
+		ShareWithDependents: *share, UseSubmittedArtifact: *submitted}
 	confirmRevision := func() error { return confirmReviewRevision(*git, binding.Manifest.ProjectRoot, *revision) }
 	if err := db.AcceptReviewed(project, *task, *version, *evidence, *digest, review, confirmRevision); err != nil {
 		return err

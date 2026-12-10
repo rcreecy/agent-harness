@@ -551,6 +551,9 @@ func RestoreWithArtifacts(source, destination, artifactRoot string) error {
 	if err = validateApplicationSchema(db); err != nil {
 		return err
 	}
+	if err = verifyNativeReviewArtifacts(db); err != nil {
+		return err
+	}
 	if _, err = db.Exec(`VACUUM INTO ?`, destination); err != nil {
 		return err
 	}
@@ -601,7 +604,10 @@ func verifyDatabaseIntegrity(path string) error {
 	if integrity != "ok" {
 		return fmt.Errorf("database integrity check failed: %s", integrity)
 	}
-	return validateApplicationSchema(db)
+	if err := validateApplicationSchema(db); err != nil {
+		return err
+	}
+	return verifyNativeReviewArtifacts(db)
 }
 
 func markRestoredPaused(path string) error {
@@ -925,6 +931,10 @@ CREATE INDEX IF NOT EXISTS task_acceptance_events ON events(task_id,generation,k
 CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS native_handoffs (
   outbox_id TEXT PRIMARY KEY REFERENCES outbox(id), payload_hash TEXT NOT NULL, response TEXT NOT NULL, created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS native_review_artifacts (
+  evidence_id TEXT PRIMARY KEY REFERENCES evidence(id), outbox_id TEXT NOT NULL UNIQUE REFERENCES native_handoffs(outbox_id),
+  sha256 TEXT NOT NULL, body TEXT NOT NULL CHECK(length(CAST(body AS BLOB)) BETWEEN 1 AND 16384)
 );
 CREATE INDEX IF NOT EXISTS outbox_kind_state ON outbox(kind,state);
 CREATE TABLE IF NOT EXISTS native_task_repairs (
@@ -3184,6 +3194,15 @@ func (s *Store) taskStatus(taskID, configuredProject string) (map[string]any, er
 		}
 		if blocker != nil {
 			result["blocker"] = blocker
+		}
+	}
+	if state == core.Verifying && gate.String == IndependentReviewGate {
+		artifact, err := readPendingNativeReviewReference(tx, taskID, gen)
+		if err != nil {
+			return nil, err
+		}
+		if artifact != nil {
+			result["submitted_review_artifact"] = artifact
 		}
 	}
 	if state == core.Accepted {

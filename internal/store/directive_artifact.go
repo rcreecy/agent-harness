@@ -2,8 +2,8 @@ package store
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
-	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -24,7 +24,7 @@ type SharedReviewArtifact struct {
 
 // ReadSharedReviewArtifact releases bounded text from an explicitly shared
 // accepted prerequisite to its current, exact dependent assignment.
-func (s *Store) ReadSharedReviewArtifact(project string, a core.Assignment, outbox, artifactID, root string) (SharedReviewArtifact, error) {
+func (s *Store) ReadSharedReviewArtifact(project string, a core.Assignment, outbox, artifactID string, resolveRoot func() (string, error)) (SharedReviewArtifact, error) {
 	if err := validateBoundedIdentifier("prerequisite artifact", artifactID); err != nil {
 		return SharedReviewArtifact{}, err
 	}
@@ -36,7 +36,23 @@ func (s *Store) ReadSharedReviewArtifact(project string, a core.Assignment, outb
 		if input.Review == nil || input.Review.ID != artifactID || !input.Review.Shared {
 			continue
 		}
-		content, err := readSharedReviewText(root, input.Review.Path, input.Review.SHA256)
+		var content string
+		var err error
+		if input.Review.Submitted {
+			err = s.db.QueryRow(`SELECT body FROM native_review_artifacts WHERE evidence_id=? AND sha256=?`, artifactID, input.Review.SHA256).Scan(&content)
+			if err == nil {
+				err = validateReviewText(content, input.Review.SHA256)
+			}
+		} else {
+			if resolveRoot == nil {
+				return SharedReviewArtifact{}, errors.New("shared review artifact requires an installed artifact root")
+			}
+			root, rootErr := resolveRoot()
+			if rootErr != nil {
+				return SharedReviewArtifact{}, rootErr
+			}
+			content, err = readSharedReviewText(root, input.Review.Path, input.Review.SHA256)
+		}
 		if err != nil {
 			return SharedReviewArtifact{}, err
 		}
@@ -71,13 +87,29 @@ func readSharedReviewText(root, path, digest string) (string, error) {
 		return "", errors.New("shared review artifact changed while opening")
 	}
 	data, err := io.ReadAll(io.LimitReader(file, maxSharedReviewBytes+1))
-	if err != nil || len(data) > maxSharedReviewBytes || int64(len(data)) != actual.Size() || !utf8.Valid(data) || strings.ContainsRune(string(data), '\x00') {
-		return "", errors.New("shared review artifact must be exact bounded UTF-8 text")
+	if err != nil || int64(len(data)) != actual.Size() {
+		return "", errors.New("shared review artifact changed while reading")
 	}
-	if fmt.Sprintf("%x", sha256.Sum256(data)) != digest {
-		return "", errors.New("shared review artifact bytes differ from the accepted digest")
+	content := string(data)
+	if err := validateReviewText(content, digest); err != nil {
+		return "", err
 	}
-	return string(data), nil
+	return content, nil
+}
+
+func validateReviewText(content, digest string) error {
+	if len(content) > maxSharedReviewBytes || !utf8.ValidString(content) || strings.ContainsRune(content, '\x00') {
+		return errors.New("review artifact must be exact bounded UTF-8 text")
+	}
+	if reviewTextDigest(content) != digest {
+		return errors.New("review artifact bytes differ from the accepted digest")
+	}
+	return nil
+}
+
+func reviewTextDigest(content string) string {
+	digest := sha256.Sum256([]byte(content))
+	return hex.EncodeToString(digest[:])
 }
 
 // VerifyShareableReviewText lets the operator path validate the exact file

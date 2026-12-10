@@ -22,6 +22,7 @@ type NativeHandoff struct {
 	Kind       string
 	Outcome    string
 	Digest     string
+	ReviewText string `json:",omitempty"`
 }
 
 // CompleteNativeHandoff binds the worker's receipt to the exact submitted
@@ -29,6 +30,14 @@ type NativeHandoff struct {
 func (s *Store) CompleteNativeHandoff(h NativeHandoff) (map[string]string, error) {
 	a := h.Assignment
 	h.Assignment.State = ""
+	if h.ReviewText != "" {
+		if len(h.ReviewText) > maxSharedReviewBytes {
+			return nil, errors.New("review artifact exceeds 16 KiB")
+		}
+		if h.Digest == "" {
+			h.Digest = "sha256:" + reviewTextDigest(h.ReviewText)
+		}
+	}
 	for name, value := range map[string]string{"project": h.ProjectID, "task": a.TaskID, "assignment": a.ID, "session": a.SessionID, "outbox": h.OutboxID, "queued message": h.QueueID, "receipt": h.Receipt, "evidence kind": h.Kind, "evidence digest": h.Digest} {
 		if err := validateBoundedIdentifier(name, value); err != nil {
 			return nil, err
@@ -42,6 +51,10 @@ func (s *Store) CompleteNativeHandoff(h NativeHandoff) (map[string]string, error
 	}
 	if h.Outcome != "PASS" && h.Outcome != "FAIL" && h.Outcome != "UNKNOWN" {
 		return nil, errors.New("invalid handoff evidence outcome")
+	}
+	if h.ReviewText != "" && (h.Kind != IndependentReviewGate || h.Outcome != "PASS" ||
+		!strings.HasPrefix(h.Digest, "sha256:") || validateReviewText(h.ReviewText, strings.TrimPrefix(h.Digest, "sha256:")) != nil) {
+		return nil, errors.New("review text requires an independent review PASS claim and exact text SHA-256")
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -86,6 +99,15 @@ func (s *Store) CompleteNativeHandoff(h NativeHandoff) (map[string]string, error
 	if state != "SUBMITTED_UNKNOWN" && state != "DELIVERED_UNKNOWN" {
 		return nil, errors.New("native directive is not awaiting a combined receipt and handoff")
 	}
+	if h.ReviewText != "" {
+		var gate string
+		if err := tx.QueryRow(`SELECT required_gate FROM tasks WHERE id=?`, a.TaskID).Scan(&gate); err != nil {
+			return nil, err
+		}
+		if gate != IndependentReviewGate {
+			return nil, errors.New("review text is available only for the assigned independent review gate")
+		}
+	}
 	checkpoint, err := checkpointAssignment(tx, &h.ProjectID, a, h.Payload)
 	if err != nil {
 		return nil, err
@@ -101,8 +123,17 @@ func (s *Store) CompleteNativeHandoff(h NativeHandoff) (map[string]string, error
 	result := map[string]string{"task_id": a.TaskID, "assignment_id": a.ID, "outbox_id": h.OutboxID,
 		"queued_message_id": directive.QueuedMessageID, "checkpoint_id": checkpoint, "evidence_id": evidence,
 		"assurance": "CLAIM", "delivery_state": "DELIVERED", "state": "VERIFYING"}
+	if h.ReviewText != "" {
+		result["review_artifact_id"] = evidence
+	}
 	if _, err := tx.Exec(`INSERT INTO native_handoffs(outbox_id,payload_hash,response,created_at) VALUES(?,?,?,?)`, h.OutboxID, hash, Marshal(result), now); err != nil {
 		return nil, err
+	}
+	if h.ReviewText != "" {
+		if _, err := tx.Exec(`INSERT INTO native_review_artifacts(evidence_id,outbox_id,sha256,body) VALUES(?,?,?,?)`,
+			evidence, h.OutboxID, strings.TrimPrefix(h.Digest, "sha256:"), h.ReviewText); err != nil {
+			return nil, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err

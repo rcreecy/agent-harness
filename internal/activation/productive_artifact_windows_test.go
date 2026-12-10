@@ -1292,7 +1292,7 @@ func verifyProductiveArtifactAndDependency(t *testing.T, ctx context.Context, db
 }
 
 func checkNativeArtifactContinuation(t *testing.T, ctx context.Context, socket, profile string, binding CoordinatorBinding, grant store.CoordinatorGrant,
-	control, worker *productiveTaskObserver, reviewer store.NativeWorkerReservation, revision, digest string,
+	control, worker *productiveTaskObserver, reviewer store.NativeWorkerReservation, harness, revision, digest string,
 ) {
 	t.Helper()
 	db, err := store.Open(binding.Database)
@@ -1301,14 +1301,6 @@ func checkNativeArtifactContinuation(t *testing.T, ctx context.Context, socket, 
 	}
 	defer db.Close()
 	const reviewedText = "Accepted editorial input from a disposable review.\n"
-	reviewRoot, err := binding.ReviewArtifactRoot()
-	if err != nil {
-		t.Fatal(err)
-	}
-	const reviewFile = "native-shared-review.txt"
-	if err := os.WriteFile(filepath.Join(reviewRoot, reviewFile), []byte(reviewedText), 0600); err != nil {
-		t.Fatal(err)
-	}
 	writer := "fixture-review-writer"
 	if err := db.EnrollSessionForProjectRole(writer, grant.ProjectID, core.RoleImplementation); err != nil {
 		t.Fatal(err)
@@ -1317,32 +1309,39 @@ func checkNativeArtifactContinuation(t *testing.T, ctx context.Context, socket, 
 	if err != nil {
 		t.Fatal(err)
 	}
-	reviewAssignment, err := db.Claim(reviewTask.ID, writer, reviewTask.Version)
+	reviewAssignment, reviewOutbox, _, err := db.ClaimAndQueueTaskDirective(reviewTask.ID, writer, grant.ProjectID, reviewTask.Version, "fixture-review-claim")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.CheckpointForSession(grant.ProjectID, reviewAssignment, "fixture text handoff"); err != nil {
+	const reviewQueue = "fixture-review-queue"
+	if err := db.SetOutboxSubmittedUnknown(reviewOutbox, reviewQueue); err != nil {
 		t.Fatal(err)
 	}
 	sha := fmt.Sprintf("%x", sha256.Sum256([]byte(reviewedText)))
-	reviewEvidence, _, err := db.SubmitWorkerEvidence(grant.ProjectID, reviewAssignment, store.IndependentReviewGate, "CLAIM", "PASS", "sha256:"+sha)
-	if err != nil {
-		t.Fatal(err)
+	var reviewHandoff map[string]string
+	if err := callProductiveMCP(ctx, worker, "agent_harness", "task_complete_native_handoff", map[string]string{
+		"project_id": grant.ProjectID, "task_id": reviewTask.ID, "assignment_id": reviewAssignment.ID, "session_id": writer,
+		"generation": fmt.Sprint(reviewAssignment.Generation), "outbox_id": reviewOutbox, "queued_message_id": reviewQueue,
+		"receipt_digest": "sha256:fixture-receipt", "payload": "fixture text handoff", "kind": store.IndependentReviewGate,
+		"outcome": "PASS", "review_text": reviewedText,
+	}, &reviewHandoff); err != nil || reviewHandoff["assurance"] != "CLAIM" || reviewHandoff["review_artifact_id"] == "" {
+		t.Fatalf("native text handoff: %+v, %v", reviewHandoff, err)
 	}
-	reviewArtifact, err := db.RegisterReviewedArtifact(grant.ProjectID, reviewTask.ID, reviewRoot, reviewFile, sha)
-	if err != nil {
-		t.Fatal(err)
+	reviewEvidence, reviewArtifactID := reviewHandoff["evidence_id"], reviewHandoff["review_artifact_id"]
+	var submitted store.NativeReviewArtifact
+	if err := callProductiveCoordinator(ctx, control, "coordinator_review_artifact", map[string]string{
+		"task_id": reviewTask.ID, "evidence_id": reviewEvidence,
+	}, &submitted); err != nil || submitted.Text != reviewedText || submitted.SHA256 != sha || reviewArtifactID != reviewEvidence {
+		t.Fatalf("native coordinator text readback: %+v, %v", submitted, err)
 	}
-	reviewArtifactID := reviewArtifact["artifact_id"].(string)
-	reviewStatus, err := db.StatusForProject(reviewTask.ID, grant.ProjectID)
-	if err != nil {
-		t.Fatal(err)
+	approval := exec.CommandContext(ctx, harness, "task", "approve-review", "--project-root", binding.Manifest.ProjectRoot,
+		"--task", reviewTask.ID, "--expected-version", fmt.Sprint(submitted.Version), "--evidence", reviewEvidence,
+		"--reviewer", reviewer.NativeSessionID, "--revision", revision, "--submitted-artifact", "--review-sha256", sha,
+		"--git", grant.ArtifactGitExecutable, "--explanation", "fixture operator approved exact text sharing", "--confirm", "--share-with-dependents")
+	if output, err := approval.CombinedOutput(); err != nil || !strings.Contains(string(output), `"assurance":"OPERATOR_ATTESTED"`) {
+		t.Fatalf("approval CLI did not attest the exact submitted text: %s, %v", output, err)
 	}
-	attestation := store.ReviewAttestation{Revision: revision, ArtifactID: reviewArtifactID, ReviewerSessionID: reviewer.NativeSessionID,
-		Explanation: "fixture operator approved exact text sharing", ShareWithDependents: true}
-	if err := db.AcceptReviewed(grant.ProjectID, reviewTask.ID, reviewStatus["version"].(int), reviewEvidence, sha, attestation, func() error { return nil }); err != nil {
-		t.Fatal(err)
-	}
+	t.Logf("native worker submitted exact review text %s, and the coordinator read its bytes and digest before fixture approval", reviewEvidence)
 	admitHandoff := func(dependencies []string) core.Task {
 		t.Helper()
 		_, task, err := db.AdmitCommittedArtifactTask(grant.ProjectID, grant.MissionID, "Verify pinned disposable artifact", core.RoleReviewer,

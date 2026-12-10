@@ -24,10 +24,11 @@ type DirectivePrerequisite struct {
 }
 
 type directiveReviewArtifact struct {
-	ID     string `json:"artifact_id"`
-	Path   string `json:"relative_path"`
-	SHA256 string `json:"sha256"`
-	Shared bool   `json:"shared_with_dependents,omitempty"`
+	ID        string `json:"artifact_id"`
+	Path      string `json:"relative_path,omitempty"`
+	SHA256    string `json:"sha256"`
+	Shared    bool   `json:"shared_with_dependents,omitempty"`
+	Submitted bool   `json:"submitted_artifact,omitempty"`
 }
 
 func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, error) {
@@ -118,25 +119,36 @@ func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, 
 
 func readDirectiveReviewArtifact(tx *sql.Tx, taskID string, acceptance taskAcceptance) (*directiveReviewArtifact, error) {
 	var artifact directiveReviewArtifact
-	err := tx.QueryRow(`SELECT ar.id,ar.relative_path,ar.sha256,
-		CASE WHEN length(CAST(review.payload AS BLOB))<=8192 AND json_valid(review.payload)
-		THEN COALESCE(json_type(review.payload,'$.share_with_dependents')='true',0) ELSE 0 END FROM events a
+	var path, digest sql.NullString
+	err := tx.QueryRow(`WITH decision AS (
+		SELECT a.task_id, m.project_id, CASE WHEN length(CAST(review.payload AS BLOB))<=8192 AND json_valid(review.payload) THEN review.payload END AS proof
+		FROM events a
 		JOIN events review ON review.task_id=a.task_id AND review.assignment_id=a.assignment_id AND review.generation=a.generation
 			AND review.created_at=a.created_at AND review.kind='REVIEW_ATTESTED'
 		JOIN tasks t ON t.id=a.task_id JOIN missions m ON m.id=t.mission_id
-		JOIN artifact_manifest ar ON ar.task_id=a.task_id AND ar.project_id=m.project_id
-		WHERE a.id=? AND a.task_id=? AND a.kind='TASK_ACCEPTED'
-		AND CASE WHEN length(CAST(review.payload AS BLOB))<=8192 AND json_valid(review.payload) THEN
-			json_extract(review.payload,'$.evidence_id')=? AND json_extract(review.payload,'$.revision')=?
-			AND json_extract(review.payload,'$.artifact_id')=ar.id AND json_extract(review.payload,'$.artifact_sha256')=ar.sha256 END
-		AND length(CAST(ar.id AS BLOB))<=256 AND length(CAST(ar.relative_path AS BLOB))<=1024
-		AND length(CAST(ar.sha256 AS BLOB))=64`, acceptance.EventID, taskID, acceptance.EvidenceID, acceptance.Revision).
-		Scan(&artifact.ID, &artifact.Path, &artifact.SHA256, &artifact.Shared)
+		WHERE a.id=?1 AND a.task_id=?2 AND a.kind='TASK_ACCEPTED')
+		SELECT json_extract(proof,'$.artifact_id'),
+			CASE WHEN length(CAST(ar.relative_path AS BLOB))<=1024 THEN ar.relative_path END,
+			COALESCE(ar.sha256,submitted.sha256), COALESCE(json_type(proof,'$.share_with_dependents')='true',0),
+			COALESCE(json_type(proof,'$.submitted_artifact')='true',0)
+		FROM decision
+		LEFT JOIN artifact_manifest ar ON COALESCE(json_type(proof,'$.submitted_artifact')='true',0)=0
+			AND ar.task_id=decision.task_id AND ar.project_id=decision.project_id AND ar.id=json_extract(proof,'$.artifact_id')
+		LEFT JOIN native_review_artifacts submitted ON json_type(proof,'$.submitted_artifact')='true'
+			AND submitted.evidence_id=?3 AND submitted.evidence_id=json_extract(proof,'$.artifact_id')
+		WHERE json_extract(proof,'$.evidence_id')=?3 AND json_extract(proof,'$.revision')=?4
+		AND length(CAST(json_extract(proof,'$.artifact_id') AS BLOB))<=256
+		AND COALESCE(ar.sha256,submitted.sha256)=json_extract(proof,'$.artifact_sha256')`, acceptance.EventID, taskID, acceptance.EvidenceID, acceptance.Revision).
+		Scan(&artifact.ID, &path, &digest, &artifact.Shared, &artifact.Submitted)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
+	if !reviewDigestPattern.MatchString(digest.String) || (!artifact.Submitted && !path.Valid) {
+		return nil, nil
+	}
+	artifact.Path, artifact.SHA256 = path.String, digest.String
 	return &artifact, nil
 }

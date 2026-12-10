@@ -453,7 +453,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 				return
 			}
 			if os.Getenv(productiveTaskRecovery) == "artifact-continuation" {
-				checkNativeArtifactContinuation(t, ctx, socket, profile, binding, grant, control, observer, reviewer, artifactRevision, artifactDigest)
+				checkNativeArtifactContinuation(t, ctx, socket, profile, binding, grant, control, observer, reviewer, harness, artifactRevision, artifactDigest)
 				return
 			}
 			checkProductiveReviewerRetirement(t, ctx, control, reviewer)

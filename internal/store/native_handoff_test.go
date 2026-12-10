@@ -1,6 +1,9 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -66,6 +69,21 @@ func TestNativeHandoffRollsBackAndReplaysAfterReopen(t *testing.T) {
 	result, err := s.CompleteNativeHandoff(h)
 	if err != nil {
 		t.Fatal(err)
+	}
+	legacy := struct {
+		ProjectID                                                  string
+		Assignment                                                 core.Assignment
+		OutboxID, QueueID, Receipt, Payload, Kind, Outcome, Digest string
+	}{h.ProjectID, h.Assignment, h.OutboxID, h.QueueID, h.Receipt, h.Payload, h.Kind, h.Outcome, h.Digest}
+	legacy.Assignment.State = ""
+	legacyJSON, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyHash := sha256.Sum256(legacyJSON)
+	var actualHash string
+	if err := s.db.QueryRow(`SELECT payload_hash FROM native_handoffs WHERE outbox_id=?`, outbox).Scan(&actualHash); err != nil || actualHash != hex.EncodeToString(legacyHash[:]) {
+		t.Fatalf("digest-only replay hash changed from the prior wire format: %s, %v", actualHash, err)
 	}
 	if err := s.Close(); err != nil {
 		t.Fatal(err)

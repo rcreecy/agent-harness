@@ -25,7 +25,7 @@ func (s *Store) CoordinatorPublishReferenceTeam(grant CoordinatorGrant, name str
 			{ID: "implement", Role: core.RoleImplementation, Gate: CommittedArtifactGate, Artifact: artifact,
 				Objective: "Implement the bounded change and hand off the pinned artifact. Use COMMITTED_ARTIFACT as the evidence kind. The pinned Git observation and any authorized integration are handled separately."},
 			{ID: "validate", Role: core.RoleReviewer, Gate: IndependentReviewGate, Prerequisites: []string{"implement"},
-				Objective: "Independently inspect the accepted change and record the exact tested revision, verification results and findings. Use INDEPENDENT_REVIEW as the evidence kind. Submit the report for operator-attested acceptance."},
+				Objective: "Independently inspect the accepted change and record the exact tested revision, verification results and findings. Use INDEPENDENT_REVIEW as the evidence kind. Include the report in review_text and omit digest so Harness hashes the exact text."},
 		}
 	case "technical-writing":
 		if artifact != nil {
@@ -33,11 +33,11 @@ func (s *Store) CoordinatorPublishReferenceTeam(grant CoordinatorGrant, name str
 		}
 		stages = []TeamStage{
 			{ID: "draft", Role: core.RoleImplementation, Gate: IndependentReviewGate,
-				Objective: "Gather sources from any accepted prerequisites and draft the document. Use INDEPENDENT_REVIEW as the evidence kind. Hand off the draft and source references for operator-attested technical validation."},
+				Objective: "Gather sources from any accepted prerequisites and draft the document. Use INDEPENDENT_REVIEW as the evidence kind. Include the draft and source references in review_text and omit digest so Harness hashes the exact text."},
 			{ID: "edit", Role: core.RoleReviewer, Gate: IndependentReviewGate, Prerequisites: []string{"draft"},
-				Objective: "Read the shared accepted draft using its prerequisite_artifact_id with task_delivery_status. Review the draft against its sources and audience needs. Use INDEPENDENT_REVIEW as the evidence kind and hand off a prioritized editorial report."},
+				Objective: "Read the shared accepted draft using its prerequisite_artifact_id with task_delivery_status. Review it against its sources and audience needs. Use INDEPENDENT_REVIEW as the evidence kind. Include the prioritized report in review_text and omit digest so Harness hashes the exact text."},
 			{ID: "revise", Role: core.RoleImplementation, Gate: IndependentReviewGate, Prerequisites: []string{"draft", "edit"},
-				Objective: "Read the shared draft and accepted editorial report through task_delivery_status using each prerequisite_artifact_id. Revise the draft and report each finding disposition. Use INDEPENDENT_REVIEW as the evidence kind."},
+				Objective: "Read the shared draft and accepted editorial report through task_delivery_status using each prerequisite_artifact_id. Revise the draft and report each finding disposition. Use INDEPENDENT_REVIEW as the evidence kind. Include the revision and finding dispositions in review_text and omit digest so Harness hashes the exact text."},
 		}
 	default:
 		return TeamDefinition{}, errors.New("unknown team reference; choose software-development or technical-writing")
