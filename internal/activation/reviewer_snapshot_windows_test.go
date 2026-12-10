@@ -45,6 +45,13 @@ func checkCaptureSnapshotReview(t *testing.T, ctx context.Context, harness, git 
 	}
 	admit("capture-review", source.WorkstreamID)
 	target := task
+	var held struct{ Version int }
+	if err := callProductiveCoordinator(ctx, control, "coordinator_task_block", map[string]any{
+		"task_id": target.ID, "expected_version": target.Version, "cause": "DEPENDENCY",
+		"detail": "Waiting for the exact snapshot route", "unblock_condition": "Exact snapshot is ready",
+	}, &held); err != nil || held.Version != target.Version+1 {
+		t.Fatalf("could not hold review before binding its snapshot: %+v, %v", held, err)
+	}
 	admit("unrelated-review", "")
 	const tool = "coordinator_prepare_capture_snapshot"
 	args := map[string]string{"request_id": "exact-capture-review", "source_workspace_id": source.ID, "review_task_id": target.ID}
@@ -94,6 +101,25 @@ func checkCaptureSnapshotReview(t *testing.T, ctx context.Context, harness, git 
 	if err := callProductiveCoordinator(ctx, control, tool, args, &replay); err != nil || replay != snapshot {
 		t.Fatalf("capture snapshot replay changed its workspace: %+v, %v", replay, err)
 	}
+	if state, err := db.StatusForProject(target.ID, grant.ProjectID); err != nil || state["state"] != core.Blocked {
+		t.Fatalf("snapshot binding released the review hold: %+v, %v", state, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_snapshot_reviewer", map[string]any{
+		"request_id": "capture-review-held-provision", "workspace_id": snapshot.ID, "task_id": target.ID,
+		"expected_version": held.Version,
+	}, nil); err == nil {
+		t.Fatal("snapshot reviewer provisioning bypassed the review hold")
+	}
+	var released struct {
+		State   string
+		Version int
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_task_unblock", map[string]any{
+		"task_id": target.ID, "expected_version": held.Version, "resolution": "Exact snapshot is ready and its route is pinned",
+	}, &released); err != nil || released.State != core.Ready || released.Version != held.Version+1 {
+		t.Fatalf("could not release the snapshot-bound review: %+v, %v", released, err)
+	}
+	target.Version = released.Version
 	writerTarget, err := db.CommittedArtifactTarget(grant.ProjectID, capture.TaskID)
 	if err != nil {
 		t.Fatal(err)

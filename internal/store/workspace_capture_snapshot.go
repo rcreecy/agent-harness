@@ -139,11 +139,19 @@ func (s *Store) CoordinatorReserveCaptureSnapshot(grant CoordinatorGrant, reques
 	var scoped bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks t LEFT JOIN task_workstreams tw ON tw.task_id=t.id
 		WHERE t.id=? AND t.mission_id=? AND COALESCE(tw.workstream_id,'')=? AND t.required_role='reviewer'
-		AND t.required_gate='INDEPENDENT_REVIEW' AND t.native_required=1 AND t.state IN ('READY','PENDING')
+		AND t.required_gate='INDEPENDENT_REVIEW' AND t.native_required=1
+		AND (t.state IN ('READY','PENDING') OR (t.state='BLOCKED' AND EXISTS (
+			SELECT 1 FROM task_blockers b WHERE b.task_id=t.id AND b.blocked_version=t.version
+			AND b.resolved_at IS NULL AND b.previous_state IN ('READY','PENDING')
+		)))
+		AND NOT EXISTS(SELECT 1 FROM assignments a WHERE a.task_id=t.id AND a.state IN ('CLAIMED','ACTIVE','HANDOFF'))
 	AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers sr JOIN native_worker_provisions p ON p.id=sr.reservation_id
 		WHERE sr.task_id=t.id AND (sr.assignment_id IS NOT NULL OR (sr.archived=0 AND p.state<>'FAILED_DEFINITE'))))`,
 		reviewTaskID, grant.MissionID, source.WorkstreamID).Scan(&scoped); err != nil || !scoped {
 		return Workspace{}, errors.New("capture snapshot requires an unassigned native review task in the same workstream")
+	}
+	if err := requireNativeRepairClearance(tx, reviewTaskID); err != nil {
+		return Workspace{}, err
 	}
 	stage, _, err := readTaskTeamStage(tx, reviewTaskID)
 	if err != nil || stage != nil && stage.MaxReviewRepairs != 0 {
