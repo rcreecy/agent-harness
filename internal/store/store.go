@@ -1743,13 +1743,30 @@ func readyDispatchTasks(db interface {
 		      AND ` + noUnresolvedNativeGoalForRoute + `
 		      AND ` + noUnresolvedNativeInterruptForRoute + `
 		      AND ` + noWorkerDispatchHold + `
+	      AND ` + fmt.Sprintf(noPriorRejectedReviewer, "t.id") + `
 		      AND NOT EXISTS (SELECT 1 FROM assignments a WHERE a.session_id=s.id AND a.state IN ('CLAIMED','ACTIVE','HANDOFF'))
 		  ))
 	`
 	if perRole {
-		query = `SELECT * FROM (SELECT ready.*,row_number() OVER(PARTITION BY required_role ORDER BY priority DESC,created_at,id) AS role_rank FROM (` + query + `) ready) WHERE role_rank=1`
+		query = `WITH routes AS (
+			SELECT ready.*,row_number() OVER(PARTITION BY required_role,
+				(SELECT s.id FROM native_task_repairs r JOIN assignments rejected ON rejected.id=r.assignment_id
+				JOIN sessions s ON s.id=rejected.session_id AND s.project_id=?1 AND s.status='ENROLLED'
+				JOIN native_worker_provisions p ON ` + observedNativeWorkerBinding + `
+				WHERE r.task_id=ready.id AND p.mission_id=ready.mission_id AND p.grant_version=?6 AND p.coordinator_session_id=?4
+				AND ` + isReviewRepair + `)
+				ORDER BY priority DESC,created_at,id) AS route_rank FROM (` + query + `) ready
+		), ranked AS (
+			SELECT *,row_number() OVER(PARTITION BY required_role ORDER BY priority DESC,created_at,id) AS role_rank
+			FROM routes WHERE route_rank=1
+		)
+		SELECT id,mission_id,objective,state,version,required_gate,required_role,priority,native_required
+		FROM (SELECT * FROM ranked ORDER BY (role_rank=1) DESC,priority DESC,created_at,id LIMIT ?5)
+		ORDER BY priority DESC,created_at,id`
+	} else {
+		query = `SELECT id,mission_id,objective,state,version,required_gate,required_role,priority,native_required FROM (` + query + `) ORDER BY priority DESC,created_at,id LIMIT ?5`
 	}
-	rows, err := db.Query(`SELECT id,mission_id,objective,state,version,required_gate,required_role,priority,native_required FROM (`+query+`) ORDER BY priority DESC,created_at,id LIMIT ?5`,
+	rows, err := db.Query(query,
 		projectID, missionID, taskID, coordinator, limit, boundGrantVersion, nativeDispatch)
 	if err != nil {
 		return nil, err
@@ -2537,6 +2554,14 @@ func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 	if err := requireTeamNativeDispatch(tx, taskID); err != nil {
 		return core.Assignment{}, "", "", err
 	}
+	var reviewerAllowed bool
+	if err := tx.QueryRow(`SELECT `+fmt.Sprintf(noPriorRejectedReviewer, "?2")+` FROM sessions s WHERE s.id=?1`,
+		sessionID, taskID).Scan(&reviewerAllowed); err != nil {
+		return core.Assignment{}, "", "", err
+	}
+	if !reviewerAllowed {
+		return core.Assignment{}, "", "", errors.New("review repair requires a different reviewer")
+	}
 	if err := requireWorkerDispatchAvailable(tx, projectID, sessionID); err != nil {
 		return core.Assignment{}, "", "", err
 	}
@@ -3114,6 +3139,13 @@ func acceptAssignment(tx *sql.Tx, projectID *string, a core.Assignment, evidence
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if review != nil {
+		repair, err := readReviewRepairContext(tx, a.TaskID, a.Generation)
+		if err != nil {
+			return err
+		}
+		if repair != nil && (!review.UseSubmittedArtifact || repair.SHA256 == expectedArtifactSHA) {
+			return errors.New("review repair requires a changed submitted artifact")
+		}
 		digest, err := recordReviewAttestation(tx, *projectID, a, evidenceID, *review, now)
 		if err != nil {
 			return err

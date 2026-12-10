@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 	"time"
 )
 
@@ -34,8 +35,9 @@ func (s *Store) AuthorizeNativeTaskRepair(projectID, taskID, outboxID, requestID
 		defer tx.Rollback()
 		var priorTask, priorOutbox, priorReason, response string
 		var priorGeneration, priorVersion int
-		err = tx.QueryRow(`SELECT task_id,outbox_id,generation,expected_version,reason,response FROM native_task_repairs
-			WHERE project_id=? AND request_id=?`, projectID, requestID).
+		err = tx.QueryRow(`SELECT r.task_id,r.outbox_id,r.generation,r.expected_version,r.reason,r.response FROM native_task_repairs r
+			WHERE r.project_id=? AND r.request_id=? AND NOT `+isReviewRepair,
+			projectID, requestID).
 			Scan(&priorTask, &priorOutbox, &priorGeneration, &priorVersion, &priorReason, &response)
 		if err == nil {
 			if priorTask != taskID || priorOutbox != outboxID || priorGeneration != generation || priorVersion != expectedVersion ||
@@ -46,6 +48,9 @@ func (s *Store) AuthorizeNativeTaskRepair(projectID, taskID, outboxID, requestID
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return err
+		}
+		if strings.HasPrefix(requestID, reviewRepairRequestPrefix) {
+			return errors.New("request ID is reserved for review repair")
 		}
 		task, err := readUnassignedBlockerTask(tx, projectID, "", taskID, expectedVersion)
 		if err != nil {

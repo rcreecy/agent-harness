@@ -11,6 +11,7 @@ type DirectiveTaskContext struct {
 	Objective        string                   `json:"objective"`
 	RequiredGate     string                   `json:"required_gate"`
 	AgentDefinition  *AgentDefinition         `json:"agent_definition,omitempty"`
+	ReviewRepair     *ReviewRepairContext     `json:"review_repair,omitempty"`
 	Artifact         *committedArtifactPolicy `json:"committed_artifact_policy,omitempty"`
 	Prerequisites    []DirectivePrerequisite  `json:"prerequisites,omitempty"`
 	PrereqsTruncated bool                     `json:"prerequisites_truncated,omitempty"`
@@ -35,8 +36,9 @@ type directiveReviewArtifact struct {
 func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, error) {
 	var task DirectiveTaskContext
 	var gate sql.NullString
-	if err := tx.QueryRow(`SELECT substr(objective,1,1000),CASE WHEN length(CAST(required_gate AS BLOB))<=256 THEN required_gate END
-		FROM tasks WHERE id=?`, taskID).Scan(&task.Objective, &gate); err != nil {
+	var generation int
+	if err := tx.QueryRow(`SELECT substr(objective,1,1000),CASE WHEN length(CAST(required_gate AS BLOB))<=256 THEN required_gate END,generation
+		FROM tasks WHERE id=?`, taskID).Scan(&task.Objective, &gate, &generation); err != nil {
 		return task, err
 	}
 	if !gate.Valid {
@@ -48,6 +50,12 @@ func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, 
 		return task, err
 	}
 	task.AgentDefinition = definition
+	if task.RequiredGate == IndependentReviewGate && generation > 1 {
+		task.ReviewRepair, err = readReviewRepairContext(tx, taskID, generation)
+		if err != nil {
+			return task, err
+		}
+	}
 	if task.RequiredGate == CommittedArtifactGate {
 		policy, err := readCommittedArtifactPolicy(tx, taskID)
 		if err != nil && !errors.Is(err, errCommittedArtifactPolicyRequired) {

@@ -54,8 +54,8 @@ func (s *Store) MissionRuntimePools(grant CoordinatorGrant, requestID string) ([
 const nativeRouteRoleLimit = 6
 
 func probeMissionRoutes(tx *sql.Tx, grant CoordinatorGrant, probe func([]string) (string, string, error), result map[string]any) ([]core.Task, string, error) {
-	// The first task per role is enough because all tasks for that role share
-	// the same worker pool. Lower-priority tasks cannot bypass a dependency.
+	// Compare one task per role and rejected-reviewer exclusion when workers
+	// share a route. Managed worktrees may have task-specific routes.
 	candidates, err := readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, "", grant.SessionID, nativeRouteRoleLimit, grant.Version, !grant.WorkspaceWriters, true)
 	if err != nil {
 		return nil, "", err

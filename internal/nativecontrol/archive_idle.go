@@ -66,7 +66,7 @@ func InspectQuiescentManagedWriter(ctx context.Context, socket, workspace, profi
 	if reason := checkMXCWorkspace(client, workspace); reason != "" {
 		return Inspection{State: Unknown, Reason: reason}, nil
 	}
-	return inspectQuietManagedWriter(client, workspace, threadID), nil
+	return inspectQuiescentWorker(client, workspace, threadID), nil
 }
 
 func archiveWritableWorkerAtSocket(ctx context.Context, socket, workspace, profile, threadID string,
@@ -113,7 +113,7 @@ func archiveWritableWorker(client *rpcClient, workspace, profile, threadID strin
 	if !archived {
 		var before Inspection
 		if completed {
-			before = inspectQuietManagedWriter(client, workspace, threadID)
+			before = inspectQuiescentWorker(client, workspace, threadID)
 		} else {
 			before = inspectIdleWriterWithHistory(client, workspace, threadID, false)
 		}
@@ -165,7 +165,7 @@ func inspectIdleWriterWithHistory(client *rpcClient, workspace, threadID string,
 	return confirmArchiveTurnHistory(client, before, threadID, completed)
 }
 
-func inspectQuietManagedWriter(client *rpcClient, workspace, threadID string) Inspection {
+func inspectQuiescentWorker(client *rpcClient, workspace, threadID string) Inspection {
 	before := inspectIdleWriterWithHistory(client, workspace, threadID, true)
 	if before.State != Observed {
 		return before

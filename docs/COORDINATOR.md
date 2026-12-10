@@ -148,6 +148,10 @@ Stage roles use the current implementation and reviewer routes. A TEST stage
 requires a cooperative acceptance route. Use `INDEPENDENT_REVIEW` for a
 stage that requires operator-attested independent review. Each approval needs
 an enrolled reviewer distinct from the stage's assignee.
+Custom native reviewer stages can set `max_review_repairs` to 1 for a single
+operator-authorized retry after rejection. The coordinator can report the
+handoff needing a decision and dispatch a replacement after authorization.
+[Review repair procedure](OPERATIONS.md#reject-a-review-and-authorize-one-repair)
 Use `coordinator_team_set_state` with the instance's `lifecycle_version`
 to set `PAUSED` or `ACTIVE`. Pausing fences new assignments and native
 launches for that team. Current assignments can finish and hand off. A team

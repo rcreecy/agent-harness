@@ -173,6 +173,11 @@ func TestProvisionDelegatedReviewerThroughIsolatedSocket(t *testing.T) {
 	if err != nil || observed.State != nativecontrol.Observed || observed.Goal == nil || observed.Goal.Status != "paused" || observed.Goal.TokensUsed != 0 {
 		t.Fatalf("reviewer runtime state diverged: %v, %v", observed, err)
 	}
+	quiescence, err := nativecontrol.InspectQuiescentWorker(ctx, socket, workspace, first.NativeSessionID)
+	if err != nil || quiescence.State != nativecontrol.Mismatch || quiescence.Reason != "archive_requires_worker_with_terminal_turn" {
+		t.Fatalf("native review repair preflight did not refuse a reviewer without a terminal turn: %+v, %v", quiescence, err)
+	}
+	t.Logf("quiescence preflight refused idle reviewer %s without terminal turn: %s", first.NativeSessionID, quiescence.Reason)
 	status, err := InspectDelegatedWorker(binding, grant, first.ID)
 	if err != nil || status.Enrollment != core.SessionEnrolled || status.Execution != "OBSERVED_IDLE" ||
 		status.Observation == nil || status.Observation.Goal == nil || status.Observation.Goal.Status != "paused" {

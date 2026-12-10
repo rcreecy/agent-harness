@@ -175,6 +175,14 @@ func TestSignedInReviewer(t *testing.T) {
 			probe.started.ID == turnID, probe.completed.ID == turnID, safeProductiveStatus(probe.completed.Status))
 	}
 	verifyProductiveReadback(t, client, workspace, probe.thread, turnID, workspaceWrite)
+	if !workspaceWrite && os.Getenv("AGENT_HARNESS_REVIEW_REPAIR_QUIESCENCE_PROBE") == "1" {
+		observed, err := InspectQuiescentWorker(ctx, socket, workspace, probe.thread)
+		if err != nil || observed.State != Observed || observed.Turn == nil ||
+			observed.Turn.ID != turnID || observed.Turn.Status != "completed" {
+			t.Fatalf("completed reviewer did not pass quiescence readback: %+v, %v", observed, err)
+		}
+		t.Logf("quiescence confirmed completed reviewer turn %s with empty queue, terminals and related threads", turnID)
+	}
 	if probe.usage != nil && probe.usageTurn == turnID {
 		t.Logf("observed exact-turn model usage totalTokens=%d inputTokens=%d outputTokens=%d",
 			*probe.usage.Total, *probe.usage.Input, *probe.usage.Output)

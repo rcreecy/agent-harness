@@ -264,6 +264,7 @@ func (s *Server) coordinatorTools() []interface{} {
 		map[string]string{"path": "string", "expected_sha256": "string"}, "path", "expected_sha256")
 	agentReferenceSchema := objectSchemaRequired(map[string]string{"name": "string", "version": "integer"}, "name", "version")
 	teamStageSchema["properties"].(map[string]interface{})["agent_definition"] = agentReferenceSchema
+	teamStageSchema["properties"].(map[string]interface{})["max_review_repairs"] = map[string]any{"type": "integer", "minimum": 0, "maximum": 1}
 	publishTeamSchema["properties"].(map[string]interface{})["stages"] = map[string]interface{}{
 		"type": "array", "minItems": 1, "maxItems": 12, "items": teamStageSchema,
 	}
@@ -289,7 +290,7 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": referenceTeamSchema,
 		},
 		map[string]interface{}{
-			"name": "coordinator_team_publish", "description": "Publish a versioned team workflow. Stages use implementation or reviewer routes with TEST, INDEPENDENT_REVIEW, or COMMITTED_ARTIFACT. COMMITTED_ARTIFACT requires a Git path and exact SHA-256. Expected version zero creates a definition.",
+			"name": "coordinator_team_publish", "description": "Publish a versioned team workflow. COMMITTED_ARTIFACT requires a Git path and SHA-256. An INDEPENDENT_REVIEW reviewer stage may allow one operator-authorized repair with max_review_repairs. Expected version zero creates a definition.",
 			"inputSchema": publishTeamSchema,
 		},
 		map[string]interface{}{

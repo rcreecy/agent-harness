@@ -33,13 +33,14 @@ func requireTeamNativeDispatch(tx *sql.Tx, taskID string) error {
 var workflowKey = regexp.MustCompile(`^[a-z][a-z0-9-]{0,47}$`)
 
 type TeamStage struct {
-	ID              string              `json:"id"`
-	Objective       string              `json:"objective"`
-	Role            string              `json:"role"`
-	Gate            string              `json:"gate"`
-	Prerequisites   []string            `json:"prerequisites,omitempty"`
-	Artifact        *TeamStageArtifact  `json:"artifact,omitempty"`
-	AgentDefinition *AgentDefinitionRef `json:"agent_definition,omitempty"`
+	ID               string              `json:"id"`
+	Objective        string              `json:"objective"`
+	Role             string              `json:"role"`
+	Gate             string              `json:"gate"`
+	Prerequisites    []string            `json:"prerequisites,omitempty"`
+	Artifact         *TeamStageArtifact  `json:"artifact,omitempty"`
+	AgentDefinition  *AgentDefinitionRef `json:"agent_definition,omitempty"`
+	MaxReviewRepairs int                 `json:"max_review_repairs,omitempty"`
 }
 
 type TeamStageArtifact struct {
@@ -53,6 +54,9 @@ func validTeamArtifactAdmissionGrant(grant CoordinatorGrant) bool {
 }
 
 func (stage TeamStage) validateGate() error {
+	if stage.MaxReviewRepairs != 0 && (stage.MaxReviewRepairs != 1 || stage.Role != core.RoleReviewer || stage.Gate != IndependentReviewGate) {
+		return errors.New("one review repair may be enabled for an INDEPENDENT_REVIEW reviewer stage")
+	}
 	switch stage.Gate {
 	case CommittedArtifactGate:
 		if stage.Artifact == nil {
@@ -220,6 +224,39 @@ func readTeamDefinition(tx *sql.Tx, projectID, name string, version int) (TeamDe
 	return result, nil
 }
 
+func readTaskTeamStage(tx *sql.Tx, taskID string) (*TeamStage, string, error) {
+	var projectID, name, stageID, role, gate string
+	var version int
+	var sameScope bool
+	err := tx.QueryRow(`SELECT m.project_id,i.definition_name,i.definition_version,st.stage_id,t.required_role,t.required_gate,
+		i.project_id=m.project_id AND i.mission_id=t.mission_id
+		FROM team_stage_tasks st JOIN team_instances i ON i.id=st.team_id
+		JOIN tasks t ON t.id=st.task_id JOIN missions m ON m.id=t.mission_id WHERE st.task_id=?`, taskID).
+		Scan(&projectID, &name, &version, &stageID, &role, &gate, &sameScope)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	if !sameScope {
+		return nil, "", errors.New("assignment team is outside its project or mission")
+	}
+	team, err := readTeamDefinition(tx, projectID, name, version)
+	if err != nil {
+		return nil, "", err
+	}
+	for _, stage := range team.Stages {
+		if stage.ID == stageID {
+			if stage.Role != role || stage.Gate != gate {
+				return nil, "", errors.New("assignment workflow stage does not match the task role or gate")
+			}
+			return &stage, projectID, nil
+		}
+	}
+	return nil, "", errors.New("assignment workflow stage is missing from its pinned definition")
+}
+
 type TeamInstanceInput struct {
 	Name              string   `json:"name"`
 	DefinitionName    string   `json:"definition_name"`
@@ -290,6 +327,9 @@ func (s *Store) CoordinatorInstantiateTeam(grant CoordinatorGrant, requestID str
 	for _, stage := range ordered {
 		if err := validateStageAgent(tx, mission.ProjectID, stage); err != nil {
 			return TeamInstance{}, fmt.Errorf("workflow stage %s: %w", stage.ID, err)
+		}
+		if stage.MaxReviewRepairs > 0 && !requiresDelegatedNativeTask(grant, stage.Role) {
+			return TeamInstance{}, fmt.Errorf("workflow stage %s requires delegated native reviewer dispatch for review repair", stage.ID)
 		}
 		if stage.Gate == "TEST" && requiresDelegatedNativeTask(grant, stage.Role) {
 			return TeamInstance{}, fmt.Errorf("workflow stage %s uses TEST without an independent acceptance route for native worker evidence", stage.ID)

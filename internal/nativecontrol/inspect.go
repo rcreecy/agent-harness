@@ -100,16 +100,22 @@ func IsDirectLocalDirectory(path string) bool {
 // Input errors are returned separately from unavailable or mismatched native
 // observations. Callers must establish authority to use this endpoint first.
 func Inspect(ctx context.Context, socketPath, expectedWorkspace, knownThreadID string) (Inspection, error) {
-	return inspect(ctx, socketPath, expectedWorkspace, knownThreadID, false)
+	return inspect(ctx, socketPath, expectedWorkspace, knownThreadID, false, false)
 }
 
 // InspectWithTurn also attempts a bounded metadata-only read of the latest
 // turn on a persistent thread. A failure leaves the prior observations intact.
 func InspectWithTurn(ctx context.Context, socketPath, expectedWorkspace, knownThreadID string) (Inspection, error) {
-	return inspect(ctx, socketPath, expectedWorkspace, knownThreadID, true)
+	return inspect(ctx, socketPath, expectedWorkspace, knownThreadID, true, false)
 }
 
-func inspect(ctx context.Context, socketPath, expectedWorkspace, knownThreadID string, includeTurn bool) (Inspection, error) {
+// InspectQuiescentWorker checks the terminal turn, queue, terminals and related
+// threads. The caller must separately establish authority and fence dispatch.
+func InspectQuiescentWorker(ctx context.Context, socketPath, expectedWorkspace, knownThreadID string) (Inspection, error) {
+	return inspect(ctx, socketPath, expectedWorkspace, knownThreadID, false, true)
+}
+
+func inspect(ctx context.Context, socketPath, expectedWorkspace, knownThreadID string, includeTurn, quiescent bool) (Inspection, error) {
 	if !uuidPattern.MatchString(knownThreadID) {
 		return Inspection{}, errors.New("native inspection requires a thread UUID")
 	}
@@ -135,7 +141,7 @@ func inspect(ctx context.Context, socketPath, expectedWorkspace, knownThreadID s
 
 	ctx, cancel := context.WithTimeout(ctx, inspectLimit)
 	defer cancel()
-	result := inspectSocket(ctx, socketPath, expectedWorkspace, knownThreadID, includeTurn)
+	result := inspectSocket(ctx, socketPath, expectedWorkspace, knownThreadID, includeTurn, quiescent)
 	if result.State == Unknown && ctx.Err() != nil {
 		result.Reason = "inspection_deadline_or_cancellation"
 	}
@@ -177,15 +183,18 @@ func directDirectory(path string) bool {
 	return err == nil && info.IsDir()
 }
 
-func inspectSocket(ctx context.Context, socketPath, workspace, threadID string, includeTurn bool) Inspection {
+func inspectSocket(ctx context.Context, socketPath, workspace, threadID string, includeTurn, quiescent bool) Inspection {
 	conn, err := dialControlSocket(ctx, socketPath)
 	if err != nil {
 		return Inspection{State: Unknown, Reason: "control_socket_upgrade_unavailable"}
 	}
 	defer conn.CloseNow()
 	client := newSocketRPC(ctx, conn)
-	if _, err := client.initialize(); err != nil {
+	if _, err := client.initializeWithExperimental(quiescent); err != nil {
 		return Inspection{State: Unknown, Reason: "initialization_unavailable"}
+	}
+	if quiescent {
+		return inspectQuiescentWorker(client, workspace, threadID)
 	}
 	result := inspectThread(client, workspace, threadID)
 	if includeTurn && result.State == Observed && !result.Thread.Ephemeral {

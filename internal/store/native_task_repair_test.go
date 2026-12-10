@@ -66,8 +66,13 @@ func TestNativeTaskRepairAllowsOneFreshGeneration(t *testing.T) {
 	if err != nil || authorized["state"] != core.Ready {
 		t.Fatalf("explicit native repair: %+v, %v", authorized, err)
 	}
+	// Earlier binaries allowed these user-supplied IDs for generic repairs.
+	const legacyID = reviewRepairRequestPrefix + "legacy"
+	if _, err := f.db.db.Exec(`UPDATE native_task_repairs SET request_id=? WHERE outbox_id=?`, legacyID, outbox); err != nil {
+		t.Fatal(err)
+	}
 	f.reopen(t)
-	replay, err := repair(outbox, "repair", version, a.Generation)
+	replay, err := repair(outbox, legacyID, version, a.Generation)
 	var normalized map[string]any
 	if normalizeErr := json.Unmarshal([]byte(Marshal(authorized)), &normalized); err != nil || normalizeErr != nil || !reflect.DeepEqual(normalized, replay) {
 		t.Fatalf("repair replay changed outcome: %+v, %v", replay, err)
@@ -95,6 +100,10 @@ func TestNativeTaskRepairAllowsOneFreshGeneration(t *testing.T) {
 	b, nextOutbox, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(f.grant, task.ID, peer.NativeSessionID, version+1, "fresh-claim")
 	if err != nil || b.Generation != a.Generation+1 || b.ID == a.ID || nextOutbox == outbox {
 		t.Fatalf("fresh generation: %+v, %q, %v", b, nextOutbox, err)
+	}
+	view, err := f.db.DirectiveStatusForWorker(f.grant.ProjectID, b, nextOutbox)
+	if context, ok := view["task_context"].(DirectiveTaskContext); err != nil || !ok || context.ReviewRepair != nil {
+		t.Fatalf("legacy prefix contaminated directive context: %+v, %v", view, err)
 	}
 	if old, err := f.db.HistoricalDirectiveStatus(f.grant.ProjectID, a, outbox); err != nil || old["state"] != "RECONCILED_UNKNOWN" {
 		t.Fatalf("prior uncertainty was changed: %+v, %v", old, err)

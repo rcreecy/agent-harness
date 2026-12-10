@@ -176,47 +176,18 @@ func validateStageAgent(tx *sql.Tx, projectID string, stage TeamStage) error {
 }
 
 func readTaskAgentDefinition(tx *sql.Tx, taskID string) (*AgentDefinition, error) {
-	var projectID, name, stageID, role, gate string
-	var version int
-	var sameScope bool
-	err := tx.QueryRow(`SELECT m.project_id,i.definition_name,i.definition_version,st.stage_id,t.required_role,t.required_gate,
-		i.project_id=m.project_id AND i.mission_id=t.mission_id
-		FROM team_stage_tasks st JOIN team_instances i ON i.id=st.team_id
-		JOIN tasks t ON t.id=st.task_id JOIN missions m ON m.id=t.mission_id WHERE st.task_id=?`, taskID).
-		Scan(&projectID, &name, &version, &stageID, &role, &gate, &sameScope)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+	stage, projectID, err := readTaskTeamStage(tx, taskID)
+	if err != nil || stage == nil || stage.AgentDefinition == nil {
+		return nil, err
 	}
+	definition, err := readAgentDefinition(tx, projectID, *stage.AgentDefinition)
 	if err != nil {
 		return nil, err
 	}
-	if !sameScope {
-		return nil, errors.New("assignment team is outside its project or mission")
+	if definition.Role != stage.Role {
+		return nil, errors.New("assignment agent definition does not match the task role")
 	}
-	team, err := readTeamDefinition(tx, projectID, name, version)
-	if err != nil {
-		return nil, err
-	}
-	for _, stage := range team.Stages {
-		if stage.ID != stageID {
-			continue
-		}
-		if stage.Role != role || stage.Gate != gate {
-			return nil, errors.New("assignment workflow stage does not match the task role or gate")
-		}
-		if stage.AgentDefinition == nil {
-			return nil, nil
-		}
-		definition, err := readAgentDefinition(tx, projectID, *stage.AgentDefinition)
-		if err != nil {
-			return nil, err
-		}
-		if definition.Role != role {
-			return nil, errors.New("assignment agent definition does not match the task role")
-		}
-		return &definition, nil
-	}
-	return nil, errors.New("assignment workflow stage is missing from its pinned definition")
+	return &definition, nil
 }
 
 // CooperativeAgentDefinition supplies context only while the claim identifies

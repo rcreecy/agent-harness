@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -72,17 +73,18 @@ func unassignedBoundNativeWorkers(db interface {
 	Query(string, ...any) (*sql.Rows, error)
 }, grant CoordinatorGrant, role, taskID string) ([]string, error) {
 	rows, err := db.Query(`SELECT s.id FROM sessions s JOIN native_worker_provisions p ON `+observedNativeWorkerBinding+`
-		WHERE s.project_id=? AND s.role=? AND s.status='ENROLLED' AND p.mission_id=? AND p.grant_version=? AND p.coordinator_session_id=?
+		WHERE s.project_id=?1 AND s.role=?2 AND s.status='ENROLLED' AND p.mission_id=?3 AND p.grant_version=?4 AND p.coordinator_session_id=?5
 		AND `+noUnresolvedNativeGoalForRoute+`
 		AND `+noUnresolvedNativeInterruptForRoute+`
 		AND `+noWorkerDispatchHold+`
-		AND ((?=0 AND NOT EXISTS(SELECT 1 FROM workspace_native_writers ww WHERE ww.reservation_id=p.id))
-			OR (?=1 AND (s.role<>'implementation' OR EXISTS(SELECT 1 FROM workspace_native_writers ww
+		AND `+fmt.Sprintf(noPriorRejectedReviewer, "?7")+`
+		AND ((?6=0 AND NOT EXISTS(SELECT 1 FROM workspace_native_writers ww WHERE ww.reservation_id=p.id))
+			OR (?6=1 AND (s.role<>'implementation' OR EXISTS(SELECT 1 FROM workspace_native_writers ww
 				JOIN workspaces w ON w.id=ww.workspace_id JOIN tasks t ON t.id=ww.task_id
-				WHERE ww.reservation_id=p.id AND t.id=? AND ww.task_version=t.version AND ww.assignment_id IS NULL AND w.state='READY'))))
+				WHERE ww.reservation_id=p.id AND t.id=?7 AND ww.task_version=t.version AND ww.assignment_id IS NULL AND w.state='READY'))))
 		AND NOT EXISTS(SELECT 1 FROM assignments a WHERE a.session_id=s.id AND a.state IN ('CLAIMED','ACTIVE','HANDOFF'))
-		ORDER BY s.created_at,s.id LIMIT ?`, grant.ProjectID, role, grant.MissionID, grant.Version, grant.SessionID,
-		grant.WorkspaceWriters, grant.WorkspaceWriters, taskID, nativeWorkerAttemptLimit)
+		ORDER BY s.created_at,s.id LIMIT ?8`, grant.ProjectID, role, grant.MissionID, grant.Version, grant.SessionID,
+		grant.WorkspaceWriters, taskID, nativeWorkerAttemptLimit)
 	if err != nil {
 		return nil, err
 	}

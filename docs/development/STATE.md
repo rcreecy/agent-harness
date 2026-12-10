@@ -836,3 +836,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - NC-93 confirmed native coordinator MCP publication and exact revision pinning for both implementation and reviewer stages. Cooperative claims returned pinned guidance, and store tests verified the native directive binding before and after backup/restore. Agent guidance uses existing roles. Native permissions, model selection and evidence gates remain enforced through their established routes.
 - The approved development and writing reference workflows accept optional exact stage pins. Current gaps include bounded review-driven remediation, richer definition policy and productive Desktop organization acceptance. [NC-93](COORDINATOR-MCP-PROBE.md#nc-93--versioned-agent-definitions)
+
+### Bounded rejection and repair of a submitted review
+
+- NC-94 added opt-in one-round repair for native read-only reviewer stages through explicit operator disposition. The old report remains durable, the old reviewer is excluded from that task, and ordinary scheduling can select unrelated work while a replacement is unavailable. Independent review identified and verified fixes for legacy repair namespaces, artifact substitution, reviewer re-enrollment and same-role route starvation.
+- The installed App Server refused an idle reviewer with no terminal turn and confirmed quiescence after one signed-in read-only sentinel turn. That turn reported 14,839 input and 13 output tokens despite a minimal prompt. The successful retry, changed artifact and downstream release are SQLite fixtures. Productive review replacement, writer remediation and Desktop approval remain open. [NC-94](COORDINATOR-MCP-PROBE.md#nc-94--review-repair-preflight-and-replacement)
