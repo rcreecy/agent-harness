@@ -221,7 +221,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			}
 			snapshot.RedactSessionBindings()
 			activationMode := "UNKNOWN"
-			scheduler := activation.SchedulerObservation{RecordedCheck: "UNKNOWN", Registration: "UNKNOWN"}
+			scheduler := activation.SchedulerObservation{RecordedCheck: "UNKNOWN", Registration: "UNKNOWN", AutonomousContinuation: "UNKNOWN"}
 			if s.ProjectRuntime != nil {
 				activationMode, scheduler = s.ProjectRuntime()
 			}

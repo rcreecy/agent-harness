@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"time"
 )
 
 // CoordinatorBinding derives the database from its installed directory. A
@@ -21,15 +22,17 @@ type CoordinatorBinding struct {
 // SchedulerObservation reports recorded setup and registration state. Pending
 // execution and scheduler reachability require a separate native observation.
 type SchedulerObservation struct {
-	RecordedCheck string `json:"recorded_check"`
-	Registration  string `json:"registration"`
+	RecordedCheck          string `json:"recorded_check"`
+	Registration           string `json:"registration"`
+	AutonomousContinuation string `json:"autonomous_continuation"`
+	WakeExpiresAt          string `json:"wake_expires_at,omitempty"`
 }
 
 // ObservedProjectRuntime reads the activation mode and scheduler record from
 // one bound manifest. The SQLite dispatch fence is a separate observation.
 func ObservedProjectRuntime(database, projectID string) (string, SchedulerObservation) {
 	mode := "UNKNOWN"
-	result := SchedulerObservation{RecordedCheck: "UNKNOWN", Registration: "UNKNOWN"}
+	result := SchedulerObservation{RecordedCheck: "UNKNOWN", Registration: "UNKNOWN", AutonomousContinuation: "UNKNOWN"}
 	manifest, ok := observedProjectManifest(database, projectID)
 	if !ok {
 		return mode, result
@@ -42,8 +45,18 @@ func ObservedProjectRuntime(database, projectID string) (string, SchedulerObserv
 		result.RecordedCheck = "PASS"
 	}
 	result.Registration = "NONE_RECORDED"
+	result.AutonomousContinuation = "NO_RECURRING_WAKE_RECORDED"
 	if manifest.LoopScheduleID != "" {
 		result.Registration = "WAKE_RECORDED"
+		result.AutonomousContinuation = "COORDINATOR_WAKE_REQUIRES_MODEL_TURN"
+		if expires, err := time.Parse(time.RFC3339Nano, manifest.LoopExpiresAt); err == nil {
+			result.WakeExpiresAt = expires.UTC().Format(time.RFC3339Nano)
+			if !time.Now().Before(expires) {
+				result.AutonomousContinuation = "RECORDED_WAKE_LEASE_EXPIRED"
+			}
+		} else {
+			result.AutonomousContinuation = "RECORDED_WAKE_LEASE_UNCONFIRMED"
+		}
 	} else if manifest.CanaryScheduleID != "" {
 		result.Registration = "CANARY_RECORDED"
 	}

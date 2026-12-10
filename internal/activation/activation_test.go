@@ -1114,6 +1114,19 @@ func TestMissionLoopRegistersOnlyForCurrentNativeDispatchGrant(t *testing.T) {
 	if err != nil || result.LoopScheduleID != "fixture-schedule" || result.LoopMissionID != grant.MissionID {
 		t.Fatalf("authorized wake was not recorded: %+v, %v", result, err)
 	}
+	_, status := ObservedProjectRuntime(filepath.Join(m.StateRoot, "agent-harness.db"), m.ProjectID)
+	if status.AutonomousContinuation != "COORDINATOR_WAKE_REQUIRES_MODEL_TURN" || status.WakeExpiresAt == "" {
+		t.Fatalf("recorded wake was not accurately classified: %+v", status)
+	}
+	expired := result
+	expired.LoopExpiresAt = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+	if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), expired); err != nil {
+		t.Fatal(err)
+	}
+	_, status = ObservedProjectRuntime(filepath.Join(m.StateRoot, "agent-harness.db"), m.ProjectID)
+	if status.AutonomousContinuation != "RECORDED_WAKE_LEASE_EXPIRED" || status.Registration != "WAKE_RECORDED" {
+		t.Fatalf("expired lease was not kept distinct from historical registration: %+v", status)
+	}
 	if _, err := db.RevokeCoordinatorGrant(m.ProjectID, grant.Version); err != nil {
 		t.Fatal(err)
 	}
