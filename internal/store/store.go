@@ -936,6 +936,11 @@ CREATE TABLE IF NOT EXISTS native_review_artifacts (
   evidence_id TEXT PRIMARY KEY REFERENCES evidence(id), outbox_id TEXT NOT NULL UNIQUE REFERENCES native_handoffs(outbox_id),
   sha256 TEXT NOT NULL, body TEXT NOT NULL CHECK(length(CAST(body AS BLOB)) BETWEEN 1 AND 16384)
 );
+CREATE TABLE IF NOT EXISTS review_continuations (
+  evidence_id TEXT PRIMARY KEY REFERENCES evidence(id), task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+  coordinator_session_id TEXT NOT NULL, grant_version INTEGER NOT NULL, request_id TEXT NOT NULL UNIQUE,
+  capacity_limit INTEGER NOT NULL CHECK(capacity_limit BETWEEN 1 AND 4)
+);
 CREATE INDEX IF NOT EXISTS outbox_kind_state ON outbox(kind,state);
 CREATE TABLE IF NOT EXISTS native_task_repairs (
   outbox_id TEXT PRIMARY KEY REFERENCES outbox(id), assignment_id TEXT NOT NULL REFERENCES assignments(id),
@@ -2938,6 +2943,14 @@ func (s *Store) accept(projectID *string, a core.Assignment, evidenceID string) 
 }
 
 func (s *Store) AcceptReviewed(projectID, taskID string, expectedVersion int, evidenceID, expectedArtifactSHA string, review ReviewAttestation, confirmRevision func() error) error {
+	return s.acceptReviewed(projectID, taskID, expectedVersion, evidenceID, expectedArtifactSHA, review, nil, confirmRevision)
+}
+
+func (s *Store) AcceptReviewedForContinuation(grant CoordinatorGrant, taskID string, expectedVersion int, evidenceID, expectedArtifactSHA string, review ReviewAttestation, confirmRevision func() error) error {
+	return s.acceptReviewed(grant.ProjectID, taskID, expectedVersion, evidenceID, expectedArtifactSHA, review, &grant, confirmRevision)
+}
+
+func (s *Store) acceptReviewed(projectID, taskID string, expectedVersion int, evidenceID, expectedArtifactSHA string, review ReviewAttestation, grant *CoordinatorGrant, confirmRevision func() error) error {
 	if projectID == "" || expectedVersion < 1 || !reviewDigestPattern.MatchString(expectedArtifactSHA) || confirmRevision == nil {
 		return errors.New("scoped project, task version, confirmed SHA-256 and revision observation are required")
 	}
@@ -2946,6 +2959,14 @@ func (s *Store) AcceptReviewed(projectID, taskID string, expectedVersion int, ev
 		return err
 	}
 	defer tx.Rollback()
+	if grant != nil {
+		if err := requireReviewContinuationGrant(tx, *grant); err != nil {
+			return err
+		}
+		if err := requireCoordinatorDispatch(tx, *grant, taskID); err != nil {
+			return err
+		}
+	}
 	a := core.Assignment{TaskID: taskID}
 	var version int
 	err = tx.QueryRow(`SELECT a.id,a.session_id,a.generation,t.version FROM assignments a
@@ -2963,6 +2984,12 @@ func (s *Store) AcceptReviewed(projectID, taskID string, expectedVersion int, ev
 	}
 	if err := acceptAssignment(tx, &projectID, a, evidenceID, &review, expectedArtifactSHA, false); err != nil {
 		return err
+	}
+	if grant != nil {
+		if _, err := tx.Exec(`INSERT INTO review_continuations(evidence_id,task_id,coordinator_session_id,grant_version,request_id,capacity_limit)
+			VALUES(?,?,?,?,?,?)`, evidenceID, taskID, grant.SessionID, grant.Version, ReviewCapacityRequestID(evidenceID), grant.MaxConcurrency); err != nil {
+			return err
+		}
 	}
 	if err := confirmRevision(); err != nil {
 		return err

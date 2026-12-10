@@ -118,6 +118,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			"AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE="+os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE"),
 			"AGENT_HARNESS_MXC_CAPTURE_REPLACEMENT_PROBE="+os.Getenv("AGENT_HARNESS_MXC_CAPTURE_REPLACEMENT_PROBE"),
 			"AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE="+os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE"),
+			"AGENT_HARNESS_REVIEW_CONTINUATION_PROBE="+os.Getenv("AGENT_HARNESS_REVIEW_CONTINUATION_PROBE"),
 			"AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE="+os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE"),
 			"AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE="+os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE"),
 			productiveTaskWriter+"="+os.Getenv(productiveTaskWriter),
@@ -376,6 +377,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		return
 	}
 	if os.Getenv(productiveTaskRecovery) == "workspace-writers" {
+		if os.Getenv("AGENT_HARNESS_REVIEW_CONTINUATION_PROBE") == "1" {
+			checkNativeReviewContinuation(t, ctx, harness, artifactGit, binding, grant, control, artifactRevision)
+			return
+		}
 		if mode := os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE"); mode == "1" || mode == "single" {
 			checkNativeIntegrationContinuation(t, ctx, harness, artifactGit, binding, grant, control, artifactRevision)
 			return

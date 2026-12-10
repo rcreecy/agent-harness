@@ -31,6 +31,7 @@ func runReviewApproval() error {
 	git := f.String("git", "", "absolute approved Git executable")
 	confirm := f.Bool("confirm", false, "operator confirms the specified review and artifact")
 	share := f.Bool("share-with-dependents", false, "release this exact accepted text artifact to direct dependent assignments in this mission")
+	continueWork := f.Bool("continue", false, "fill capacity through the current managed native dispatch grant after recording approval")
 	if err := f.Parse(os.Args[3:]); err != nil {
 		return err
 	}
@@ -74,10 +75,40 @@ func runReviewApproval() error {
 	review := store.ReviewAttestation{Revision: *revision, ArtifactID: artifactID, ReviewerSessionID: *reviewer, Explanation: *explanation,
 		ShareWithDependents: *share, UseSubmittedArtifact: *submitted}
 	confirmRevision := func() error { return confirmReviewRevision(*git, binding.Manifest.ProjectRoot, *revision) }
-	if err := db.AcceptReviewed(project, *task, *version, *evidence, *digest, review, confirmRevision); err != nil {
-		return err
+	result := map[string]any{"ok": true, "task_id": *task, "state": "ACCEPTED", "revision": *revision, "assurance": store.OperatorAttestedAssurance}
+	if !*continueWork {
+		if err := db.AcceptReviewed(project, *task, *version, *evidence, *digest, review, confirmRevision); err != nil {
+			return err
+		}
+	} else {
+		grant, err := db.CoordinatorGrant(project)
+		if err != nil {
+			return err
+		}
+		if err := db.WithDispatchLock(func() error {
+			current, err := activation.BindCoordinator(binding.Manifest.ProjectRoot)
+			if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID {
+				return errors.New("review approval lost the installed project binding")
+			}
+			if session, err := current.ApprovedSession(); err != nil || session != grant.SessionID {
+				return errors.New("review approval lost the installed coordinator enrollment")
+			}
+			binding = current
+			return db.AcceptReviewedForContinuation(grant, *task, *version, *evidence, *digest, review, confirmRevision)
+		}); err != nil {
+			return err
+		}
+		result["continuation_request_id"] = store.ReviewCapacityRequestID(*evidence)
+		result["evidence_id"] = *evidence
+		batch, err := activation.FillApprovedReviewCapacity(binding, grant, *evidence)
+		if err != nil {
+			result["continuation_status"] = "UNCONFIRMED"
+		} else {
+			result["continuation_status"] = "RECORDED"
+			result["capacity_batch"] = batch
+		}
 	}
-	fmt.Println(store.Marshal(map[string]any{"ok": true, "task_id": *task, "state": "ACCEPTED", "revision": *revision, "assurance": store.OperatorAttestedAssurance}))
+	fmt.Println(store.Marshal(result))
 	return nil
 }
 

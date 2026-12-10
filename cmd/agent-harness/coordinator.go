@@ -419,6 +419,12 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		}
 	}
 	if grant.CodexExecutable != "" && grant.WorkspaceWriters {
+		server.FillApprovedReviewCapacity = func(evidenceID string) (store.MissionDispatchBatch, error) {
+			if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+				return store.MissionDispatchBatch{}, err
+			}
+			return activation.FillApprovedReviewCapacity(binding, grant, evidenceID)
+		}
 		server.FillCapacity = func(requestID string, limit int) (store.MissionDispatchBatch, error) {
 			return activation.FillDelegatedCapacity(binding, grant, requestID, limit)
 		}

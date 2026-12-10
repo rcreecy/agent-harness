@@ -31,6 +31,12 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"task_id": "string", "evidence_id": "string"}, "task_id", "evidence_id"),
 		})
 	}
+	if s.FillApprovedReviewCapacity != nil {
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_continue_approved_review", "description": "Recover the exact bounded native dispatch batch authorized by an independent review approval. Replay the same evidence ID after a lost response.",
+			"inputSchema": objectSchemaRequired(map[string]string{"evidence_id": "string"}, "evidence_id"),
+		})
+	}
 	available = append(available, map[string]interface{}{
 		"name":        "coordinator_workstreams",
 		"description": "List recent workstreams in the delegated mission with task counts and current dispatch holds. Never-held workstreams have hold version zero.",
@@ -368,6 +374,18 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 	decoder.DisallowUnknownFields()
 	var result any
 	switch name {
+	case "coordinator_continue_approved_review":
+		var args struct {
+			Evidence string `json:"evidence_id"`
+		}
+		if s.FillApprovedReviewCapacity == nil || decoder.Decode(&args) != nil || args.Evidence == "" {
+			return nil, errors.New("review continuation requires a managed dispatch grant and approved evidence ID")
+		}
+		batch, err := s.FillApprovedReviewCapacity(args.Evidence)
+		if err != nil {
+			return nil, err
+		}
+		result = batch
 	case "coordinator_review_artifact":
 		var args struct {
 			Task     string `json:"task_id"`
@@ -723,6 +741,15 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 				} else if len(requests) > 0 {
 					context["unfinished_capacity_requests"] = requests
 					context["unfinished_capacity_truncated"] = more
+				}
+			}
+			if s.FillApprovedReviewCapacity != nil {
+				pending, more, err := s.Store.CoordinatorPendingReviewContinuations(grant)
+				if err != nil {
+					context["pending_review_continuations_status"] = "UNKNOWN"
+				} else if len(pending) > 0 {
+					context["pending_review_continuations"] = pending
+					context["pending_review_continuations_truncated"] = more
 				}
 			}
 			if artifactVerificationDelegated {

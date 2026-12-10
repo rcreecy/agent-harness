@@ -54,6 +54,13 @@ func (s *Store) ReserveArtifactDispatchBatch(grant CoordinatorGrant, evidenceID 
 	return s.reserveDispatchBatch(grant, ArtifactCapacityRequestID(evidenceID), limit, evidenceID)
 }
 
+func (s *Store) ReserveReviewDispatchBatch(grant CoordinatorGrant, evidenceID string) (MissionDispatchBatch, error) {
+	if err := validateCoordinatorIdentifier("evidence", evidenceID); err != nil {
+		return MissionDispatchBatch{}, err
+	}
+	return s.reserveDispatchBatch(grant, ReviewCapacityRequestID(evidenceID), grant.MaxConcurrency, evidenceID)
+}
+
 func (s *Store) reserveDispatchBatch(grant CoordinatorGrant, request string, limit int, evidenceID string) (MissionDispatchBatch, error) {
 	if !grant.WorkspaceWriters || limit < 1 || limit > grant.MaxConcurrency || IsDispatchBatchSlot(request) {
 		return MissionDispatchBatch{}, errors.New("capacity fill requires a managed workspace grant, external request ID and limit within delegation")
@@ -69,7 +76,11 @@ func (s *Store) reserveDispatchBatch(grant CoordinatorGrant, request string, lim
 	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
 		return MissionDispatchBatch{}, err
 	}
-	if evidenceID != "" {
+	if evidenceID != "" && isReviewCapacityRequest(request) {
+		if err := reviewCapacityAuthorized(tx, grant, request, evidenceID); err != nil {
+			return MissionDispatchBatch{}, err
+		}
+	} else if evidenceID != "" {
 		var authorized bool
 		err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM committed_artifact_continuations c
 			JOIN committed_artifact_verifications v ON v.task_id=c.task_id AND v.evidence_id=c.evidence_id
@@ -94,8 +105,8 @@ func (s *Store) reserveDispatchBatch(grant CoordinatorGrant, request string, lim
 	if !errors.Is(err, sql.ErrNoRows) {
 		return MissionDispatchBatch{}, err
 	}
-	if evidenceID == "" && IsArtifactCapacityRequest(request) {
-		return MissionDispatchBatch{}, errors.New("artifact capacity namespace is reserved for accepted continuation")
+	if evidenceID == "" && (IsArtifactCapacityRequest(request) || isReviewCapacityRequest(request)) {
+		return MissionDispatchBatch{}, errors.New("capacity namespace is reserved for accepted continuation")
 	}
 	if err := requireCoordinatorDispatch(tx, grant, ""); err != nil {
 		mission, bindingErr := requireCoordinatorGrantBinding(tx, grant)

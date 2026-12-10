@@ -3,6 +3,7 @@ package store
 import (
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,6 +12,64 @@ import (
 
 	"agent-harness/internal/core"
 )
+
+func TestReviewContinuationRollsBackAndFencesGrantReplacement(t *testing.T) {
+	f, grant := makeDispatchBatchFixture(t)
+	db := f.db
+	const writer, reviewer = "review-fixture-writer", "review-fixture-editor"
+	for session, role := range map[string]string{writer: core.RoleImplementation, reviewer: core.RoleReviewer} {
+		if err := db.EnrollSessionForProjectRole(session, grant.ProjectID, role); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, task, err := db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "Draft for independent review", IndependentReviewGate, core.RoleImplementation, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, outbox, _, err := db.ClaimAndQueueTaskDirective(task.ID, writer, grant.ProjectID, task.Version, "review-worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetOutboxSubmittedUnknown(outbox, "review-queue"); err != nil {
+		t.Fatal(err)
+	}
+	handoff, err := db.CompleteNativeHandoff(NativeHandoff{ProjectID: grant.ProjectID, Assignment: a, OutboxID: outbox,
+		QueueID: "review-queue", Receipt: "sha256:fixture", Payload: "draft complete", Kind: IndependentReviewGate, Outcome: "PASS", ReviewText: "exact test draft"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence := handoff["evidence_id"]
+	preview, err := db.CoordinatorNativeReviewArtifact(grant, task.ID, evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof := ReviewAttestation{ArtifactID: evidence, Revision: strings.Repeat("a", 40), ReviewerSessionID: reviewer,
+		Explanation: "fixture review", UseSubmittedArtifact: true}
+	drift := errors.New("fixture revision drift")
+	if err := db.AcceptReviewedForContinuation(grant, task.ID, preview.Version, evidence, preview.SHA256, proof, func() error { return drift }); !errors.Is(err, drift) {
+		t.Fatalf("revision drift did not roll back approval: %v", err)
+	}
+	if _, err := db.ReserveReviewDispatchBatch(grant, evidence); err == nil {
+		t.Fatal("rolled-back approval authorized dispatch")
+	}
+	if err := db.AcceptReviewedForContinuation(grant, task.ID, preview.Version, evidence, preview.SHA256, proof, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ReserveDispatchBatch(grant, ReviewCapacityRequestID(evidence), grant.MaxConcurrency); err == nil {
+		t.Fatal("generic dispatch consumed a reserved review request")
+	}
+	replacement := issueNativeWorkerFixture(t, db, grant)
+	items, more, err := db.CoordinatorPendingReviewContinuations(replacement)
+	if err != nil || more || len(items) != 1 || items[0] != (PendingReviewContinuation{TaskID: task.ID, EvidenceID: evidence, PriorGrant: true}) {
+		t.Fatalf("replacement did not discover prior approval as history: %+v, %v", items, err)
+	}
+	if _, err := db.ReserveReviewDispatchBatch(grant, evidence); err == nil {
+		t.Fatal("displaced grant retained dispatch authority")
+	}
+	if _, err := db.ReserveReviewDispatchBatch(replacement, evidence); err == nil {
+		t.Fatal("replacement inherited a prior grant's dispatch authority")
+	}
+}
 
 func TestProtectedReviewRequiresOperatorAttestationBeforeAcceptance(t *testing.T) {
 	db, err := Open(filepath.Join(t.TempDir(), "state.db"))

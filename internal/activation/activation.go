@@ -1288,6 +1288,19 @@ func continueMission(m Manifest, missionID, requestID, codexPath string, confirm
 	defer db.Close()
 	var result map[string]any
 	err = db.WithDispatchLock(func() error {
+		if batchSlot {
+			current, err := BindCoordinator(m.ProjectRoot)
+			if err != nil || grant == nil || current.Manifest.ProjectID != m.ProjectID ||
+				filepath.Clean(current.Manifest.StateRoot) != filepath.Clean(m.StateRoot) ||
+				current.Manifest.DispatchMode != "ACTIVE" || !current.Manifest.CanaryVerified || !current.Manifest.TaskCanaryVerified ||
+				current.Manifest.NativeDelivery != "PASS" || current.Manifest.Scheduler != "PASS" || !rollbackAuthorityValid(current.Manifest.RollbackOwner) {
+				return errors.New("capacity dispatch requires the current verified native activation")
+			}
+			if session, err := current.ApprovedSession(); err != nil || session != grant.SessionID {
+				return errors.New("capacity dispatch requires the current coordinator enrollment")
+			}
+			m = current.Manifest
+		}
 		owned, err := db.OwnsDispatchBatchSlot(m.ProjectID, missionID, requestID)
 		if err != nil {
 			return err
