@@ -798,6 +798,7 @@ CREATE UNIQUE INDEX IF NOT EXISTS one_open_task_blocker ON task_blockers(task_id
 CREATE TABLE IF NOT EXISTS native_worker_provisions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), grant_version INTEGER NOT NULL, coordinator_session_id TEXT NOT NULL, request_id TEXT NOT NULL, role TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('PENDING','OBSERVED','UNKNOWN','FAILED_DEFINITE','RECONCILED_UNKNOWN')), native_session_id TEXT, created_at TEXT NOT NULL, finished_at TEXT, UNIQUE(project_id,mission_id,request_id));
 CREATE UNIQUE INDEX IF NOT EXISTS one_native_worker_provision_identity ON native_worker_provisions(native_session_id) WHERE native_session_id IS NOT NULL;
 CREATE TABLE IF NOT EXISTS writable_worker_fences (project_id TEXT PRIMARY KEY, reservation_id TEXT NOT NULL UNIQUE REFERENCES native_worker_provisions(id));
+CREATE TABLE IF NOT EXISTS writable_worker_retirements (reservation_id TEXT PRIMARY KEY REFERENCES native_worker_provisions(id), requested_at TEXT NOT NULL, finished_at TEXT);
 CREATE TABLE IF NOT EXISTS worker_dispatch_holds (reservation_id TEXT PRIMARY KEY NOT NULL REFERENCES native_worker_provisions(id), held INTEGER NOT NULL CHECK(held IN (0,1)), version INTEGER NOT NULL CHECK(version>0), updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS native_turn_interrupts (
   project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), request_id TEXT NOT NULL,
@@ -1570,7 +1571,8 @@ func readyDispatchTasks(db interface {
 	      AND (` + noWritableWorkerFence + `
 	        OR EXISTS(SELECT 1 FROM writable_worker_fences f JOIN native_worker_provisions w ON w.id=f.reservation_id
 	          WHERE f.project_id=m.project_id AND w.state='OBSERVED' AND w.native_session_id=s.id
-	          AND w.mission_id=m.id AND w.grant_version=?6 AND w.coordinator_session_id=?4))
+	          AND w.mission_id=m.id AND w.grant_version=?6 AND w.coordinator_session_id=?4
+	          AND NOT EXISTS(SELECT 1 FROM writable_worker_retirements wr WHERE wr.reservation_id=w.id)))
 		      AND ` + noUnresolvedNativeGoalForRoute + `
 		      AND ` + noUnresolvedNativeInterruptForRoute + `
 		      AND ` + noWorkerDispatchHold + `

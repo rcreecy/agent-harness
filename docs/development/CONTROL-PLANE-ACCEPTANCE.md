@@ -80,6 +80,8 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 
 | AH-003–005, AH-008, AH-011, AH-016 / V-05, V-07–10, V-14, V-19–20, V-27 | `TestWritableWorkerFenceSurvivesGrantRevocationAndRestart`, writable-worker coordinator MCP probe | Anonymous installed App Server with MXC and fixture activation | Expected one exact worker and assignment, rejection of a second allocation, safe priority selection, and checkout fence across grant revocation. Native transport and store regressions passed. | Verified scoped allocation and queue receipt. Productive handoff, Desktop operation, and verified writer retirement remain open. [NC-39](COORDINATOR-MCP-PROBE.md#nc-39--scoped-writable-worker-provision-and-dispatch) |
 
+| AH-003, AH-005, AH-008, AH-011, AH-016–017 / V-05, V-08–10, V-14, V-20 | `TestUnusedWriterRetirementKeepsFenceUntilObservedCompletion`, `TestUnusedWritableArchiveDoesNotResendAnUncertainMutation`, native writer replacement probe | Installed anonymous MXC App Server and SQLite, fixture activation | Expected exact archive, unloaded readback, durable retirement and distinct replacement. Native test confirmed release before first assignment or turn and queue to the replacement. Local tests preserved fence on lost acknowledgement and excluded a re-enrolled retired session. | Verified unused writer retirement only. Used-writer recovery remains open. [NC-40](COORDINATOR-MCP-PROBE.md#nc-40--archive-and-replace-an-unused-writable-worker) |
+
 ## Next gates
 
 1. Extend the verified single productive task to connected-coordinator dispatch and independent acceptance. NC-26 verified exact receipt, evidence and handoff. NC-23 closed connected planning.

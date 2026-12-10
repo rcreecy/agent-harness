@@ -8,6 +8,61 @@ import (
 	"agent-harness/internal/core"
 )
 
+func TestUnusedWriterRetirementKeepsFenceUntilObservedCompletion(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	opted := f.grant
+	opted.MaxConcurrency = 1
+	opted.WritableCodexProfile = filepath.Join(t.TempDir(), "profile")
+	f.grant = issueNativeWorkerFixture(t, f.db, opted)
+	worker := f.provision(t, "writer", "c2345678-abcd-7abc-8abc-123456789abc", core.RoleImplementation)
+	task, err := f.db.CoordinatorAdmitTask(f.grant, "ready", "Produce a bounded fixture", "TEST", core.RoleImplementation, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserve := func(w NativeWorkerReservation) (fresh bool, err error) {
+		err = f.db.WithDispatchLock(func() error {
+			fresh, err = f.db.ReserveUnusedWriterRetirementWithLockHeld(f.grant, w)
+			return err
+		})
+		return
+	}
+	if fresh, err := reserve(worker); err != nil || !fresh {
+		t.Fatalf("initial archive reservation: fresh=%t %v", fresh, err)
+	}
+	f.reopen(t)
+	if fresh, err := reserve(worker); err != nil || fresh {
+		t.Fatalf("archive reservation after restart: fresh=%t %v", fresh, err)
+	}
+	if _, _, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(f.grant, task.ID, worker.NativeSessionID, task.Version, "late-work"); err == nil {
+		t.Fatal("unconfirmed archive permitted new work")
+	}
+	if _, err := f.db.ReserveNativeWorker(f.grant, "other", core.RoleImplementation); err == nil {
+		t.Fatal("unconfirmed archive permitted replacement")
+	}
+	if err := f.db.WithDispatchLock(func() error { return f.db.FinishUnusedWriterRetirementWithLockHeld(f.grant, worker) }); err != nil {
+		t.Fatal(err)
+	}
+	if fenced, err := f.db.WritableWorkerFenceExists(f.grant.ProjectID); err != nil || fenced {
+		t.Fatalf("verified archive retained its fence: %t, %v", fenced, err)
+	}
+	if err := f.db.EnrollSessionForProjectRole(worker.NativeSessionID, f.grant.ProjectID, core.RoleImplementation); err != nil {
+		t.Fatal(err)
+	}
+	if pool, err := f.db.UnassignedBoundNativeWorkers(f.grant, core.RoleImplementation); err != nil || len(pool) != 0 {
+		t.Fatalf("re-enrollment revived the archived allocation: %v, %v", pool, err)
+	}
+	if _, _, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(f.grant, task.ID, worker.NativeSessionID, task.Version, "reanimated"); err == nil {
+		t.Fatal("re-enrollment revived old writer authority")
+	}
+	next := f.provision(t, "replacement", "d2345678-abcd-7abc-8abc-123456789abc", core.RoleImplementation)
+	if _, _, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(f.grant, task.ID, next.NativeSessionID, task.Version, "work"); err != nil {
+		t.Fatal(err)
+	}
+	if fresh, err := reserve(next); err == nil || fresh {
+		t.Fatal("worker with assignment history became eligible for unused retirement")
+	}
+}
+
 func TestWritableWorkerFenceSurvivesGrantRevocationAndRestart(t *testing.T) {
 	f := newWorkerHoldFixture(t)
 	opted := f.grant

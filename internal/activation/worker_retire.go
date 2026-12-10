@@ -9,6 +9,63 @@ import (
 	"agent-harness/internal/store"
 )
 
+// RetireUnusedWritableWorker releases the checkout after an observed native
+// archive of a worker that never received an assignment or started a turn.
+func RetireUnusedWritableWorker(binding CoordinatorBinding, grant store.CoordinatorGrant, reservationID string) (WorkerStatus, error) {
+	if grant.WritableCodexProfile == "" {
+		return WorkerStatus{}, errors.New("unused writer retirement requires the current writable grant")
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		return WorkerStatus{}, err
+	}
+	defer db.Close()
+	var result WorkerStatus
+	err = db.WithDispatchLock(func() error {
+		current, err := BindCoordinator(binding.Manifest.ProjectRoot)
+		if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID {
+			return errors.New("writer retirement requires the current installed project binding")
+		}
+		session, err := current.ApprovedSession()
+		if err != nil || session != grant.SessionID {
+			return errors.New("writer retirement requires the approved coordinator")
+		}
+		worker, enrollment, err := db.CoordinatorNativeWorker(grant, reservationID)
+		if err != nil {
+			return err
+		}
+		if worker.Role != core.RoleImplementation || worker.State != store.NativeWorkerObserved {
+			return errors.New("retirement requires an observed implementation worker")
+		}
+		result = WorkerStatus{Provision: worker, Enrollment: enrollment, Execution: "UNCONFIRMED"}
+		if enrollment == core.SessionRetired {
+			archived, err := db.CompletedWritableRetirement(grant.ProjectID, worker.ID)
+			if err == nil && archived {
+				result.Execution = "ARCHIVE_RECORDED"
+				return nil
+			}
+			return errors.New("retired enrollment has no verified native archive")
+		}
+		observed, err := nativecontrol.ArchiveUnusedWritableWorker(context.Background(), grant.NativeSocket,
+			current.Manifest.ProjectRoot, grant.WritableCodexProfile, worker.NativeSessionID, func() (bool, error) {
+				return db.ReserveUnusedWriterRetirementWithLockHeld(grant, worker)
+			})
+		if err != nil {
+			return err
+		}
+		result.Observation = &observed
+		if observed.State != nativecontrol.Observed {
+			return nil
+		}
+		if err := db.FinishUnusedWriterRetirementWithLockHeld(grant, worker); err != nil {
+			return err
+		}
+		result.Enrollment, result.Execution = core.SessionRetired, "OBSERVED_ARCHIVED"
+		return nil
+	})
+	return result, err
+}
+
 // RetireDelegatedReviewer removes the idle reviewer from Harness routing.
 // It neither interrupts nor archives the native thread.
 func RetireDelegatedReviewer(binding CoordinatorBinding, grant store.CoordinatorGrant, reservationID string) (WorkerStatus, error) {

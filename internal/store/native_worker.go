@@ -34,7 +34,8 @@ const noUnresolvedNativeGoalForRoute = `NOT EXISTS(SELECT 1 FROM idempotency ori
 		AND disposition.request_id=original.request_id))`
 
 const knownSocketNativeWorker = `p.native_session_id=lower(s.id) AND p.state='OBSERVED'`
-const observedNativeWorkerBinding = knownSocketNativeWorker + ` AND p.project_id=s.project_id AND p.native_session_id=s.id AND p.role=s.role`
+const observedNativeWorkerBinding = knownSocketNativeWorker + ` AND p.project_id=s.project_id AND p.native_session_id=s.id AND p.role=s.role
+	AND NOT EXISTS(SELECT 1 FROM writable_worker_retirements wr WHERE wr.reservation_id=p.id)`
 const noSocketNativeWorker = `NOT EXISTS(SELECT 1 FROM native_worker_provisions p WHERE ` + knownSocketNativeWorker + `)`
 
 var errNativeWorkerRequiresDispatch = errors.New("provisioned native worker requires a delegated task directive")

@@ -43,6 +43,13 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
 		})
 	}
+	if s.Coordinator.WritableCodexProfile != "" && s.RetireUnusedWriter != nil {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_retire_unused_writer",
+			"description": "Archive the exact implementation worker with no assignment or turn history and release its checkout fence after native readback. An uncertain archive keeps the fence. Calling again reads back the same attempt.",
+			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
+		})
+	}
 	if mission.MutationsAvailable && s.Coordinator.AllowReviewerInterrupt && s.InterruptReviewer != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_interrupt_reviewer",
@@ -200,19 +207,20 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		context := map[string]any{
 			"project_id": grant.ProjectID, "mission_id": grant.MissionID, "grant_version": grant.Version,
 			"available": available, "max_concurrency": grant.MaxConcurrency, "authority_source": "operator_delegated_workspace",
-			"initialization_pending":          available && mission.InitializationPending,
-			"mutations_available":             available && mission.MutationsAvailable,
-			"dispatch_delegated":              dispatchDelegated,
-			"mission_pause_delegated":         dispatchDelegated,
-			"mission_dispatch_paused":         available && mission.State == core.MissionPaused,
-			"reviewer_provisioning_delegated": available && mission.MutationsAvailable && grant.NativeSocket != "" && s.ProvisionReviewer != nil,
-			"writable_worker_delegated":       available && mission.MutationsAvailable && grant.WritableCodexProfile != "" && s.ProvisionImplementation != nil,
-			"worker_status_available":         available && grant.NativeSocket != "" && s.InspectWorker != nil,
-			"reviewer_retirement_delegated":   available && grant.NativeSocket != "" && s.RetireReviewer != nil,
-			"reviewer_interruption_delegated": available && mission.MutationsAvailable && grant.AllowReviewerInterrupt && s.InterruptReviewer != nil,
-			"worker_dispatch_hold_delegated":  available && mission.MutationsAvailable && grant.NativeSocket != "" && grant.CodexExecutable != "",
-			"objective_amendment_delegated":   available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
-			"artifact_verification_delegated": artifactVerificationDelegated,
+			"initialization_pending":             available && mission.InitializationPending,
+			"mutations_available":                available && mission.MutationsAvailable,
+			"dispatch_delegated":                 dispatchDelegated,
+			"mission_pause_delegated":            dispatchDelegated,
+			"mission_dispatch_paused":            available && mission.State == core.MissionPaused,
+			"reviewer_provisioning_delegated":    available && mission.MutationsAvailable && grant.NativeSocket != "" && s.ProvisionReviewer != nil,
+			"writable_worker_delegated":          available && mission.MutationsAvailable && grant.WritableCodexProfile != "" && s.ProvisionImplementation != nil,
+			"worker_status_available":            available && grant.NativeSocket != "" && s.InspectWorker != nil,
+			"reviewer_retirement_delegated":      available && grant.NativeSocket != "" && s.RetireReviewer != nil,
+			"unused_writer_retirement_delegated": available && grant.WritableCodexProfile != "" && s.RetireUnusedWriter != nil,
+			"reviewer_interruption_delegated":    available && mission.MutationsAvailable && grant.AllowReviewerInterrupt && s.InterruptReviewer != nil,
+			"worker_dispatch_hold_delegated":     available && mission.MutationsAvailable && grant.NativeSocket != "" && grant.CodexExecutable != "",
+			"objective_amendment_delegated":      available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
+			"artifact_verification_delegated":    artifactVerificationDelegated,
 		}
 		if available {
 			context["mission_state"] = mission.State
@@ -257,10 +265,16 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			}
 		}
 		result = context
-	case "coordinator_worker_status", "coordinator_retire_reviewer":
+	case "coordinator_worker_status", "coordinator_retire_reviewer", "coordinator_retire_unused_writer":
 		operation := s.InspectWorker
 		if name == "coordinator_retire_reviewer" {
 			operation = s.RetireReviewer
+		}
+		if name == "coordinator_retire_unused_writer" {
+			if grant.WritableCodexProfile == "" {
+				return nil, errors.New("unused writer retirement is unavailable on this connection")
+			}
+			operation = s.RetireUnusedWriter
 		}
 		if grant.NativeSocket == "" || operation == nil {
 			return nil, errors.New("native worker operation is unavailable on this coordinator connection")

@@ -53,6 +53,8 @@ Backups use supported consistent SQLite backup mechanism plus artifact manifest;
 
 ### Reconcile and resume an activated instance
 
+For a writer that has never received an assignment or started a native turn, the current scoped coordinator can call `coordinator_retire_unused_writer` with its reservation. An uncertain archive keeps the checkout fenced and disables dispatch to that writer. Repeat the operation to read the same archive attempt. A worker with assignment or turn history needs separate writer recovery and retains the fence.
+
 When the operator has delegated reviewer interruption for the current private runtime grant, the coordinator chat can stop an exact in-progress reviewer turn. Ask it to inspect the reviewer first and report the native result and assignment ownership separately. Leave an uncertain attempt in quarantine for the operator disposition in step 4. The CLI in that step remains available for emergency use.
 
 1. Use `activate pause --project-root <root>`. The instance fences new dispatch before requesting cancellation of its mission wake. If wake cancellation fails, the local fence remains paused and the wake stays recorded for reconciliation. Check the exact native turn and external writer before taking away an assignment. `reconcile --project <id> --artifacts <root>` reads the isolated instance database, including bounded unresolved directive, provisioning and Goal request IDs and the current dispatch generation.

@@ -44,6 +44,22 @@ func checkNativeCoordinatorWritableWorker(t *testing.T, ctx context.Context, bin
 	if err := callProductiveCoordinator(ctx, control, provision, map[string]string{"request_id": "other-writer"}, &replay); err == nil {
 		t.Fatal("second writable worker was allowed in the same checkout")
 	}
+	var retired WorkerStatus
+	retireArgs := map[string]string{"reservation_id": worker.ID}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_unused_writer", retireArgs, &retired); err != nil ||
+		retired.Execution != "OBSERVED_ARCHIVED" || retired.Enrollment != core.SessionRetired {
+		t.Fatalf("unused writer did not reach native archive: %s, %v", store.Marshal(retired), err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_unused_writer", retireArgs, &retired); err != nil ||
+		retired.Execution != "ARCHIVE_RECORDED" || retired.Enrollment != core.SessionRetired {
+		t.Fatalf("retirement replay diverged: %+v, %v", retired, err)
+	}
+	archived := worker
+	if err := callProductiveCoordinator(ctx, control, provision, map[string]string{"request_id": "replacement-writer"}, &worker); err != nil ||
+		worker.State != store.NativeWorkerObserved || worker.NativeSessionID == archived.NativeSessionID {
+		t.Fatalf("released checkout did not accept a distinct writer: %+v, %v", worker, err)
+	}
+	t.Logf("native MCP archived unused writer %s and enabled exact replacement %s in the same checkout", archived.NativeSessionID, worker.NativeSessionID)
 	current, err := Load(binding.Manifest.ProjectRoot)
 	if err != nil {
 		t.Fatal(err)

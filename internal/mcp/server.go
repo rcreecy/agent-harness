@@ -29,6 +29,7 @@ type Server struct {
 	ProvisionImplementation func(requestID string) (store.NativeWorkerReservation, error)
 	InspectWorker           func(reservationID string) (any, error)
 	RetireReviewer          func(reservationID string) (any, error)
+	RetireUnusedWriter      func(reservationID string) (any, error)
 	InterruptReviewer       func(reservationID, turnID, requestID string) (store.NativeInterruptAttempt, error)
 	ProjectRuntime          func() (string, activation.SchedulerObservation)
 	RuntimeID               string
@@ -183,7 +184,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			"coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock", "coordinator_reconcile", "coordinator_provision_reviewer", "coordinator_provision_implementation",
 			"coordinator_workstreams", "coordinator_workstream_create", "coordinator_worker_status", "coordinator_retry_prelaunch",
 			"coordinator_worker_dispatch_hold", "coordinator_set_worker_dispatch_hold", "coordinator_verify_artifact", "coordinator_set_mission_paused",
-			"coordinator_retire_reviewer", "coordinator_interrupt_reviewer":
+			"coordinator_retire_reviewer", "coordinator_interrupt_reviewer", "coordinator_retire_unused_writer":
 			return s.callCoordinatorTool(p.Name, argsRaw)
 		}
 		if s.Coordinator != nil && !coordinatorReadTool(p.Name) {

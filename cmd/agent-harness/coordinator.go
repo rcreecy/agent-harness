@@ -214,6 +214,9 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 	}
 	if grant.NativeSocket != "" {
 		if grant.WritableCodexProfile != "" {
+			server.RetireUnusedWriter = func(reservationID string) (any, error) {
+				return activation.RetireUnusedWritableWorker(binding, grant, reservationID)
+			}
 			server.ProvisionImplementation = func(requestID string) (store.NativeWorkerReservation, error) {
 				current, err := activation.BindCoordinator(root)
 				if err != nil {

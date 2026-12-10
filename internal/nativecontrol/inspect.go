@@ -311,6 +311,35 @@ func isNull(raw json.RawMessage) bool {
 }
 
 func inspectThread(client *rpcClient, workspace, threadID string) Inspection {
+	result := inspectThreadMetadata(client, workspace, threadID)
+	if result.State != Observed {
+		return result
+	}
+	result.State, result.Reason = Unknown, "goal_read_unavailable"
+	var goalReply struct {
+		Goal json.RawMessage `json:"goal"`
+	}
+	if err := client.call("thread/goal/get", map[string]string{"threadId": threadID}, &goalReply); err != nil || goalReply.Goal == nil {
+		return result
+	}
+	if isNull(goalReply.Goal) {
+		result.State, result.Reason = Observed, ""
+		return result
+	}
+	goal, err := decodeGoal(goalReply.Goal, threadID)
+	if errors.Is(err, errGoalMismatch) {
+		result.State, result.Reason = Mismatch, "goal_thread_id_mismatch"
+		return result
+	}
+	if err != nil {
+		result.Reason = "invalid_goal_metadata"
+		return result
+	}
+	result.State, result.Reason, result.Goal = Observed, "", goal
+	return result
+}
+
+func inspectThreadMetadata(client *rpcClient, workspace, threadID string) Inspection {
 	var read struct {
 		Thread struct {
 			ID        string          `json:"id"`
@@ -345,31 +374,10 @@ func inspectThread(client *rpcClient, workspace, threadID string) Inspection {
 		thread.Ephemeral == nil || !validThreadStatus(thread.Status.Type, thread.Status.ActiveFlags) {
 		return Inspection{State: Unknown, Reason: "invalid_thread_metadata"}
 	}
-	result := Inspection{
-		State: Unknown, Reason: "goal_read_unavailable",
+	return Inspection{
+		State:  Observed,
 		Thread: &ThreadState{Status: thread.Status.Type, ActiveFlags: thread.Status.ActiveFlags, Ephemeral: *thread.Ephemeral},
 	}
-	var goalReply struct {
-		Goal json.RawMessage `json:"goal"`
-	}
-	if err := client.call("thread/goal/get", map[string]string{"threadId": threadID}, &goalReply); err != nil || goalReply.Goal == nil {
-		return result
-	}
-	if isNull(goalReply.Goal) {
-		result.State, result.Reason = Observed, ""
-		return result
-	}
-	goal, err := decodeGoal(goalReply.Goal, threadID)
-	if errors.Is(err, errGoalMismatch) {
-		result.State, result.Reason = Mismatch, "goal_thread_id_mismatch"
-		return result
-	}
-	if err != nil {
-		result.Reason = "invalid_goal_metadata"
-		return result
-	}
-	result.State, result.Reason, result.Goal = Observed, "", goal
-	return result
 }
 
 func validThreadStatus(status string, flags []string) bool {
