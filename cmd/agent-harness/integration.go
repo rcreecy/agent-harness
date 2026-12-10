@@ -155,15 +155,8 @@ func prepareCoordinatorIntegration(db *store.Store, binding activation.Coordinat
 	requested := store.IntegrationCandidate{ProjectID: grant.ProjectID, MissionID: grant.MissionID, RequestID: request,
 		TargetRef: grant.IntegrationTarget, TargetRevision: base, LeftWorkspace: left, RightWorkspace: right}
 	check := func() error {
-		current, err := activation.BindCoordinator(binding.Manifest.ProjectRoot)
-		if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID {
-			return errors.New("coordinator database binding changed")
-		}
-		if err := current.CheckWorkspace(grant.Version); err != nil {
+		if err := checkCoordinatorIntegrationBinding(binding, grant); err != nil {
 			return err
-		}
-		if session, err := current.ApprovedSession(); err != nil || session != grant.SessionID {
-			return errors.New("coordinator enrollment binding changed")
 		}
 		return db.ValidateIntegrationPreparation(grant, requested)
 	}
@@ -185,6 +178,51 @@ func prepareCoordinatorIntegration(db *store.Store, binding activation.Coordinat
 				return db.ConfirmCoordinatorIntegrationCandidate(grant, c)
 			},
 		})
+}
+
+func checkCoordinatorIntegrationBinding(binding activation.CoordinatorBinding, grant store.CoordinatorGrant) error {
+	current, err := activation.BindCoordinator(binding.Manifest.ProjectRoot)
+	if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID {
+		return errors.New("coordinator database binding changed")
+	}
+	if err := current.CheckWorkspace(grant.Version); err != nil {
+		return err
+	}
+	if session, err := current.ApprovedSession(); err != nil || session != grant.SessionID {
+		return errors.New("coordinator enrollment binding changed")
+	}
+	return nil
+}
+
+func observeCoordinatorIntegrationInputs(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant) (map[string]any, error) {
+	if err := checkCoordinatorIntegrationBinding(binding, grant); err != nil {
+		return nil, err
+	}
+	target := store.IntegrationCandidate{ProjectID: grant.ProjectID, MissionID: grant.MissionID, TargetRef: grant.IntegrationTarget}
+	if err := db.ValidateIntegrationPreparation(grant, target); err != nil {
+		return nil, err
+	}
+	g := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: binding.Manifest.ProjectRoot}
+	base, err := workspaceCandidateRef(g, grant.IntegrationTarget)
+	if err != nil || base == "" {
+		return nil, errors.New("delegated integration target has no confirmed direct local revision")
+	}
+	inputs, more, err := db.CoordinatorIntegrationInputs(grant, g.root, base)
+	if err != nil {
+		return nil, err
+	}
+	target.TargetRevision = base
+	if err := confirmIntegrationTarget(g, target); err != nil {
+		return nil, err
+	}
+	if err := checkCoordinatorIntegrationBinding(binding, grant); err != nil {
+		return nil, err
+	}
+	if err := db.ValidateIntegrationPreparation(grant, target); err != nil {
+		return nil, err
+	}
+	return map[string]any{"target_ref": grant.IntegrationTarget, "target_revision": base, "inputs": inputs, "truncated": more,
+		"input_ref_status": "RECORDED_PRESERVATION", "target_revision_status": "OBSERVED"}, nil
 }
 
 type integrationPreparation struct {

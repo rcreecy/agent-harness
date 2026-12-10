@@ -234,6 +234,9 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		}}
 	if grant.ArtifactGitExecutable != "" {
 		if grant.IntegrationTarget != "" {
+			server.ObserveIntegrationInputs = func() (map[string]any, error) {
+				return observeCoordinatorIntegrationInputs(db, binding, grant)
+			}
 			server.PrepareIntegration = func(request, left, right, base string) (store.IntegrationCandidate, error) {
 				return prepareCoordinatorIntegration(db, binding, grant, request, left, right, base)
 			}

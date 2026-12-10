@@ -34,6 +34,12 @@ func (s *Server) coordinatorTools() []interface{} {
 		"name": "coordinator_integration_candidates", "description": "Read recent integration candidates and historical dispositions in the delegated mission. Target freshness is unobserved by this inventory.",
 		"inputSchema": objectSchemaRequired(map[string]string{}),
 	})
+	if mission.MutationsAvailable && s.Coordinator.IntegrationTarget != "" && s.ObserveIntegrationInputs != nil {
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_integration_inputs", "description": "Observe the delegated Git target revision and list recent workspaces in this mission with a recorded preserved change on that base. Preparation rechecks their refs and ancestry.",
+			"inputSchema": objectSchemaRequired(map[string]string{}),
+		})
+	}
 	if mission.MutationsAvailable && s.Coordinator.IntegrationTarget != "" && s.PrepareIntegration != nil {
 		available = append(available, map[string]interface{}{
 			"name": "coordinator_integration_prepare", "description": "Prepare a combined Git candidate from two preserved workspaces in this mission for the target shown by coordinator_context. A clean merge tree requires independent combined verification before promotion. Replay an uncertain result using the same request ID and inputs.",
@@ -274,6 +280,19 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = map[string]any{"candidates": items, "truncated": more, "target_freshness": "UNOBSERVED"}
+	case "coordinator_integration_inputs":
+		if grant.IntegrationTarget == "" || s.ObserveIntegrationInputs == nil {
+			return nil, errors.New("integration input discovery is unavailable on this coordinator connection")
+		}
+		var args struct{}
+		if err := decoder.Decode(&args); err != nil {
+			return nil, errors.New("integration input discovery takes no arguments")
+		}
+		inputs, err := s.ObserveIntegrationInputs()
+		if err != nil {
+			return nil, err
+		}
+		result = inputs
 	case "coordinator_integration_prepare":
 		if grant.IntegrationTarget == "" || s.PrepareIntegration == nil {
 			return nil, errors.New("integration preparation is unavailable on this coordinator connection")
@@ -357,6 +376,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"objective_amendment_delegated":        available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
 			"artifact_verification_delegated":      artifactVerificationDelegated,
 			"integration_preparation_delegated":    available && mission.MutationsAvailable && grant.IntegrationTarget != "" && s.PrepareIntegration != nil,
+			"integration_inputs_available":         available && mission.MutationsAvailable && grant.IntegrationTarget != "" && s.ObserveIntegrationInputs != nil,
 			"verify_and_continue_delegated":        artifactVerificationDelegated && dispatchDelegated && s.VerifyArtifactForContinuation != nil,
 		}
 		if available {

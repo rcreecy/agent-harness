@@ -216,6 +216,47 @@ func (s *Store) CoordinatorIntegrationCandidates(grant CoordinatorGrant) ([]Inte
 	return items, false, rows.Err()
 }
 
+type IntegrationInput struct {
+	WorkspaceID  string `json:"workspace_id"`
+	WorkstreamID string `json:"workstream_id,omitempty"`
+	TaskID       string `json:"task_id,omitempty"`
+	Revision     string `json:"revision"`
+}
+
+func (s *Store) CoordinatorIntegrationInputs(grant CoordinatorGrant, repository, base string) ([]IntegrationInput, bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+	if err := requireIntegrationPreparation(tx, grant, IntegrationCandidate{ProjectID: grant.ProjectID, MissionID: grant.MissionID, TargetRef: grant.IntegrationTarget}); err != nil {
+		return nil, false, err
+	}
+	const limit = 16
+	rows, err := tx.Query(`SELECT w.id,COALESCE(w.workstream_id,''),COALESCE(a.task_id,''),c.revision
+		FROM workspaces w JOIN workspace_candidates c ON c.workspace_id=w.id
+		LEFT JOIN workspace_artifact_captures a ON a.workspace_id=w.id
+		WHERE w.project_id=? AND w.mission_id=? AND w.repository=? COLLATE NOCASE AND w.base_revision=?
+		AND c.state='PRESERVED' AND c.revision<>w.base_revision AND c.git_ref='refs/agent-harness/candidates/'||w.id
+		ORDER BY c.verified_at DESC,w.id LIMIT ?`, grant.ProjectID, grant.MissionID, repository, base, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	inputs := make([]IntegrationInput, 0, limit)
+	for rows.Next() {
+		if len(inputs) == limit {
+			return inputs, true, nil
+		}
+		var input IntegrationInput
+		if err := rows.Scan(&input.WorkspaceID, &input.WorkstreamID, &input.TaskID, &input.Revision); err != nil {
+			return nil, false, err
+		}
+		inputs = append(inputs, input)
+	}
+	return inputs, false, rows.Err()
+}
+
 func recordIntegrationEvent(tx *sql.Tx, c IntegrationCandidate, grant *CoordinatorGrant) error {
 	payload := map[string]any{
 		"project_id": c.ProjectID, "candidate_id": c.ID, "target_revision": c.TargetRevision,

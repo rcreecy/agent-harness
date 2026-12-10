@@ -246,6 +246,8 @@ func TestCoordinatorPreparesIntegrationThroughMCP(t *testing.T) {
 		return server
 	}
 	const tool = "coordinator_integration_prepare"
+	const inputTool = "coordinator_integration_inputs"
+	noArgs := map[string]any{}
 	args := map[string]any{"request_id": "mcp-combine", "left_workspace_id": left.ID, "right_workspace_id": right.ID, "target_revision": f.base}
 	call := func(s *mcp.Server, name string, args map[string]any) string {
 		t.Helper()
@@ -266,6 +268,9 @@ func TestCoordinatorPreparesIntegrationThroughMCP(t *testing.T) {
 		t.Fatal("artifact grant unexpectedly exposed integration preparation")
 	}
 	requireError(unscoped, "unavailable")
+	if out := call(unscoped, inputTool, noArgs); !strings.Contains(out, "unavailable") {
+		t.Fatalf("artifact-only grant could discover integration inputs: %s", out)
+	}
 	originalArgs := os.Args
 	t.Cleanup(func() { os.Args = originalArgs })
 	enable := func(version int, target string) error {
@@ -291,6 +296,18 @@ func TestCoordinatorPreparesIntegrationThroughMCP(t *testing.T) {
 	if out := call(s, "coordinator_context", map[string]any{}); !strings.Contains(out, `\"integration_preparation_delegated\":true`) || !strings.Contains(out, target) {
 		t.Fatalf("integration authority absent from context: %s", out)
 	}
+	if out := call(s, inputTool, noArgs); !strings.Contains(out, f.base) || !strings.Contains(out, left.ID) || !strings.Contains(out, right.ID) ||
+		strings.Contains(out, other.ID) || !strings.Contains(out, "RECORDED_PRESERVATION") || !strings.Contains(out, "OBSERVED") {
+		t.Fatalf("input inventory did not report the observed target and scoped recorded candidates: %s", out)
+	}
+	if out := call(s, inputTool, map[string]any{"target_ref": "refs/heads/main"}); !strings.Contains(out, "takes no arguments") {
+		t.Fatalf("input inventory accepted a client-selected ref: %s", out)
+	}
+	fixtureGitRun(t, f.git, f.repo, "update-ref", "-d", target, f.base)
+	if out := call(s, inputTool, noArgs); !strings.Contains(out, "no confirmed direct local revision") {
+		t.Fatalf("missing target was presented as known: %s", out)
+	}
+	fixtureGitRun(t, f.git, f.repo, "update-ref", target, f.base)
 	args["target_ref"] = "refs/heads/main"
 	requireError(s, "requires a request")
 	delete(args, "target_ref")
@@ -325,6 +342,9 @@ func TestCoordinatorPreparesIntegrationThroughMCP(t *testing.T) {
 		t.Fatalf("replacement grant was not issued: %+v, %v", newGrant, err)
 	}
 	requireError(s, "stale")
+	if out := call(s, inputTool, noArgs); !strings.Contains(out, `"error":`) || !strings.Contains(out, "stale") {
+		t.Fatalf("replaced grant retained input discovery: %s", out)
+	}
 	replacement := open(newGrant)
 	for i := 0; i < 2; i++ {
 		if out := call(replacement, tool, args); strings.Contains(out, `"error":`) || !strings.Contains(out, `\"state\":\"READY\"`) ||
@@ -350,6 +370,10 @@ func TestCoordinatorPreparesIntegrationThroughMCP(t *testing.T) {
 	}
 	fixtureGitRun(t, f.git, f.repo, "update-ref", target, pending.LeftRevision, f.base)
 	requireError(replacement, "differs from the pinned revision")
+	if out := call(replacement, inputTool, noArgs); !strings.Contains(out, pending.LeftRevision) || !strings.Contains(out, `\"inputs\":[]`) ||
+		strings.Contains(out, left.ID) || strings.Contains(out, right.ID) {
+		t.Fatalf("input discovery returned candidates on an obsolete base: %s", out)
+	}
 	if ref, err := workspaceCandidateRef(committedArtifactGit{executable: f.git, root: f.repo}, fenced.Ref()); err != nil || ref != "" {
 		t.Fatalf("blocked or stale target permitted an exact candidate ref: %q, %v", ref, err)
 	}
