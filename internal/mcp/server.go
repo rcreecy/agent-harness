@@ -19,6 +19,8 @@ import (
 const MaxMessageBytes = 256 * 1024
 
 type Server struct {
+	ConfirmPendingWorkspaceCleanup func() (string, error)
+
 	Store                         *store.Store
 	Project                       string
 	Coordinator                   *store.CoordinatorGrant

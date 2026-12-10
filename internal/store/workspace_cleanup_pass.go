@@ -12,6 +12,46 @@ type WorkspaceCleanupCandidate struct {
 	Version int    `json:"expected_version"`
 }
 
+// CoordinatorPendingWorkspaceCleanup selects recorded attempts for startup
+// confirmation. A selected item still requires current custody checks.
+func (s *Store) CoordinatorPendingWorkspaceCleanup(grant CoordinatorGrant) ([]WorkspaceCleanupCandidate, bool, error) {
+	const maximum = 4
+	if !grant.AllowWorkspaceCleanup || grant.ArtifactGitExecutable == "" {
+		return nil, false, errors.New("pending cleanup requires cleanup delegation")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+		return nil, false, err
+	}
+	rows, err := tx.Query(`SELECT w.id,w.version FROM workspaces w WHERE w.project_id=? AND w.mission_id=?
+		AND w.state IN ('CLEANUP_PENDING','CLEANUP_RETRY') AND w.cleanup_attempts>0
+		AND (w.strategy='GIT_WORKTREE' OR (w.strategy='READ_ONLY_SNAPSHOT' AND ?) OR
+			(w.strategy='SCRATCH_DIRECTORY' AND ?) OR (w.strategy='ARTIFACT_DIRECTORY' AND ?))
+		AND NOT EXISTS(SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=w.id)
+		ORDER BY w.updated_at,w.id LIMIT ?`, grant.ProjectID, grant.MissionID, grant.AllowSnapshotCleanup,
+		grant.AllowScratchWorkspace, grant.AllowArtifactWorkspace, maximum+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	items := make([]WorkspaceCleanupCandidate, 0, maximum)
+	for rows.Next() {
+		if len(items) == maximum {
+			return items, true, nil
+		}
+		var item WorkspaceCleanupCandidate
+		if err := rows.Scan(&item.ID, &item.Version); err != nil {
+			return nil, false, err
+		}
+		items = append(items, item)
+	}
+	return items, false, rows.Err()
+}
+
 type UnsettledWorkspaceCleanupPass struct {
 	RequestID string `json:"request_id"`
 	Limit     int    `json:"limit"`

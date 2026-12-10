@@ -118,6 +118,8 @@ Delegate the first removal through the coordinator with `--allow-workspace-clean
 
 For several archived writers with accepted, preserved handoffs, `coordinator_workspace_cleanup_pass` selects up to four workspaces at a time under the same cleanup grant. This includes scratch and artifact directories when their strategy is delegated. After an interrupted result, recover the original request ID, limit and cursor from `unsettled_workspace_cleanup_passes` in `coordinator_context`. Use a new request ID with the returned `next_after_workspace_id` to continue past an unresolved item. After grant replacement, inspect outstanding cleanup in the new coordinator and use a fresh request ID. Expired retry times still require renewed custody before another removal attempt.
 
+When its delegated MCP process starts, Harness independently checks up to four of the mission’s oldest recorded cleanup attempts and can settle confirmed absence. Present or uncertain resources retain their obligations. MCP requests can proceed during the check. If the startup summary reports a truncated check, use the cleanup pass cursor to inspect remaining obligations, including when the same older attempts remain outstanding across restarts.
+
 Add `--allow-unused-worktree-cleanup` to the managed writer grant with cleanup and worktree preparation to cover clean unused worktrees from its exact pool and revision. The unused path requires zero writer, candidate, and artifact capture records. The operator can still use the existing recovery tools for other worktrees.
 
 Before removal starts, ask the coordinator to retain or release a workspace.

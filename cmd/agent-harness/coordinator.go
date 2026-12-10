@@ -379,7 +379,10 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		}
 		if grant.AllowWorkspaceCleanup {
 			server.CleanupWorkspace = func(id string, version int) (store.Workspace, error) {
-				return cleanupCoordinatorWorkspace(db, binding, grant, id, version)
+				return cleanupCoordinatorWorkspace(db, binding, grant, id, version, false)
+			}
+			server.ConfirmPendingWorkspaceCleanup = func() (string, error) {
+				return confirmPendingCoordinatorCleanup(db, binding, grant)
 			}
 		}
 		server.PreviewWorkspaceCleanup = func(id string) (any, error) {
@@ -708,7 +711,22 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 	return server, nil
 }
 
-func cleanupCoordinatorWorkspace(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant, id string, version int) (store.Workspace, error) {
+func confirmPendingCoordinatorCleanup(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant) (string, error) {
+	items, more, err := db.CoordinatorPendingWorkspaceCleanup(grant)
+	if err != nil || len(items) == 0 {
+		return "", err
+	}
+	confirmed := 0
+	for _, item := range items {
+		w, err := cleanupCoordinatorWorkspace(db, binding, grant, item.ID, item.Version, true)
+		if err == nil && w.State == "REMOVED" {
+			confirmed++
+		}
+	}
+	return fmt.Sprintf("workspace startup cleanup: confirmed=%d outstanding=%d truncated=%t", confirmed, len(items)-confirmed, more), nil
+}
+
+func cleanupCoordinatorWorkspace(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant, id string, version int, confirmOnly bool) (store.Workspace, error) {
 	if !grant.AllowWorkspaceCleanup || !workspaceIDPattern.MatchString(id) || version < 1 {
 		return store.Workspace{}, errors.New("delegated workspace cleanup requires an exact workspace UUID and positive version")
 	}
@@ -722,6 +740,21 @@ func cleanupCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 		}
 		if obligation == "RETENTION_PINNED" {
 			return errors.New("workspace is pinned for retention")
+		}
+		if confirmOnly {
+			if w.Version != version || w.Attempts < 1 || (w.State != "CLEANUP_PENDING" && w.State != "CLEANUP_RETRY") {
+				return core.ErrStaleVersion
+			}
+			m := binding.Manifest
+			if w.ID != filepath.Base(w.Directory) || !sameArtifactPath(m.ProjectRoot, w.Repository) || !safeWorkspaceParent(m, filepath.Dir(w.Directory)) {
+				return errors.New("workspace is outside its installed project or approved directory boundary")
+			}
+			if _, err := os.Lstat(w.Directory); err == nil {
+				result = w
+				return nil
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return err
+			}
 		}
 		if w.Strategy == "READ_ONLY_SNAPSHOT" {
 			result, err = cleanupCoordinatorSnapshot(db, binding, grant, w, version)
@@ -775,7 +808,7 @@ func cleanupCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 		git := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: m.ProjectRoot}
 		// The standing delegation permits the first removal. A later call may
 		// settle observed absence, but another removal needs renewed custody.
-		result, err = retireWorktree(db, git, w, w.State == "READY", withEffect)
+		result, err = retireWorktree(db, git, w, !confirmOnly && w.State == "READY", withEffect)
 		return err
 	})
 	return result, err

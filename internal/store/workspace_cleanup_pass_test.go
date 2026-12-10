@@ -5,6 +5,51 @@ import (
 	"testing"
 )
 
+func TestCoordinatorPendingWorkspaceCleanupIsBoundedAndScoped(t *testing.T) {
+	f, grant := makeDispatchBatchFixture(t)
+	grant.AllowWorkspaceCleanup = true
+	grant = issueNativeWorkerFixture(t, f.db, grant)
+	for i, entry := range []struct {
+		strategy, state string
+		attempts        int
+	}{
+		{"SCRATCH_DIRECTORY", "CLEANUP_PENDING", 1},
+		{"ARTIFACT_DIRECTORY", "CLEANUP_PENDING", 1},
+		{"READ_ONLY_SNAPSHOT", "CLEANUP_PENDING", 1},
+		{"GIT_WORKTREE", "CLEANUP_PENDING", 0},
+		{"GIT_WORKTREE", "READY", 1},
+		{"GIT_WORKTREE", "CLEANUP_RETRY", 1},
+		{"GIT_WORKTREE", "CLEANUP_RETRY", 1},
+		{"GIT_WORKTREE", "CLEANUP_RETRY", 1},
+		{"GIT_WORKTREE", "CLEANUP_PENDING", 1},
+		{"GIT_WORKTREE", "CLEANUP_PENDING", 1},
+		{"GIT_WORKTREE", "CLEANUP_PENDING", 1},
+	} {
+		id := fmt.Sprintf("workspace-%02d", i)
+		if _, err := f.db.db.Exec(`INSERT INTO workspaces(id,project_id,mission_id,strategy,repository,directory,base_revision,state,version,
+			cleanup_attempts,created_at,updated_at,request_id) VALUES(?,?,?,?, 'repo',?,'base',?,7,?,'fixture','fixture',?)`,
+			id, grant.ProjectID, grant.MissionID, entry.strategy, id, entry.state, entry.attempts, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.db.db.Exec(`INSERT INTO workspace_retention_pins(workspace_id) VALUES('workspace-05')`); err != nil {
+		t.Fatal(err)
+	}
+	items, more, err := f.db.CoordinatorPendingWorkspaceCleanup(grant)
+	if err != nil || !more || len(items) != 4 {
+		t.Fatalf("pending cleanup was not bounded: %+v, %t, %v", items, more, err)
+	}
+	for i, item := range items {
+		if item != (WorkspaceCleanupCandidate{ID: fmt.Sprintf("workspace-%02d", i+6), Version: 7}) {
+			t.Fatalf("pending cleanup admitted a pinned or unauthorized item: %+v", items)
+		}
+	}
+	_ = issueNativeWorkerFixture(t, f.db, grant)
+	if _, _, err := f.db.CoordinatorPendingWorkspaceCleanup(grant); err == nil {
+		t.Fatal("displaced grant selected a pending cleanup")
+	}
+}
+
 func TestPreservedCleanupPassPinsTargetsAndPagesPastFailures(t *testing.T) {
 	f, grant := makeDispatchBatchFixture(t)
 	grant.AllowWorkspaceCleanup = true

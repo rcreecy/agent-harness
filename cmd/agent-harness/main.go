@@ -762,6 +762,15 @@ func runMCP(dbPath string) {
 			os.Exit(1)
 		}
 		defer server.Store.Close()
+		if server.ConfirmPendingWorkspaceCleanup != nil {
+			go func() {
+				if summary, err := server.ConfirmPendingWorkspaceCleanup(); err != nil {
+					fmt.Fprintln(os.Stderr, "workspace startup cleanup could not be confirmed")
+				} else if summary != "" {
+					fmt.Fprintln(os.Stderr, summary)
+				}
+			}()
+		}
 		if err := server.Serve(os.Stdin, os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

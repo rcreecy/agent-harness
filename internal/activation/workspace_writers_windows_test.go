@@ -669,6 +669,15 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 	if _, err := inject.Exec(`DROP TRIGGER interrupt_directory_cleanup`); err != nil {
 		t.Fatal(err)
 	}
+	// Put a present, otherwise removable peer first in the startup shortlist.
+	peer := prepare("startup-pending-peer")
+	if _, err := inject.Exec(`UPDATE workspaces SET state='CLEANUP_RETRY',cleanup_attempts=1,updated_at='2026-01-01T00:00:00Z' WHERE id=?`, peer.ID); err != nil {
+		t.Fatal(err)
+	}
+	stillPresent, err := db.Workspace(grant.ProjectID, peer.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := control.conn.CloseNow(); err != nil {
 		t.Fatal(err)
 	}
@@ -677,21 +686,40 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 		Passes []store.UnsettledWorkspaceCleanupPass `json:"unsettled_workspace_cleanup_passes"`
 		Status string                                `json:"unsettled_workspace_cleanup_passes_status"`
 	}
-	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &readback); err != nil ||
-		len(readback.Passes) != 2 || readback.Passes[0] != (store.UnsettledWorkspaceCleanupPass{RequestID: "accepted-directory", Limit: 4}) {
-		t.Fatalf("reconnected coordinator did not discover unsettled cleanup: %+v, %v", readback, err)
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &readback); err != nil {
+		t.Fatalf("reconnected coordinator MCP did not start: %v", err)
 	}
-	if items := readCleanupPass(readback.Passes[0]); len(items) != 1 || items[0] != (cleanupPassItem{ID: w.ID, State: "REMOVED", Attempts: 1}) {
-		t.Fatalf("cleanup replay did not confirm exact directory absence: %+v", items)
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		current, err := db.Workspace(grant.ProjectID, w.ID)
+		if err == nil && current.State == "REMOVED" && current.Attempts == 1 {
+			break
+		}
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("coordinator startup did not confirm exact directory absence: %+v, %v", current, err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	if current, err := db.Workspace(grant.ProjectID, peer.ID); err != nil || current != stillPresent {
+		t.Fatalf("coordinator startup changed a still-present workspace obligation: %+v, %v", current, err)
+	}
+	if info, err := os.Lstat(peer.Directory); err != nil || !info.IsDir() {
+		t.Fatalf("coordinator startup removed an existing peer directory: %v", err)
+	}
+	if found, err := os.ReadFile(marker); err != nil || string(found) != "unpreserved" {
+		t.Fatalf("coordinator startup changed retained files: %q, %v", found, err)
 	}
 	readback.Passes = nil
 	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &readback); err != nil || len(readback.Passes) != 0 || readback.Status == "UNKNOWN" {
 		t.Fatalf("coordinator still reports settled cleanup: %+v, %v", readback, err)
 	}
+	if items := runCleanupPass("accepted-directory"); len(items) != 1 || items[0] != (cleanupPassItem{ID: w.ID, State: "REMOVED", Attempts: 1}) {
+		t.Fatalf("manual replay did not preserve the startup result: %+v", items)
+	}
 	if items := runCleanupPass("after-directory-removal"); len(items) != 0 {
 		t.Fatalf("cleanup pass selected an already removed directory: %+v", items)
 	}
-	t.Logf("fresh coordinator MCP discovered and replayed cleanup for %s directory %s after interrupted finalization and one removal attempt", strategy, w.ID)
+	t.Logf("fresh coordinator MCP startup recorded absence for %s %s after interrupted finalization and one removal attempt, preserving pending peer %s", strategy, w.ID, peer.ID)
 	if stored, err := db.CoordinatorNativeReviewArtifact(grant, task.ID, id); err != nil || stored.Text != reportText || stored.DecisionState != "ACCEPTANCE_RECORDED" {
 		t.Fatalf("scratch cleanup lost the exact report: %+v, %v", stored, err)
 	}

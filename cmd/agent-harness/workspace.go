@@ -443,6 +443,9 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 			return w, err
 		}
 	case "RETAINED_ARTIFACT_WORKSPACE":
+		if withEffect != nil && !destructiveAuthorized {
+			return w, errors.New("captured workspace requires exact managed writer archive")
+		}
 		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, "captured workspace requires exact managed writer archive")
 	}
 	inspect := func() (string, error) {
