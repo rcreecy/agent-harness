@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -20,6 +21,16 @@ func TestCoordinatorInitializationGatesPlanningAndReplaysOnce(t *testing.T) {
 	}
 	if err := s.ValidateCoordinatorGrant(grant); err != nil {
 		t.Fatalf("pending slot could not establish coordinator context: %v", err)
+	}
+	gitFixture, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.IssueCoordinatorWorkspaceCleanupGrant(grant.ProjectID, grant.MissionID, grant.SessionID, grant.Version, gitFixture); err == nil {
+		t.Fatal("cleanup-only grant displaced pending initialization")
+	}
+	if current, err := s.CoordinatorGrant(grant.ProjectID); err != nil || current != grant {
+		t.Fatalf("refused cleanup changed the initialization grant: %+v, %v", current, err)
 	}
 	if pending, err := s.CoordinatorInitializationPending(grant); err != nil || !pending {
 		t.Fatalf("pending initialization = %t, %v", pending, err)

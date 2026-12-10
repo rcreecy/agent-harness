@@ -279,16 +279,51 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 
 func checkPreservedWorkspaceCleanup(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
 	db *store.Store, w store.Workspace, capture store.WorkspaceArtifactCapture, contents string, injector *sql.DB,
+	recovery store.CoordinatorGrant, recoveryControl *productiveTaskObserver, peerWorkspace string,
 ) {
 	t.Helper()
+	priorArgs := map[string]any{"workspace_id": w.ID, "expected_version": w.Version}
+	if err := callProductiveCoordinator(ctx, recoveryControl, "coordinator_workspace_cleanup", priorArgs, nil); err == nil {
+		t.Fatal("archive-only grant authorized physical cleanup")
+	}
+	cmd := exec.CommandContext(ctx, harness, "coordinator", "enable", "--project-root", binding.Manifest.ProjectRoot,
+		"--mission", w.MissionID, "--expected-version", fmt.Sprint(recovery.Version), "--max-concurrency", "1", "--artifact-git", git,
+		"--allow-workspace-cleanup", "--confirm")
+	var issued struct {
+		Grant     store.CoordinatorGrant
+		Workspace string `json:"coordinator_workspace"`
+	}
+	if output, err := cmd.CombinedOutput(); err != nil || json.Unmarshal(output, &issued) != nil || !issued.Grant.WorkspaceCleanupOnly() {
+		t.Fatalf("could not issue the scoped cleanup grant: %q, %v", output, err)
+	}
+	control := connectProductiveArtifactCoordinator(t, ctx, recovery.NativeSocket, recovery.WritableCodexProfile, issued.Workspace, true)
+	var availability struct {
+		Cleanup      bool `json:"workspace_cleanup_delegated"`
+		Mutations    bool `json:"mutations_available"`
+		Dispatch     bool `json:"dispatch_delegated"`
+		Verification bool `json:"artifact_verification_delegated"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &availability); err != nil ||
+		!availability.Cleanup || availability.Mutations || availability.Dispatch || availability.Verification {
+		t.Fatalf("cleanup-only capabilities differ from the grant: %+v, %v", availability, err)
+	}
+	for _, call := range []struct {
+		tool string
+		args map[string]any
+	}{
+		{"coordinator_workspace_cleanup", map[string]any{"workspace_id": w.ID, "expected_version": w.Version + 1}},
+		{"coordinator_workspace_cleanup", map[string]any{"workspace_id": peerWorkspace, "expected_version": 3}},
+		{"coordinator_task_admit", map[string]any{"request_id": "deny-cleanup-task", "objective": "Must remain unauthorized", "role": "implementation", "required_gate": "TEST"}},
+	} {
+		if err := callProductiveCoordinator(ctx, control, call.tool, call.args, nil); err == nil {
+			t.Fatalf("cleanup grant allowed ineligible request %s", call.tool)
+		}
+	}
 	preview := func(want string) {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, harness, "workspace", "preview", "--project-root", binding.Manifest.ProjectRoot,
-			"--id", w.ID, "--git", git)
-		output, err := cmd.CombinedOutput()
 		var result struct{ Cleanup string }
-		if err != nil || json.Unmarshal(output, &result) != nil || result.Cleanup != want {
-			t.Fatalf("expected preview %s: %q, %v", want, output, err)
+		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup_preview", map[string]string{"workspace_id": w.ID}, &result); err != nil || result.Cleanup != want {
+			t.Fatalf("expected preview %s: %+v, %v", want, result, err)
 		}
 	}
 	gitRun := func(args ...string) {
@@ -311,20 +346,47 @@ func checkPreservedWorkspaceCleanup(t *testing.T, ctx context.Context, harness, 
 	}
 	preview("ELIGIBLE")
 	checkMissingWorkspaceBlob(t, ctx, harness, git, binding, w)
-	run := func(operation string, expectedError bool) store.Workspace {
+	// A crash had reserved an earlier removal, but no filesystem effect
+	// happened. An expired retry timer cannot turn readback into a second send.
+	if _, err := injector.Exec(`UPDATE workspaces SET state='CLEANUP_PENDING',version=version+1,cleanup_attempts=1,
+		retry_at='2000-01-01T00:00:00Z' WHERE id=?`, w.ID); err != nil {
+		t.Fatal(err)
+	}
+	var held struct {
+		State        string
+		Attempts     int  `json:"cleanup_attempts"`
+		NeedsCustody bool `json:"destructive_retry_requires_custody_confirmation"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup", map[string]any{
+		"workspace_id": w.ID, "expected_version": w.Version + 1,
+	}, &held); err != nil || held.State != "CLEANUP_PENDING" || held.Attempts != 1 || !held.NeedsCustody {
+		t.Fatalf("pending cleanup could not be inspected without a resend: %+v, %v", held, err)
+	}
+	if _, err := os.Stat(w.Directory); err != nil {
+		t.Fatalf("pending cleanup authorized a second removal: %v", err)
+	}
+	// Return the isolated fixture to its original READY state to exercise a
+	// first send with a separate finalization fault.
+	if _, err := injector.Exec(`UPDATE workspaces SET state='READY',version=?,cleanup_attempts=0,retry_at='' WHERE id=?`, w.Version, w.ID); err != nil {
+		t.Fatal(err)
+	}
+	type cleanupResult struct {
+		State    string
+		Version  int
+		Attempts int `json:"cleanup_attempts"`
+	}
+	run := func(version int, expectedError bool) cleanupResult {
 		t.Helper()
-		cmd := exec.CommandContext(ctx, harness, "workspace", operation, "--project-root", binding.Manifest.ProjectRoot,
-			"--id", w.ID, "--git", git, "--confirm")
-		output, err := cmd.CombinedOutput()
+		var result cleanupResult
+		err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup", map[string]any{"workspace_id": w.ID, "expected_version": version}, &result)
 		if expectedError {
 			if err == nil {
-				t.Fatalf("cleanup finalization ignored injected fault: %q", output)
+				t.Fatalf("cleanup finalization ignored injected fault: %+v", result)
 			}
-			return store.Workspace{}
+			return cleanupResult{}
 		}
-		var result store.Workspace
-		if err != nil || json.Unmarshal(output, &result) != nil || result.State != "REMOVED" {
-			t.Fatalf("physical cleanup did not converge: %q, %v", output, err)
+		if err != nil || result.State != "REMOVED" {
+			t.Fatalf("physical cleanup did not converge: %+v, %v", result, err)
 		}
 		return result
 	}
@@ -332,7 +394,7 @@ func checkPreservedWorkspaceCleanup(t *testing.T, ctx context.Context, harness, 
 		WHEN NEW.state='REMOVED' BEGIN SELECT RAISE(ABORT,'fixture interrupts cleanup bookkeeping'); END`); err != nil {
 		t.Fatal(err)
 	}
-	run("retire", true)
+	run(w.Version, true)
 	if _, err := injector.Exec(`DROP TRIGGER fixture_interrupt_cleanup_finish`); err != nil {
 		t.Fatal(err)
 	}
@@ -353,11 +415,11 @@ func checkPreservedWorkspaceCleanup(t *testing.T, ctx context.Context, harness, 
 	if current, err := db.Workspace(w.ProjectID, w.ID); err != nil || current != pending {
 		t.Fatalf("temporary Git error changed the pending obligation: %+v, %v", current, err)
 	}
-	final := run("reconcile", false)
-	if replay := run("retire", false); final != replay || replay.Attempts != 1 {
+	final := run(pending.Version, false)
+	if replay := run(w.Version, false); final != replay || replay.Attempts != 1 {
 		t.Fatalf("cleanup replay changed terminal state: %+v, %+v", final, replay)
 	}
-	cmd := exec.CommandContext(ctx, git, "-C", w.Repository, "show", capture.Ref+":"+capture.Path)
+	cmd = exec.CommandContext(ctx, git, "-C", w.Repository, "show", capture.Ref+":"+capture.Path)
 	read, err := cmd.Output()
 	if err != nil || string(read) != contents {
 		t.Fatalf("could not recover accepted bytes from the preserved ref: %q, %v", read, err)
@@ -510,7 +572,7 @@ func checkRetireAcceptedManagedWriter(t *testing.T, ctx context.Context, harness
 	}
 	t.Logf("recovery-only grant confirmed the native archive of managed writer %s after interrupted bookkeeping, retained workspace %s and peer enrollment", worker.NativeSessionID, workspace.ID)
 	if cleanup {
-		checkPreservedWorkspaceCleanup(t, ctx, harness, git, binding, db, workspace, capture, contents, injector)
+		checkPreservedWorkspaceCleanup(t, ctx, harness, git, binding, db, workspace, capture, contents, injector, issued.Grant, fresh, peer.WorkspaceID)
 	}
 }
 

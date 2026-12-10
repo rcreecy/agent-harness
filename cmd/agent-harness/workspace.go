@@ -119,7 +119,7 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 		case (operation == "reconcile" || operation == "prepare") && w.State == "PROVISIONING":
 			w, err = reconcileWorktreeProvision(db, g, w)
 		case operation == "retire" || operation == "reconcile" && (w.State == "CLEANUP_PENDING" || w.State == "CLEANUP_RETRY"):
-			w, err = retireWorktree(db, g, w, *confirm)
+			w, err = retireWorktree(db, g, w, *confirm, nil)
 		}
 		return err
 	})
@@ -287,7 +287,7 @@ func inspectWorkspaceCleanupAgainst(g committedArtifactGit, w store.Workspace, p
 	return compareWorkspaceFiles(g, w, w.BaseRevision, preservedRevision != "")
 }
 
-func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, destructiveAuthorized bool) (store.Workspace, error) {
+func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, destructiveAuthorized bool, withEffect func(store.Workspace, func() error) error) (store.Workspace, error) {
 	if w.State == "REMOVED" || w.State == "QUARANTINED" {
 		return w, nil
 	}
@@ -310,11 +310,32 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 	inspect := func() (string, error) {
 		return inspectPreservedWorkspaceCleanup(g, w, capture)
 	}
-	transition := func(state, reason string) (store.Workspace, error) {
-		if capture.Revision != "" {
-			return db.TransitionPreservedWorkspaceCleanup(w, state, reason, capture)
+	perform := func(action func() error) error {
+		if withEffect != nil {
+			return withEffect(w, action)
 		}
-		return db.TransitionWorkspace(w, state, w.AdminID, reason)
+		return action()
+	}
+	transition := func(state, reason string) (store.Workspace, error) {
+		result := w
+		err := perform(func() error {
+			var err error
+			if capture.Revision != "" && (state == "CLEANUP_PENDING" || state == "REMOVED") {
+				result, err = db.TransitionPreservedWorkspaceCleanup(w, state, reason, capture)
+			} else {
+				result, err = db.TransitionWorkspace(w, state, w.AdminID, reason)
+			}
+			return err
+		})
+		return result, err
+	}
+	gitEffect := func(args ...string) (attempted bool, err error) {
+		err = perform(func() error {
+			attempted = true
+			_, err := g.workspaceGit(4096, args...)
+			return err
+		})
+		return attempted, err
 	}
 	disposition, err := inspect()
 	if err != nil {
@@ -329,7 +350,10 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 		return w, errors.New("reconcile provisioning before retirement")
 	case "ELIGIBLE":
 	default:
-		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, disposition)
+		if withEffect != nil && !destructiveAuthorized {
+			return w, nil
+		}
+		return transition("QUARANTINED", disposition)
 	}
 	if !destructiveAuthorized {
 		return w, nil
@@ -341,7 +365,7 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 		}
 	}
 	if w.Attempts >= 3 {
-		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, "workspace cleanup retry budget exhausted")
+		return transition("QUARANTINED", "workspace cleanup retry budget exhausted")
 	}
 	w, err = transition("CLEANUP_PENDING", "")
 	if err != nil {
@@ -352,21 +376,24 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 		return w, errors.New("could not confirm registration before exact removal")
 	}
 	if reg.Lock == workspaceLock(w) {
-		if _, err := g.workspaceGit(4096, "worktree", "unlock", "--", w.Directory); err != nil {
-			return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "Git unlock could not be confirmed")
+		if attempted, err := gitEffect("worktree", "unlock", "--", w.Directory); err != nil {
+			if !attempted {
+				return w, err
+			}
+			return transition("CLEANUP_RETRY", "Git unlock could not be confirmed")
 		}
 	} else if reg.Lock != "" {
-		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, "foreign worktree lock")
+		return transition("QUARANTINED", "foreign worktree lock")
 	}
 	disposition, err = inspect()
 	if err != nil || disposition != "ELIGIBLE" {
 		if err != nil {
-			return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "workspace could not be inspected before removal")
+			return transition("CLEANUP_RETRY", "workspace could not be inspected before removal")
 		}
 		if disposition == "PRESERVED_ARTIFACT_UNCONFIRMED" {
-			return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "preserved artifact could not be verified before removal")
+			return transition("CLEANUP_RETRY", "preserved artifact could not be verified before removal")
 		}
-		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, disposition)
+		return transition("QUARANTINED", disposition)
 	}
 	remove := []string{"worktree", "remove"}
 	if capture.Revision != "" {
@@ -374,8 +401,11 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 		// inventory just proved every file against the base or preserved tree.
 		remove = append(remove, "--force")
 	}
-	if _, err := g.workspaceGit(4096, append(remove, "--", w.Directory)...); err != nil {
-		return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "Git removal could not be confirmed")
+	if attempted, err := gitEffect(append(remove, "--", w.Directory)...); err != nil {
+		if !attempted {
+			return w, err
+		}
+		return transition("CLEANUP_RETRY", "Git removal could not be confirmed")
 	}
 	disposition, err = inspect()
 	if err != nil || disposition != "ABSENT_CONFIRMED" {

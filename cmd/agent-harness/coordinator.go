@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 
 	"agent-harness/internal/activation"
+	"agent-harness/internal/core"
 	"agent-harness/internal/mcp"
 	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/store"
@@ -38,6 +39,7 @@ func runCoordinator() error {
 	interruptWriter := f.Bool("allow-writer-interruption", false, "delegate exact-turn interruption of the bound writable worker")
 	pauseManagedGoal := f.Bool("allow-managed-goal-pause", false, "delegate status-only Goal pause for assigned managed worktree writers")
 	retireManaged := f.Bool("allow-managed-writer-retirement", false, "delegate archive of accepted managed writers with settled delivery in a private runtime under exclusive Harness control")
+	cleanupWorkspaces := f.Bool("allow-workspace-cleanup", false, "delegate preserved-worktree removal under exclusive Harness custody")
 	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
 	confirm := f.Bool("confirm", false, "explicitly authorize this delegation change")
 	if err := f.Parse(os.Args[3:]); err != nil {
@@ -105,6 +107,10 @@ func runCoordinator() error {
 		if *retireManaged && !*workspaceWriters {
 			return errors.New("managed writer retirement requires --workspace-writers")
 		}
+		if *cleanupWorkspaces && (*mission == "" || *artifactGit == "" || (!*workspaceWriters &&
+			(*ceiling != 1 || *dispatchCodex != "" || *workerSocket != "" || *writableProfile != "" || *recoverWriterProfile != "" || *amendObjective || *interruptReviewer || *interruptWriter))) {
+			return errors.New("workspace cleanup requires an existing mission and approved Git, with either managed writers or cleanup-only authority and a ceiling of one")
+		}
 		if *recoverWriterProfile != "" {
 			if *mission == "" || *workerSocket == "" || *ceiling != 1 || *dispatchCodex != "" || *writableProfile != "" ||
 				*interruptReviewer || *amendObjective || *artifactGit != "" {
@@ -138,7 +144,10 @@ func runCoordinator() error {
 				WorkspaceWriters:       *workspaceWriters,
 				AllowManagedGoalPause:  *pauseManagedGoal,
 				AllowManagedRetirement: *retireManaged,
+				AllowWorkspaceCleanup:  *cleanupWorkspaces,
 			}, *expected)
+		} else if *cleanupWorkspaces {
+			grant, err = db.IssueCoordinatorWorkspaceCleanupGrant(project, *mission, session, *expected, *artifactGit)
 		} else if *interruptReviewer {
 			grant, err = db.IssueCoordinatorReviewerInterruptGrant(store.CoordinatorGrant{
 				ProjectID: project, MissionID: *mission, SessionID: session, MaxConcurrency: *ceiling,
@@ -211,6 +220,11 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			return activation.ObservedProjectRuntime(binding.Database, grant.ProjectID)
 		}}
 	if grant.ArtifactGitExecutable != "" {
+		if grant.AllowWorkspaceCleanup {
+			server.CleanupWorkspace = func(id string, version int) (store.Workspace, error) {
+				return cleanupCoordinatorWorkspace(db, binding, grant, id, version)
+			}
+		}
 		server.PreviewWorkspaceCleanup = func(id string) (any, error) {
 			if !workspaceIDPattern.MatchString(id) {
 				return nil, errors.New("workspace cleanup preview requires the exact workspace UUID")
@@ -276,8 +290,10 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 				return db.CoordinatorAcceptCommittedArtifact(grant, target, observation, confirmHead)
 			})
 		}
-		server.VerifyArtifact = func(taskID string, version int, revision string) (map[string]any, error) {
-			return verify(taskID, version, revision, false)
+		if !grant.WorkspaceCleanupOnly() {
+			server.VerifyArtifact = func(taskID string, version int, revision string) (map[string]any, error) {
+				return verify(taskID, version, revision, false)
+			}
 		}
 		if grant.CodexExecutable != "" {
 			server.VerifyArtifactForContinuation = func(taskID string, version int, revision string) (map[string]any, error) {
@@ -440,4 +456,62 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		}
 	}
 	return server, nil
+}
+
+func cleanupCoordinatorWorkspace(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant, id string, version int) (store.Workspace, error) {
+	if !grant.AllowWorkspaceCleanup || !workspaceIDPattern.MatchString(id) || version < 1 {
+		return store.Workspace{}, errors.New("delegated workspace cleanup requires an exact workspace UUID and positive version")
+	}
+	var result store.Workspace
+	// Respect the same lock order as provisioning and artifact capture. The
+	// dispatch lock excludes grant and enrollment changes during the effect.
+	err := db.WithWorkspaceLock(id, func() error {
+		w, _, capture, err := db.CoordinatorWorkspaceCleanup(grant, id)
+		if err != nil {
+			return err
+		}
+		if capture.Revision == "" {
+			return errors.New("delegated workspace cleanup requires an accepted preserved capture and verified writer archive")
+		}
+		authorize := func(expected store.Workspace) error {
+			current, err := activation.BindCoordinator(binding.Manifest.ProjectRoot)
+			if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID ||
+				current.Manifest.ProjectRoot != binding.Manifest.ProjectRoot || current.Manifest.StateRoot != binding.Manifest.StateRoot ||
+				current.Manifest.ArtifactRoot != binding.Manifest.ArtifactRoot {
+				return errors.New("workspace cleanup binding changed")
+			}
+			if session, err := current.ApprovedSession(); err != nil || session != grant.SessionID {
+				return errors.New("workspace cleanup requires the approved coordinator")
+			}
+			observed, _, currentCapture, err := db.CoordinatorWorkspaceCleanup(grant, id)
+			if err != nil || observed != expected || currentCapture != capture {
+				return errors.New("workspace cleanup authorization or evidence changed")
+			}
+			return nil
+		}
+		if err := authorize(w); err != nil {
+			return err
+		}
+		withEffect := func(expected store.Workspace, effect func() error) error {
+			return db.WithDispatchLock(func() error {
+				if err := authorize(expected); err != nil {
+					return err
+				}
+				return effect()
+			})
+		}
+		m := binding.Manifest
+		if w.Strategy != "GIT_WORKTREE" || w.ID != filepath.Base(w.Directory) || !sameArtifactPath(m.ProjectRoot, w.Repository) || !safeWorkspaceParent(m, filepath.Dir(w.Directory)) {
+			return errors.New("workspace is outside its installed project or approved directory boundary")
+		}
+		if w.State != "REMOVED" && w.Version != version {
+			return core.ErrStaleVersion
+		}
+		git := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: m.ProjectRoot}
+		// The standing delegation permits the first removal. A later call may
+		// settle observed absence, but another removal needs renewed custody.
+		result, err = retireWorktree(db, git, w, w.State == "READY", withEffect)
+		return err
+	})
+	return result, err
 }

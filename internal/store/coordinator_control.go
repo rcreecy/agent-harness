@@ -40,6 +40,7 @@ type CoordinatorGrant struct {
 	WorkspaceWriters        bool   `json:"workspace_writers,omitempty"`
 	AllowManagedGoalPause   bool   `json:"allow_managed_goal_pause,omitempty"`
 	AllowManagedRetirement  bool   `json:"allow_managed_retirement,omitempty"`
+	AllowWorkspaceCleanup   bool   `json:"allow_workspace_cleanup,omitempty"`
 }
 
 // CoordinatorGrant returns the persisted grant. A project without a grant has
@@ -72,6 +73,7 @@ func readCoordinatorGrant(db interface {
 		(grant.WritableCodexProfile != "" && !validWritableRuntimeGrant(grant)) ||
 		(grant.WorkspaceWriters && !validWorkspaceWriterGrant(grant)) ||
 		((grant.AllowManagedGoalPause || grant.AllowManagedRetirement) && !validWorkspaceWriterGrant(grant)) ||
+		(grant.AllowWorkspaceCleanup && !validWorkspaceCleanupGrant(grant)) ||
 		(grant.AllowWriterInterrupt && (grant.WritableCodexProfile == "" || grant.CodexExecutable == "")) ||
 		(grant.CodexExecutable != "" && (grant.InitializeMission || len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) ||
 		(grant.NativeSocket != "" && (grant.InitializeMission || len(grant.NativeSocket) > 4096 || !filepath.IsAbs(grant.NativeSocket))) ||
@@ -131,7 +133,30 @@ func (s *Store) IssueCoordinatorWritableWorkerGrant(grant CoordinatorGrant, expe
 	if !validWritableRuntimeGrant(grant) || grant.CodexExecutable == "" || ((grant.WorkspaceWriters || grant.AllowManagedGoalPause || grant.AllowManagedRetirement) && !validWorkspaceWriterGrant(grant)) {
 		return CoordinatorGrant{}, errors.New("writable worker delegation requires an initialized mission, a private socket and profile, and either a single-writer ceiling or a managed workspace policy")
 	}
+	if grant.AllowWorkspaceCleanup && !validWorkspaceCleanupGrant(grant) {
+		return CoordinatorGrant{}, errors.New("invalid managed workspace cleanup grant")
+	}
 	return s.issueCoordinatorGrant(grant, expectedVersion)
+}
+
+func (s *Store) IssueCoordinatorWorkspaceCleanupGrant(project, mission, session string, expectedVersion int, git string) (CoordinatorGrant, error) {
+	grant := CoordinatorGrant{ProjectID: project, MissionID: mission, SessionID: session, MaxConcurrency: 1,
+		ArtifactGitExecutable: git, AllowWorkspaceCleanup: true}
+	if !validWorkspaceCleanupGrant(grant) {
+		return CoordinatorGrant{}, errors.New("workspace cleanup requires an approved absolute Git executable")
+	}
+	return s.issueCoordinatorGrant(grant, expectedVersion)
+}
+
+func validWorkspaceCleanupGrant(grant CoordinatorGrant) bool {
+	return !grant.InitializeMission && filepath.IsAbs(grant.ArtifactGitExecutable) &&
+		(validWorkspaceWriterGrant(grant) || (grant.WorkspaceCleanupOnly() && grant.MaxConcurrency == 1 &&
+			grant.CodexExecutable == "" && grant.NativeSocket == "" && grant.WritableCodexProfile == "" &&
+			!grant.AllowObjectiveAmendment && !grant.AllowReviewerInterrupt && !grant.AllowWriterInterrupt))
+}
+
+func (g CoordinatorGrant) WorkspaceCleanupOnly() bool {
+	return g.AllowWorkspaceCleanup && !g.WorkspaceWriters
 }
 
 func (s *Store) IssueCoordinatorWriterRecoveryGrant(projectID, missionID, sessionID string, expectedVersion int, socket, profile string) (CoordinatorGrant, error) {
@@ -206,7 +231,7 @@ func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion in
 			if id == "" {
 				return errors.New("writer archive recovery requires an unfinished archive in the exact delegated runtime")
 			}
-		} else if !mission.isOpen(grant.InitializeMission) {
+		} else if !mission.isOpen(grant.InitializeMission) && !(grant.WorkspaceCleanupOnly() && mission.status == core.MissionCompleted) {
 			return errors.New("coordinator grant requires an open mission")
 		}
 		if grant.CodexExecutable != "" {
@@ -299,7 +324,8 @@ func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason stri
 		"reason": reason, "native_dispatch_enabled": grant.Active && grant.CodexExecutable != "",
 		"mission_initialization_delegated": grant.Active && grant.InitializeMission,
 		"objective_amendment_delegated":    grant.Active && grant.AllowObjectiveAmendment,
-		"artifact_verification_delegated":  grant.Active && grant.ArtifactGitExecutable != "",
+		"artifact_verification_delegated":  grant.Active && grant.ArtifactGitExecutable != "" && !grant.WorkspaceCleanupOnly(),
+		"workspace_cleanup_delegated":      grant.Active && grant.AllowWorkspaceCleanup,
 		"reviewer_interruption_delegated":  grant.Active && grant.AllowReviewerInterrupt,
 		"writable_worker_delegated":        grant.Active && grant.WritableCodexProfile != "" && grant.CodexExecutable != "",
 		"writer_interruption_delegated":    grant.Active && grant.AllowWriterInterrupt,
@@ -330,8 +356,8 @@ func requireCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant) (core.Mission, 
 	if err != nil {
 		return core.Mission{}, err
 	}
-	if grant.WriterArchiveRecoveryOnly() {
-		return core.Mission{}, errors.New("writer archive recovery grant does not authorize mission mutations")
+	if grant.WriterArchiveRecoveryOnly() || grant.WorkspaceCleanupOnly() {
+		return core.Mission{}, errors.New("recovery and cleanup grants do not authorize mission mutations")
 	}
 	if !mission.isOpen(false) {
 		return core.Mission{}, errors.New("coordinator operation requires an initialized open mission")
