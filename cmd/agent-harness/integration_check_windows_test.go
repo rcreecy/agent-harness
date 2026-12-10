@@ -62,6 +62,19 @@ func TestIntegrationCheckObservesInstalledMXCOnExactCombinedRevision(t *testing.
 		t.Fatal(err)
 	}
 	defer injector.Close()
+	if _, err := injector.Exec(`CREATE TRIGGER fail_integration_check_reservation BEFORE INSERT ON integration_check_leases
+		BEGIN SELECT RAISE(ABORT,'fixture reservation lost'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := runIntegration("check", checkArgs(bad, digest, recipe), io.Discard); err == nil || !strings.Contains(err.Error(), "fixture reservation lost") {
+		t.Fatalf("reservation failure was not surfaced: %v", err)
+	}
+	if matches, err := filepath.Glob(filepath.Join(f.parent, "ah-check-*")); err != nil || len(matches) != 0 {
+		t.Fatalf("verification created a directory without a committed reservation: %v, %v", matches, err)
+	}
+	if _, err := injector.Exec(`DROP TRIGGER fail_integration_check_reservation`); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := injector.Exec(`CREATE TRIGGER fail_integration_check_evidence BEFORE INSERT ON integration_check_evidence
 		BEGIN SELECT RAISE(ABORT,'fixture check rollback'); END`); err != nil {
 		t.Fatal(err)

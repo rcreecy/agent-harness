@@ -845,3 +845,7 @@ Do not mark a requirement verified solely because the specification exists or a 
 ### Native context cost baseline
 
 - NC-95 measured 14,839 baseline input tokens for a 76-byte no-tool prompt, including 11,392 cached. Omitting automatic skill instructions in the isolated test reduced reported input by 1,920. Disabling additional test-only tools lowered total input further and also lowered cache reuse. All three exact turns completed with 13 output tokens. No runtime defaults changed. Productive per-assignment accounting and organization throughput remain open. [NC-95](COORDINATOR-MCP-PROBE.md#nc-95--measured-native-context-overhead)
+
+### Revision snapshot reservation and cleanup
+
+- NC-96 closed the interval in which an integration check could create a disposable directory before SQLite recorded custody. Installed MXC and real Git confirmed failure and success verdicts, absence after cleanup and exact scoped evidence replay. This proof applies to transient verification recipe snapshots. Native reviewers still provision against the registered project workspace. [NC-96](WORKSPACE-RECONCILIATION.md#nc-96--reserve-integration-snapshot-custody-before-creation)

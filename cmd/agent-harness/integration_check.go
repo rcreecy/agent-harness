@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"agent-harness/internal/activation"
+	"agent-harness/internal/core"
 	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/store"
 )
@@ -314,38 +315,17 @@ func executeIntegrationRecipe(db *store.Store, g committedArtifactGit, c store.I
 		return check, err
 	}
 	defer root.Close()
-	owned, err := os.MkdirTemp(parent, "ah-check-")
+	originalParent, err := root.Stat(".")
 	if err != nil {
 		return check, err
 	}
-	name := filepath.Base(owned)
-	created, err := root.Lstat(name)
-	if err != nil || !created.IsDir() || !nativecontrol.IsDirectLocalDirectory(owned) {
-		return check, fmt.Errorf("disposable verification root ownership could not be confirmed at %s", owned)
+	sameParent := func() bool {
+		current, err := os.Lstat(parent)
+		return err == nil && os.SameFile(current, originalParent) && nativecontrol.IsDirectLocalDirectory(parent)
 	}
+	name := "ah-check-" + core.NewID()
+	owned := filepath.Join(parent, name)
 	var lease string
-	defer func() {
-		if errors.Is(runErr, nativecontrol.ErrVerificationStillUncertain) {
-			runErr = errors.Join(runErr, fmt.Errorf("retained verification directory at %s pending runtime disposition", owned))
-			return
-		}
-		current, err := root.Lstat(name)
-		if err != nil || !os.SameFile(current, created) || !nativecontrol.IsDirectLocalDirectory(owned) {
-			runErr = errors.Join(runErr, fmt.Errorf("verification directory ownership changed at %s", owned))
-			return
-		}
-		if err := root.RemoveAll(name); err != nil {
-			runErr = errors.Join(runErr, fmt.Errorf("verification directory cleanup failed at %s: %w", owned, err))
-			return
-		}
-		if _, err := root.Lstat(name); !errors.Is(err, os.ErrNotExist) {
-			runErr = errors.Join(runErr, fmt.Errorf("verification directory removal could not be confirmed at %s", owned))
-			return
-		}
-		if lease != "" {
-			runErr = errors.Join(runErr, db.ReleaseIntegrationCheckExecution(c, lease))
-		}
-	}()
 	if err := submit(func() error {
 		var err error
 		lease, err = db.ReserveIntegrationCheckExecution(c, digest, owned, grant)
@@ -353,9 +333,47 @@ func executeIntegrationRecipe(db *store.Store, g committedArtifactGit, c store.I
 	}); err != nil {
 		return check, err
 	}
+	if err := root.Mkdir(name, 0700); err != nil {
+		if !errors.Is(err, os.ErrExist) && sameParent() {
+			if _, absent := root.Lstat(name); errors.Is(absent, os.ErrNotExist) {
+				return check, errors.Join(err, db.ReleaseIntegrationCheckExecution(c, lease))
+			}
+		}
+		return check, fmt.Errorf("verification directory creation could not be confirmed at %s: %w", owned, err)
+	}
+	created, err := root.Lstat(name)
+	if err != nil || !created.IsDir() || !sameParent() || !nativecontrol.IsDirectLocalDirectory(owned) {
+		return check, fmt.Errorf("disposable verification root ownership could not be confirmed at %s", owned)
+	}
+	sameDirectory := func() bool {
+		current, err := os.Lstat(owned)
+		return err == nil && os.SameFile(current, created) && sameParent() && nativecontrol.IsDirectLocalDirectory(owned)
+	}
+	defer func() {
+		if errors.Is(runErr, nativecontrol.ErrVerificationStillUncertain) {
+			runErr = errors.Join(runErr, fmt.Errorf("retained verification directory at %s pending runtime disposition", owned))
+			return
+		}
+		if !sameDirectory() {
+			runErr = errors.Join(runErr, fmt.Errorf("verification directory ownership changed at %s", owned))
+			return
+		}
+		if err := root.RemoveAll(name); err != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("verification directory cleanup failed at %s: %w", owned, err))
+			return
+		}
+		if _, err := os.Lstat(owned); !errors.Is(err, os.ErrNotExist) || !sameParent() {
+			runErr = errors.Join(runErr, fmt.Errorf("verification directory removal could not be confirmed at %s", owned))
+			return
+		}
+		runErr = errors.Join(runErr, db.ReleaseIntegrationCheckExecution(c, lease))
+	}()
 	snapshot := filepath.Join(owned, "snapshot")
-	if err := os.Mkdir(snapshot, 0700); err != nil {
+	if err := root.Mkdir(filepath.Join(name, "snapshot"), 0700); err != nil {
 		return check, err
+	}
+	if !sameDirectory() {
+		return check, fmt.Errorf("verification directory identity changed before materialization at %s", owned)
 	}
 	if err := materializeIntegrationSnapshot(g, snapshot, c.Revision); err != nil {
 		return check, err
@@ -363,6 +381,9 @@ func executeIntegrationRecipe(db *store.Store, g committedArtifactGit, c store.I
 	check.RecipeSHA256, check.ExecutableSHA256 = digest, recipe.ExecutableSHA256
 	argv := append([]string{recipe.Executable}, recipe.Args...)
 	runErr = withIntegrationRecipeCustody(recipe, func() error {
+		if !sameDirectory() {
+			return fmt.Errorf("verification directory identity changed before runtime execution at %s", owned)
+		}
 		start := time.Now()
 		code, err := nativecontrol.VerifyReadOnlyAuthorized(context.Background(), recipe.Codex, owned, snapshot, argv, recipe.Timeout, submit)
 		check.ExitCode, check.DurationMs = code, time.Since(start).Milliseconds()
