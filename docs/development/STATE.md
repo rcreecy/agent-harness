@@ -767,3 +767,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 ### Productive workstream blocker isolation
 
 - NC-79 recorded the first signed-in workstream in `WAITING_ON_APPROVAL` before the coordinator filled a second slot. The unrelated workstream produced and independently verified its own file, and the first writer retained its exact wait, receipt and assignment. Both capacity requests replayed without duplicate submission. This passes V-CONCURRENT-03 for productive peer progress during a blocked assignment. Connected Desktop intervention and recovery, scheduler initiation and handoff remain open. [NC-79](WORKSPACE-RECONCILIATION.md#nc-79--productive-peer-work-during-a-native-approval-wait)
+
+### Productive interruption with a continuing peer
+
+- NC-80 used the delegated coordinator operation to interrupt a signed-in worktree writer at a native approval wait. A peer then produced its own output. Independent readback confirmed the first exact turn was interrupted and its original file, receipt and assignment were intact. [NC-80](WORKSPACE-RECONCILIATION.md#nc-80--productive-writer-interruption-preserves-partial-work)
+- V-CONCURRENT-04 remains partial. Operator-native task repair is bounded and requires the exact settled directive, but the observed managed route continues to pin the task. Existing archive requires accepted work. The next recovery slice needs a verified disposition that fences the old worker and releases its route while retaining its workspace and evidence. An `interrupted` turn alone leaves the original assignment in place.

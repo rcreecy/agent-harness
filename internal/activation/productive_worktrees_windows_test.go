@@ -29,7 +29,8 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 	}
 	defer db.Close()
 	root := binding.Manifest.ProjectRoot
-	blockerTrial := os.Getenv(productiveTaskWriter) == "worktree-blocker"
+	interruptTrial := os.Getenv(productiveTaskWriter) == "worktree-interrupt"
+	blockerTrial := interruptTrial || os.Getenv(productiveTaskWriter) == "worktree-blocker"
 	pool := filepath.Join(filepath.Dir(root), "wt")
 	if err := os.Mkdir(pool, 0700); err != nil {
 		t.Fatal(err)
@@ -41,6 +42,8 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 		writer                 store.NativeWorkerReservation
 		observer               *productiveTaskObserver
 		workstream             string
+		assignment             core.Assignment
+		outbox, queue          string
 	}
 	lanes := []lane{
 		{file: "lane-one.txt", contents: "Isolated native lane one\n"},
@@ -137,12 +140,29 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 	if !blockerTrial {
 		results = fill("productive-worktree-capacity", len(lanes))
 	}
+	const stopRequest = "stop-one-worktree-writer"
+	stopWriter := func(l lane, replay bool) {
+		t.Helper()
+		var stopped store.NativeInterruptAttempt
+		if err := callProductiveCoordinator(ctx, control, "coordinator_interrupt_writer", map[string]string{
+			"reservation_id": l.writer.ID, "turn_id": l.observer.started.ID, "request_id": stopRequest,
+		}, &stopped); err != nil || stopped.State != "OBSERVED" || stopped.Replayed != replay ||
+			stopped.Observation == nil || stopped.Observation.TurnStatus != "interrupted" || stopped.TurnID != l.observer.started.ID {
+			t.Fatalf("native interruption was not confirmed: %+v, %v", stopped, err)
+		}
+	}
 	seen := make(map[string]bool)
-	for i, l := range lanes {
+	for i := range lanes {
+		l := &lanes[i]
 		if blockerTrial {
 			if i == 1 {
 				confirmWait(lanes[0])
-				t.Logf("dispatching workstream %s only after workstream %s reached native approval", l.workstream, lanes[0].workstream)
+				if interruptTrial {
+					stopWriter(lanes[0], false)
+					t.Logf("coordinator stopped exact turn %s before filling the peer workstream %s", lanes[0].observer.started.ID, l.workstream)
+				} else {
+					t.Logf("dispatching workstream %s only after workstream %s reached native approval", l.workstream, lanes[0].workstream)
+				}
 			}
 			results = append(results, fill("productive-worktree-"+l.file, 1)...)
 		}
@@ -164,6 +184,7 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 		}
 		checkProductiveWriterFile(t, l.observer.writerArtifact, l.contents)
 		a.Generation = 1
+		l.assignment, l.outbox, l.queue = a, outbox, queue
 		if state, err := db.AssignmentTaskState(grant.ProjectID, a); err != nil || state != core.Assigned {
 			t.Fatalf("writer did not retain its exact assignment: %s, %v", state, err)
 		}
@@ -178,7 +199,26 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 				t.Fatalf("worker artifact crossed a checkout boundary: %s", forbidden)
 			}
 		}
+		if interruptTrial && i == 0 {
+			stopWriter(l, true)
+			observed, err := nativecontrol.InspectWithTurn(ctx, grant.NativeSocket, l.workspace.Directory, l.writer.NativeSessionID)
+			if err != nil || observed.Turn == nil || observed.Turn.ID != l.observer.started.ID || observed.Turn.Status != "interrupted" {
+				t.Fatalf("native readback did not confirm the stopped writer: %+v, %v", observed, err)
+			}
+			checkProductiveWriterFile(t, l.observer.writerArtifact, l.contents)
+			if state, err := db.AssignmentTaskState(grant.ProjectID, l.assignment); err != nil || state != core.Assigned {
+				t.Fatalf("interrupted task ownership changed during peer execution: %s, %v", state, err)
+			}
+			if receipt, err := db.HistoricalDirectiveStatus(grant.ProjectID, l.assignment, l.outbox); err != nil || receipt["queued_message_id"] != l.queue || receipt["state"] != "SUBMITTED_UNKNOWN" {
+				t.Fatalf("interrupted delivery changed during peer execution: %+v, %v", receipt, err)
+			}
+			continue
+		}
 		confirmWait(l)
+	}
+	if interruptTrial {
+		t.Log("native interruption left the original partial file and assignment intact while the peer produced its file. The trial sent no approval response.")
+		return
 	}
 	t.Log("two live native writer turns each produced their separately assigned file. Both then waited for native approval. The trial sent no approval response.")
 	if blockerTrial {
