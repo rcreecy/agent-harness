@@ -148,6 +148,17 @@ func validTurnIdentifier(id string) bool {
 	return uuidPattern.MatchString(id) && id != "00000000-0000-0000-0000-000000000000"
 }
 
+var errUnmaterializedTurnList = errors.New("native turn history is not materialized")
+
+func isUnmaterializedTurnList(raw json.RawMessage, threadID string) bool {
+	var reply struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	}
+	return validTurnIdentifier(threadID) && json.Unmarshal(raw, &reply) == nil && reply.Code == -32600 &&
+		reply.Message == "thread "+threadID+" is not materialized yet; thread/turns/list is unavailable before first user message"
+}
+
 func readLatestTurn(client *rpcClient, threadID string) (*TurnState, error) {
 	var reply struct {
 		Data []struct {
@@ -158,7 +169,10 @@ func readLatestTurn(client *rpcClient, threadID string) (*TurnState, error) {
 	err := client.call("thread/turns/list", map[string]any{
 		"threadId": threadID, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded",
 	}, &reply)
-	if err != nil || reply.Data == nil || len(reply.Data) > 1 {
+	if err != nil {
+		return nil, err
+	}
+	if reply.Data == nil || len(reply.Data) > 1 {
 		return nil, errors.New("invalid bounded native turn read")
 	}
 	if len(reply.Data) == 0 {

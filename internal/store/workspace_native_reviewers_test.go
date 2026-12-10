@@ -60,6 +60,22 @@ func TestSnapshotReviewerRouteAndCustody(t *testing.T) {
 	if _, err := f.db.FinishNativeWorker(grant, reservation.ID, NativeWorkerFailedDefinite, ""); err == nil {
 		t.Fatal("checkpointed allocation accepted a definite no-attempt outcome")
 	}
+	if fresh, err := f.db.ReserveSnapshotReviewerGoal(grant, reservation.ID, generic); err == nil || fresh {
+		t.Fatal("Goal spend accepted an unrelated native thread")
+	}
+	if fresh, err := f.db.ReserveSnapshotReviewerGoal(grant, reservation.ID, worker); err != nil || !fresh {
+		t.Fatalf("exact checkpoint did not authorize a single Goal write: %t, %v", fresh, err)
+	}
+	f.reopen(t)
+	if fresh, err := f.db.ReserveSnapshotReviewerGoal(grant, reservation.ID, worker); err != nil || fresh {
+		t.Fatalf("durable spend allowed a second Goal write: %t, %v", fresh, err)
+	}
+	if _, _, err := f.db.RegisterProvisionalSession(strings.ToUpper(worker), grant.ProjectID, core.RoleReviewer); err == nil {
+		t.Fatal("provisional registration adopted a checkpointed reviewer identity")
+	}
+	if err := f.db.EnrollSessionForProjectRole(worker, grant.ProjectID, core.RoleReviewer); err == nil {
+		t.Fatal("manual enrollment adopted an unfinished snapshot reviewer")
+	}
 	if _, err := f.db.FinishNativeWorker(grant, reservation.ID, NativeWorkerObserved, worker); err != nil {
 		t.Fatal(err)
 	}

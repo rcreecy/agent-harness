@@ -50,6 +50,15 @@ func (s *Store) enrollSessionWithLockHeld(id, projectID, role string, exclusiveC
 	if previousProject.Valid && previousProject.String != projectID {
 		return errors.New("session is already bound to another project")
 	}
+	if previousStatus != core.SessionEnrolled || previousRole != role {
+		var checkpointed bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM snapshot_reviewer_goal_checkpoints WHERE thread_id=lower(?))`, id).Scan(&checkpointed); err != nil {
+			return err
+		}
+		if checkpointed {
+			return errors.New("snapshot reviewer identity is reserved for its native provisioning route")
+		}
+	}
 	if previousProject.Valid && previousStatus == core.SessionRetired {
 		var archivedForRepair bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM native_worker_provisions p

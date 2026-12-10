@@ -23,7 +23,7 @@ func TestProvisionStopsBeforeGoalWhenIdentityCheckpointFails(t *testing.T) {
 	result := provisionPausedThreadWithPolicy(context.Background(), client, workspace, "", false, func(id string) error {
 		recorded = id
 		return errors.New("fixture checkpoint failure")
-	})
+	}, nil)
 	if recorded != testThread || result.State != Unknown || !result.Attempted || result.ThreadID != testThread ||
 		result.Reason != "native_thread_identity_checkpoint_unconfirmed" || strings.Contains(sent.String(), "thread/goal/") {
 		t.Fatalf("native allocation escaped the checkpoint: %+v", result)

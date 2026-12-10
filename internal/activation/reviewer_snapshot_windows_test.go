@@ -223,40 +223,51 @@ func checkNativeSnapshotBeforeGoal(t *testing.T, ctx context.Context, binding Co
 	if err := db.RecordSnapshotReviewerNativeIdentity(grant, reservation.ID, response.Thread.ID); err != nil {
 		t.Fatal(err)
 	}
-	var initial struct {
-		Thread struct {
-			ID    string
-			Turns []json.RawMessage
-		}
-	}
-	if err := control.call(ctx, "thread/read", map[string]any{"threadId": response.Thread.ID, "includeTurns": true}, &initial); err != nil {
-		t.Logf("native thread/read with history before Goal was unavailable: %v", err)
-	} else {
-		t.Logf("native thread/read with history before Goal returned %d turns for the checkpointed ID: %t", len(initial.Thread.Turns), initial.Thread.ID == response.Thread.ID)
-	}
-	var archived WorkerStatus
-	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", map[string]string{"reservation_id": reservation.ID}, &archived); err != nil {
+	frame, err := control.requestFrame(ctx, "thread/turns/list", map[string]any{"threadId": response.Thread.ID, "limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"})
+	if err != nil {
 		t.Fatal(err)
 	}
-	if archived.Execution != "ARCHIVE_UNCONFIRMED" || archived.Observation == nil || archived.Observation.Reason != "snapshot_reviewer_turn_unconfirmed" {
-		t.Fatalf("before-Goal runtime observation changed: %s", store.Marshal(archived))
-	}
+	t.Logf("empty synthetic thread turn-list response error: %.512s", frame.Error)
 	if obligation, err := db.WorkspaceCleanupObligation(ws); err != nil || obligation != "NATIVE_REVIEWER_ARCHIVE_REQUIRED" {
 		t.Fatalf("unconfirmed archive for empty thread lost custody: %q, %v", obligation, err)
 	}
-	t.Logf("runtime could not prove turn history for checkpointed thread %s before Goal or turn. Workspace retained.", response.Thread.ID)
-	var set struct{ Goal *nativecontrol.GoalState }
-	if err := control.call(ctx, "thread/goal/set", map[string]any{
-		"threadId": response.Thread.ID, "objective": "Agent Harness disposable archive recovery probe", "status": "paused", "tokenBudget": 100,
-	}, &set); err != nil || set.Goal == nil || set.Goal.Status != "paused" || set.Goal.TokensUsed != 0 {
-		t.Fatalf("paused Goal materialization was unconfirmed: %+v, %v", set, err)
+	uri := url.URL{Scheme: "file", Path: "/" + filepath.ToSlash(binding.Database), RawQuery: "mode=rw"}
+	injection, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", map[string]string{"reservation_id": reservation.ID}, &archived); err != nil ||
-		archived.Execution != "OBSERVED_ARCHIVED" || archived.Enrollment != "NOT_ENROLLED" {
-		t.Fatalf("exact retirement after fixture paused Goal materialization was unconfirmed: %s, %v", store.Marshal(archived), err)
+	defer injection.Close()
+	if _, err := injection.Exec(`CREATE TRIGGER snapshot_fixture_archive_failure BEFORE INSERT ON snapshot_reviewer_archive_attempts
+		BEGIN SELECT RAISE(ABORT,'fixture archive reservation failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	archiveArgs := map[string]string{"reservation_id": reservation.ID}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", archiveArgs, nil); err == nil {
+		t.Fatal("archive reservation failure was not injected after paused Goal materialization")
+	}
+	if _, route, err := db.SnapshotReviewerForArchive(grant, reservation.ID); err != nil || !route.GoalAttempted || route.Archived {
+		t.Fatalf("interruption lost the Goal write fence or falsely recorded archive: %+v, %v", route, err)
+	}
+	if obligation, err := db.WorkspaceCleanupObligation(ws); err != nil || obligation != "NATIVE_REVIEWER_ARCHIVE_REQUIRED" {
+		t.Fatalf("interrupted archive released custody: %q, %v", obligation, err)
+	}
+	if _, err := injection.Exec(`DROP TRIGGER snapshot_fixture_archive_failure`); err != nil {
+		t.Fatal(err)
+	}
+	var archived WorkerStatus
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", archiveArgs, &archived); err != nil ||
+		archived.Execution != "OBSERVED_ARCHIVED" || archived.Enrollment != "NOT_ENROLLED" || archived.Provision.NativeSessionID != response.Thread.ID {
+		_, route, _ := db.SnapshotReviewerForArchive(grant, reservation.ID)
+		t.Fatalf("exact retirement through Harness-owned paused Goal materialization was unconfirmed (attempted %t): %s, %v", route.GoalAttempted, store.Marshal(archived), err)
+	}
+	if _, route, err := db.SnapshotReviewerForArchive(grant, reservation.ID); err != nil || !route.GoalCheckpoint || !route.GoalAttempted || !route.Archived {
+		t.Fatalf("native retirement lost the durable Goal and archive history: %+v, %v", route, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", archiveArgs, &archived); err != nil || archived.Execution != "OBSERVED_ARCHIVED" {
+		t.Fatalf("checkpointed retirement replay was unconfirmed: %s, %v", store.Marshal(archived), err)
 	}
 	if retired := operation("retire", "--id", ws.ID, "--confirm"); retired.State != "REMOVED" {
 		t.Fatalf("recovered snapshot was not removed: %+v", retired)
 	}
-	t.Log("the fixture explicitly set one paused Goal and the normal Harness archive and cleanup then completed. No model turn started.")
+	t.Logf("MCP retirement reserved one paused Goal for checkpointed native thread %s. An injected archive reservation error retained custody. Replay confirmed that Goal, archived once, and released exact physical cleanup. No model turn started.", response.Thread.ID)
 }

@@ -253,10 +253,11 @@ func newSocketRPC(ctx context.Context, conn *websocket.Conn) *rpcClient {
 }
 
 type rpcClient struct {
-	send    func(any) error
-	receive func() ([]byte, error)
-	read    int
-	request int
+	send       func(any) error
+	receive    func() ([]byte, error)
+	read       int
+	request    int
+	frameLimit int
 }
 
 func (c *rpcClient) initialize() (string, error) {
@@ -286,7 +287,11 @@ func (c *rpcClient) call(method string, params any, dst any) error {
 	if err := c.send(map[string]any{"id": c.request, "method": method, "params": params}); err != nil {
 		return err
 	}
-	for c.read < maxFrames {
+	limit := c.frameLimit
+	if limit == 0 {
+		limit = maxFrames
+	}
+	for c.read < limit {
 		frame, err := c.receive()
 		if err != nil {
 			return err
@@ -313,7 +318,19 @@ func (c *rpcClient) call(method string, params any, dst any) error {
 		if json.Unmarshal(envelope.ID, &id) != nil || id != c.request {
 			return errors.New("uncorrelated native RPC reply")
 		}
-		if envelope.Error != nil || envelope.Result == nil || isNull(envelope.Result) {
+		if envelope.Error != nil {
+			// Recognize only the installed runtime's explicit first-message
+			// history boundary. Other server errors remain opaque.
+			if envelope.Result == nil && method == "thread/turns/list" {
+				if args, ok := params.(map[string]any); ok {
+					if threadID, ok := args["threadId"].(string); ok && isUnmaterializedTurnList(envelope.Error, threadID) {
+						return errUnmaterializedTurnList
+					}
+				}
+			}
+			return errors.New("native RPC operation unavailable")
+		}
+		if envelope.Result == nil || isNull(envelope.Result) {
 			return errors.New("native RPC operation unavailable")
 		}
 		if json.Unmarshal(envelope.Result, dst) != nil {

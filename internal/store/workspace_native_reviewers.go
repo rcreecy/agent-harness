@@ -17,6 +17,8 @@ type SnapshotReviewer struct {
 	TaskVersion      int
 	Socket, Profile  string
 	Archived         bool
+	GoalCheckpoint   bool
+	GoalAttempted    bool
 }
 
 // RecordSnapshotReviewerNativeIdentity records the confirmed thread/start
@@ -47,12 +49,50 @@ func (s *Store) RecordSnapshotReviewerNativeIdentity(grant CoordinatorGrant, res
 	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
 		return errors.New("native thread identity already exists or its snapshot reservation changed")
 	}
+	if _, err := tx.Exec(`INSERT INTO snapshot_reviewer_goal_checkpoints(reservation_id,thread_id) VALUES(?,?)`, reservation, threadID); err != nil {
+		return err
+	}
 	if err := insertMissionEvent(tx, grant.MissionID, "SNAPSHOT_REVIEWER_NATIVE_IDENTITY_RECORDED", map[string]any{
 		"project_id": grant.ProjectID, "reservation_id": reservation, "native_session_id": threadID, "grant_version": grant.Version,
 	}); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+// ReserveSnapshotReviewerGoal spends the single paused-Goal write shared by
+// initial provisioning and archive-only recovery. The dispatch lock must be
+// held across this transition and the bounded App Server call.
+func (s *Store) ReserveSnapshotReviewerGoal(grant CoordinatorGrant, reservation, threadID string) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	worker, route, err := snapshotReviewerForArchive(tx, grant, reservation)
+	if err != nil {
+		return false, err
+	}
+	if !route.GoalCheckpoint || route.Archived || worker.State == NativeWorkerObserved || worker.NativeSessionID != strings.ToLower(threadID) {
+		return false, errors.New("snapshot Goal write requires the exact never-enrolled checkpointed thread")
+	}
+	result, err := tx.Exec(`UPDATE snapshot_reviewer_goal_checkpoints SET attempted_at=? WHERE reservation_id=? AND thread_id=? AND attempted_at IS NULL
+		AND NOT EXISTS(SELECT 1 FROM snapshot_reviewer_archive_attempts WHERE reservation_id=?)
+		AND NOT EXISTS(SELECT 1 FROM sessions WHERE lower(id)=?)
+		AND NOT EXISTS(SELECT 1 FROM assignments WHERE lower(session_id)=?)`,
+		time.Now().UTC().Format(time.RFC3339Nano), reservation, worker.NativeSessionID, reservation, worker.NativeSessionID, worker.NativeSessionID)
+	if err != nil {
+		return false, err
+	}
+	if count, err := result.RowsAffected(); err != nil || count != 1 {
+		return false, err
+	}
+	if err := insertMissionEvent(tx, grant.MissionID, "SNAPSHOT_REVIEWER_GOAL_WRITE_RESERVED", map[string]any{
+		"project_id": grant.ProjectID, "reservation_id": reservation, "native_session_id": worker.NativeSessionID, "grant_version": grant.Version,
+	}); err != nil {
+		return false, err
+	}
+	return true, tx.Commit()
 }
 
 // SnapshotReviewerForArchive recovers the originally bound runtime even
@@ -81,6 +121,10 @@ func snapshotReviewerForArchive(tx *sql.Tx, grant CoordinatorGrant, reservation 
 		return item, SnapshotReviewer{}, errors.New("snapshot reviewer archive requires the same explicitly delegated private runtime")
 	}
 	item.WorkspaceID = route.Workspace.ID
+	if err := tx.QueryRow(`SELECT count(*)>0,count(attempted_at)>0 FROM snapshot_reviewer_goal_checkpoints WHERE reservation_id=? AND thread_id=?`,
+		reservation, item.NativeSessionID).Scan(&route.GoalCheckpoint, &route.GoalAttempted); err != nil {
+		return item, route, err
+	}
 	var settled bool
 	err = tx.QueryRow(nativeDirectiveBindings+`SELECT
 		NOT EXISTS(SELECT 1 FROM assignments a WHERE a.session_id=?1 AND a.state IN ('CLAIMED','ACTIVE','HANDOFF'))

@@ -42,9 +42,14 @@ func ArchiveInterruptedManagedWriter(ctx context.Context, socket, workspace, pro
 // ArchiveSnapshotReviewer retires a quiescent snapshot reviewer. Empty and
 // terminal turn histories are supported. The durable callback fences resend.
 func ArchiveSnapshotReviewer(ctx context.Context, socket, workspace, profile, threadID string,
-	reserve func(alreadyArchived bool) (bool, error),
+	reserve func(alreadyArchived bool) (bool, error), beforeHistory func() (bool, error), goalAttempted bool,
 ) (Inspection, error) {
-	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, false, "", true)
+	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, false, "", &snapshotArchiveGoal{beforeHistory, goalAttempted})
+}
+
+type snapshotArchiveGoal struct {
+	reserve   func() (bool, error)
+	attempted bool
 }
 
 // InspectQuiescentManagedWriter observes native writer custody without loading
@@ -80,11 +85,11 @@ func InspectQuiescentManagedWriter(ctx context.Context, socket, workspace, profi
 func archiveWritableWorkerAtSocket(ctx context.Context, socket, workspace, profile, threadID string,
 	reserve func(bool) (bool, error), completed bool, interruptedTurn string,
 ) (Inspection, error) {
-	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, completed, interruptedTurn, false)
+	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, completed, interruptedTurn, nil)
 }
 
 func archiveWorkerAtSocket(ctx context.Context, socket, workspace, profile, threadID string,
-	reserve func(bool) (bool, error), completed bool, interruptedTurn string, snapshotReviewer bool,
+	reserve func(bool) (bool, error), completed bool, interruptedTurn string, snapshot *snapshotArchiveGoal,
 ) (Inspection, error) {
 	if err := validateWritablePaths(socket, workspace, profile); err != nil {
 		return Inspection{}, err
@@ -102,15 +107,20 @@ func archiveWorkerAtSocket(ctx context.Context, socket, workspace, profile, thre
 		return Inspection{State: Unknown, Reason: "control_socket_upgrade_unavailable"}, nil
 	}
 	defer conn.CloseNow()
-	return archiveWorker(newSocketRPC(ctx, conn), filepath.Clean(workspace), filepath.Clean(profile), threadID, reserve, completed, interruptedTurn, snapshotReviewer)
+	return archiveWorker(newSocketRPC(ctx, conn), filepath.Clean(workspace), filepath.Clean(profile), threadID, reserve, completed, interruptedTurn, snapshot)
 }
 
 func archiveUnusedWritableWorker(client *rpcClient, workspace, profile, threadID string, reserve func() (bool, error)) (Inspection, error) {
-	return archiveWorker(client, workspace, profile, threadID, func(bool) (bool, error) { return reserve() }, false, "", false)
+	return archiveWorker(client, workspace, profile, threadID, func(bool) (bool, error) { return reserve() }, false, "", nil)
 }
 
-func archiveWorker(client *rpcClient, workspace, profile, threadID string, reserve func(bool) (bool, error), completed bool, interruptedTurn string, snapshotReviewer bool) (Inspection, error) {
-	home, err := client.initializeWithExperimental(completed || snapshotReviewer)
+func archiveWorker(client *rpcClient, workspace, profile, threadID string, reserve func(bool) (bool, error), completed bool, interruptedTurn string, snapshot *snapshotArchiveGoal) (Inspection, error) {
+	if snapshot != nil && snapshot.reserve != nil {
+		// Recovery can perform two bounded quiescence reads, a Goal write
+		// and archive on one connection within the original time limit.
+		client.frameLimit = 2 * maxFrames
+	}
+	home, err := client.initializeWithExperimental(completed || snapshot != nil)
 	if err != nil {
 		return Inspection{State: Unknown, Reason: "initialization_unavailable"}, nil
 	}
@@ -124,10 +134,22 @@ func archiveWorker(client *rpcClient, workspace, profile, threadID string, reser
 	if err != nil {
 		return Inspection{State: Unknown, Reason: "archived_worker_listing_unconfirmed"}, nil
 	}
+	verifyRecoveryGoal := snapshot != nil && snapshot.attempted
 	if !archived {
 		var before Inspection
-		if snapshotReviewer {
+		if snapshot != nil {
 			before = inspectQuiescentWorkerAllowEmpty(client, workspace, threadID)
+			if before.Reason == "snapshot_reviewer_history_not_materialized" && snapshot.reserve != nil {
+				materialized, err := materializeSnapshotArchiveGoal(client, workspace, threadID, snapshot.reserve)
+				if err != nil || materialized.State != Observed {
+					return materialized, err
+				}
+				verifyRecoveryGoal = true
+				before = inspectQuiescentWorkerAllowEmpty(client, workspace, threadID)
+			}
+			if before.State == Observed && verifyRecoveryGoal && (before.Turn != nil || !exactProvisionGoalObserved(client, threadID)) {
+				return Inspection{State: Unknown, Reason: "snapshot_archive_goal_readback_unconfirmed"}, nil
+			}
 		} else if completed {
 			before = inspectQuiescentWorker(client, workspace, threadID)
 		} else {
@@ -161,7 +183,7 @@ func archiveWorker(client *rpcClient, workspace, profile, threadID string, reser
 	if err != nil || !archived || after.Thread.Ephemeral || after.Thread.Status != "notLoaded" {
 		return Inspection{State: Unknown, Reason: "archive_readback_unconfirmed", Thread: after.Thread}, nil
 	}
-	if !snapshotReviewer {
+	if snapshot == nil {
 		after = confirmArchiveTurnHistory(client, after, threadID, completed)
 	} else {
 		// The App Server stops exposing the full live Goal/activity view
@@ -169,7 +191,7 @@ func archiveWorker(client *rpcClient, workspace, profile, threadID string, reser
 		// created only after the live quiescence checks above.
 		var turnErr error
 		after.Turn, turnErr = readLatestTurn(client, threadID)
-		if turnErr != nil || len(after.Thread.ActiveFlags) != 0 || (after.Turn != nil && after.Turn.Status == "inProgress") {
+		if turnErr != nil || len(after.Thread.ActiveFlags) != 0 || (after.Turn != nil && (verifyRecoveryGoal || after.Turn.Status == "inProgress")) {
 			return Inspection{State: Unknown, Reason: "archived_snapshot_reviewer_turn_unconfirmed"}, nil
 		}
 	}
@@ -212,6 +234,9 @@ func inspectQuiescentWorkerHistory(client *rpcClient, workspace, threadID string
 			return Inspection{State: Mismatch, Reason: "snapshot_reviewer_not_idle_with_paused_goal"}
 		}
 		turn, err := readLatestTurn(client, threadID)
+		if errors.Is(err, errUnmaterializedTurnList) {
+			return Inspection{State: Unknown, Reason: "snapshot_reviewer_history_not_materialized"}
+		}
 		if err != nil || (turn != nil && turn.Status == "inProgress") {
 			return Inspection{State: Unknown, Reason: "snapshot_reviewer_turn_unconfirmed"}
 		}
@@ -225,6 +250,17 @@ func inspectQuiescentWorkerHistory(client *rpcClient, workspace, threadID string
 	if reason := outstandingArchiveActivity(client, threadID); reason != "" {
 		return Inspection{State: Unknown, Reason: reason}
 	}
+	if observed := noRelatedArchiveThreads(client, threadID); observed.State != Observed {
+		return observed
+	}
+	if after := read(); after.State != Observed || (after.Turn == nil) != (before.Turn == nil) ||
+		(after.Turn != nil && *after.Turn != *before.Turn) {
+		return Inspection{State: Unknown, Reason: "managed_writer_changed_during_quiescence_readback"}
+	}
+	return before
+}
+
+func noRelatedArchiveThreads(client *rpcClient, threadID string) Inspection {
 	for _, key := range []string{"ancestorThreadId", "attachedToThreadId"} {
 		var related struct {
 			Data       []json.RawMessage
@@ -237,11 +273,7 @@ func inspectQuiescentWorkerHistory(client *rpcClient, workspace, threadID string
 			return Inspection{State: Mismatch, Reason: "native_archive_related_threads_outstanding"}
 		}
 	}
-	if after := read(); after.State != Observed || (after.Turn == nil) != (before.Turn == nil) ||
-		(after.Turn != nil && *after.Turn != *before.Turn) {
-		return Inspection{State: Unknown, Reason: "managed_writer_changed_during_quiescence_readback"}
-	}
-	return before
+	return Inspection{State: Observed}
 }
 
 func confirmArchiveTurnHistory(client *rpcClient, result Inspection, threadID string, completed bool) Inspection {

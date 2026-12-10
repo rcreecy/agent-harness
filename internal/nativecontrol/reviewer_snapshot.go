@@ -2,16 +2,63 @@ package nativecontrol
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strings"
 )
 
+func materializeSnapshotArchiveGoal(client *rpcClient, workspace, threadID string, reserve func() (bool, error)) (Inspection, error) {
+	readIdle := func() bool {
+		thread := inspectThread(client, workspace, threadID)
+		return thread.State == Observed && !thread.Thread.Ephemeral && thread.Thread.Status == "idle" &&
+			len(thread.Thread.ActiveFlags) == 0 && thread.Goal == nil
+	}
+	if !readIdle() {
+		return Inspection{State: Mismatch, Reason: "snapshot_archive_goal_requires_idle_thread_without_goal"}, nil
+	}
+	if reason := outstandingArchiveActivity(client, threadID); reason != "" {
+		return Inspection{State: Unknown, Reason: reason}, nil
+	}
+	if observed := noRelatedArchiveThreads(client, threadID); observed.State != Observed {
+		return observed, nil
+	}
+	if _, err := readLatestTurn(client, threadID); !errors.Is(err, errUnmaterializedTurnList) || !readIdle() {
+		return Inspection{State: Unknown, Reason: "snapshot_archive_goal_preflight_changed"}, nil
+	}
+	fresh, err := reserve()
+	if err != nil {
+		return Inspection{}, err
+	}
+	if !fresh {
+		return Inspection{State: Unknown, Reason: "snapshot_archive_goal_attempt_unconfirmed"}, nil
+	}
+	reply, err := setProvisionGoal(client, threadID)
+	if err != nil {
+		return Inspection{State: Unknown, Reason: "snapshot_archive_goal_write_unconfirmed"}, nil
+	}
+	if _, err := confirmedProvisionGoal(reply, threadID); err != nil || !exactProvisionGoalObserved(client, threadID) {
+		return Inspection{State: Unknown, Reason: "snapshot_archive_goal_readback_unconfirmed"}, nil
+	}
+	return Inspection{State: Observed}, nil
+}
+
+func exactProvisionGoalObserved(client *rpcClient, threadID string) bool {
+	var reply struct {
+		Goal json.RawMessage `json:"goal"`
+	}
+	if err := client.call("thread/goal/get", map[string]string{"threadId": threadID}, &reply); err != nil {
+		return false
+	}
+	_, err := confirmedProvisionGoal(reply.Goal, threadID)
+	return err == nil
+}
+
 // ProvisionSnapshotReviewer pins the isolated MXC profile while requesting a
 // read-only thread. A mismatch before thread/start has no native effect.
-func ProvisionSnapshotReviewer(ctx context.Context, socket, workspace, profile string, recordIdentity func(string) error) (ProvisionResult, error) {
-	if recordIdentity == nil {
-		return ProvisionResult{}, errors.New("snapshot reviewer requires a durable native identity checkpoint")
+func ProvisionSnapshotReviewer(ctx context.Context, socket, workspace, profile string, recordIdentity, reserveGoal func(string) error) (ProvisionResult, error) {
+	if recordIdentity == nil || reserveGoal == nil {
+		return ProvisionResult{}, errors.New("snapshot reviewer requires a durable native identity checkpoint and Goal reservation")
 	}
 	if err := validateWritablePaths(socket, workspace, profile); err != nil {
 		return ProvisionResult{}, err
@@ -26,7 +73,7 @@ func ProvisionSnapshotReviewer(ctx context.Context, socket, workspace, profile s
 		return ProvisionResult{State: Unknown, Reason: "control_socket_upgrade_unavailable"}, nil
 	}
 	defer conn.CloseNow()
-	return provisionPausedThreadWithPolicy(ctx, newSocketRPC(ctx, conn), workspace, profile, false, recordIdentity), nil
+	return provisionPausedThreadWithPolicy(ctx, newSocketRPC(ctx, conn), workspace, profile, false, recordIdentity, reserveGoal), nil
 }
 
 // CheckSnapshotReviewer confirms that resuming the exact snapshot session

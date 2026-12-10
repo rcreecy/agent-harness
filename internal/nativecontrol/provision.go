@@ -92,10 +92,12 @@ func (t pausedThreadMetadata) isIdlePersistentThread() bool {
 }
 
 func provisionPausedThread(ctx context.Context, client *rpcClient, workspace, profile string) ProvisionResult {
-	return provisionPausedThreadWithPolicy(ctx, client, workspace, profile, profile != "", nil)
+	return provisionPausedThreadWithPolicy(ctx, client, workspace, profile, profile != "", nil, nil)
 }
 
-func provisionPausedThreadWithPolicy(ctx context.Context, client *rpcClient, workspace, profile string, writable bool, recordIdentity func(string) error) ProvisionResult {
+func provisionPausedThreadWithPolicy(ctx context.Context, client *rpcClient, workspace, profile string, writable bool,
+	recordIdentity, reserveGoal func(string) error,
+) ProvisionResult {
 	home, err := client.initialize()
 	if err != nil {
 		return ProvisionResult{State: Unknown, Reason: "initialization_unavailable"}
@@ -169,10 +171,12 @@ func provisionPausedThreadWithPolicy(ctx context.Context, client *rpcClient, wor
 		result.State, result.Reason = Mismatch, "new_thread_already_has_goal"
 		return result
 	}
+	if reserveGoal != nil && reserveGoal(result.ThreadID) != nil {
+		result.Reason = "paused_goal_reservation_unconfirmed"
+		return result
+	}
 	goalReply.Goal = nil
-	if err := client.call("thread/goal/set", map[string]any{
-		"threadId": result.ThreadID, "objective": provisionGoalObjective, "status": "paused", "tokenBudget": provisionGoalBudget,
-	}, &goalReply); err != nil {
+	if goalReply.Goal, err = setProvisionGoal(client, result.ThreadID); err != nil {
 		result.Reason = "paused_goal_write_unconfirmed"
 		return result
 	}
@@ -207,6 +211,16 @@ func provisionPausedThreadWithPolicy(ctx context.Context, client *rpcClient, wor
 	}
 	result.State, result.Goal = Observed, goal
 	return result
+}
+
+func setProvisionGoal(client *rpcClient, threadID string) (json.RawMessage, error) {
+	var reply struct {
+		Goal json.RawMessage `json:"goal"`
+	}
+	err := client.call("thread/goal/set", map[string]any{
+		"threadId": threadID, "objective": provisionGoalObjective, "status": "paused", "tokenBudget": provisionGoalBudget,
+	}, &reply)
+	return reply.Goal, err
 }
 
 func confirmedProvisionGoal(raw json.RawMessage, threadID string) (*GoalState, error) {

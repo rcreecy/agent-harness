@@ -63,6 +63,12 @@ func ProvisionDelegatedSnapshotReviewer(binding CoordinatorBinding, grant store.
 		worker, err = provisionDelegatedWorker(binding, grant, request, core.RoleReviewer, func(reservation store.NativeWorkerReservation) (nativecontrol.ProvisionResult, error) {
 			return nativecontrol.ProvisionSnapshotReviewer(context.Background(), grant.NativeSocket, workspace.Directory, grant.SnapshotReviewerProfile, func(session string) error {
 				return db.RecordSnapshotReviewerNativeIdentity(grant, reservation.ID, session)
+			}, func(session string) error {
+				fresh, err := db.ReserveSnapshotReviewerGoal(grant, reservation.ID, session)
+				if err != nil || !fresh {
+					return errors.New("snapshot reviewer Goal write was not reserved")
+				}
+				return nil
 			})
 		}, func(db *store.Store) (store.NativeWorkerReservation, error) {
 			previous, found, err := db.ReplaySnapshotReviewer(grant, request, workspaceID, taskID, version)
@@ -110,10 +116,17 @@ func ArchiveDelegatedSnapshotReviewer(binding CoordinatorBinding, grant store.Co
 			if err := ValidateSnapshotReviewerRoute(current.Manifest, route.Workspace, route.Profile); err != nil {
 				return err
 			}
+			var reserveGoal func() (bool, error)
+			archiveOnly := route.GoalCheckpoint && worker.State != store.NativeWorkerObserved
+			if archiveOnly {
+				reserveGoal = func() (bool, error) {
+					return db.ReserveSnapshotReviewerGoal(grant, reservation, worker.NativeSessionID)
+				}
+			}
 			observed, err := nativecontrol.ArchiveSnapshotReviewer(context.Background(), route.Socket, route.Workspace.Directory, route.Profile,
 				worker.NativeSessionID, func(archived bool) (bool, error) {
 					return db.ReserveSnapshotReviewerArchive(grant, reservation, archived)
-				})
+				}, reserveGoal, archiveOnly && route.GoalAttempted)
 			if err != nil {
 				return err
 			}

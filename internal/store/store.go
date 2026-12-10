@@ -899,6 +899,9 @@ CREATE INDEX IF NOT EXISTS snapshot_reviewer_task ON workspace_native_reviewers(
 CREATE INDEX IF NOT EXISTS snapshot_reviewer_workspace ON workspace_native_reviewers(workspace_id);
 CREATE TABLE IF NOT EXISTS snapshot_reviewer_archive_attempts (
   reservation_id TEXT PRIMARY KEY REFERENCES workspace_native_reviewers(reservation_id), requested_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS snapshot_reviewer_goal_checkpoints (
+  reservation_id TEXT PRIMARY KEY REFERENCES workspace_native_reviewers(reservation_id),
+  thread_id TEXT NOT NULL UNIQUE, attempted_at TEXT);
 CREATE TABLE IF NOT EXISTS workspace_native_writers (
   workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id), reservation_id TEXT NOT NULL UNIQUE REFERENCES native_worker_provisions(id),
   task_id TEXT NOT NULL REFERENCES tasks(id), requested_version INTEGER NOT NULL, task_version INTEGER NOT NULL,
@@ -1490,6 +1493,13 @@ func (s *Store) RegisterProvisionalSession(id, projectID, role string) (string, 
 		}
 		return status, storedRole, nil
 	} else if errors.Is(err, sql.ErrNoRows) {
+		var checkpointed bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM snapshot_reviewer_goal_checkpoints WHERE thread_id=lower(?))`, id).Scan(&checkpointed); err != nil {
+			return "", "", err
+		}
+		if checkpointed {
+			return "", "", errors.New("snapshot reviewer identity is reserved for its native provisioning route")
+		}
 		if role == core.RoleCoordinator {
 			var coordinators int
 			if err := tx.QueryRow(`SELECT count(*) FROM sessions WHERE project_id=? AND status IN ('ENROLLED','PROVISIONAL') AND role=?`, projectID, core.RoleCoordinator).Scan(&coordinators); err != nil {
