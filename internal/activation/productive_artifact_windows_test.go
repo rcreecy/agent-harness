@@ -23,6 +23,80 @@ import (
 
 const productiveArtifactPath = "review-fixture.txt"
 
+func checkNativeCoordinatorWritableWorker(t *testing.T, ctx context.Context, binding CoordinatorBinding,
+	grant store.CoordinatorGrant, control *productiveTaskObserver,
+) {
+	t.Helper()
+	var info map[string]any
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &info); err != nil || info["writable_worker_delegated"] != true {
+		t.Fatalf("writable capability not discovered: %v", err)
+	}
+	const provision = "coordinator_provision_implementation"
+	args := map[string]string{"request_id": "isolated-writer"}
+	var worker, replay store.NativeWorkerReservation
+	if err := callProductiveCoordinator(ctx, control, provision, args, &worker); err != nil ||
+		worker.State != store.NativeWorkerObserved || worker.Role != core.RoleImplementation || worker.NativeSessionID == grant.SessionID {
+		t.Fatalf("writable worker enrollment was not observed: %+v, %v", worker, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, provision, args, &replay); err != nil || replay.ID != worker.ID || replay.Fresh {
+		t.Fatalf("writable worker replay changed its identity: %+v, %v", replay, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, provision, map[string]string{"request_id": "other-writer"}, &replay); err == nil {
+		t.Fatal("second writable worker was allowed in the same checkout")
+	}
+	current, err := Load(binding.Manifest.ProjectRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unchanged, _, err := StartCanary(current, true); err == nil || !strings.Contains(err.Error(), "writable checkout fence") ||
+		unchanged.Revision != current.Revision || unchanged.DispatchMode != current.DispatchMode {
+		t.Fatalf("canary restart did not preserve the existing activation: %+v, %v", unchanged, err)
+	}
+	var status WorkerStatus
+	if err := callProductiveCoordinator(ctx, control, "coordinator_worker_status", map[string]string{"reservation_id": worker.ID}, &status); err != nil ||
+		status.Execution != "OBSERVED_IDLE" || status.Observation == nil || status.Observation.Goal == nil || status.Observation.Goal.Status != "paused" {
+		t.Fatalf("native worker status did not confirm the idle writer: %+v, %v", status, err)
+	}
+	var task struct {
+		ID      string `json:"task_id"`
+		Version int    `json:"admitted_version"`
+	}
+	var reviewer store.NativeWorkerReservation
+	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_reviewer", map[string]string{"request_id": "idle-reviewer"}, &reviewer); err != nil ||
+		reviewer.State != store.NativeWorkerObserved {
+		t.Fatalf("independent read-only enrollment was not observed: %+v, %v", reviewer, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]string{"request_id": "reviewer-task",
+		"objective": "Higher priority reviewer fixture", "required_gate": "TEST", "role": core.RoleReviewer}, &task); err != nil || task.ID == "" {
+		t.Fatalf("reviewer task admission failed: %+v, %v", task, err)
+	}
+	var priority map[string]any
+	if err := callProductiveCoordinator(ctx, control, "coordinator_task_set_priority", map[string]any{
+		"task_id": task.ID, "expected_version": task.Version, "priority": 10,
+	}, &priority); err != nil {
+		t.Fatal(err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]string{"request_id": "one-writer-task",
+		"objective": "Inert native writable routing fixture. No changes.", "required_gate": "TEST", "role": core.RoleImplementation}, &task); err != nil || task.ID == "" {
+		t.Fatalf("writable task admission failed: %+v, %v", task, err)
+	}
+	var dispatch map[string]any
+	if err := callProductiveCoordinator(ctx, control, "coordinator_reconcile", map[string]string{"request_id": "dispatch-one-writer"}, &dispatch); err != nil {
+		t.Fatal(err)
+	}
+	assignment, _, queue := productiveTaskDispatch(t, dispatch, task.ID, worker.NativeSessionID)
+	db, err := store.OpenReadOnly(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	view, err := db.ProjectSnapshot(grant.ProjectID)
+	if err != nil || view.AssignmentCapacity["live_assignments"] != 1 || view.AssignmentCapacity["effective_limit"] != 1 {
+		t.Fatalf("single assignment policy was not observed: %+v, %v", view.AssignmentCapacity, err)
+	}
+	t.Logf("native MCP provisioned writer %s at reservation %s and queued %s for one durable assignment %s", worker.NativeSessionID, worker.ID, queue, assignment.ID)
+}
+
 func checkNativeCoordinatorReplacement(t *testing.T, ctx context.Context, socket, profile, harness string, binding CoordinatorBinding,
 	grant store.CoordinatorGrant, prior *productiveTaskObserver, reviewer store.NativeWorkerReservation,
 ) {
@@ -329,16 +403,24 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if interrupt {
 		args = append(args, "--allow-reviewer-interruption")
 	}
+	writerProfile := ""
+	if os.Getenv(productiveTaskRecovery) == "writable-worker" {
+		writerProfile = os.Getenv("CODEX_HOME")
+		args = append(args, "--writable-worker-profile", writerProfile)
+	}
 	cmd := exec.CommandContext(ctx, harness, args...)
 	cmd.Dir = manifest.ProjectRoot
 	output, err := cmd.Output()
+	if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) < 2048 {
+		t.Logf("disposable grant command: %s", exit.Stderr)
+	}
 	var response struct {
 		Grant store.CoordinatorGrant
 	}
 	if err != nil || json.Unmarshal(output, &response) != nil || !response.Grant.Active || response.Grant.MissionID != plan.MissionID ||
 		response.Grant.ProjectID != plan.ProjectID || response.Grant.Version != plan.Version+1 || response.Grant.SessionID != plan.SessionID ||
 		response.Grant.NativeSocket != socket || response.Grant.CodexExecutable != codex || response.Grant.ArtifactGitExecutable != git ||
-		response.Grant.AllowReviewerInterrupt != interrupt {
+		response.Grant.AllowReviewerInterrupt != interrupt || response.Grant.WritableCodexProfile != writerProfile {
 		t.Fatalf("disposable artifact grant was not confirmed: %v", err)
 	}
 	return response.Grant

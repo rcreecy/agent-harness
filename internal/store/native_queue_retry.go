@@ -123,6 +123,9 @@ func readDefiniteDirectiveRetry(tx *sql.Tx, grant CoordinatorGrant, outboxID, re
 	if err != nil {
 		return NativeDirectiveRetry{}, err
 	}
+	if err := requireWritableWorkerRoute(tx, grant.ProjectID, a.SessionID, &grant); err != nil {
+		return NativeDirectiveRetry{}, err
+	}
 	result.OutboxID, result.State = outboxID, state
 	if (state == "SUBMITTED_UNKNOWN" || state == "DELIVERED_UNKNOWN" || state == "DELIVERED") &&
 		validateBoundedIdentifier("queued message", directive.QueuedMessageID) == nil {

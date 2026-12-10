@@ -166,6 +166,13 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string"}, "request_id"),
 		})
 	}
+	if s.Coordinator.WritableCodexProfile != "" && s.ProvisionImplementation != nil {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_provision_implementation",
+			"description": "Prepare the explicitly delegated implementation worker in the installed isolated checkout. Requires a ready bound MXC runtime. Starts idle with a paused Goal. Use the same request ID after a lost reply.",
+			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string"}, "request_id"),
+		})
+	}
 	return available
 }
 
@@ -199,6 +206,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"mission_pause_delegated":         dispatchDelegated,
 			"mission_dispatch_paused":         available && mission.State == core.MissionPaused,
 			"reviewer_provisioning_delegated": available && mission.MutationsAvailable && grant.NativeSocket != "" && s.ProvisionReviewer != nil,
+			"writable_worker_delegated":       available && mission.MutationsAvailable && grant.WritableCodexProfile != "" && s.ProvisionImplementation != nil,
 			"worker_status_available":         available && grant.NativeSocket != "" && s.InspectWorker != nil,
 			"reviewer_retirement_delegated":   available && grant.NativeSocket != "" && s.RetireReviewer != nil,
 			"reviewer_interruption_delegated": available && mission.MutationsAvailable && grant.AllowReviewerInterrupt && s.InterruptReviewer != nil,
@@ -498,17 +506,24 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = outcome
-	case "coordinator_provision_reviewer":
-		if grant.NativeSocket == "" || s.ProvisionReviewer == nil {
-			return nil, errors.New("native reviewer provisioning is unavailable on this coordinator connection")
+	case "coordinator_provision_reviewer", "coordinator_provision_implementation":
+		provision := s.ProvisionReviewer
+		if name == "coordinator_provision_implementation" {
+			provision = nil
+			if grant.WritableCodexProfile != "" {
+				provision = s.ProvisionImplementation
+			}
+		}
+		if grant.NativeSocket == "" || provision == nil {
+			return nil, errors.New("native provisioning for this role is unavailable on this coordinator connection")
 		}
 		var args struct {
 			RequestID string `json:"request_id"`
 		}
 		if err := decoder.Decode(&args); err != nil || args.RequestID == "" {
-			return nil, errors.New("reviewer provisioning requires a request ID")
+			return nil, errors.New("worker provisioning requires a request ID")
 		}
-		outcome, err := s.ProvisionReviewer(args.RequestID)
+		outcome, err := provision(args.RequestID)
 		if err != nil {
 			return nil, err
 		}

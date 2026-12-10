@@ -141,6 +141,13 @@ func assignmentCapacity(tx *sql.Tx, projectID string) (active, limit int, err er
 	if err != nil {
 		return 0, 0, err
 	}
+	grant, err := readCoordinatorGrant(tx, projectID)
+	if err != nil {
+		return 0, 0, err
+	}
+	if grant.Active && grant.WritableCodexProfile != "" {
+		policy.Limit = min(policy.Limit, grant.MaxConcurrency)
+	}
 	var total int
 	err = tx.QueryRow(`SELECT count(*),count(CASE WHEN m.project_id=? THEN 1 END)
 		FROM assignments a LEFT JOIN tasks t ON t.id=a.task_id LEFT JOIN missions m ON m.id=t.mission_id

@@ -66,7 +66,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 	if os.Getenv(productiveTaskArtifactGit) != "" && !directTrial && preflight != "anonymous" {
 		t.Fatal("artifact continuation requires anonymous preflight or the direct native approval trial")
 	}
-	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt" && mode != "coordinator-replacement") || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
+	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt" && mode != "coordinator-replacement" && mode != "writable-worker") || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("recovery probes require the anonymous artifact preflight")
 	}
 	if os.Getenv(productiveTaskProcess) != "1" {
@@ -109,6 +109,13 @@ func TestProductiveHarnessTask(t *testing.T) {
 			"AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE="+profile,
 			"AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX="+os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX"),
 			"AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS="+os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"))
+		if os.Getenv(productiveTaskRecovery) == "writable-worker" {
+			home, err := os.UserHomeDir()
+			if err != nil || !filepath.IsAbs(home) {
+				t.Fatal("writable worker preflight requires an observed local user profile path")
+			}
+			cmd.Env = append(cmd.Env, "USERPROFILE="+home)
+		}
 		if approvalTrial || preflight == "signed-in-terminal" {
 			// The test's diagnostics are redirected by the launcher. The TUI
 			// uses explicit input and display handles on the attached terminal.
@@ -242,6 +249,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if productiveTaskAnonymous(preflight) {
 		args = append(args, "-c", `openai_base_url="http://127.0.0.1:0/v1"`, "-c", `chatgpt_base_url="http://127.0.0.1:0/backend-api/"`)
 	}
+	if os.Getenv(productiveTaskRecovery) == "writable-worker" {
+		args = append(args, "-c", `windows.sandbox="mxc"`, "-c", "sandbox_workspace_write.network_access=false",
+			"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true")
+	}
 	server := exec.CommandContext(ctx, codex, args...)
 	server.Dir = workspace
 	server.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
@@ -324,6 +335,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	}
 	if err != nil {
 		t.Fatal(err)
+	}
+	if os.Getenv(productiveTaskRecovery) == "writable-worker" {
+		checkNativeCoordinatorWritableWorker(t, ctx, binding, grant, control)
+		return
 	}
 	var reviewer store.NativeWorkerReservation
 	if control == nil {

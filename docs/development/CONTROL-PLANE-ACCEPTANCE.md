@@ -78,6 +78,8 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 
 | AH-001, AH-005, AH-011, AH-016 / V-08, V-19–20, V-27 | `TestCheckWritableWorkerRequiresStableNativePolicyAndTurn`, NC-38 private socket adapter and productive queue | Windows Codex `0.174.0-alpha.17`, disposable signed-in and anonymous profiles | Expected exact profile and MXC, stable paused worker after resume, one queued prompt, and observed output. The native and fixture checks passed. | Verified isolated queue-to-artifact. Harness assignment, worker handoff and independent integration remain open. [NC-38](NATIVE-CONTROL-PROBE.md#nc-38--profile-bound-writable-worker-through-native-queue) |
 
+| AH-003–005, AH-008, AH-011, AH-016 / V-05, V-07–10, V-14, V-19–20, V-27 | `TestWritableWorkerFenceSurvivesGrantRevocationAndRestart`, writable-worker coordinator MCP probe | Anonymous installed App Server with MXC and fixture activation | Expected one exact worker and assignment, rejection of a second allocation, safe priority selection, and checkout fence across grant revocation. Native transport and store regressions passed. | Verified scoped allocation and queue receipt. Productive handoff, Desktop operation, and verified writer retirement remain open. [NC-39](COORDINATOR-MCP-PROBE.md#nc-39--scoped-writable-worker-provision-and-dispatch) |
+
 ## Next gates
 
 1. Extend the verified single productive task to connected-coordinator dispatch and independent acceptance. NC-26 verified exact receipt, evidence and handoff. NC-23 closed connected planning.

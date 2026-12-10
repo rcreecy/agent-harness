@@ -797,6 +797,7 @@ CREATE TABLE IF NOT EXISTS task_blockers (task_id TEXT NOT NULL REFERENCES tasks
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_task_blocker ON task_blockers(task_id) WHERE resolved_at IS NULL;
 CREATE TABLE IF NOT EXISTS native_worker_provisions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), grant_version INTEGER NOT NULL, coordinator_session_id TEXT NOT NULL, request_id TEXT NOT NULL, role TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('PENDING','OBSERVED','UNKNOWN','FAILED_DEFINITE','RECONCILED_UNKNOWN')), native_session_id TEXT, created_at TEXT NOT NULL, finished_at TEXT, UNIQUE(project_id,mission_id,request_id));
 CREATE UNIQUE INDEX IF NOT EXISTS one_native_worker_provision_identity ON native_worker_provisions(native_session_id) WHERE native_session_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS writable_worker_fences (project_id TEXT PRIMARY KEY, reservation_id TEXT NOT NULL UNIQUE REFERENCES native_worker_provisions(id));
 CREATE TABLE IF NOT EXISTS worker_dispatch_holds (reservation_id TEXT PRIMARY KEY NOT NULL REFERENCES native_worker_provisions(id), held INTEGER NOT NULL CHECK(held IN (0,1)), version INTEGER NOT NULL CHECK(version>0), updated_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS native_turn_interrupts (
   project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), request_id TEXT NOT NULL,
@@ -1118,6 +1119,13 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 				result["reason"] = "no ready task has an enrolled target without a live assignment"
 				if result["runtime_waits"] != nil {
 					result["reason"] = "no eligible native route was confirmed in this pass"
+				}
+				fenced, err := writableWorkerFenceExists(tx, projectID)
+				if err != nil {
+					return nil, err
+				}
+				if fenced && result["runtime_waits"] == nil {
+					result["reason"] = "project checkout is fenced to its exact isolated writable worker"
 				}
 				break
 			}
@@ -1486,7 +1494,7 @@ func (s *Store) ReadyTasks(projectID string, limit int) ([]core.Task, error) {
 	if limit < 1 || limit > 10 {
 		return nil, errors.New("limit must be between 1 and 10")
 	}
-	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND m.status IN ('ACTIVE','BLOCKED') AND t.state='READY' AND t.native_required=0 AND `+noQuarantinedNativeDirective+` ORDER BY t.priority DESC,t.created_at,t.id LIMIT ?`, projectID, limit)
+	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND m.status IN ('ACTIVE','BLOCKED') AND t.state='READY' AND t.native_required=0 AND `+noWritableWorkerFence+` AND `+noQuarantinedNativeDirective+` ORDER BY t.priority DESC,t.created_at,t.id LIMIT ?`, projectID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1506,7 +1514,7 @@ func (s *Store) ReadyTasksForMission(projectID, missionID string, limit int) ([]
 	if strings.TrimSpace(projectID) == "" || strings.TrimSpace(missionID) == "" || limit < 1 || limit > 10 {
 		return nil, errors.New("invalid project, mission or limit")
 	}
-	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.mission_id=? AND m.status IN ('ACTIVE','BLOCKED') AND t.state='READY' AND t.native_required=0 AND `+noQuarantinedNativeDirective+` ORDER BY t.priority DESC,t.created_at,t.id LIMIT ?`, projectID, missionID, limit)
+	rows, err := s.db.Query(`SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND t.mission_id=? AND m.status IN ('ACTIVE','BLOCKED') AND t.state='READY' AND t.native_required=0 AND `+noWritableWorkerFence+` AND `+noQuarantinedNativeDirective+` ORDER BY t.priority DESC,t.created_at,t.id LIMIT ?`, projectID, missionID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1559,6 +1567,10 @@ func readyDispatchTasks(db interface {
 		      AND ((?6=0 AND ` + noSocketNativeWorker + `) OR (?6>0 AND EXISTS (
 		        SELECT 1 FROM native_worker_provisions p WHERE ` + observedNativeWorkerBinding + `
 		        AND p.mission_id=m.id AND p.grant_version=?6 AND p.coordinator_session_id=?4)))
+	      AND (` + noWritableWorkerFence + `
+	        OR EXISTS(SELECT 1 FROM writable_worker_fences f JOIN native_worker_provisions w ON w.id=f.reservation_id
+	          WHERE f.project_id=m.project_id AND w.state='OBSERVED' AND w.native_session_id=s.id
+	          AND w.mission_id=m.id AND w.grant_version=?6 AND w.coordinator_session_id=?4))
 		      AND ` + noUnresolvedNativeGoalForRoute + `
 		      AND ` + noUnresolvedNativeInterruptForRoute + `
 		      AND ` + noWorkerDispatchHold + `
@@ -1593,7 +1605,7 @@ func (s *Store) ReadyTasksForSession(projectID, sessionID string, limit int) ([]
 	if strings.TrimSpace(projectID) == "" || limit < 1 || limit > 10 {
 		return nil, errors.New("invalid project or limit")
 	}
-	query := `SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND m.status IN ('ACTIVE','BLOCKED') AND t.state='READY' AND t.native_required=0 AND ` + noQuarantinedNativeDirective + `
+	query := `SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND m.status IN ('ACTIVE','BLOCKED') AND t.state='READY' AND t.native_required=0 AND ` + noWritableWorkerFence + ` AND ` + noQuarantinedNativeDirective + `
 		AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=? AND s.project_id=m.project_id AND ` + noSocketNativeWorker + ` AND ` + noWorkerDispatchHold + `)`
 	args := []any{projectID, sessionID}
 	if role != core.RoleCoordinator {
@@ -2348,6 +2360,9 @@ func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 	if err := requireWorkerDispatchAvailable(tx, projectID, sessionID); err != nil {
 		return core.Assignment{}, "", "", err
 	}
+	if err := requireWritableWorkerRoute(tx, projectID, sessionID, grant); err != nil {
+		return core.Assignment{}, "", "", err
+	}
 	if err := requireAssignmentCapacity(tx, projectID, sessionID); err != nil {
 		return core.Assignment{}, "", "", err
 	}
@@ -2459,6 +2474,9 @@ func claimTask(tx *sql.Tx, taskID, sessionID string, expectedVersion int, reques
 	}
 	if nativeRequired {
 		return core.Assignment{}, errTaskRequiresNativeDispatch
+	}
+	if err := requireWritableWorkerRoute(tx, taskProject, sessionID, nil); err != nil {
+		return core.Assignment{}, err
 	}
 	if err := requireAssignmentCapacity(tx, taskProject, sessionID); err != nil {
 		return core.Assignment{}, err

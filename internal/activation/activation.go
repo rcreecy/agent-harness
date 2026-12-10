@@ -586,6 +586,18 @@ func startCanary(m Manifest) (Manifest, scheduler.Result, error) {
 	if m.CoordinatorSession == "" || len(m.ApprovedSessions) == 0 {
 		return m, scheduler.Result{}, errors.New("canary blocked: explicitly approved coordinator session is required")
 	}
+	db, err := store.OpenReadOnly(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		return m, scheduler.Result{}, err
+	}
+	fenced, err := db.WritableWorkerFenceExists(m.ProjectID)
+	_ = db.Close()
+	if err != nil {
+		return m, scheduler.Result{}, err
+	}
+	if fenced {
+		return m, scheduler.Result{}, errors.New("canary restart is unavailable while the writable checkout fence is present")
+	}
 	coordinatorSession, err := discoverCoordinatorSession(m)
 	if err != nil {
 		return m, scheduler.Result{}, errors.New("canary blocked: coordinator session is missing")
@@ -1089,7 +1101,13 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 				if err := db.ValidateCoordinatorGrant(*grant); err != nil {
 					return err
 				}
-				checked, err := selectNativeDispatchTarget(grant.NativeSocket, m.ProjectRoot, pool, nativecontrol.Inspect)
+				inspect := nativecontrol.Inspect
+				if task.RequiredRole == core.RoleImplementation && grant.WritableCodexProfile != "" {
+					inspect = func(ctx context.Context, socket, workspace, thread string) (nativecontrol.Inspection, error) {
+						return inspectWritableDispatchTarget(ctx, m, *grant, thread)
+					}
+				}
+				checked, err := selectNativeDispatchTarget(grant.NativeSocket, m.ProjectRoot, pool, inspect)
 				if err != nil {
 					return err
 				}

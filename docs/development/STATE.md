@@ -524,3 +524,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - The native writable adapter now requires an explicit MXC profile and rejects overlap between the workspace, native profile and control socket. A pre-dispatch check reads the exact idle persistent worker, confirms workspace and approval policy after native resume, and compares the latest turn before and after. The paused Goal remains in effect.
 - NC-38 confirmed this native path using the supported queue command. One submitted prompt produced one exact completed file-change turn and the expected bytes in the worker's disposable directory. No GUI automation or approval response was needed. No Harness assignment, evidence handoff, or successor ran. [NC-38](NATIVE-CONTROL-PROBE.md#nc-38--profile-bound-writable-worker-through-native-queue)
+
+## 2026-12-09 checkpoint — writable worker through coordinator MCP
+
+- Coordinator MCP now exposes a single implementation-worker allocation under an explicit private MXC runtime grant. The store reserves the checkout before the native effect. Its fence survives revocation and restart, and other routes are excluded before task ranking. Writable task dispatch and definite prelaunch retry recheck the current native policy. A definite no-start provisioning failure clears its allocation fence.
+- NC-39 observed coordinator provisioning, replay, second-allocation denial, and one accepted native queue submission for a durable writer assignment. Activation gates were fixture inputs and inference was disabled. A productive handoff, independent integration, and verified writer retirement remain open. [NC-39](COORDINATOR-MCP-PROBE.md#nc-39--scoped-writable-worker-provision-and-dispatch)

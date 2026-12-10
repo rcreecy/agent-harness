@@ -241,6 +241,20 @@ func (s *Store) ReserveNativeWorker(grant CoordinatorGrant, requestID, role stri
 	if mode != "ENABLED" {
 		return NativeWorkerReservation{}, errors.New("native worker provisioning requires enabled runtime dispatch")
 	}
+	if role == core.RoleImplementation && grant.WritableCodexProfile != "" {
+		var existing, occupied bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM writable_worker_fences WHERE project_id=?),
+			EXISTS(SELECT 1 FROM assignments a JOIN tasks t ON t.id=a.task_id JOIN missions m ON m.id=t.mission_id
+			WHERE m.project_id=? AND a.state IN ('CLAIMED','ACTIVE','HANDOFF'))`, grant.ProjectID, grant.ProjectID).Scan(&existing, &occupied); err != nil {
+			return NativeWorkerReservation{}, err
+		}
+		if existing {
+			return NativeWorkerReservation{}, errors.New("a writable worker allocation already exists for this project")
+		}
+		if occupied {
+			return NativeWorkerReservation{}, errors.New("settle existing project assignments before allocating its isolated writable worker")
+		}
+	}
 	if unresolved {
 		return NativeWorkerReservation{}, errors.New("reconcile the outstanding native worker provisioning attempt before requesting another")
 	}
@@ -254,6 +268,11 @@ func (s *Store) ReserveNativeWorker(grant CoordinatorGrant, requestID, role stri
 		VALUES(?,?,?,?,?,?,?,?,?)`, reservation.ID, reservation.ProjectID, reservation.MissionID, reservation.GrantVersion,
 		reservation.CoordinatorSessionID, requestID, role, reservation.State, reservation.CreatedAt); err != nil {
 		return NativeWorkerReservation{}, err
+	}
+	if role == core.RoleImplementation && grant.WritableCodexProfile != "" {
+		if _, err := tx.Exec(`INSERT INTO writable_worker_fences(project_id,reservation_id) VALUES(?,?)`, grant.ProjectID, reservation.ID); err != nil {
+			return NativeWorkerReservation{}, err
+		}
 	}
 	if err := recordNativeWorkerEvent(tx, reservation, "NATIVE_WORKER_PROVISION_RESERVED"); err != nil {
 		return NativeWorkerReservation{}, err
@@ -335,6 +354,11 @@ func (s *Store) FinishNativeWorker(grant CoordinatorGrant, reservationID, state,
 	}
 	if err := recordNativeWorkerEvent(tx, reservation, "NATIVE_WORKER_PROVISION_"+state); err != nil {
 		return NativeWorkerReservation{}, err
+	}
+	if state == NativeWorkerFailedDefinite {
+		if _, err := tx.Exec(`DELETE FROM writable_worker_fences WHERE reservation_id=?`, reservation.ID); err != nil {
+			return NativeWorkerReservation{}, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return NativeWorkerReservation{}, err

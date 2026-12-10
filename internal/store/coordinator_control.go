@@ -35,6 +35,7 @@ type CoordinatorGrant struct {
 	AllowObjectiveAmendment bool   `json:"allow_objective_amendment,omitempty"`
 	ArtifactGitExecutable   string `json:"artifact_git_executable,omitempty"`
 	AllowReviewerInterrupt  bool   `json:"allow_reviewer_interrupt,omitempty"`
+	WritableCodexProfile    string `json:"writable_codex_profile,omitempty"`
 }
 
 // CoordinatorGrant returns the persisted grant. A project without a grant has
@@ -64,6 +65,7 @@ func readCoordinatorGrant(db interface {
 		validateCoordinatorIdentifier("mission", grant.MissionID) != nil || validateCoordinatorIdentifier("session", grant.SessionID) != nil ||
 		(grant.InitializeMission && grant.AllowObjectiveAmendment) ||
 		(grant.AllowReviewerInterrupt && grant.NativeSocket == "") ||
+		(grant.WritableCodexProfile != "" && !validWritableWorkerGrant(grant)) ||
 		(grant.CodexExecutable != "" && (grant.InitializeMission || len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) ||
 		(grant.NativeSocket != "" && (grant.InitializeMission || len(grant.NativeSocket) > 4096 || !filepath.IsAbs(grant.NativeSocket))) ||
 		(grant.ArtifactGitExecutable != "" && (grant.InitializeMission || len(grant.ArtifactGitExecutable) > 4096 || !filepath.IsAbs(grant.ArtifactGitExecutable))) {
@@ -116,6 +118,18 @@ func (s *Store) IssueCoordinatorReviewerInterruptGrant(grant CoordinatorGrant, e
 	}
 	grant.AllowReviewerInterrupt = true
 	return s.issueCoordinatorGrant(grant, expectedVersion)
+}
+
+func (s *Store) IssueCoordinatorWritableWorkerGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
+	if !validWritableWorkerGrant(grant) {
+		return CoordinatorGrant{}, errors.New("writable worker delegation requires an initialized mission, a private socket and profile, native dispatch and a concurrency ceiling of one")
+	}
+	return s.issueCoordinatorGrant(grant, expectedVersion)
+}
+
+func validWritableWorkerGrant(grant CoordinatorGrant) bool {
+	return !grant.InitializeMission && grant.NativeSocket != "" && grant.CodexExecutable != "" && grant.MaxConcurrency == 1 &&
+		len(grant.WritableCodexProfile) <= 4096 && filepath.IsAbs(grant.WritableCodexProfile)
 }
 
 func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
@@ -255,6 +269,7 @@ func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason stri
 		"objective_amendment_delegated":    grant.Active && grant.AllowObjectiveAmendment,
 		"artifact_verification_delegated":  grant.Active && grant.ArtifactGitExecutable != "",
 		"reviewer_interruption_delegated":  grant.Active && grant.AllowReviewerInterrupt,
+		"writable_worker_delegated":        grant.Active && grant.WritableCodexProfile != "",
 	})
 }
 
@@ -457,7 +472,8 @@ func (s *Store) CoordinatorAdmitTaskInWorkstream(grant CoordinatorGrant, request
 			return core.Task{}, errors.New("workstream is not in the granted mission")
 		}
 	}
-	nativeRequired := role == core.RoleReviewer && grant.NativeSocket != "" && grant.CodexExecutable != ""
+	nativeRequired := grant.NativeSocket != "" && grant.CodexExecutable != "" &&
+		(role == core.RoleReviewer || (role == core.RoleImplementation && grant.WritableCodexProfile != ""))
 	if err := admitTask(tx, mission, &task, nativeRequired); err != nil {
 		return core.Task{}, err
 	}

@@ -29,6 +29,7 @@ func runCoordinator() error {
 	ceiling := f.Int("max-concurrency", 0, "maximum assignments the coordinator can authorize, 1 through 4")
 	dispatchCodex := f.String("dispatch-codex", "", "explicitly delegate native dispatch via this approved absolute Codex executable")
 	workerSocket := f.String("worker-socket", "", "explicitly authorize read-only reviewer provisioning via this local runtime socket")
+	writableProfile := f.String("writable-worker-profile", "", "delegate one MXC implementation worker using this private Codex profile")
 	amendObjective := f.Bool("allow-objective-amendment", false, "explicitly authorize objective amendments in the selected existing mission")
 	interruptReviewer := f.Bool("allow-reviewer-interruption", false, "explicitly delegate interruption of exact in-progress turns for reviewers provisioned under this private runtime grant")
 	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
@@ -86,12 +87,26 @@ func runCoordinator() error {
 		if *interruptReviewer && (*mission == "" || *workerSocket == "") {
 			return errors.New("reviewer interruption requires an initialized mission and --worker-socket")
 		}
+		if *writableProfile != "" {
+			if *mission == "" || *workerSocket == "" || *dispatchCodex == "" || *ceiling != 1 {
+				return errors.New("writable worker delegation requires --mission, --worker-socket, --dispatch-codex and --max-concurrency 1")
+			}
+			if err := activation.ValidateWritableWorkspace(binding.Manifest, *writableProfile); err != nil {
+				return err
+			}
+		}
 		workspace, err = binding.PrepareWorkspace(current.Version + 1)
 		if err != nil {
 			return err
 		}
 		var grant store.CoordinatorGrant
-		if *interruptReviewer {
+		if *writableProfile != "" {
+			grant, err = db.IssueCoordinatorWritableWorkerGrant(store.CoordinatorGrant{
+				ProjectID: project, MissionID: *mission, SessionID: session, MaxConcurrency: *ceiling,
+				CodexExecutable: *dispatchCodex, NativeSocket: *workerSocket, ArtifactGitExecutable: *artifactGit,
+				AllowObjectiveAmendment: *amendObjective, AllowReviewerInterrupt: *interruptReviewer, WritableCodexProfile: *writableProfile,
+			}, *expected)
+		} else if *interruptReviewer {
 			grant, err = db.IssueCoordinatorReviewerInterruptGrant(store.CoordinatorGrant{
 				ProjectID: project, MissionID: *mission, SessionID: session, MaxConcurrency: *ceiling,
 				CodexExecutable: *dispatchCodex, NativeSocket: *workerSocket, ArtifactGitExecutable: *artifactGit,
@@ -198,6 +213,18 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		}
 	}
 	if grant.NativeSocket != "" {
+		if grant.WritableCodexProfile != "" {
+			server.ProvisionImplementation = func(requestID string) (store.NativeWorkerReservation, error) {
+				current, err := activation.BindCoordinator(root)
+				if err != nil {
+					return store.NativeWorkerReservation{}, err
+				}
+				if current.Database != binding.Database {
+					return store.NativeWorkerReservation{}, errors.New("coordinator database binding changed")
+				}
+				return activation.ProvisionDelegatedImplementation(current, grant, requestID)
+			}
+		}
 		if grant.AllowReviewerInterrupt {
 			server.InterruptReviewer = func(reservationID, turnID, requestID string) (store.NativeInterruptAttempt, error) {
 				checkEnrollment := func() error {
