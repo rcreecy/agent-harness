@@ -255,7 +255,8 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		artifactRevision, artifactDigest = prepareProductiveArtifact(t, ctx, artifactGit, workspace)
 		coordinatorWorkspace := filepath.Join(manifest.StateRoot, "coordinator-2")
 		trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, coordinatorWorkspace)
-		if mode := os.Getenv(productiveTaskRecovery); mode == "coordinator-replacement" || mode == "writer-archive-recovery" {
+		if mode := os.Getenv(productiveTaskRecovery); mode == "coordinator-replacement" || mode == "writer-archive-recovery" ||
+			os.Getenv(productiveTaskWriter) == "worktree-coordinator-replacement" {
 			replacementWorkspace := filepath.Join(manifest.StateRoot, "coordinator-4")
 			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, replacementWorkspace)
 		}
@@ -1243,26 +1244,37 @@ func (o *productiveTaskObserver) discover(ctx context.Context) error {
 }
 
 func (o *productiveTaskObserver) call(ctx context.Context, method string, params any, target any) error {
-	o.request++
-	data, err := json.Marshal(map[string]any{"id": o.request, "method": method, "params": params})
+	frame, err := o.requestFrame(ctx, method, params)
 	if err != nil {
 		return err
 	}
+	if frame.Error != nil || frame.Result == nil || json.Unmarshal(frame.Result, target) != nil {
+		return fmt.Errorf("native %s exact response unconfirmed", method)
+	}
+	return nil
+}
+
+func (o *productiveTaskObserver) requestFrame(ctx context.Context, method string, params any) (productiveTaskRPCFrame, error) {
+	o.request++
+	data, err := json.Marshal(map[string]any{"id": o.request, "method": method, "params": params})
+	if err != nil {
+		return productiveTaskRPCFrame{}, err
+	}
 	if err := o.conn.Write(ctx, websocket.MessageText, data); err != nil {
-		return fmt.Errorf("native %s send unconfirmed", method)
+		return productiveTaskRPCFrame{}, fmt.Errorf("native %s send unconfirmed", method)
 	}
 	for {
 		frame, err := o.receive(ctx)
 		if err != nil {
-			return err
+			return productiveTaskRPCFrame{}, err
 		}
 		if frame.Method != "" {
 			continue
 		}
-		if string(frame.ID) != strconv.Itoa(o.request) || frame.Error != nil || frame.Result == nil || json.Unmarshal(frame.Result, target) != nil {
-			return fmt.Errorf("native %s exact response unconfirmed", method)
+		if string(frame.ID) != strconv.Itoa(o.request) {
+			return productiveTaskRPCFrame{}, fmt.Errorf("native %s exact response unconfirmed", method)
 		}
-		return nil
+		return frame, nil
 	}
 }
 

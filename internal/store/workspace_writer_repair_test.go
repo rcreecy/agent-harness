@@ -65,6 +65,16 @@ func checkManagedWriterRepairRoute(t *testing.T, legacyRepair, abandon bool) {
 	if err := f.db.SetOutboxSubmittedUnknown(outbox, "old-queue"); err != nil {
 		t.Fatal(err)
 	}
+	readback, more, err := f.db.CoordinatorManagedAssignments(grant)
+	if err != nil || more || len(readback) != 1 || readback[0].AssignmentID != a.ID || readback[0].SessionID != a.SessionID ||
+		readback[0].WorkspaceID != old.ID || readback[0].DeliveryState != "SUBMITTED_UNKNOWN" {
+		t.Fatalf("scoped managed assignment missing: %+v, %v", readback, err)
+	}
+	foreign := grant
+	foreign.MissionID = "foreign-mission"
+	if _, _, err := f.db.CoordinatorManagedAssignments(foreign); err == nil {
+		t.Fatal("foreign mission binding read a managed assignment")
+	}
 	if _, err := f.db.CoordinatorInterruptWriter(grant, worker.ID, fixtureInterruptTurn, "stop", func() error { return nil },
 		func(_, thread, turn string) (nativecontrol.InterruptResult, error) {
 			return observedInterrupt(thread, turn), nil
@@ -86,6 +96,9 @@ func checkManagedWriterRepairRoute(t *testing.T, legacyRepair, abandon bool) {
 		t.Fatalf("quarantine failed: %+v, %v", recovery, err)
 	}
 	version := recovery["version"].(int)
+	if items, _, err := f.db.CoordinatorManagedAssignments(grant); err != nil || len(items) != 0 {
+		t.Fatalf("quarantined assignment still listed as owned: %+v, %v", items, err)
+	}
 	if err := f.db.PauseDispatch(); err != nil {
 		t.Fatal(err)
 	}

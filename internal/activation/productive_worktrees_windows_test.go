@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -228,6 +229,14 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 		}
 		confirmWait(l)
 	}
+	if os.Getenv(productiveTaskWriter) == "worktree-coordinator-replacement" {
+		var assignments []activeWriterAssignment
+		for _, l := range lanes {
+			assignments = append(assignments, activeWriterAssignment{l.assignment, l.workspace, l.outbox, l.queue, l.observer.started.ID})
+		}
+		checkProductiveCoordinatorReplacement(t, ctx, harness, binding, grant, control, db, assignments)
+		return
+	}
 	if interruptTrial {
 		t.Log("native interruption left the original partial file and assignment intact while the peer produced its file. The trial sent no approval response.")
 		return
@@ -259,6 +268,127 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 		}
 		t.Logf("%s last write %s after latest bounded native turn start %s", l.file, info.ModTime().UTC().Format(time.RFC3339Nano), latestStart.UTC().Format(time.RFC3339Nano))
 	}
+}
+
+type activeWriterAssignment struct {
+	Assignment          core.Assignment
+	Workspace           store.Workspace
+	Outbox, Queue, Turn string
+}
+
+func checkProductiveCoordinatorReplacement(t *testing.T, ctx context.Context, harness string, binding CoordinatorBinding, original store.CoordinatorGrant,
+	prior *productiveTaskObserver, db *store.Store, assignments []activeWriterAssignment,
+) {
+	t.Helper()
+	root := binding.Manifest.ProjectRoot
+	native, err := nativecontrol.ProvisionPaused(ctx, original.NativeSocket, root)
+	if err != nil || native.State != nativecontrol.Observed || native.ThreadID == original.SessionID {
+		t.Fatalf("replacement coordinator provisioning was not observed: %+v, %v", native, err)
+	}
+	current, err := BindCoordinator(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enrollment, err := SelfEnroll(current.Manifest, native.ThreadID, core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Approve(current.Manifest, enrollment.Code); err != nil {
+		t.Fatal(err)
+	}
+	var oldContext map[string]any
+	if err := callProductiveCoordinator(ctx, prior, "coordinator_context", map[string]any{}, &oldContext); err != nil || oldContext["available"] != false {
+		t.Fatalf("displaced coordinator retained scoped authority: %+v, %v", oldContext, err)
+	}
+	refuse := func(tool string, args any) {
+		t.Helper()
+		var response struct {
+			IsError bool
+			Content []struct{ Type, Text string }
+		}
+		frame, err := prior.requestFrame(ctx, "mcpServer/tool/call", map[string]any{
+			"threadId": prior.threadID, "server": "agent_harness_control", "tool": tool, "arguments": args,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if frame.Error != nil {
+			if !strings.Contains(string(frame.Error), "stale version") && !strings.Contains(string(frame.Error), "approved coordinator") {
+				t.Fatalf("displaced call %s returned an unexpected RPC denial: %s", tool, frame.Error)
+			}
+			return
+		}
+		if json.Unmarshal(frame.Result, &response) != nil || !response.IsError || len(response.Content) != 1 ||
+			!strings.Contains(response.Content[0].Text, "stale version") {
+			t.Fatalf("displaced call %s did not return an explicit stale grant denial: %+v", tool, response)
+		}
+	}
+	refuse("coordinator_fill_capacity", map[string]any{"request_id": "displaced-coordinator", "limit": 1})
+	refuse("coordinator_task_admit", map[string]string{
+		"request_id": "displaced-task", "objective": "This task must be refused", "required_gate": "TEST", "role": core.RoleImplementation,
+	})
+	command := exec.CommandContext(ctx, harness, "coordinator", "enable", "--project-root", root, "--mission", original.MissionID,
+		"--expected-version", fmt.Sprint(original.Version+1), "--max-concurrency", fmt.Sprint(original.MaxConcurrency), "--confirm")
+	var issued struct {
+		Grant     store.CoordinatorGrant
+		Workspace string `json:"coordinator_workspace"`
+	}
+	output, err := command.CombinedOutput()
+	if err != nil || json.Unmarshal(output, &issued) != nil || issued.Grant.SessionID != native.ThreadID ||
+		issued.Grant.Version != original.Version+2 || !samePath(issued.Workspace, binding.Workspace(issued.Grant.Version)) {
+		t.Fatalf("replacement grant was not bound to the observed native coordinator: %s, %v", output, err)
+	}
+	fresh := connectProductiveArtifactCoordinator(t, ctx, original.NativeSocket, original.WritableCodexProfile, issued.Workspace, false)
+	var view struct {
+		MissionID   string                            `json:"mission_id"`
+		Available   bool                              `json:"available"`
+		Assignments []store.ManagedAssignmentReadback `json:"managed_assignments"`
+		Workspaces  []struct {
+			ID string `json:"workspace_id"`
+		}
+	}
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_context", map[string]any{}, &view); err != nil || !view.Available ||
+		view.MissionID != original.MissionID || len(view.Workspaces) != len(assignments) || len(view.Assignments) != len(assignments) {
+		t.Fatalf("replacement did not recover the workspaces and mission: %+v, %v", view, err)
+	}
+	var status struct {
+		Capacity map[string]int `json:"assignment_capacity"`
+		Delivery struct {
+			States map[string]int `json:"states"`
+		} `json:"native_delivery"`
+	}
+	if err := callProductiveCoordinator(ctx, fresh, "project_status", map[string]any{}, &status); err != nil ||
+		status.Capacity["live_assignments"] != len(assignments) || status.Delivery.States["SUBMITTED_UNKNOWN"] != len(assignments) {
+		t.Fatalf("replacement did not recover exact assignment and delivery counts: %+v, %v", status, err)
+	}
+	workspaces := make(map[string]bool)
+	for _, w := range view.Workspaces {
+		workspaces[w.ID] = true
+	}
+	for _, active := range assignments {
+		matches := 0
+		for _, readback := range view.Assignments {
+			if readback.AssignmentID == active.Assignment.ID && readback.TaskID == active.Assignment.TaskID &&
+				readback.SessionID == active.Assignment.SessionID && readback.Generation == active.Assignment.Generation &&
+				readback.WorkspaceID == active.Workspace.ID && readback.DeliveryState == "SUBMITTED_UNKNOWN" && readback.OriginalGrant == original.Version {
+				matches++
+			}
+		}
+		if matches != 1 || !workspaces[active.Workspace.ID] {
+			t.Fatalf("replacement missed assignment %s or workspace %s", active.Assignment.ID, active.Workspace.ID)
+		}
+		if receipt, err := db.HistoricalDirectiveStatus(original.ProjectID, active.Assignment, active.Outbox); err != nil ||
+			receipt["queued_message_id"] != active.Queue || receipt["state"] != "SUBMITTED_UNKNOWN" {
+			t.Fatalf("coordinator replacement altered an owned native directive: %+v, %v", receipt, err)
+		}
+		observed, err := nativecontrol.InspectWithTurn(ctx, original.NativeSocket, active.Workspace.Directory, active.Assignment.SessionID)
+		if err != nil || observed.Turn == nil || observed.Turn.ID != active.Turn || observed.Turn.Status != "inProgress" ||
+			classifyNativeExecution(observed) != "WAITING_ON_APPROVAL" {
+			t.Fatalf("coordinator replacement altered active worker turn: %+v, %v", observed, err)
+		}
+		t.Logf("replacement recovered assignment %s worktree %s turn %s queue %s", active.Assignment.ID, active.Workspace.ID, active.Turn, active.Queue)
+	}
+	t.Logf("replacement native coordinator %s recovered mission %s with %d owned assignments; displaced %s was refused", native.ThreadID, original.MissionID, len(assignments), original.SessionID)
 }
 
 func checkProductiveManagedRepair(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, grant store.CoordinatorGrant,

@@ -36,7 +36,7 @@ func productiveTaskWriterEnabled() bool {
 
 func productiveWorktreeWriters() bool {
 	mode := os.Getenv(productiveTaskWriter)
-	return mode == "worktrees" || mode == "worktree-blocker" || mode == "worktree-interrupt" || mode == "worktree-repair"
+	return mode == "worktrees" || mode == "worktree-blocker" || mode == "worktree-interrupt" || mode == "worktree-repair" || mode == "worktree-coordinator-replacement"
 }
 
 func checkProductiveWriterHandoff(t *testing.T, ctx context.Context, socket, profile string, binding CoordinatorBinding,

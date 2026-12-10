@@ -29,6 +29,8 @@ For a private runtime grant, one reconciliation can proceed with the highest-pri
 
 After an interruption, read `unfinished_dispatch_requests` in `coordinator_context`. Replay a listed ID with `coordinator_reconcile` to recover its original assignment, outbox and queue receipt when recorded. `delivery_unconfirmed` means the worker's receipt remains unproven. Preserve the owner while reconciling that directive. A replaced native coordinator can inspect project status and request operator recovery for unfinished requests owned by the prior binding.
 
+After coordinator replacement, use `coordinator_context.managed_assignments` to reconstruct each owned worktree task and its recorded delivery state. The record includes its original grant version. Treat it as durable ownership history and report current runtime state only when independently observed. The replacement needs separately delegated authority for new dispatch and recovery.
+
 A recurring wake requires a current dispatch grant for the selected mission and the approved scheduler target. Harness checks the exact loaded coordinator and current delegated workspace through the default local Codex route before registering a wake. Observe the chat receive the wake and call `coordinator_context` before relying on continued execution. Use manual coordinator reconciliation when the route is unavailable. [Wake and recovery procedures](OPERATIONS.md)
 
 Add `--allow-objective-amendment` when delegating changes to an existing mission's objective. Use the mission version reported by `coordinator_context` and a stable request ID. Existing task scopes and ownership remain in effect through the amendment.

@@ -729,6 +729,13 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			} else {
 				context["interruptions_status"] = "NONE"
 			}
+			assignments, more, err := s.Store.CoordinatorManagedAssignments(grant)
+			if err != nil {
+				context["managed_assignments_status"] = "UNKNOWN"
+			} else if len(assignments) > 0 {
+				context["managed_assignments"] = assignments
+				context["managed_assignments_truncated"] = more
+			}
 			repairs, more, err := s.Store.CoordinatorManagedWriterRepairs(grant)
 			if err != nil {
 				context["managed_writer_repairs_status"] = "UNKNOWN"
