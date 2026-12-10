@@ -9,13 +9,13 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"agent-harness/internal/activation"
 	"agent-harness/internal/store"
 )
 
 var integrationTargetRef = regexp.MustCompile(`^refs/heads/[A-Za-z0-9][A-Za-z0-9._/-]{0,119}$`)
-var integrationPromotionRef = regexp.MustCompile(`^refs/heads/agent-harness/[A-Za-z0-9][A-Za-z0-9._-]{0,96}$`)
 
 func runIntegration(operation string, args []string, output io.Writer) error {
 	f := flag.NewFlagSet("integration "+operation, flag.ContinueOnError)
@@ -85,7 +85,7 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 		}
 		if operation == "promote" {
 			if !*confirm || !*custody || *target != record.TargetRef || *base != record.TargetRevision || *revision != record.Revision ||
-				!integrationPromotionRef.MatchString(*target) || !artifactGitOID.MatchString(*base) || !artifactGitOID.MatchString(*revision) {
+				!store.IsIntegrationPreparationRef(*target) || !artifactGitOID.MatchString(*base) || !artifactGitOID.MatchString(*revision) {
 				return errors.New("promotion requires operator confirmation of exclusive Git custody, the dedicated Harness local branch and exact recorded base and revision")
 			}
 			record, err = promoteIntegration(db, g, record)
@@ -134,8 +134,72 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 }
 
 func prepareIntegration(db *store.Store, g committedArtifactGit, requested store.IntegrationCandidate) (store.IntegrationCandidate, error) {
+	return prepareIntegrationCandidate(db, g, requested, localIntegrationPreparation(db))
+}
+
+func localIntegrationPreparation(db *store.Store) integrationPreparation {
+	return integrationPreparation{
+		check: func() error { return nil }, effect: func(fn func() error) error { return fn() },
+		reserve: db.ReserveIntegrationCandidate, confirm: func(c store.IntegrationCandidate) (store.IntegrationCandidate, error) {
+			return db.TransitionIntegrationCandidate(c, "READY", "")
+		},
+	}
+}
+
+func prepareCoordinatorIntegration(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant,
+	request, left, right, base string) (store.IntegrationCandidate, error) {
+	if strings.TrimSpace(request) == "" || len(request) > 256 || !utf8.ValidString(request) || strings.IndexFunc(request, unicode.IsControl) >= 0 ||
+		!workspaceIDPattern.MatchString(left) || !workspaceIDPattern.MatchString(right) || left == right || !artifactGitOID.MatchString(base) {
+		return store.IntegrationCandidate{}, errors.New("integration preparation requires a stable request, two distinct workspace UUIDs and the full pinned target revision")
+	}
+	requested := store.IntegrationCandidate{ProjectID: grant.ProjectID, MissionID: grant.MissionID, RequestID: request,
+		TargetRef: grant.IntegrationTarget, TargetRevision: base, LeftWorkspace: left, RightWorkspace: right}
+	check := func() error {
+		current, err := activation.BindCoordinator(binding.Manifest.ProjectRoot)
+		if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID {
+			return errors.New("coordinator database binding changed")
+		}
+		if err := current.CheckWorkspace(grant.Version); err != nil {
+			return err
+		}
+		if session, err := current.ApprovedSession(); err != nil || session != grant.SessionID {
+			return errors.New("coordinator enrollment binding changed")
+		}
+		return db.ValidateIntegrationPreparation(grant, requested)
+	}
+	return prepareIntegrationCandidate(db, committedArtifactGit{executable: grant.ArtifactGitExecutable, root: binding.Manifest.ProjectRoot}, requested,
+		integrationPreparation{
+			check: check,
+			effect: func(fn func() error) error {
+				return db.WithDispatchLock(func() error {
+					if err := check(); err != nil {
+						return err
+					}
+					return fn()
+				})
+			},
+			reserve: func(c store.IntegrationCandidate) (store.IntegrationCandidate, error) {
+				return db.ReserveCoordinatorIntegrationCandidate(grant, c)
+			},
+			confirm: func(c store.IntegrationCandidate) (store.IntegrationCandidate, error) {
+				return db.ConfirmCoordinatorIntegrationCandidate(grant, c)
+			},
+		})
+}
+
+type integrationPreparation struct {
+	check   func() error
+	effect  func(func() error) error
+	reserve func(store.IntegrationCandidate) (store.IntegrationCandidate, error)
+	confirm func(store.IntegrationCandidate) (store.IntegrationCandidate, error)
+}
+
+func prepareIntegrationCandidate(db *store.Store, g committedArtifactGit, requested store.IntegrationCandidate, authority integrationPreparation) (store.IntegrationCandidate, error) {
 	var result store.IntegrationCandidate
 	err := db.WithIntegrationRequestLock(requested.ProjectID, requested.RequestID, func() error {
+		if err := authority.check(); err != nil {
+			return err
+		}
 		existing, found, err := db.IntegrationRequest(requested.ProjectID, requested.RequestID)
 		if err != nil {
 			return err
@@ -149,13 +213,10 @@ func prepareIntegration(db *store.Store, g committedArtifactGit, requested store
 				result = existing
 				return nil
 			}
-			result, err = preserveIntegration(db, g, existing)
+			result, err = preserveIntegration(g, existing, authority)
 			return err
 		}
 		if err := confirmIntegrationTarget(g, requested); err != nil {
-			return err
-		}
-		if err := checkIntegrationGitConfig(g); err != nil {
 			return err
 		}
 		requested.LeftRevision, err = preservedIntegrationInput(db, g, requested, requested.LeftWorkspace)
@@ -166,7 +227,17 @@ func prepareIntegration(db *store.Store, g committedArtifactGit, requested store
 		if err != nil {
 			return err
 		}
-		tree, err := g.workspaceGit(64<<10, "merge-tree", "--write-tree", "--no-messages", "--merge-base="+requested.TargetRevision, requested.LeftRevision, requested.RightRevision)
+		var tree []byte
+		err = authority.effect(func() error {
+			return withIntegrationGitConfig(g, func() error {
+				if err := checkIntegrationGitConfig(g); err != nil {
+					return err
+				}
+				var mergeErr error
+				tree, mergeErr = g.workspaceGit(64<<10, "merge-tree", "--write-tree", "--no-messages", "--merge-base="+requested.TargetRevision, requested.LeftRevision, requested.RightRevision)
+				return mergeErr
+			})
+		})
 		if err != nil {
 			var exit *exec.ExitError
 			if !errors.As(err, &exit) || exit.ExitCode() != 1 {
@@ -176,15 +247,22 @@ func prepareIntegration(db *store.Store, g committedArtifactGit, requested store
 				return err
 			}
 			requested.State = "CONFLICT"
-			result, err = db.ReserveIntegrationCandidate(requested)
-			return err
+			return authority.effect(func() error {
+				result, err = authority.reserve(requested)
+				return err
+			})
 		}
 		oid := strings.TrimSpace(string(tree))
 		if !artifactGitOID.MatchString(oid) || len(oid) != len(requested.TargetRevision) {
 			return errors.New("Git did not return an exact combined tree")
 		}
-		commit, err := g.workspaceGit(66, "-c", "user.name=Agent Harness", "-c", "user.email=agent-harness@localhost", "-c", "commit.gpgSign=false",
-			"commit-tree", oid, "-p", requested.LeftRevision, "-p", requested.RightRevision, "-m", "Prepare Agent Harness combined integration candidate")
+		var commit []byte
+		err = authority.effect(func() error {
+			var commitErr error
+			commit, commitErr = g.workspaceGit(66, "-c", "user.name=Agent Harness", "-c", "user.email=agent-harness@localhost", "-c", "commit.gpgSign=false",
+				"commit-tree", oid, "-p", requested.LeftRevision, "-p", requested.RightRevision, "-m", "Prepare Agent Harness combined integration candidate")
+			return commitErr
+		})
 		if err != nil {
 			return err
 		}
@@ -195,11 +273,15 @@ func prepareIntegration(db *store.Store, g committedArtifactGit, requested store
 		if err := confirmIntegrationTarget(g, requested); err != nil {
 			return err
 		}
-		reserved, err := db.ReserveIntegrationCandidate(requested)
+		var reserved store.IntegrationCandidate
+		err = authority.effect(func() error {
+			reserved, err = authority.reserve(requested)
+			return err
+		})
 		if err != nil {
 			return err
 		}
-		result, err = preserveIntegration(db, g, reserved)
+		result, err = preserveIntegration(g, reserved, authority)
 		return err
 	})
 	return result, err
@@ -252,8 +334,9 @@ func confirmIntegrationTarget(g committedArtifactGit, c store.IntegrationCandida
 
 var errIntegrationTargetMoved = errors.New("integration target differs from the pinned revision")
 
-func preserveIntegration(db *store.Store, g committedArtifactGit, c store.IntegrationCandidate) (store.IntegrationCandidate, error) {
-	if !workspaceIDPattern.MatchString(c.ID) || !artifactGitOID.MatchString(c.Revision) {
+func preserveIntegration(g committedArtifactGit, c store.IntegrationCandidate, authority integrationPreparation) (store.IntegrationCandidate, error) {
+	if !workspaceIDPattern.MatchString(c.ID) || !artifactGitOID.MatchString(c.Revision) ||
+		!integrationTargetRef.MatchString(c.TargetRef) || !artifactGitOID.MatchString(c.TargetRevision) {
 		return c, errors.New("recorded integration identity is invalid")
 	}
 	parents, err := g.workspaceGit(200, "rev-list", "--parents", "-n", "1", c.Revision)
@@ -265,17 +348,32 @@ func preserveIntegration(db *store.Store, g committedArtifactGit, c store.Integr
 		return c, err
 	}
 	if ref == "" && c.State == "PENDING" {
-		if err := confirmIntegrationTarget(g, c); err != nil {
+		if err := authority.effect(func() error {
+			if err := confirmIntegrationTarget(g, c); err != nil {
+				return err
+			}
+			// Lock and verify the exact target in the same Git transaction that creates the candidate ref.
+			commands := strings.NewReader("option no-deref\nverify " + c.TargetRef + " " + c.TargetRevision +
+				"\noption no-deref\ncreate " + c.Ref() + " " + c.Revision + "\n")
+			_, _ = g.scopedGit(g.root, "", "-", commands, 4096, "update-ref", "--stdin")
+			// Observe the ref after the command, including an uncertain command result.
+			return nil
+		}); err != nil {
 			return c, err
 		}
-		_, _ = g.workspaceGit(4096, "update-ref", "--no-deref", c.Ref(), c.Revision, strings.Repeat("0", len(c.Revision)))
 		ref, err = workspaceCandidateRef(g, c.Ref())
 	}
 	if err != nil || ref != c.Revision {
 		return c, errors.New("combined revision reference could not be confirmed")
 	}
 	if c.State == "PENDING" {
-		return db.TransitionIntegrationCandidate(c, "READY", "")
+		var result store.IntegrationCandidate
+		err := authority.effect(func() error {
+			var confirmErr error
+			result, confirmErr = authority.confirm(c)
+			return confirmErr
+		})
+		return result, err
 	}
 	return c, nil
 }
@@ -290,7 +388,7 @@ func verifyIntegration(db *store.Store, g committedArtifactGit, c store.Integrat
 		if current.State != "READY" && current.State != "VERIFIED" && current.State != "REJECTED" && current.State != "STALE" {
 			return errors.New("verification requires a published candidate from integration prepare")
 		}
-		current, err = preserveIntegration(db, g, current)
+		current, err = preserveIntegration(g, current, localIntegrationPreparation(db))
 		if err != nil {
 			return err
 		}
@@ -333,7 +431,7 @@ func promoteIntegration(db *store.Store, g committedArtifactGit, c store.Integra
 			if current.State != "VERIFIED" && current.State != "PROMOTING" {
 				return errors.New("promotion requires independent verification of the exact combined revision")
 			}
-			if _, err := preserveIntegration(db, g, current); err != nil {
+			if _, err := preserveIntegration(g, current, localIntegrationPreparation(db)); err != nil {
 				return err
 			}
 			observed, err := workspaceCandidateRef(g, current.TargetRef)

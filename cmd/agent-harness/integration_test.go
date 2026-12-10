@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 
+	"agent-harness/internal/activation"
+	"agent-harness/internal/core"
 	"agent-harness/internal/mcp"
 	"agent-harness/internal/store"
 )
@@ -19,18 +21,6 @@ func TestIntegrationVerifiesCombinedRevisionAndRetainsRejectedWork(t *testing.T)
 	f := newWorkspaceFixture(t)
 	const target = "refs/heads/agent-harness/fixture-integration"
 	fixtureGitRun(t, f.git, f.repo, "update-ref", target, f.base)
-	makeCandidate := func(request, name, value string) store.Workspace {
-		t.Helper()
-		w := f.prepare(t, request)
-		if err := os.WriteFile(filepath.Join(w.Directory, name), []byte(value+"\n"), 0600); err != nil {
-			t.Fatal(err)
-		}
-		fixtureGitRun(t, f.git, w.Directory, "add", "--", name)
-		fixtureGitRun(t, f.git, w.Directory, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false", "commit", "--quiet", "-m", request)
-		rev := fixtureGitRun(t, f.git, w.Directory, "rev-parse", "HEAD")
-		f.run(t, "preserve-candidate", "--id", w.ID, "--revision", rev, "--confirm")
-		return w
-	}
 	cli := func(op string, out io.Writer, args ...string) error {
 		return runIntegration(op, append([]string{"--project-root", f.repo, "--git", f.git}, args...), out)
 	}
@@ -49,10 +39,10 @@ func TestIntegrationVerifiesCombinedRevisionAndRetainsRejectedWork(t *testing.T)
 	inputs := func(request string, a, b store.Workspace) []string {
 		return []string{"--mission", f.mission, "--request-id", request, "--left", a.ID, "--right", b.ID, "--target", target, "--base", f.base, "--confirm"}
 	}
-	left := makeCandidate("increase-a", "a.txt", "7")
-	right := makeCandidate("increase-b", "b.txt", "6")
-	remediation := makeCandidate("limit-b", "b.txt", "3")
-	conflict := makeCandidate("conflict-a", "a.txt", "2")
+	left := preserveIntegrationFixture(t, f, "increase-a", "a.txt", "7")
+	right := preserveIntegrationFixture(t, f, "increase-b", "b.txt", "6")
+	remediation := preserveIntegrationFixture(t, f, "limit-b", "b.txt", "3")
+	conflict := preserveIntegrationFixture(t, f, "conflict-a", "a.txt", "2")
 	if c := record("prepare", inputs("text-conflict", left, conflict)...); c.State != "CONFLICT" || c.Revision != "" {
 		t.Fatalf("textual overlap was not classified: %+v", c)
 	}
@@ -204,4 +194,173 @@ func TestIntegrationVerifiesCombinedRevisionAndRetainsRejectedWork(t *testing.T)
 		t.Fatalf("coordinator could not read the historical local integration disposition: %s", reply.String())
 	}
 	t.Logf("combined %s failed the semantic gate; remediated %s passed; candidate %s was marked stale after target drift", combined.Revision, corrected.Revision, drift.Revision)
+}
+
+func preserveIntegrationFixture(t *testing.T, f workspaceFixture, request, name, value string) store.Workspace {
+	t.Helper()
+	w := f.prepare(t, request)
+	if err := os.WriteFile(filepath.Join(w.Directory, name), []byte(value+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	fixtureGitRun(t, f.git, w.Directory, "add", "--", name)
+	fixtureGitRun(t, f.git, w.Directory, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false", "commit", "--quiet", "-m", request)
+	rev := fixtureGitRun(t, f.git, w.Directory, "rev-parse", "HEAD")
+	f.run(t, "preserve-candidate", "--id", w.ID, "--revision", rev, "--confirm")
+	return w
+}
+
+func TestCoordinatorPreparesIntegrationThroughMCP(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	project := f.binding.Manifest.ProjectID
+	const coordinator = "fixture-integration-coordinator"
+	enrollment, err := activation.SelfEnroll(f.binding.Manifest, coordinator, core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := activation.Approve(f.binding.Manifest, enrollment.Code); err != nil {
+		t.Fatal(err)
+	}
+	const target = "refs/heads/agent-harness/mcp-integration"
+	fixtureGitRun(t, f.git, f.repo, "update-ref", target, f.base)
+	left := preserveIntegrationFixture(t, f, "left", "worker-left.txt", "left")
+	right := preserveIntegrationFixture(t, f, "right", "worker-right.txt", "right")
+	foreign := f
+	foreign.mission = core.NewID()
+	if err := f.db.Admit(core.Mission{ProjectID: project, MissionID: foreign.mission, Objective: "Foreign integration work", Authority: "fixture", PolicyVersion: 1},
+		core.Task{ID: core.NewID(), MissionID: foreign.mission, Objective: "Foreign task", RequiredGate: "TEST", Version: 1}); err != nil {
+		t.Fatal(err)
+	}
+	other := preserveIntegrationFixture(t, foreign, "foreign", "worker-foreign.txt", "foreign")
+	open := func(grant store.CoordinatorGrant) *mcp.Server {
+		t.Helper()
+		workspace, err := f.binding.PrepareWorkspace(grant.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Chdir(workspace)
+		server, err := openCoordinatorMCP(f.repo, grant.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = server.Store.Close() })
+		return server
+	}
+	const tool = "coordinator_integration_prepare"
+	args := map[string]any{"request_id": "mcp-combine", "left_workspace_id": left.ID, "right_workspace_id": right.ID, "target_revision": f.base}
+	call := func(s *mcp.Server, name string, args map[string]any) string {
+		t.Helper()
+		return coordinatorArtifactMCP(t, s, "tools/call", map[string]any{"name": name, "arguments": args})
+	}
+	requireError := func(s *mcp.Server, detail string) {
+		t.Helper()
+		if out := call(s, tool, args); !strings.Contains(out, `"error":`) || !strings.Contains(out, detail) {
+			t.Fatalf("expected %q: %s", detail, out)
+		}
+	}
+	artifact, err := f.db.IssueCoordinatorArtifactGrant(project, f.mission, coordinator, 0, 2, "", "", f.git, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unscoped := open(artifact)
+	if out := coordinatorArtifactMCP(t, unscoped, "tools/list", nil); strings.Contains(out, tool) {
+		t.Fatal("artifact grant unexpectedly exposed integration preparation")
+	}
+	requireError(unscoped, "unavailable")
+	originalArgs := os.Args
+	t.Cleanup(func() { os.Args = originalArgs })
+	enable := func(version int, target string) error {
+		os.Args = []string{"agent-harness", "coordinator", "enable", "--project-root", f.repo,
+			"--mission", f.mission, "--expected-version", strconv.Itoa(version), "--max-concurrency", "2", "--artifact-git", f.git,
+			"--integration-target", target, "--confirm"}
+		return runCoordinator()
+	}
+	if err := enable(artifact.Version, "refs/heads/main"); err == nil {
+		t.Fatal("CLI accepted an ordinary project branch")
+	}
+	if err := enable(artifact.Version, target); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := f.db.CoordinatorGrant(project)
+	if err != nil || grant.IntegrationTarget != target {
+		t.Fatalf("CLI did not persist the declared target: %+v, %v", grant, err)
+	}
+	s := open(grant)
+	if out := coordinatorArtifactMCP(t, s, "tools/list", nil); !strings.Contains(out, tool) {
+		t.Fatalf("integration grant omitted its tool: %s", out)
+	}
+	if out := call(s, "coordinator_context", map[string]any{}); !strings.Contains(out, `\"integration_preparation_delegated\":true`) || !strings.Contains(out, target) {
+		t.Fatalf("integration authority absent from context: %s", out)
+	}
+	args["target_ref"] = "refs/heads/main"
+	requireError(s, "requires a request")
+	delete(args, "target_ref")
+	args["right_workspace_id"] = other.ID
+	requireError(s, "same repository, mission and pinned target base")
+	args["right_workspace_id"] = right.ID
+	if _, found, err := f.db.IntegrationRequest(project, "mcp-combine"); err != nil || found {
+		t.Fatalf("rejected requests persisted a reservation: %t, %v", found, err)
+	}
+	injector, err := sql.Open("sqlite", f.binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer injector.Close()
+	if _, err := injector.Exec(`CREATE TRIGGER fixture_interrupt_mcp_integration BEFORE UPDATE OF state ON integration_candidates
+		WHEN NEW.state='READY' BEGIN SELECT RAISE(ABORT,'fixture interrupts MCP finalization'); END`); err != nil {
+		t.Fatal(err)
+	}
+	requireError(s, "fixture interrupts MCP finalization")
+	pending, found, err := f.db.IntegrationRequest(project, "mcp-combine")
+	if err != nil || !found || pending.State != "PENDING" || fixtureGitRun(t, f.git, f.repo, "rev-parse", pending.Ref()) != pending.Revision {
+		t.Fatalf("pending candidate was not preserved: %+v, %v", pending, err)
+	}
+	if _, err := injector.Exec("DROP TRIGGER fixture_interrupt_mcp_integration"); err != nil {
+		t.Fatal(err)
+	}
+	if err := enable(grant.Version, target); err != nil {
+		t.Fatal(err)
+	}
+	newGrant, err := f.db.CoordinatorGrant(project)
+	if err != nil || newGrant.Version <= grant.Version {
+		t.Fatalf("replacement grant was not issued: %+v, %v", newGrant, err)
+	}
+	requireError(s, "stale")
+	replacement := open(newGrant)
+	for i := 0; i < 2; i++ {
+		if out := call(replacement, tool, args); strings.Contains(out, `"error":`) || !strings.Contains(out, `\"state\":\"READY\"`) ||
+			!strings.Contains(out, pending.ID) || !strings.Contains(out, pending.Revision) {
+			t.Fatalf("same request failed to recover exact candidate: %s", out)
+		}
+	}
+	args["right_workspace_id"] = other.ID
+	requireError(replacement, "bound to different inputs")
+	args["right_workspace_id"] = right.ID
+	args["request_id"] = "mcp-base-drift"
+	lock := filepath.Join(f.repo, ".git", filepath.FromSlash(target+".lock"))
+	if err := os.WriteFile(lock, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	requireError(replacement, "combined revision reference could not be confirmed")
+	if err := os.Remove(lock); err != nil {
+		t.Fatal(err)
+	}
+	fenced, found, err := f.db.IntegrationRequest(project, "mcp-base-drift")
+	if err != nil || !found || fenced.State != "PENDING" {
+		t.Fatalf("target lock failure did not preserve the pending request: %+v, %v", fenced, err)
+	}
+	fixtureGitRun(t, f.git, f.repo, "update-ref", target, pending.LeftRevision, f.base)
+	requireError(replacement, "differs from the pinned revision")
+	if ref, err := workspaceCandidateRef(committedArtifactGit{executable: f.git, root: f.repo}, fenced.Ref()); err != nil || ref != "" {
+		t.Fatalf("blocked or stale target permitted an exact candidate ref: %q, %v", ref, err)
+	}
+	fixtureGitRun(t, f.git, f.repo, "update-ref", target, f.base, pending.LeftRevision)
+	if fixtureGitRun(t, f.git, f.repo, "rev-parse", target) != f.base || fixtureGitRun(t, f.git, f.repo, "rev-parse", "HEAD") != f.base {
+		t.Fatal("delegated preparation advanced a branch")
+	}
+	for path, want := range map[string]string{"worker-left.txt": "left", "worker-right.txt": "right"} {
+		if got := fixtureGitRun(t, f.git, f.repo, "show", pending.Revision+":"+path); got != want {
+			t.Fatalf("combined commit lacks %s: %q", path, got)
+		}
+	}
+	t.Logf("grant %d reserved %s, grant %d recovered exact candidate %s at %s, target and HEAD held at %s", grant.Version, pending.ID, newGrant.Version, pending.Ref(), pending.Revision, f.base)
 }

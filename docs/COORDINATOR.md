@@ -55,6 +55,8 @@ For an existing mission with operator-admitted `COMMITTED_ARTIFACT` tasks, add `
 
 When both artifact verification and native dispatch are delegated, `coordinator_verify_and_continue` verifies the handoff, then reconciles the mission once. It reports acceptance separately from the continuation outcome. A queue receipt leaves delivery unconfirmed until the worker acknowledges it. Repeat the same handoff version and revision under the same grant after a lost reply.
 
+For combined integration preparation, also add `--integration-target refs/heads/agent-harness/<name>` to the existing mission grant. `coordinator_context` shows the exact delegated target. Preparation preserves a combined candidate and leaves the target branch at its current revision. Independent verification and operator-controlled promotion are separate steps. [Integration procedure](OPERATIONS.md#verify-a-combined-integration-revision)
+
 Run `coordinator status --project-root <project-root>` during maintenance to read the current grant version. Approving a replacement retires the old coordinator's enrollment and revokes its grant. Stop any recurring wake and reconcile recorded canaries before replacement. Read the new grant version after approval and grant the replacement access to the existing mission. Use its returned workspace for a fresh chat. Repeat native activation checks for the replacement before enabling dispatch.
 
 An unfinished unused-writer archive can be recovered before enabling dispatch. With an operator-granted archive recovery workspace, use `coordinator_context` to discover the recorded reservation and ask the coordinator to verify its native archive. A verified archive releases the checkout. Unconfirmed readback leaves it fenced. [Writer recovery procedure](OPERATIONS.md#reconcile-and-resume-an-activated-instance)
@@ -108,6 +110,10 @@ any eligible work. Treat active turns and the instance dispatch fence separately
 For delegated committed-artifact verification, read artifact_handoffs from
 coordinator_context. Use the listed task version and any required exact revision
 to verify work. Read back acceptance and successor eligibility before reporting.
+For combined integration preparation, read integration_target from
+coordinator_context and use two preserved workspace IDs and the exact target
+base. Retain the request ID for replay. Report textual conflict or the combined
+revision awaiting independent verification.
 Begin with a concise status and continue only through supported, authorized
 operations. If a necessary operation is unavailable, report which action
 requires intervention and what evidence would resolve the gap.
@@ -118,6 +124,7 @@ requires intervention and what evidence would resolve the gap.
 - “Where does the project stand? Show the objective, each task state, and anything waiting on a prerequisite.”
 - “Initialize this mission to verify the isolated build and produce a reproducible test report.”
 - “What can move forward while the integration task waits? Show the specific prerequisites.”
+- “Prepare a combined candidate from the preserved build and recovery changes. Report any conflict or the exact revision for independent verification.”
 - “Add a test task that depends on the parser change. Keep both tasks in this mission.”
 - “Create separate build, documentation, and recovery workstreams. Attach each new task to its workstream and show me the current task counts.”
 - “Raise the assignment cap to three for the next round. Preserve ownership of running work.”

@@ -41,6 +41,7 @@ func runCoordinator() error {
 	retireManaged := f.Bool("allow-managed-writer-retirement", false, "delegate archive of accepted managed writers with settled delivery in a private runtime under exclusive Harness control")
 	cleanupWorkspaces := f.Bool("allow-workspace-cleanup", false, "delegate preserved-worktree removal under exclusive Harness custody")
 	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
+	integrationTarget := f.String("integration-target", "", "delegate candidate preparation for this exact dedicated Harness local branch using --artifact-git")
 	confirm := f.Bool("confirm", false, "explicitly authorize this delegation change")
 	if err := f.Parse(os.Args[3:]); err != nil {
 		return err
@@ -91,6 +92,10 @@ func runCoordinator() error {
 		}
 		if *artifactGit != "" && *mission == "" {
 			return errors.New("committed artifact verification requires an initialized mission")
+		}
+		if *integrationTarget != "" && (!store.IsIntegrationPreparationRef(*integrationTarget) || *mission == "" || *artifactGit == "" ||
+			*recoverWriterProfile != "" || (*cleanupWorkspaces && !*workspaceWriters)) {
+			return errors.New("integration preparation requires an open mission, approved artifact Git and an exact dedicated Harness local branch")
 		}
 		if *interruptReviewer && (*mission == "" || *workerSocket == "") {
 			return errors.New("reviewer interruption requires an initialized mission and --worker-socket")
@@ -145,6 +150,7 @@ func runCoordinator() error {
 				AllowManagedGoalPause:  *pauseManagedGoal,
 				AllowManagedRetirement: *retireManaged,
 				AllowWorkspaceCleanup:  *cleanupWorkspaces,
+				IntegrationTarget:      *integrationTarget,
 			}, *expected)
 		} else if *cleanupWorkspaces {
 			grant, err = db.IssueCoordinatorWorkspaceCleanupGrant(project, *mission, session, *expected, *artifactGit)
@@ -153,6 +159,13 @@ func runCoordinator() error {
 				ProjectID: project, MissionID: *mission, SessionID: session, MaxConcurrency: *ceiling,
 				CodexExecutable: *dispatchCodex, NativeSocket: *workerSocket, ArtifactGitExecutable: *artifactGit,
 				AllowObjectiveAmendment: *amendObjective,
+				IntegrationTarget:       *integrationTarget,
+			}, *expected)
+		} else if *integrationTarget != "" {
+			grant, err = db.IssueCoordinatorIntegrationGrant(store.CoordinatorGrant{
+				ProjectID: project, MissionID: *mission, SessionID: session, MaxConcurrency: *ceiling,
+				CodexExecutable: *dispatchCodex, NativeSocket: *workerSocket, ArtifactGitExecutable: *artifactGit,
+				AllowObjectiveAmendment: *amendObjective, IntegrationTarget: *integrationTarget,
 			}, *expected)
 		} else if *artifactGit != "" {
 			grant, err = db.IssueCoordinatorArtifactGrant(project, *mission, session, *expected, *ceiling, *dispatchCodex, *workerSocket, *artifactGit, *amendObjective)
@@ -220,6 +233,11 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			return activation.ObservedProjectRuntime(binding.Database, grant.ProjectID)
 		}}
 	if grant.ArtifactGitExecutable != "" {
+		if grant.IntegrationTarget != "" {
+			server.PrepareIntegration = func(request, left, right, base string) (store.IntegrationCandidate, error) {
+				return prepareCoordinatorIntegration(db, binding, grant, request, left, right, base)
+			}
+		}
 		if grant.AllowWorkspaceCleanup {
 			server.CleanupWorkspace = func(id string, version int) (store.Workspace, error) {
 				return cleanupCoordinatorWorkspace(db, binding, grant, id, version)

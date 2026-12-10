@@ -41,6 +41,7 @@ type CoordinatorGrant struct {
 	AllowManagedGoalPause   bool   `json:"allow_managed_goal_pause,omitempty"`
 	AllowManagedRetirement  bool   `json:"allow_managed_retirement,omitempty"`
 	AllowWorkspaceCleanup   bool   `json:"allow_workspace_cleanup,omitempty"`
+	IntegrationTarget       string `json:"integration_target,omitempty"`
 }
 
 // CoordinatorGrant returns the persisted grant. A project without a grant has
@@ -74,6 +75,7 @@ func readCoordinatorGrant(db interface {
 		(grant.WorkspaceWriters && !validWorkspaceWriterGrant(grant)) ||
 		((grant.AllowManagedGoalPause || grant.AllowManagedRetirement) && !validWorkspaceWriterGrant(grant)) ||
 		(grant.AllowWorkspaceCleanup && !validWorkspaceCleanupGrant(grant)) ||
+		!validIntegrationPreparationGrant(grant) ||
 		(grant.AllowWriterInterrupt && (grant.WritableCodexProfile == "" || grant.CodexExecutable == "")) ||
 		(grant.CodexExecutable != "" && (grant.InitializeMission || len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) ||
 		(grant.NativeSocket != "" && (grant.InitializeMission || len(grant.NativeSocket) > 4096 || !filepath.IsAbs(grant.NativeSocket))) ||
@@ -117,6 +119,13 @@ func (s *Store) IssueCoordinatorArtifactGrant(projectID, missionID, sessionID st
 	return s.issueCoordinatorGrant(CoordinatorGrant{ProjectID: projectID, MissionID: missionID,
 		SessionID: sessionID, MaxConcurrency: maxConcurrency, CodexExecutable: codexExecutable, NativeSocket: socketPath,
 		ArtifactGitExecutable: artifactGitExecutable, AllowObjectiveAmendment: allowObjectiveAmendment}, expectedVersion)
+}
+
+func (s *Store) IssueCoordinatorIntegrationGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
+	if grant.IntegrationTarget == "" || !validIntegrationPreparationGrant(grant) || grant.WorkspaceWriters || grant.WritableCodexProfile != "" || grant.AllowWorkspaceCleanup {
+		return CoordinatorGrant{}, errors.New("integration preparation requires the exact approved local target and Git executable")
+	}
+	return s.issueCoordinatorGrant(grant, expectedVersion)
 }
 
 // IssueCoordinatorReviewerInterruptGrant explicitly delegates exact-turn
@@ -182,6 +191,9 @@ func (g CoordinatorGrant) WriterArchiveRecoveryOnly() bool {
 }
 
 func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
+	if !validIntegrationPreparationGrant(grant) {
+		return CoordinatorGrant{}, errors.New("invalid integration preparation target or authority")
+	}
 	for _, field := range []struct{ name, value string }{{"project", grant.ProjectID}, {"session", grant.SessionID}} {
 		if err := validateCoordinatorIdentifier(field.name, field.value); err != nil {
 			return CoordinatorGrant{}, err
@@ -326,6 +338,7 @@ func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason stri
 		"objective_amendment_delegated":    grant.Active && grant.AllowObjectiveAmendment,
 		"artifact_verification_delegated":  grant.Active && grant.ArtifactGitExecutable != "" && !grant.WorkspaceCleanupOnly(),
 		"workspace_cleanup_delegated":      grant.Active && grant.AllowWorkspaceCleanup,
+		"integration_preparation_target":   grant.IntegrationTarget,
 		"reviewer_interruption_delegated":  grant.Active && grant.AllowReviewerInterrupt,
 		"writable_worker_delegated":        grant.Active && grant.WritableCodexProfile != "" && grant.CodexExecutable != "",
 		"writer_interruption_delegated":    grant.Active && grant.AllowWriterInterrupt,

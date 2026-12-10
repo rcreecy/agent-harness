@@ -34,6 +34,14 @@ func (s *Server) coordinatorTools() []interface{} {
 		"name": "coordinator_integration_candidates", "description": "Read recent integration candidates and historical dispositions in the delegated mission. Target freshness is unobserved by this inventory.",
 		"inputSchema": objectSchemaRequired(map[string]string{}),
 	})
+	if mission.MutationsAvailable && s.Coordinator.IntegrationTarget != "" && s.PrepareIntegration != nil {
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_integration_prepare", "description": "Prepare a combined Git candidate from two preserved workspaces in this mission for the target shown by coordinator_context. A clean merge tree requires independent combined verification before promotion. Replay an uncertain result using the same request ID and inputs.",
+			"inputSchema": objectSchemaRequired(map[string]string{
+				"request_id": "string", "left_workspace_id": "string", "right_workspace_id": "string", "target_revision": "string",
+			}, "request_id", "left_workspace_id", "right_workspace_id", "target_revision"),
+		})
+	}
 	if s.Coordinator.ArtifactGitExecutable != "" && s.PreviewWorkspaceCleanup != nil {
 		available = append(available, map[string]interface{}{
 			"name": "coordinator_workspace_cleanup_preview", "description": "Inspect the current cleanup disposition for one workspace in this mission. Read-only observation. Does not establish writer custody or authorize cleanup.",
@@ -266,6 +274,24 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = map[string]any{"candidates": items, "truncated": more, "target_freshness": "UNOBSERVED"}
+	case "coordinator_integration_prepare":
+		if grant.IntegrationTarget == "" || s.PrepareIntegration == nil {
+			return nil, errors.New("integration preparation is unavailable on this coordinator connection")
+		}
+		var args struct {
+			Request string `json:"request_id"`
+			Left    string `json:"left_workspace_id"`
+			Right   string `json:"right_workspace_id"`
+			Base    string `json:"target_revision"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.Request == "" || args.Left == "" || args.Right == "" || args.Base == "" {
+			return nil, errors.New("integration preparation requires a request ID, two workspace IDs and the pinned target revision")
+		}
+		candidate, err := s.PrepareIntegration(args.Request, args.Left, args.Right, args.Base)
+		if err != nil {
+			return nil, err
+		}
+		result = map[string]any{"candidate": candidate}
 	case "coordinator_workspace_cleanup":
 		if !grant.AllowWorkspaceCleanup || s.CleanupWorkspace == nil {
 			return nil, errors.New("workspace cleanup is unavailable on this coordinator connection")
@@ -330,9 +356,13 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"worker_dispatch_hold_delegated":       available && mission.MutationsAvailable && grant.NativeSocket != "" && grant.CodexExecutable != "",
 			"objective_amendment_delegated":        available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
 			"artifact_verification_delegated":      artifactVerificationDelegated,
+			"integration_preparation_delegated":    available && mission.MutationsAvailable && grant.IntegrationTarget != "" && s.PrepareIntegration != nil,
 			"verify_and_continue_delegated":        artifactVerificationDelegated && dispatchDelegated && s.VerifyArtifactForContinuation != nil,
 		}
 		if available {
+			if grant.IntegrationTarget != "" {
+				context["integration_target"] = grant.IntegrationTarget
+			}
 			context["mission_state"] = mission.State
 			context["mission_objective"] = mission.Objective
 			context["mission_version"] = mission.Version

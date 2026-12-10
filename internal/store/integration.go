@@ -3,11 +3,24 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
 	"agent-harness/internal/core"
 )
+
+var integrationPreparationRef = regexp.MustCompile(`^refs/heads/agent-harness/[A-Za-z0-9][A-Za-z0-9._-]{0,96}$`)
+
+func IsIntegrationPreparationRef(ref string) bool {
+	return integrationPreparationRef.MatchString(ref) && !strings.Contains(ref, "..") && !strings.HasSuffix(ref, ".") && !strings.HasSuffix(strings.ToLower(ref), ".lock")
+}
+
+func validIntegrationPreparationGrant(grant CoordinatorGrant) bool {
+	return grant.IntegrationTarget == "" || (IsIntegrationPreparationRef(grant.IntegrationTarget) && !grant.InitializeMission &&
+		!grant.WriterArchiveRecoveryOnly() && !grant.WorkspaceCleanupOnly() && filepath.IsAbs(grant.ArtifactGitExecutable))
+}
 
 type IntegrationCandidate struct {
 	ID             string `json:"id"`
@@ -57,6 +70,33 @@ func (s *Store) WithIntegrationTargetLock(project, target string, fn func() erro
 }
 
 func (s *Store) ReserveIntegrationCandidate(c IntegrationCandidate) (IntegrationCandidate, error) {
+	return s.reserveIntegrationCandidate(c, nil)
+}
+
+func (s *Store) ReserveCoordinatorIntegrationCandidate(grant CoordinatorGrant, c IntegrationCandidate) (IntegrationCandidate, error) {
+	return s.reserveIntegrationCandidate(c, &grant)
+}
+
+func requireIntegrationPreparation(tx *sql.Tx, grant CoordinatorGrant, c IntegrationCandidate) error {
+	if _, err := requireCoordinatorGrant(tx, grant); err != nil {
+		return err
+	}
+	if grant.IntegrationTarget == "" || grant.ProjectID != c.ProjectID || grant.MissionID != c.MissionID || grant.IntegrationTarget != c.TargetRef || !validIntegrationPreparationGrant(grant) {
+		return errors.New("integration candidate is outside the current preparation grant")
+	}
+	return nil
+}
+
+func (s *Store) ValidateIntegrationPreparation(grant CoordinatorGrant, c IntegrationCandidate) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return requireIntegrationPreparation(tx, grant, c)
+}
+
+func (s *Store) reserveIntegrationCandidate(c IntegrationCandidate, grant *CoordinatorGrant) (IntegrationCandidate, error) {
 	if err := validateBoundedIdentifier("integration request", c.RequestID); err != nil {
 		return IntegrationCandidate{}, err
 	}
@@ -69,6 +109,11 @@ func (s *Store) ReserveIntegrationCandidate(c IntegrationCandidate) (Integration
 		return IntegrationCandidate{}, err
 	}
 	defer tx.Rollback()
+	if grant != nil {
+		if err := requireIntegrationPreparation(tx, *grant, c); err != nil {
+			return IntegrationCandidate{}, err
+		}
+	}
 	c.ID = core.NewID()
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	result, err := tx.Exec(`INSERT INTO integration_candidates(`+integrationColumns+`,created_at,updated_at)
@@ -85,13 +130,21 @@ func (s *Store) ReserveIntegrationCandidate(c IntegrationCandidate) (Integration
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return IntegrationCandidate{}, errors.New("integration requires two exact preserved candidates in its mission")
 	}
-	if err := recordIntegrationEvent(tx, c); err != nil {
+	if err := recordIntegrationEvent(tx, c, grant); err != nil {
 		return IntegrationCandidate{}, err
 	}
 	return c, tx.Commit()
 }
 
 func (s *Store) TransitionIntegrationCandidate(c IntegrationCandidate, state, evidence string) (IntegrationCandidate, error) {
+	return s.transitionIntegrationCandidate(c, state, evidence, nil)
+}
+
+func (s *Store) ConfirmCoordinatorIntegrationCandidate(grant CoordinatorGrant, c IntegrationCandidate) (IntegrationCandidate, error) {
+	return s.transitionIntegrationCandidate(c, "READY", "", &grant)
+}
+
+func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, evidence string, grant *CoordinatorGrant) (IntegrationCandidate, error) {
 	switch {
 	case c.State == "PENDING" && state == "READY" && evidence == "":
 	case c.State == "READY" && (state == "VERIFIED" || state == "REJECTED" || state == "STALE"):
@@ -112,9 +165,14 @@ func (s *Store) TransitionIntegrationCandidate(c IntegrationCandidate, state, ev
 		return IntegrationCandidate{}, err
 	}
 	defer tx.Rollback()
+	if grant != nil {
+		if err := requireIntegrationPreparation(tx, *grant, c); err != nil {
+			return IntegrationCandidate{}, err
+		}
+	}
 	result, err := tx.Exec(`UPDATE integration_candidates SET state=?,evidence=?,updated_at=?
-		WHERE id=? AND project_id=? AND mission_id=? AND state=? AND candidate_revision=? AND evidence=?`,
-		state, evidence, time.Now().UTC().Format(time.RFC3339Nano), c.ID, c.ProjectID, c.MissionID, c.State, c.Revision, c.Evidence)
+		WHERE id=? AND project_id=? AND mission_id=? AND target_ref=? AND target_revision=? AND state=? AND candidate_revision=? AND evidence=?`,
+		state, evidence, time.Now().UTC().Format(time.RFC3339Nano), c.ID, c.ProjectID, c.MissionID, c.TargetRef, c.TargetRevision, c.State, c.Revision, c.Evidence)
 	if err != nil {
 		return IntegrationCandidate{}, err
 	}
@@ -122,7 +180,7 @@ func (s *Store) TransitionIntegrationCandidate(c IntegrationCandidate, state, ev
 		return IntegrationCandidate{}, errors.New("integration candidate changed before disposition")
 	}
 	c.State, c.Evidence = state, evidence
-	if err := recordIntegrationEvent(tx, c); err != nil {
+	if err := recordIntegrationEvent(tx, c, grant); err != nil {
 		return IntegrationCandidate{}, err
 	}
 	return c, tx.Commit()
@@ -158,9 +216,15 @@ func (s *Store) CoordinatorIntegrationCandidates(grant CoordinatorGrant) ([]Inte
 	return items, false, rows.Err()
 }
 
-func recordIntegrationEvent(tx *sql.Tx, c IntegrationCandidate) error {
-	return insertMissionEvent(tx, c.MissionID, "INTEGRATION_"+c.State, map[string]any{
+func recordIntegrationEvent(tx *sql.Tx, c IntegrationCandidate, grant *CoordinatorGrant) error {
+	payload := map[string]any{
 		"project_id": c.ProjectID, "candidate_id": c.ID, "target_revision": c.TargetRevision,
 		"candidate_revision": c.Revision, "state": c.State, "evidence": c.Evidence, "authority_source": "operator_cli",
-	})
+	}
+	if grant != nil {
+		payload["authority_source"] = "operator_delegated_workspace"
+		payload["grant_version"] = grant.Version
+		payload["coordinator_session_id"] = grant.SessionID
+	}
+	return insertMissionEvent(tx, c.MissionID, "INTEGRATION_"+c.State, payload)
 }
