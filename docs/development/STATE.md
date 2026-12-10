@@ -728,3 +728,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 ### Cleanup of unused delegated worktrees
 
 - The explicit unused-worktree cleanup grant uses the existing preview and cleanup tools for a worktree from its exact pinned pool and revision. It requires durable preparation provenance and zero writer, candidate or capture history. The harness verifies base blobs before removal, checks exact filesystem and Git absence afterward, and retains the audit record. A destructive retry still needs renewed operator custody. [NC-71](WORKSPACE-RECONCILIATION.md#nc-71--cleanup-of-an-unused-delegated-worktree)
+
+### Workspace retention pins
+
+- The cleanup-delegated coordinator can pin or release an exact workspace before cleanup starts. The pin is versioned, audited, visible in inventory and cleanup preview, and fenced in SQLite. CLI and MCP cleanup both honor it. Regular retention expiry and scheduled maintenance remain open.
+- NC-72 exercised pin, denied cleanup, explicit release and confirmed removal through installed Codex MCP. Regression reopened the database, rejected stale versions, direct cleanup transitions and changes after cleanup began. The 100-worktree regression with the stronger blob checks completed in 2m36.208s with zero managed residuals and an untouched unrelated checkout. It used pristine worktrees. [NC-72](WORKSPACE-RECONCILIATION.md#nc-72--durable-worktree-retention-pin)

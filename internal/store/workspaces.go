@@ -28,14 +28,23 @@ type Workspace struct {
 	Reason       string `json:"reason,omitempty"`
 	CreatedAt    string `json:"created_at"`
 	UpdatedAt    string `json:"updated_at"`
+	Pinned       bool   `json:"retention_pinned,omitempty"`
 }
 
-const workspaceColumns = "id,project_id,mission_id,COALESCE(workstream_id,''),strategy,repository,directory,base_revision,admin_id,state,version,cleanup_attempts,retry_at,reason,created_at,updated_at"
+const legacyWorkspaceColumns = "id,project_id,mission_id,COALESCE(workstream_id,''),strategy,repository,directory,base_revision,admin_id,state,version,cleanup_attempts,retry_at,reason,created_at,updated_at"
+const workspaceColumns = legacyWorkspaceColumns + ",EXISTS(SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=workspaces.id)"
+
+func (s *Store) workspaceReadColumns() string {
+	if s.readOnlyBeforeRetention {
+		return legacyWorkspaceColumns + ",0"
+	}
+	return workspaceColumns
+}
 
 func scanWorkspace(row interface{ Scan(...any) error }) (Workspace, error) {
 	var w Workspace
 	err := row.Scan(&w.ID, &w.ProjectID, &w.MissionID, &w.WorkstreamID, &w.Strategy, &w.Repository, &w.Directory,
-		&w.BaseRevision, &w.AdminID, &w.State, &w.Version, &w.Attempts, &w.RetryAt, &w.Reason, &w.CreatedAt, &w.UpdatedAt)
+		&w.BaseRevision, &w.AdminID, &w.State, &w.Version, &w.Attempts, &w.RetryAt, &w.Reason, &w.CreatedAt, &w.UpdatedAt, &w.Pinned)
 	return w, err
 }
 
@@ -161,7 +170,7 @@ func reserveWorktree(tx *sql.Tx, project, mission, workstream, repository, works
 }
 
 func (s *Store) Workspace(project, id string) (Workspace, error) {
-	w, err := scanWorkspace(s.db.QueryRow("SELECT "+workspaceColumns+" FROM workspaces WHERE id=? AND project_id=?", id, project))
+	w, err := scanWorkspace(s.db.QueryRow("SELECT "+s.workspaceReadColumns()+" FROM workspaces WHERE id=? AND project_id=?", id, project))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Workspace{}, errors.New("workspace is not recorded in the installed project")
 	}
@@ -177,7 +186,7 @@ func (s *Store) WithWorkspaceArtifactLock(taskID string, fn func() error) error 
 }
 
 func (s *Store) Workspaces(project string) ([]Workspace, bool, error) {
-	return listWorkspaces(s.db, project, "")
+	return listWorkspaces(s.db, s.workspaceReadColumns(), project, "")
 }
 
 func (s *Store) CoordinatorWorkspaces(grant CoordinatorGrant) ([]Workspace, bool, error) {
@@ -192,7 +201,7 @@ func (s *Store) CoordinatorWorkspaces(grant CoordinatorGrant) ([]Workspace, bool
 	if grant.MissionID == "" {
 		return []Workspace{}, false, nil
 	}
-	return listWorkspaces(tx, grant.ProjectID, grant.MissionID)
+	return listWorkspaces(tx, s.workspaceReadColumns(), grant.ProjectID, grant.MissionID)
 }
 
 // CoordinatorWorkspaceCleanup reads the workspace and its durable cleanup
@@ -206,7 +215,7 @@ func (s *Store) CoordinatorWorkspaceCleanup(grant CoordinatorGrant, id string) (
 	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
 		return Workspace{}, "", WorkspaceArtifactCapture{}, err
 	}
-	w, err := scanWorkspace(tx.QueryRow("SELECT "+workspaceColumns+" FROM workspaces WHERE id=? AND project_id=? AND mission_id=?",
+	w, err := scanWorkspace(tx.QueryRow("SELECT "+s.workspaceReadColumns()+" FROM workspaces WHERE id=? AND project_id=? AND mission_id=?",
 		id, grant.ProjectID, grant.MissionID))
 	if errors.Is(err, sql.ErrNoRows) {
 		return Workspace{}, "", WorkspaceArtifactCapture{}, errors.New("workspace is not recorded in the delegated mission")
@@ -227,6 +236,75 @@ func (s *Store) CoordinatorWorkspaceCleanup(grant CoordinatorGrant, id string) (
 
 func (s *Store) WorkspaceCleanupObligation(w Workspace) (string, error) {
 	return workspaceCleanupObligation(s.db, w)
+}
+
+// CoordinatorSetWorkspaceRetention pins or releases an exact workspace before
+// destructive cleanup starts. The same workspace lock serializes removal.
+func (s *Store) CoordinatorSetWorkspaceRetention(grant CoordinatorGrant, id string, version int, pinned bool) (Workspace, error) {
+	if !grant.AllowWorkspaceCleanup || version < 1 {
+		return Workspace{}, errors.New("workspace retention requires a cleanup grant and current workspace version")
+	}
+	if err := validateCoordinatorIdentifier("workspace", id); err != nil {
+		return Workspace{}, err
+	}
+	var result Workspace
+	err := s.WithWorkspaceLock(id, func() error {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+			return err
+		}
+		w, err := scanWorkspace(tx.QueryRow(`SELECT `+workspaceColumns+` FROM workspaces WHERE id=? AND project_id=? AND mission_id=?`,
+			id, grant.ProjectID, grant.MissionID))
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("workspace is not recorded in the delegated mission")
+		}
+		if err != nil {
+			return err
+		}
+		if w.Version != version {
+			return core.ErrStaleVersion
+		}
+		if w.Attempts != 0 {
+			return errors.New("workspace retention cannot change after destructive cleanup starts")
+		}
+		switch w.State {
+		case "RESERVED", "PROVISIONING", "READY", "QUARANTINED":
+		default:
+			return errors.New("workspace retention cannot change after destructive cleanup starts")
+		}
+		if w.Pinned == pinned {
+			result = w
+			return nil
+		}
+		if pinned {
+			_, err = tx.Exec(`INSERT INTO workspace_retention_pins(workspace_id) VALUES(?)`, id)
+		} else {
+			_, err = tx.Exec(`DELETE FROM workspace_retention_pins WHERE workspace_id=?`, id)
+		}
+		if err != nil {
+			return err
+		}
+		w.UpdatedAt = time.Now().UTC().Format(time.RFC3339Nano)
+		if _, err := tx.Exec(`UPDATE workspaces SET version=version+1,updated_at=? WHERE id=? AND version=?`, w.UpdatedAt, id, w.Version); err != nil {
+			return err
+		}
+		w.Pinned, w.Version = pinned, w.Version+1
+		if err := insertMissionEvent(tx, w.MissionID, "WORKSPACE_RETENTION_CHANGED", map[string]any{
+			"project_id": w.ProjectID, "workspace_id": id, "version": w.Version, "retention_pinned": pinned, "grant_version": grant.Version,
+		}); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		result = w
+		return nil
+	})
+	return result, err
 }
 
 // CoordinatorUnusedWorktreeCleanup authorizes only a worktree prepared through
@@ -264,21 +342,22 @@ func (s *Store) CoordinatorUnusedWorktreeCleanup(grant CoordinatorGrant, w Works
 func workspaceCleanupObligation(db interface{ QueryRow(string, ...any) *sql.Row }, w Workspace) (string, error) {
 	var disposition string
 	err := db.QueryRow(`SELECT CASE
+		WHEN ? THEN 'RETENTION_PINNED'
 		WHEN EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN writable_worker_retirements r ON r.reservation_id=ww.reservation_id
 			WHERE ww.workspace_id=w.id AND r.finished_at IS NOT NULL) THEN 'RETAINED_USED_WRITER_WORKSPACE'
 		WHEN EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
 			WHERE ww.workspace_id=w.id AND p.state<>'FAILED_DEFINITE') THEN 'NATIVE_WRITER_RETIREMENT_REQUIRED'
 		WHEN w.state<>'QUARANTINED' AND EXISTS(SELECT 1 FROM workspace_artifact_captures a WHERE a.workspace_id=w.id)
 			THEN 'RETAINED_ARTIFACT_WORKSPACE' ELSE '' END
-		FROM workspaces w WHERE w.id=? AND w.project_id=? AND w.version=?`, w.ID, w.ProjectID, w.Version).Scan(&disposition)
+		FROM workspaces w WHERE w.id=? AND w.project_id=? AND w.version=?`, w.Pinned, w.ID, w.ProjectID, w.Version).Scan(&disposition)
 	return disposition, err
 }
 
 func listWorkspaces(db interface {
 	Query(string, ...any) (*sql.Rows, error)
-}, project, mission string) ([]Workspace, bool, error) {
+}, columns, project, mission string) ([]Workspace, bool, error) {
 	const limit = 32
-	rows, err := db.Query("SELECT "+workspaceColumns+` FROM workspaces WHERE project_id=? AND (?='' OR mission_id=?) AND state<>'REMOVED'
+	rows, err := db.Query("SELECT "+columns+` FROM workspaces WHERE project_id=? AND (?='' OR mission_id=?) AND state<>'REMOVED'
 		ORDER BY CASE state WHEN 'QUARANTINED' THEN 0 WHEN 'CLEANUP_RETRY' THEN 1 WHEN 'CLEANUP_PENDING' THEN 2 ELSE 3 END,
 		created_at,id LIMIT ?`, project, mission, mission, limit+1)
 	if err != nil {

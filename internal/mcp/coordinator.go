@@ -77,6 +77,10 @@ func (s *Server) coordinatorTools() []interface{} {
 			"name": "coordinator_workspace_cleanup", "description": "Remove one eligible worktree under delegated exclusive custody or reconcile observed absence. Requires its exact preview version and either an archived writer with accepted preserved capture or an explicit unused cleanup grant for the approved preparation pool. A destructive retry requires renewed operator custody confirmation.",
 			"inputSchema": objectSchemaRequired(map[string]string{"workspace_id": "string", "expected_version": "integer"}, "workspace_id", "expected_version"),
 		})
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_workspace_set_retention", "description": "Pin or release a workspace before destructive cleanup starts. Requires its current version. Release restores ordinary cleanup eligibility checks.",
+			"inputSchema": objectSchemaRequired(map[string]string{"workspace_id": "string", "expected_version": "integer", "pinned": "boolean"}, "workspace_id", "expected_version", "pinned"),
+		})
 	}
 	if mission.MutationsAvailable && s.Coordinator.AllowWorkspaceCapture && s.CaptureWorkspaceArtifact != nil {
 		available = append(available, map[string]interface{}{
@@ -396,6 +400,23 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			}
 			result = response
 		}
+	case "coordinator_workspace_set_retention":
+		if !grant.AllowWorkspaceCleanup || s.CleanupWorkspace == nil {
+			return nil, errors.New("workspace retention is unavailable on this coordinator connection")
+		}
+		var args struct {
+			WorkspaceID string `json:"workspace_id"`
+			Version     int    `json:"expected_version"`
+			Pinned      *bool  `json:"pinned"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.WorkspaceID == "" || args.Version < 1 || args.Pinned == nil {
+			return nil, errors.New("workspace retention requires the workspace ID, expected version, and pinned state")
+		}
+		workspace, err := s.Store.CoordinatorSetWorkspaceRetention(grant, args.WorkspaceID, args.Version, *args.Pinned)
+		if err != nil {
+			return nil, err
+		}
+		result = map[string]any{"workspace_id": workspace.ID, "state": workspace.State, "version": workspace.Version, "retention_pinned": workspace.Pinned}
 	case "coordinator_workspace_cleanup":
 		if !grant.AllowWorkspaceCleanup || s.CleanupWorkspace == nil {
 			return nil, errors.New("workspace cleanup is unavailable on this coordinator connection")
@@ -509,10 +530,11 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 					Workstream string `json:"workstream_id,omitempty"`
 					Reason     string `json:"reason,omitempty"`
 					RetryAt    string `json:"retry_at,omitempty"`
+					Pinned     bool   `json:"retention_pinned,omitempty"`
 				}
 				workspaces := make([]summary, 0, len(items))
 				for _, item := range items {
-					workspaces = append(workspaces, summary{item.ID, item.State, item.WorkstreamID, item.Reason, item.RetryAt})
+					workspaces = append(workspaces, summary{item.ID, item.State, item.WorkstreamID, item.Reason, item.RetryAt, item.Pinned})
 				}
 				context["workspace_status"] = "RECORDED"
 				context["workspaces"] = workspaces

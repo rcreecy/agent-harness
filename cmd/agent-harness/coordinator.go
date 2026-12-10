@@ -567,9 +567,12 @@ func cleanupCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 	// Respect the same lock order as provisioning and artifact capture. The
 	// dispatch lock excludes grant and enrollment changes during the effect.
 	err := db.WithWorkspaceLock(id, func() error {
-		w, _, capture, err := db.CoordinatorWorkspaceCleanup(grant, id)
+		w, obligation, capture, err := db.CoordinatorWorkspaceCleanup(grant, id)
 		if err != nil {
 			return err
+		}
+		if obligation == "RETENTION_PINNED" {
+			return errors.New("workspace is pinned for retention")
 		}
 		unused := capture.Revision == ""
 		authorize := func(expected store.Workspace) error {

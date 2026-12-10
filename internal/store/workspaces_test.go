@@ -124,3 +124,85 @@ func TestCoordinatorWorkspaceInventorySurvivesMissionCompletion(t *testing.T) {
 		t.Fatal("stale or forged grant read workspace inventory")
 	}
 }
+
+func TestWorkspaceRetentionFencesCleanupAcrossReopen(t *testing.T) {
+	s, grant, _ := sessionAuthorityFixture(t)
+	cleanup, err := s.IssueCoordinatorWorkspaceCleanupGrant(grant.ProjectID, grant.MissionID, grant.SessionID,
+		grant.Version, coordinatorExecutableFixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := s.ReserveWorktree(grant.ProjectID, grant.MissionID, "", "repo", "pool", strings.Repeat("a", 40), "pin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = s.TransitionWorkspace(w, "PROVISIONING", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = s.TransitionWorkspace(w, "READY", w.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pin, err := s.CoordinatorSetWorkspaceRetention(cleanup, w.ID, w.Version, true)
+	if err != nil || !pin.Pinned || pin.Version != w.Version+1 {
+		t.Fatalf("pin = %+v, %v", pin, err)
+	}
+	if _, err := s.CoordinatorSetWorkspaceRetention(grant, w.ID, pin.Version, false); err == nil {
+		t.Fatal("planning grant released a retention pin")
+	}
+	if _, err := s.CoordinatorSetWorkspaceRetention(cleanup, w.ID, w.Version, false); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("stale release = %v", err)
+	}
+	if _, err := s.TransitionWorkspace(pin, "CLEANUP_PENDING", pin.AdminID, ""); err == nil {
+		t.Fatal("direct cleanup transition bypassed retention")
+	}
+	reopened, err := Open(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if stored, obligation, _, err := reopened.CoordinatorWorkspaceCleanup(cleanup, w.ID); err != nil || stored != pin || obligation != "RETENTION_PINNED" {
+		t.Fatalf("reopened pin = %+v, %s, %v", stored, obligation, err)
+	}
+	released, err := reopened.CoordinatorSetWorkspaceRetention(cleanup, w.ID, pin.Version, false)
+	if err != nil || released.Pinned || released.Version != pin.Version+1 {
+		t.Fatalf("release = %+v, %v", released, err)
+	}
+	pending, err := reopened.TransitionWorkspace(released, "CLEANUP_PENDING", released.AdminID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := reopened.CoordinatorSetWorkspaceRetention(cleanup, pending.ID, pending.Version, true); err == nil {
+		t.Fatal("retention pin accepted after a cleanup attempt began")
+	}
+}
+
+func TestWorkspaceRetentionReadsLegacySchemaWithoutMigrating(t *testing.T) {
+	s, grant, _ := sessionAuthorityFixture(t)
+	w, err := s.ReserveWorktree(grant.ProjectID, grant.MissionID, "", "repo", "pool", strings.Repeat("a", 40), "legacy-workspace")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`DROP TRIGGER workspace_retention_cleanup_fence; DROP TABLE workspace_retention_pins`); err != nil {
+		t.Fatal(err)
+	}
+	read, err := OpenReadOnly(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer read.Close()
+	if items, truncated, err := read.Workspaces(grant.ProjectID); err != nil || truncated || len(items) != 1 || items[0] != w {
+		t.Fatalf("legacy inventory = %+v, %t, %v", items, truncated, err)
+	}
+	if stored, err := read.Workspace(grant.ProjectID, w.ID); err != nil || stored != w {
+		t.Fatalf("legacy workspace = %+v, %v", stored, err)
+	}
+	if stored, obligation, _, err := read.CoordinatorWorkspaceCleanup(grant, w.ID); err != nil || stored != w || obligation != "" {
+		t.Fatalf("legacy preview state = %+v, %q, %v", stored, obligation, err)
+	}
+	var exists bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='workspace_retention_pins')`).Scan(&exists); err != nil || exists {
+		t.Fatalf("read-only lookup migrated the workspace schema: %t, %v", exists, err)
+	}
+}

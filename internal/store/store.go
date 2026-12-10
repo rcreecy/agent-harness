@@ -22,8 +22,9 @@ import (
 )
 
 type Store struct {
-	db   *sql.DB
-	path string
+	db                      *sql.DB
+	path                    string
+	readOnlyBeforeRetention bool
 }
 
 // WriterIdentity is observed by the local MCP runtime, not supplied by the
@@ -82,10 +83,12 @@ func OpenReadOnly(path string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{db: db, path: canonicalStorePath(path)}
-	if err := db.Ping(); err != nil {
+	var hasRetention bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_retention_pins')`).Scan(&hasRetention); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
+	s.readOnlyBeforeRetention = !hasRetention
 	return s, nil
 }
 func (s *Store) Close() error { return s.db.Close() }
@@ -809,6 +812,10 @@ CREATE TABLE IF NOT EXISTS coordinator_worktree_requests (
   project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), request_id TEXT NOT NULL,
   workspace_id TEXT NOT NULL UNIQUE REFERENCES workspaces(id), PRIMARY KEY(project_id,mission_id,request_id)
 );
+CREATE TABLE IF NOT EXISTS workspace_retention_pins (workspace_id TEXT PRIMARY KEY NOT NULL REFERENCES workspaces(id));
+CREATE TRIGGER IF NOT EXISTS workspace_retention_cleanup_fence BEFORE UPDATE OF state ON workspaces
+WHEN NEW.state IN ('CLEANUP_PENDING','REMOVED') AND EXISTS(SELECT 1 FROM workspace_retention_pins WHERE workspace_id=OLD.id)
+BEGIN SELECT RAISE(ABORT,'workspace is pinned for retention'); END;
 CREATE TABLE IF NOT EXISTS integration_candidates (
   id TEXT PRIMARY KEY, project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), request_id TEXT NOT NULL,
   target_ref TEXT NOT NULL, target_revision TEXT NOT NULL, left_workspace TEXT NOT NULL REFERENCES workspaces(id),

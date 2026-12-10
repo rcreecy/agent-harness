@@ -100,6 +100,12 @@ Delegate the first removal through the coordinator with `--allow-workspace-clean
 
 Add `--allow-unused-worktree-cleanup` to the managed writer grant with cleanup and worktree preparation to cover clean unused worktrees from its exact pool and revision. The unused path requires zero writer, candidate, and artifact capture records. The operator can still use the existing recovery tools for other worktrees.
 
+Before removal starts, ask the coordinator to retain or release a workspace.
+`coordinator_workspace_set_retention` requires the workspace ID and current
+version. `coordinator_context` reports pins, and the preview returns
+`RETENTION_PINNED` for a pinned workspace. Releasing a pin makes the workspace
+subject to the ordinary cleanup checks. It does not initiate removal.
+
 To preserve an exact committed deliverable in a retained disposable worktree, use `workspace preserve-candidate` with the observed detached HEAD and custody confirmation. The resulting local ref keeps the commit reachable even if its checkout disappears. The ref covers committed content. Use the workspace preview and keep changed worktrees for separate preservation and integration. [Git update-ref](https://git-scm.com/docs/git-update-ref)
 
 ## Verify a combined integration revision

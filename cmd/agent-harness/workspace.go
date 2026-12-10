@@ -399,6 +399,8 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 		return w, err
 	}
 	switch obligation {
+	case "RETENTION_PINNED":
+		return w, errors.New("workspace is pinned for retention")
 	case "NATIVE_WRITER_RETIREMENT_REQUIRED":
 		return w, errors.New("settle the native workspace writer before retirement")
 	case "RETAINED_USED_WRITER_WORKSPACE":

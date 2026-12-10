@@ -314,6 +314,34 @@ func checkUnusedWorktreeCleanupThroughMCP(t *testing.T, ctx context.Context, con
 		t.Fatalf("unused worktree preview = %+v, %v", preview, err)
 	}
 	const cleanup = "coordinator_workspace_cleanup"
+	const retention = "coordinator_workspace_set_retention"
+	var pin struct {
+		Version int
+		Pinned  bool `json:"retention_pinned"`
+	}
+	if err := callProductiveCoordinator(ctx, control, retention, map[string]any{
+		"workspace_id": w.ID, "expected_version": preview.Version, "pinned": true,
+	}, &pin); err != nil || !pin.Pinned || pin.Version != preview.Version+1 {
+		t.Fatalf("unused worktree retention pin = %+v, %v", pin, err)
+	}
+	args["expected_version"] = pin.Version
+	if err := callProductiveCoordinator(ctx, control, cleanup, args, nil); err == nil {
+		t.Fatal("cleanup removed a pinned worktree")
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup_preview", map[string]string{"workspace_id": w.ID}, &preview); err != nil || preview.Cleanup != "RETENTION_PINNED" {
+		t.Fatalf("pinned worktree preview = %+v, %v", preview, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, retention, map[string]any{
+		"workspace_id": w.ID, "expected_version": preview.Version, "pinned": false,
+	}, &pin); err != nil || pin.Pinned || pin.Version != preview.Version+1 {
+		t.Fatalf("unused worktree retention release = %+v, %v", pin, err)
+	}
+	w, err := db.Workspace(grant.ProjectID, w.ID)
+	if err != nil || w.Pinned || w.Version != pin.Version {
+		t.Fatalf("unused worktree retention readback = %+v, %v", w, err)
+	}
+	preview.Version = w.Version
+	t.Logf("MCP pin fenced cleanup on worktree %s until explicit release at version %d", w.ID, w.Version)
 	args["expected_version"] = preview.Version + 1
 	if err := callProductiveCoordinator(ctx, control, cleanup, args, nil); err == nil {
 		t.Fatal("unused cleanup accepted a stale workspace version")
