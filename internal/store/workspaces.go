@@ -244,7 +244,7 @@ func (s *Store) CoordinatorWorkspaceCleanup(grant CoordinatorGrant, id string) (
 	if err != nil {
 		return Workspace{}, "", WorkspaceArtifactCapture{}, err
 	}
-	obligation, err := workspaceCleanupObligation(tx, w)
+	obligation, err := workspaceCleanupObligation(tx, w, s.readOnlyBeforeSnapshotReviewers)
 	var capture WorkspaceArtifactCapture
 	if err == nil && obligation == "RETAINED_USED_WRITER_WORKSPACE" {
 		capture, err = preservedWorkspaceCleanup(tx, w)
@@ -265,7 +265,7 @@ func readScopedWorkspace(tx *sql.Tx, columns string, grant CoordinatorGrant, id 
 }
 
 func (s *Store) WorkspaceCleanupObligation(w Workspace) (string, error) {
-	return workspaceCleanupObligation(s.db, w)
+	return workspaceCleanupObligation(s.db, w, s.readOnlyBeforeSnapshotReviewers)
 }
 
 // CoordinatorSetWorkspaceRetention pins or releases an exact workspace before
@@ -365,10 +365,15 @@ func (s *Store) CoordinatorUnusedWorktreeCleanup(grant CoordinatorGrant, w Works
 	return nil
 }
 
-func workspaceCleanupObligation(db interface{ QueryRow(string, ...any) *sql.Row }, w Workspace) (string, error) {
+func workspaceCleanupObligation(db interface{ QueryRow(string, ...any) *sql.Row }, w Workspace, beforeSnapshotReviewers bool) (string, error) {
 	var disposition string
+	archiveRequired := "0"
+	if w.Strategy == "READ_ONLY_SNAPSHOT" && !beforeSnapshotReviewers {
+		archiveRequired = snapshotCleanupObligation
+	}
 	err := db.QueryRow(`SELECT CASE
 		WHEN ? THEN 'RETENTION_PINNED'
+		WHEN `+archiveRequired+` THEN 'NATIVE_REVIEWER_ARCHIVE_REQUIRED'
 		WHEN EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN writable_worker_retirements r ON r.reservation_id=ww.reservation_id
 			WHERE ww.workspace_id=w.id AND r.finished_at IS NOT NULL) THEN 'RETAINED_USED_WRITER_WORKSPACE'
 		WHEN EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
@@ -472,11 +477,13 @@ func (s *Store) transitionWorkspace(w Workspace, state, admin, reason string, ca
 		AND (?<>'PROVISIONING' OR EXISTS(SELECT 1 FROM missions m WHERE m.id=workspaces.mission_id AND m.status='ACTIVE'))
 		AND (strategy<>'READ_ONLY_SNAPSHOT' OR ? NOT IN ('CLEANUP_PENDING','REMOVED') OR NOT EXISTS(
 			SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=workspaces.id))
+		AND (strategy<>'READ_ONLY_SNAPSHOT' OR ? NOT IN ('CLEANUP_PENDING','REMOVED')
+			OR NOT EXISTS(SELECT 1 FROM workspaces w WHERE w.id=workspaces.id AND `+snapshotCleanupObligation+`))
 		AND (? OR ? NOT IN ('CLEANUP_PENDING','REMOVED') OR (
 			NOT EXISTS(SELECT 1 FROM workspace_artifact_captures a WHERE a.workspace_id=workspaces.id)
 			AND NOT EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
 				WHERE ww.workspace_id=workspaces.id AND p.state<>'FAILED_DEFINITE')))`,
-		state, admin, reason, now, attempts, retry, w.ID, w.ProjectID, w.Version, w.State, w.Strategy, state, state, capture != nil, state)
+		state, admin, reason, now, attempts, retry, w.ID, w.ProjectID, w.Version, w.State, w.Strategy, state, state, state, capture != nil, state)
 	if err != nil {
 		return Workspace{}, err
 	}

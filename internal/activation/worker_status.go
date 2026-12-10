@@ -56,7 +56,14 @@ func inspectDelegatedWorkerWithContext(ctx context.Context, binding CoordinatorB
 		return status, nil
 	}
 	workspace := binding.Manifest.ProjectRoot
-	if item.WorkspaceID != "" {
+	if item.WorkspaceID != "" && item.Role == core.RoleReviewer {
+		snapshot, bound, err := db.NativeReviewerWorkspace(grant, item.NativeSessionID)
+		if err != nil || !bound || snapshot.Workspace.ID != item.WorkspaceID ||
+			ValidateSnapshotReviewerRoute(binding.Manifest, snapshot.Workspace, snapshot.Profile) != nil {
+			return WorkerStatus{}, errors.New("native reviewer snapshot binding could not be read")
+		}
+		workspace = snapshot.Workspace.Directory
+	} else if item.WorkspaceID != "" {
 		writer, bound, err := db.NativeWriterWorkspace(grant, item.NativeSessionID)
 		if err != nil || !bound || writer.Workspace.ID != item.WorkspaceID {
 			return WorkerStatus{}, errors.New("native worker workspace binding could not be read")

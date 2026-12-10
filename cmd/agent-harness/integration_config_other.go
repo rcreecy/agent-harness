@@ -4,10 +4,6 @@ package main
 
 import "errors"
 
-func snapshotDirectoryIdentity(string) (string, error) {
-	return "", errors.New("snapshot directory identity is available on Windows")
-}
-
 func withIntegrationGitConfig(_ committedArtifactGit, _ func() error) error {
 	return errors.New("controlled integration configuration custody is available on Windows")
 }

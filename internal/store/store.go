@@ -22,9 +22,10 @@ import (
 )
 
 type Store struct {
-	db                      *sql.DB
-	path                    string
-	readOnlyBeforeRetention bool
+	db                              *sql.DB
+	path                            string
+	readOnlyBeforeRetention         bool
+	readOnlyBeforeSnapshotReviewers bool
 }
 
 // WriterIdentity is observed by the local MCP runtime, not supplied by the
@@ -83,12 +84,14 @@ func OpenReadOnly(path string) (*Store, error) {
 		return nil, err
 	}
 	s := &Store{db: db, path: canonicalStorePath(path)}
-	var hasRetention bool
-	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_retention_pins')`).Scan(&hasRetention); err != nil {
+	var hasRetention, hasSnapshotReviewers bool
+	if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_retention_pins'),
+		EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='workspace_native_reviewers')`).Scan(&hasRetention, &hasSnapshotReviewers); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
 	s.readOnlyBeforeRetention = !hasRetention
+	s.readOnlyBeforeSnapshotReviewers = !hasSnapshotReviewers
 	return s, nil
 }
 func (s *Store) Close() error { return s.db.Close() }
@@ -887,6 +890,15 @@ CREATE TABLE IF NOT EXISTS task_blockers (task_id TEXT NOT NULL REFERENCES tasks
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_task_blocker ON task_blockers(task_id) WHERE resolved_at IS NULL;
 CREATE TABLE IF NOT EXISTS native_worker_provisions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), grant_version INTEGER NOT NULL, coordinator_session_id TEXT NOT NULL, request_id TEXT NOT NULL, role TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('PENDING','OBSERVED','UNKNOWN','FAILED_DEFINITE','RECONCILED_UNKNOWN')), native_session_id TEXT, created_at TEXT NOT NULL, finished_at TEXT, UNIQUE(project_id,mission_id,request_id));
 CREATE UNIQUE INDEX IF NOT EXISTS one_native_worker_provision_identity ON native_worker_provisions(native_session_id) WHERE native_session_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS workspace_native_reviewers (
+  reservation_id TEXT PRIMARY KEY REFERENCES native_worker_provisions(id),
+  workspace_id TEXT NOT NULL REFERENCES workspaces(id), task_id TEXT NOT NULL REFERENCES tasks(id),
+  requested_version INTEGER NOT NULL, task_version INTEGER NOT NULL, assignment_id TEXT UNIQUE REFERENCES assignments(id),
+  socket_path TEXT NOT NULL, profile_path TEXT NOT NULL, archived INTEGER NOT NULL DEFAULT 0 CHECK(archived IN (0,1)));
+CREATE INDEX IF NOT EXISTS snapshot_reviewer_task ON workspace_native_reviewers(task_id);
+CREATE INDEX IF NOT EXISTS snapshot_reviewer_workspace ON workspace_native_reviewers(workspace_id);
+CREATE TABLE IF NOT EXISTS snapshot_reviewer_archive_attempts (
+  reservation_id TEXT PRIMARY KEY REFERENCES workspace_native_reviewers(reservation_id), requested_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS workspace_native_writers (
   workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id), reservation_id TEXT NOT NULL UNIQUE REFERENCES native_worker_provisions(id),
   task_id TEXT NOT NULL REFERENCES tasks(id), requested_version INTEGER NOT NULL, task_version INTEGER NOT NULL,
@@ -1750,6 +1762,7 @@ func readyDispatchTasks(db interface {
 	if perRole {
 		query = `WITH routes AS (
 			SELECT ready.*,row_number() OVER(PARTITION BY required_role,
+				(SELECT sr.task_id FROM workspace_native_reviewers sr WHERE sr.task_id=ready.id LIMIT 1),
 				(SELECT s.id FROM native_task_repairs r JOIN assignments rejected ON rejected.id=r.assignment_id
 				JOIN sessions s ON s.id=rejected.session_id AND s.project_id=?1 AND s.status='ENROLLED'
 				JOIN native_worker_provisions p ON ` + observedNativeWorkerBinding + `
@@ -2578,6 +2591,9 @@ func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 		return core.Assignment{}, "", "", err
 	}
 	if err := attachWorkspaceAssignment(tx, grant, a, expectedVersion); err != nil {
+		return core.Assignment{}, "", "", err
+	}
+	if err := attachSnapshotReviewerAssignment(tx, grant, a, expectedVersion); err != nil {
 		return core.Assignment{}, "", "", err
 	}
 	if _, err = tx.Exec(`UPDATE tasks SET state='ASSIGNED',version=version+1,generation=? WHERE id=? AND version=?`, generation, taskID, expectedVersion); err != nil {

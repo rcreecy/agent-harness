@@ -9,7 +9,7 @@ import (
 	"agent-harness/internal/store"
 )
 
-func continueWithNativeRoutes(db *store.Store, m Manifest, grant store.CoordinatorGrant, requestID string) (map[string]any, error) {
+func continueWithNativeRoutes(db *store.Store, m Manifest, grant store.CoordinatorGrant, requestID string, verifySnapshot func(store.Workspace) error) (map[string]any, error) {
 	pools, err := db.MissionRuntimePools(grant, requestID)
 	if err != nil {
 		return nil, err
@@ -17,28 +17,14 @@ func continueWithNativeRoutes(db *store.Store, m Manifest, grant store.Coordinat
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	observations, err := inspectMissionRuntimePools(ctx, pools, func(ctx context.Context, session string) string {
-		workspace := m.ProjectRoot
-		managed := false
-		if grant.WorkspaceWriters {
-			writer, bound, err := db.NativeWriterWorkspace(grant, session)
+		if !grant.WorkspaceWriters && grant.SnapshotReviewerProfile == "" {
+			observed, err := nativecontrol.Inspect(ctx, grant.NativeSocket, m.ProjectRoot, session)
 			if err != nil {
 				return "NATIVE_TARGET_UNCONFIRMED"
 			}
-			if bound {
-				managed = true
-				workspace = writer.Workspace.Directory
-				if err := ValidateWritableWorktree(m, writer.Workspace, grant.WritableCodexProfile); err != nil {
-					return "NATIVE_WORKSPACE_BINDING_UNCONFIRMED"
-				}
-			}
+			return unavailableNativeDispatchTarget(observed)
 		}
-		var observed nativecontrol.Inspection
-		var err error
-		if managed {
-			observed, err = nativecontrol.CheckManagedWorkspaceWriter(ctx, grant.NativeSocket, workspace, grant.WritableCodexProfile, session)
-		} else {
-			observed, err = nativecontrol.Inspect(ctx, grant.NativeSocket, workspace, session)
-		}
+		observed, err := inspectDelegatedDispatchTarget(ctx, db, m, grant, session, verifySnapshot)
 		if err != nil {
 			return "NATIVE_TARGET_UNCONFIRMED"
 		}

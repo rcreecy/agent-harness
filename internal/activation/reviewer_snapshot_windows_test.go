@@ -1,0 +1,154 @@
+//go:build windows
+
+package activation
+
+import (
+	"context"
+	"encoding/json"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"testing"
+
+	"agent-harness/internal/core"
+	"agent-harness/internal/nativecontrol"
+	"agent-harness/internal/store"
+)
+
+func checkNativeSnapshotReviewerPolicy(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
+	grant store.CoordinatorGrant, control *productiveTaskObserver, profile, revision string,
+) {
+	t.Helper()
+	pool := filepath.Join(filepath.Dir(binding.Manifest.ProjectRoot), "snapshot-review")
+	if err := os.Mkdir(pool, 0700); err != nil {
+		t.Fatal(err)
+	}
+	operation := func(action string, args ...string) store.Workspace {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, harness, append([]string{"workspace", action, "--project-root", binding.Manifest.ProjectRoot, "--git", git}, args...)...)
+		out, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("snapshot workspace %s failed: %v", action, err)
+		}
+		var result store.Workspace
+		if err := json.Unmarshal(out, &result); err != nil || result.ID == "" {
+			t.Fatalf("snapshot workspace %s returned an invalid record: %v", action, err)
+		}
+		return result
+	}
+	w := operation("prepare-snapshot", "--workspace-root", pool, "--mission", grant.MissionID, "--base", revision, "--request-id", "reviewer-policy-probe", "--confirm")
+	if w.State != "READY" || w.Strategy != "READ_ONLY_SNAPSHOT" {
+		t.Fatalf("exact snapshot was unavailable: %+v", w)
+	}
+	contents, err := os.ReadFile(filepath.Join(w.Directory, productiveArtifactPath))
+	if err != nil || len(contents) == 0 {
+		t.Fatalf("exact snapshot fixture marker was unavailable: %v", err)
+	}
+	var task struct {
+		ID      string `json:"task_id"`
+		Version int    `json:"admitted_version"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]any{
+		"request_id": "reviewer-snapshot-task", "objective": "Check the pinned disposable snapshot",
+		"role": core.RoleReviewer, "required_gate": store.IndependentReviewGate,
+	}, &task); err != nil || task.ID == "" {
+		t.Fatalf("snapshot review task was unavailable: %+v, %v", task, err)
+	}
+	args := map[string]any{"request_id": "reviewer-snapshot-native", "workspace_id": w.ID, "task_id": task.ID, "expected_version": task.Version}
+	var result store.NativeWorkerReservation
+	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_snapshot_reviewer", args, &result); err != nil ||
+		result.State != store.NativeWorkerObserved || result.NativeSessionID == "" || result.WorkspaceID != w.ID {
+		t.Fatalf("snapshot reviewer provision was unavailable: %+v, %v", result, err)
+	}
+	var replay store.NativeWorkerReservation
+	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_snapshot_reviewer", args, &replay); err != nil ||
+		replay.ID != result.ID || replay.NativeSessionID != result.NativeSessionID || replay.Fresh {
+		t.Fatalf("snapshot reviewer replay changed its binding: %+v, %v", replay, err)
+	}
+	checked, err := nativecontrol.CheckSnapshotReviewer(ctx, grant.NativeSocket, w.Directory, profile, result.NativeSessionID)
+	if err != nil || checked.State != nativecontrol.Observed || checked.Turn != nil {
+		t.Fatalf("snapshot reviewer did not preserve read-only policy: %+v, %v", checked, err)
+	}
+	wrong, err := nativecontrol.CheckSnapshotReviewer(ctx, grant.NativeSocket, binding.Manifest.ProjectRoot, profile, result.NativeSessionID)
+	if err != nil || wrong.State != nativecontrol.Mismatch {
+		t.Fatalf("snapshot reviewer accepted the primary checkout: %+v, %v", wrong, err)
+	}
+	t.Logf("installed runtime resumed exact pinned snapshot %s at %s for reviewer %s. Observed read-only sandbox, on-request user approval, paused Goal and only two Harness handoff tools. Primary checkout binding rejected.", w.ID, revision, result.NativeSessionID)
+	if cmd := exec.CommandContext(ctx, harness, "workspace", "retire", "--project-root", binding.Manifest.ProjectRoot, "--git", git, "--id", w.ID, "--confirm"); cmd.Run() == nil {
+		t.Fatal("managed snapshot was destructively cleaned before native archive")
+	}
+	var archived WorkerStatus
+	archiveArgs := map[string]string{"reservation_id": result.ID}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", archiveArgs, &archived); err != nil ||
+		archived.Execution != "OBSERVED_ARCHIVED" || archived.Enrollment != core.SessionRetired {
+		t.Fatalf("snapshot reviewer native archive was unconfirmed: %s, %v", store.Marshal(archived), err)
+	}
+	var reread WorkerStatus
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", archiveArgs, &reread); err != nil ||
+		reread.Execution != "OBSERVED_ARCHIVED" || reread.Provision.ID != result.ID {
+		t.Fatalf("native archive replay changed its binding: %+v, %v", reread, err)
+	}
+	if retired := operation("retire", "--id", w.ID, "--confirm"); retired.State != "REMOVED" {
+		t.Fatalf("archived snapshot was not removed: %+v", retired)
+	}
+	t.Log("coordinator MCP replayed one observed native archive. Operator-scoped custody check physically removed the snapshot only after archive. No assignment or model turn started.")
+
+	w = operation("prepare-snapshot", "--workspace-root", pool, "--mission", grant.MissionID, "--base", revision, "--request-id", "snapshot-dispatch-probe", "--confirm")
+	if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]any{
+		"request_id": "snapshot-dispatch-task", "objective": "Read exact disposable snapshot contents", "role": core.RoleReviewer, "required_gate": store.IndependentReviewGate,
+	}, &task); err != nil || task.ID == "" {
+		t.Fatalf("second snapshot task was unavailable: %+v, %v", task, err)
+	}
+	args = map[string]any{"request_id": "snapshot-dispatch-native", "workspace_id": w.ID, "task_id": task.ID, "expected_version": task.Version}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_snapshot_reviewer", args, &result); err != nil ||
+		result.State != store.NativeWorkerObserved || result.NativeSessionID == "" || result.WorkspaceID != w.ID {
+		t.Fatalf("second snapshot reviewer provision was unavailable: %+v, %v", result, err)
+	}
+	marker := filepath.Join(w.Directory, productiveArtifactPath)
+	if err := os.WriteFile(marker, []byte("drift fixture\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var wait map[string]any
+	if err := callProductiveCoordinator(ctx, control, "coordinator_reconcile", map[string]string{"request_id": "snapshot-drift-wait"}, &wait); err != nil {
+		t.Fatal(err)
+	}
+	decision, _ := wait["decision"].(map[string]any)
+	if decision["action"] != "WAIT" {
+		t.Fatalf("changed snapshot was not fenced: %s", store.Marshal(wait))
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if items, _, err := db.CoordinatorNativeAssignmentInventory(ctx, grant); err != nil || len(items) != 0 {
+		t.Fatalf("changed snapshot acquired an assignment: %+v, %v", items, err)
+	}
+	if err := os.WriteFile(marker, contents, 0600); err != nil {
+		t.Fatal(err)
+	}
+	dispatchArgs := map[string]string{"request_id": "snapshot-dispatch-exact"}
+	var dispatch map[string]any
+	if err := callProductiveCoordinator(ctx, control, "coordinator_reconcile", dispatchArgs, &dispatch); err != nil {
+		t.Fatal(err)
+	}
+	assignment, outbox, queued := productiveTaskDispatch(t, dispatch, task.ID, result.NativeSessionID)
+	items, truncated, err := db.CoordinatorNativeAssignmentInventory(ctx, grant)
+	if err != nil || truncated || len(items) != 1 || items[0].AssignmentID != assignment.ID || items[0].WorkspaceID != w.ID || items[0].ReservationID != result.ID {
+		t.Fatalf("exact native snapshot inventory was unconfirmed: %+v, %v", items, err)
+	}
+	assignment.Generation = items[0].Generation
+	handoff, err := db.DirectiveStatusForWorker(grant.ProjectID, assignment, outbox)
+	taskContext, _ := handoff["task_context"].(store.DirectiveTaskContext)
+	if err != nil || taskContext.SnapshotRevision != revision {
+		t.Fatalf("directive did not preserve the pinned revision: %+v, %v", handoff, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_reconcile", dispatchArgs, &dispatch); err != nil {
+		t.Fatal(err)
+	}
+	sameAssignment, sameOutbox, sameQueued := productiveTaskDispatch(t, dispatch, task.ID, result.NativeSessionID)
+	if sameAssignment.ID != assignment.ID || sameOutbox != outbox || sameQueued != queued {
+		t.Fatal("snapshot dispatch replay changed the assignment or queue receipt")
+	}
+	t.Logf("changed snapshot bytes prevented assignment. Restored exact files queued %s once on snapshot %s and preserved revision %s in worker context. Queue receipt only. The disposable runtime was not asked to execute a model turn.", queued, w.ID, revision)
+}

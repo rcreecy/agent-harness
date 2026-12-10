@@ -12,10 +12,12 @@ import (
 
 // FillDelegatedCapacity applies the existing durable single-dispatch protocol
 // in bounded slots. Pause and policy changes can take effect between slots.
-func FillDelegatedCapacity(binding CoordinatorBinding, grant store.CoordinatorGrant, request string, limit int) (store.MissionDispatchBatch, error) {
-	return fillDelegatedCapacity(binding, grant, request, limit, func(ctx context.Context, path, thread, message string) (nativequeue.Result, error) {
+func FillDelegatedCapacity(binding CoordinatorBinding, grant store.CoordinatorGrant, request string, limit int, verifySnapshot func(store.Workspace) error) (store.MissionDispatchBatch, error) {
+	return runDelegatedCapacity(binding, grant, request, func(db *store.Store) (store.MissionDispatchBatch, error) {
+		return db.ReserveDispatchBatch(grant, request, limit)
+	}, func(ctx context.Context, path, thread, message string) (nativequeue.Result, error) {
 		return nativequeue.QueueAtSocket(ctx, path, thread, message, grant.NativeSocket)
-	})
+	}, verifySnapshot)
 }
 
 func fillDelegatedCapacity(binding CoordinatorBinding, grant store.CoordinatorGrant, request string, limit int,
@@ -23,29 +25,30 @@ func fillDelegatedCapacity(binding CoordinatorBinding, grant store.CoordinatorGr
 ) (store.MissionDispatchBatch, error) {
 	return runDelegatedCapacity(binding, grant, request, func(db *store.Store) (store.MissionDispatchBatch, error) {
 		return db.ReserveDispatchBatch(grant, request, limit)
-	}, queue)
+	}, queue, nil)
 }
 
-func FillAcceptedArtifactCapacity(binding CoordinatorBinding, grant store.CoordinatorGrant, evidenceID string, limit int) (store.MissionDispatchBatch, error) {
+func FillAcceptedArtifactCapacity(binding CoordinatorBinding, grant store.CoordinatorGrant, evidenceID string, limit int, verifySnapshot func(store.Workspace) error) (store.MissionDispatchBatch, error) {
 	return runDelegatedCapacity(binding, grant, store.ArtifactCapacityRequestID(evidenceID), func(db *store.Store) (store.MissionDispatchBatch, error) {
 		return db.ReserveArtifactDispatchBatch(grant, evidenceID, limit)
 	},
 		func(ctx context.Context, path, thread, message string) (nativequeue.Result, error) {
 			return nativequeue.QueueAtSocket(ctx, path, thread, message, grant.NativeSocket)
-		})
+		}, verifySnapshot)
 }
 
-func FillApprovedReviewCapacity(binding CoordinatorBinding, grant store.CoordinatorGrant, evidenceID string) (store.MissionDispatchBatch, error) {
+func FillApprovedReviewCapacity(binding CoordinatorBinding, grant store.CoordinatorGrant, evidenceID string, verifySnapshot func(store.Workspace) error) (store.MissionDispatchBatch, error) {
 	return runDelegatedCapacity(binding, grant, store.ReviewCapacityRequestID(evidenceID), func(db *store.Store) (store.MissionDispatchBatch, error) {
 		return db.ReserveReviewDispatchBatch(grant, evidenceID)
 	}, func(ctx context.Context, path, thread, message string) (nativequeue.Result, error) {
 		return nativequeue.QueueAtSocket(ctx, path, thread, message, grant.NativeSocket)
-	})
+	}, verifySnapshot)
 }
 
 func runDelegatedCapacity(binding CoordinatorBinding, grant store.CoordinatorGrant, request string,
 	reserve func(*store.Store) (store.MissionDispatchBatch, error),
 	queue func(context.Context, string, string, string) (nativequeue.Result, error),
+	verifySnapshot func(store.Workspace) error,
 ) (store.MissionDispatchBatch, error) {
 	if !grant.WorkspaceWriters || grant.NativeSocket == "" || grant.CodexExecutable == "" ||
 		binding.Manifest.ProjectID != grant.ProjectID || binding.Manifest.CoordinatorSession != grant.SessionID {
@@ -77,7 +80,7 @@ func runDelegatedCapacity(binding CoordinatorBinding, grant store.CoordinatorGra
 				filepath.Clean(current.Manifest.StateRoot) != filepath.Clean(binding.Manifest.StateRoot) {
 				return errors.New("capacity fill lost its installed project binding")
 			}
-			outcome, err = continueDelegatedMissionWithSlot(current.Manifest, grant, batch.NextSlot(), queue, true)
+			outcome, err = continueDelegatedMissionWithSlot(current.Manifest, grant, batch.NextSlot(), queue, true, verifySnapshot)
 			if err != nil {
 				terminal, completed, recoveryErr := db.ResolveStoppedDispatchBatchSlot(grant, batch)
 				if recoveryErr != nil || !completed {

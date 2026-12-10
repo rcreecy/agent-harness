@@ -46,11 +46,13 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		LEFT JOIN sessions s ON s.id=a.session_id AND s.project_id=p.project_id AND s.role=p.role AND s.role=t.required_role
 		LEFT JOIN task_workstreams tw ON tw.task_id=t.id AND tw.mission_id=m.id
 		LEFT JOIN workspace_native_writers ww ON ww.reservation_id=p.id
-		LEFT JOIN workspaces w ON w.id=ww.workspace_id AND w.project_id=p.project_id AND w.mission_id=p.mission_id
+		LEFT JOIN workspace_native_reviewers sr ON sr.reservation_id=p.id
+		LEFT JOIN workspaces w ON w.id=COALESCE(ww.workspace_id,sr.workspace_id) AND w.project_id=p.project_id AND w.mission_id=p.mission_id
 		LEFT JOIN directive_bindings d ON d.assignment_id=a.id AND d.project_id=m.project_id AND d.mission_id=m.id
 		WHERE m.project_id=?1 AND m.id=?2 AND p.state='OBSERVED'
 		AND a.state IN ('CLAIMED','ACTIVE','HANDOFF')
 		AND (ww.reservation_id IS NULL OR (ww.assignment_id=a.id AND ww.task_id=t.id AND w.id IS NOT NULL))
+		AND (sr.reservation_id IS NULL OR (sr.assignment_id=a.id AND sr.task_id=t.id AND w.id IS NOT NULL))
 		GROUP BY a.id ORDER BY a.id LIMIT ?5`, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, instanceConcurrencyLimit+1)
 	if err != nil {
 		return nil, false, err

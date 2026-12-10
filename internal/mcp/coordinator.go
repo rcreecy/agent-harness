@@ -154,7 +154,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	}
 	if s.Coordinator.NativeSocket != "" && s.RetireReviewer != nil {
 		available = append(available, map[string]interface{}{
-			"name": "coordinator_retire_reviewer", "description": "Retire Harness enrollment for one idle reviewer in this grant with no current assignment or unresolved effects. Keeps the native thread available for inspection.",
+			"name": "coordinator_retire_reviewer", "description": "Retire an idle reviewer with no current assignment or unresolved effects. A snapshot reviewer requires observed native archive. Replay the same reservation after an uncertain archive.",
 			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
 		})
 	}
@@ -371,6 +371,14 @@ func (s *Server) coordinatorTools() []interface{} {
 			"name":        "coordinator_provision_reviewer",
 			"description": "Prepare one read-only native reviewer in the registered workspace with a paused Goal. Use the same request ID after a lost reply.",
 			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string"}, "request_id"),
+		})
+	}
+	if s.Coordinator.SnapshotReviewerProfile != "" && s.ProvisionSnapshotReviewer != nil {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_provision_snapshot_reviewer",
+			"description": "Bind one read-only native reviewer to an exact prepared revision snapshot and review task version. Replay the same request ID after a lost reply.",
+			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "workspace_id": "string", "task_id": "string", "expected_version": "integer"},
+				"request_id", "workspace_id", "task_id", "expected_version"),
 		})
 	}
 	if s.Coordinator.WritableCodexProfile != "" && s.Coordinator.CodexExecutable != "" && s.ProvisionImplementation != nil {
@@ -807,6 +815,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"mission_pause_delegated":              dispatchDelegated,
 			"mission_dispatch_paused":              available && mission.State == core.MissionPaused,
 			"reviewer_provisioning_delegated":      available && mission.MutationsAvailable && grant.NativeSocket != "" && s.ProvisionReviewer != nil,
+			"snapshot_reviewer_delegated":          dispatchDelegated && grant.SnapshotReviewerProfile != "" && s.ProvisionSnapshotReviewer != nil,
 			"writable_worker_delegated":            available && mission.MutationsAvailable && grant.WritableCodexProfile != "" && grant.CodexExecutable != "" && s.ProvisionImplementation != nil,
 			"workspace_writer_delegated":           available && mission.MutationsAvailable && grant.WorkspaceWriters && s.ProvisionWorkspaceWriter != nil,
 			"workspace_preparation_delegated":      available && mission.State == core.MissionActive && grant.WorkspacePrepareRoot != "" && s.PrepareWorkspace != nil,
@@ -1340,6 +1349,24 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = worker
+	case "coordinator_provision_snapshot_reviewer":
+		if grant.SnapshotReviewerProfile == "" || s.ProvisionSnapshotReviewer == nil {
+			return nil, errors.New("snapshot reviewer provisioning is unavailable on this connection")
+		}
+		var args struct {
+			Request   string `json:"request_id"`
+			Workspace string `json:"workspace_id"`
+			Task      string `json:"task_id"`
+			Version   int    `json:"expected_version"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.Request == "" || args.Workspace == "" || args.Task == "" || args.Version < 1 {
+			return nil, errors.New("snapshot reviewer provisioning requires a request ID, workspace ID, task ID and version")
+		}
+		outcome, err := s.ProvisionSnapshotReviewer(args.Request, args.Workspace, args.Task, args.Version)
+		if err != nil {
+			return nil, err
+		}
+		result = outcome
 	case "coordinator_provision_reviewer", "coordinator_provision_implementation":
 		provision := s.ProvisionReviewer
 		if name == "coordinator_provision_implementation" {

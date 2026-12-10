@@ -10,6 +10,17 @@ import (
 	"agent-harness/internal/store"
 )
 
+func snapshotRevisionVerifier(root, git string) func(store.Workspace) error {
+	return func(w store.Workspace) error {
+		g := committedArtifactGit{executable: git, root: root}
+		disposition, err := inspectRevisionSnapshot(g, w)
+		if err != nil || disposition != "ELIGIBLE" {
+			return errors.New("snapshot files could not be verified against their exact Git revision")
+		}
+		return nil
+	}
+}
+
 func inspectRevisionSnapshot(g committedArtifactGit, w store.Workspace) (string, error) {
 	if _, err := os.Lstat(w.Directory); errors.Is(err, os.ErrNotExist) {
 		if w.State == "CLEANUP_PENDING" || w.State == "CLEANUP_RETRY" || w.State == "REMOVED" {
@@ -22,7 +33,7 @@ func inspectRevisionSnapshot(g committedArtifactGit, w store.Workspace) (string,
 	if !nativecontrol.IsDirectLocalDirectory(w.Directory) {
 		return "SNAPSHOT_DIRECTORY_INDIRECT", nil
 	}
-	identity, err := snapshotDirectoryIdentity(w.Directory)
+	identity, err := nativecontrol.SnapshotDirectoryIdentity(w.Directory)
 	if err != nil {
 		return "", err
 	}
@@ -123,7 +134,7 @@ func provisionRevisionSnapshot(db *store.Store, g committedArtifactGit, w store.
 	if !nativecontrol.IsDirectLocalDirectory(w.Directory) {
 		return db.TransitionWorkspace(w, "QUARANTINED", "", "snapshot directory is indirect")
 	}
-	identity, err := snapshotDirectoryIdentity(w.Directory)
+	identity, err := nativecontrol.SnapshotDirectoryIdentity(w.Directory)
 	if err != nil {
 		return db.TransitionWorkspace(w, "QUARANTINED", "", "snapshot directory identity could not be recorded")
 	}
@@ -134,7 +145,7 @@ func provisionRevisionSnapshot(db *store.Store, g committedArtifactGit, w store.
 	if err := materializeIntegrationSnapshot(g, w.Directory, w.BaseRevision); err != nil {
 		return db.TransitionWorkspace(w, "QUARANTINED", identity, "snapshot materialization could not be verified")
 	}
-	current, err := snapshotDirectoryIdentity(w.Directory)
+	current, err := nativecontrol.SnapshotDirectoryIdentity(w.Directory)
 	if err != nil || current != identity {
 		return db.TransitionWorkspace(w, "QUARANTINED", identity, "snapshot identity changed during materialization")
 	}

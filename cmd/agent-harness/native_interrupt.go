@@ -47,7 +47,15 @@ func runNativeInterrupt(args []string) error {
 	}
 	result, err := db.InterruptNativeTurn(grant, *requestID, *sessionID, *turnID,
 		func(socketPath, threadID, turnID string) (nativecontrol.InterruptResult, error) {
-			return nativecontrol.InterruptTurn(context.Background(), socketPath, binding.Manifest.ProjectRoot, threadID, turnID)
+			workspace := binding.Manifest.ProjectRoot
+			snapshot, found, err := db.NativeReviewerWorkspace(grant, threadID)
+			if err != nil || (found && activation.ValidateSnapshotReviewerRoute(binding.Manifest, snapshot.Workspace, snapshot.Profile) != nil) {
+				return nativecontrol.InterruptResult{State: nativecontrol.Mismatch, Reason: "snapshot_reviewer_binding_unconfirmed", ThreadID: threadID, TurnID: turnID}, nil
+			}
+			if found {
+				workspace = snapshot.Workspace.Directory
+			}
+			return nativecontrol.InterruptTurn(context.Background(), socketPath, workspace, threadID, turnID)
 		})
 	if result.RequestID != "" {
 		fmt.Println(store.Marshal(result))

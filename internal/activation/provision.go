@@ -50,10 +50,26 @@ func inspectWritableDispatchTarget(ctx context.Context, m Manifest, grant store.
 	return nativecontrol.CheckWritableWorker(ctx, grant.NativeSocket, m.ProjectRoot, grant.WritableCodexProfile, session)
 }
 
-func inspectDelegatedDispatchTarget(ctx context.Context, db *store.Store, m Manifest, grant store.CoordinatorGrant, session string) (nativecontrol.Inspection, error) {
+func inspectDelegatedDispatchTarget(ctx context.Context, db *store.Store, m Manifest, grant store.CoordinatorGrant, session string, verifySnapshot func(store.Workspace) error) (nativecontrol.Inspection, error) {
 	role, err := db.SessionRole(grant.ProjectID, session)
 	if err != nil {
 		return nativecontrol.Inspection{}, err
+	}
+	if role == core.RoleReviewer && grant.SnapshotReviewerProfile != "" {
+		snapshot, found, err := db.NativeReviewerWorkspace(grant, session)
+		if err != nil {
+			return nativecontrol.Inspection{}, err
+		}
+		if found {
+			if snapshot.Archived || snapshot.Socket != grant.NativeSocket || snapshot.Profile != grant.SnapshotReviewerProfile ||
+				ValidateSnapshotReviewerRoute(m, snapshot.Workspace, snapshot.Profile) != nil {
+				return nativecontrol.Inspection{State: nativecontrol.Mismatch, Reason: "snapshot_reviewer_binding_unconfirmed"}, nil
+			}
+			if verifySnapshot == nil || verifySnapshot(snapshot.Workspace) != nil || ctx.Err() != nil {
+				return nativecontrol.Inspection{State: nativecontrol.Mismatch, Reason: "snapshot_reviewer_revision_unconfirmed"}, nil
+			}
+			return nativecontrol.CheckSnapshotReviewer(ctx, snapshot.Socket, snapshot.Workspace.Directory, snapshot.Profile, session)
+		}
 	}
 	if role != core.RoleImplementation || grant.WritableCodexProfile == "" {
 		return nativecontrol.Inspect(ctx, grant.NativeSocket, m.ProjectRoot, session)

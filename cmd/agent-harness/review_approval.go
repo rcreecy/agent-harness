@@ -74,7 +74,16 @@ func runReviewApproval() error {
 	}
 	review := store.ReviewAttestation{Revision: *revision, ArtifactID: artifactID, ReviewerSessionID: *reviewer, Explanation: *explanation,
 		ShareWithDependents: *share, UseSubmittedArtifact: *submitted}
+	snapshot, pinned, err := db.ReviewHandoffSnapshot(project, *task, *version)
+	if err != nil {
+		return err
+	}
 	confirmRevision := func() error { return confirmReviewRevision(*git, binding.Manifest.ProjectRoot, *revision) }
+	if pinned {
+		confirmRevision = func() error {
+			return snapshotRevisionVerifier(binding.Manifest.ProjectRoot, *git)(snapshot)
+		}
+	}
 	result := map[string]any{"ok": true, "task_id": *task, "state": "ACCEPTED", "revision": *revision, "assurance": store.OperatorAttestedAssurance}
 	if !*continueWork {
 		if err := db.AcceptReviewed(project, *task, *version, *evidence, *digest, review, confirmRevision); err != nil {
@@ -100,7 +109,8 @@ func runReviewApproval() error {
 		}
 		result["continuation_request_id"] = store.ReviewCapacityRequestID(*evidence)
 		result["evidence_id"] = *evidence
-		batch, err := activation.FillApprovedReviewCapacity(binding, grant, *evidence)
+		batch, err := activation.FillApprovedReviewCapacity(binding, grant, *evidence,
+			snapshotRevisionVerifier(binding.Manifest.ProjectRoot, grant.ArtifactGitExecutable))
 		if err != nil {
 			result["continuation_status"] = "UNCONFIRMED"
 		} else {

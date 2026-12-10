@@ -50,6 +50,7 @@ type CoordinatorGrant struct {
 	WorkspacePrepareBase       string `json:"workspace_prepare_base,omitempty"`
 	AllowUnusedWorktreeCleanup bool   `json:"allow_unused_worktree_cleanup,omitempty"`
 	AllowTeamArtifactAdmission bool   `json:"allow_team_artifact_admission,omitempty"`
+	SnapshotReviewerProfile    string `json:"snapshot_reviewer_profile,omitempty"`
 }
 
 // CoordinatorGrant returns the persisted grant. A project without a grant has
@@ -166,6 +167,13 @@ func (s *Store) IssueCoordinatorWritableWorkerGrant(grant CoordinatorGrant, expe
 	return s.issueCoordinatorGrant(grant, expectedVersion)
 }
 
+func (s *Store) IssueCoordinatorSnapshotReviewerGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
+	if grant.SnapshotReviewerProfile == "" || grant.WorkspaceWriters || grant.WritableCodexProfile != "" {
+		return CoordinatorGrant{}, errors.New("snapshot reviewer delegation requires a private read-only worker profile")
+	}
+	return s.issueCoordinatorGrant(grant, expectedVersion)
+}
+
 func (s *Store) IssueCoordinatorWorkspaceCleanupGrant(project, mission, session string, expectedVersion int, git string) (CoordinatorGrant, error) {
 	grant := CoordinatorGrant{ProjectID: project, MissionID: mission, SessionID: session, MaxConcurrency: 1,
 		ArtifactGitExecutable: git, AllowWorkspaceCleanup: true}
@@ -220,6 +228,11 @@ func (g CoordinatorGrant) WriterArchiveRecoveryOnly() bool {
 }
 
 func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
+	if grant.SnapshotReviewerProfile != "" && (grant.InitializeMission || grant.NativeSocket == "" || grant.CodexExecutable == "" ||
+		!filepath.IsAbs(grant.SnapshotReviewerProfile) || len(grant.SnapshotReviewerProfile) > 4096 ||
+		!filepath.IsAbs(grant.ArtifactGitExecutable) || grant.WorkspaceCleanupOnly() || grant.WriterArchiveRecoveryOnly()) {
+		return CoordinatorGrant{}, errors.New("snapshot reviewers require an initialized dispatch grant, private runtime, and approved Git")
+	}
 	if !validTeamArtifactAdmissionGrant(grant) {
 		return CoordinatorGrant{}, errors.New("team artifact admission requires an initialized mission with delegated Git verification")
 	}
@@ -381,6 +394,7 @@ func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason stri
 		"integration_acceptance_delegated": grant.Active && grant.AllowIntegrationAccept,
 		"integration_recipe_sha256":        grant.IntegrationRecipeSHA256,
 		"reviewer_interruption_delegated":  grant.Active && grant.AllowReviewerInterrupt,
+		"snapshot_reviewer_delegated":      grant.Active && grant.SnapshotReviewerProfile != "",
 		"writable_worker_delegated":        grant.Active && grant.WritableCodexProfile != "" && grant.CodexExecutable != "",
 		"writer_interruption_delegated":    grant.Active && grant.AllowWriterInterrupt,
 	})

@@ -11,6 +11,7 @@ type DirectiveTaskContext struct {
 	Objective        string                   `json:"objective"`
 	RequiredGate     string                   `json:"required_gate"`
 	AgentDefinition  *AgentDefinition         `json:"agent_definition,omitempty"`
+	SnapshotRevision string                   `json:"snapshot_revision,omitempty"`
 	ReviewRepair     *ReviewRepairContext     `json:"review_repair,omitempty"`
 	Artifact         *committedArtifactPolicy `json:"committed_artifact_policy,omitempty"`
 	Prerequisites    []DirectivePrerequisite  `json:"prerequisites,omitempty"`
@@ -50,6 +51,16 @@ func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, 
 		return task, err
 	}
 	task.AgentDefinition = definition
+	err = tx.QueryRow(`SELECT w.base_revision FROM workspace_native_reviewers r
+		JOIN workspaces w ON w.id=r.workspace_id JOIN assignments a ON a.id=r.assignment_id
+		WHERE a.task_id=? AND a.generation=? AND a.state IN ('CLAIMED','ACTIVE','HANDOFF')`,
+		taskID, generation).Scan(&task.SnapshotRevision)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return task, err
+	}
+	if task.SnapshotRevision != "" && !reviewRevisionPattern.MatchString(task.SnapshotRevision) {
+		return task, errors.New("assignment snapshot has an invalid revision")
+	}
 	if task.RequiredGate == IndependentReviewGate && generation > 1 {
 		task.ReviewRepair, err = readReviewRepairContext(tx, taskID, generation)
 		if err != nil {

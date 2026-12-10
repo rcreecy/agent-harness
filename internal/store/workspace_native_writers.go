@@ -23,6 +23,10 @@ func (s *Store) WorkspaceWriterObligation(w Workspace) (bool, error) {
 }
 
 func carryUnassignedWorkspaceTaskVersion(tx *sql.Tx, task string, previous int) error {
+	if _, err := tx.Exec(`UPDATE workspace_native_reviewers SET task_version=?
+		WHERE task_id=? AND task_version=? AND assignment_id IS NULL`, previous+1, task, previous); err != nil {
+		return err
+	}
 	_, err := tx.Exec(`UPDATE workspace_native_writers SET task_version=?
 		WHERE task_id=? AND task_version=? AND assignment_id IS NULL`, previous+1, task, previous)
 	return err
@@ -169,7 +173,7 @@ func attachWorkspaceAssignment(tx *sql.Tx, grant *CoordinatorGrant, assignment c
 
 // A writer reservation pins its task and version before a native session may
 // exist. Both the route snapshot and the eventual transactional claim use it.
-const workspaceRouteForTask = `(NOT EXISTS(SELECT 1 FROM workspace_native_writers ww WHERE ww.reservation_id=p.id)
+const workspaceRouteForTask = snapshotReviewerRoute + ` AND (NOT EXISTS(SELECT 1 FROM workspace_native_writers ww WHERE ww.reservation_id=p.id)
 	OR EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN workspaces w ON w.id=ww.workspace_id
 		WHERE ww.reservation_id=p.id AND ww.task_id=t.id AND ww.task_version=t.version AND ww.assignment_id IS NULL AND w.state='READY'))`
 

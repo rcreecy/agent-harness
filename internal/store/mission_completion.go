@@ -67,6 +67,14 @@ func missionCompletionBlockers(tx *sql.Tx, projectID, missionID string) (map[str
 	if retirements != 0 {
 		blockers["unresolved_writer_retirements"] = retirements
 	}
+	var snapshotReviewers int
+	if err := tx.QueryRow(`SELECT count(*) FROM workspace_native_reviewers r JOIN native_worker_provisions p ON p.id=r.reservation_id
+		WHERE p.project_id=? AND p.mission_id=? AND p.state<>'FAILED_DEFINITE' AND r.archived=0`, projectID, missionID).Scan(&snapshotReviewers); err != nil {
+		return nil, err
+	}
+	if snapshotReviewers != 0 {
+		blockers["unarchived_snapshot_reviewers"] = snapshotReviewers
+	}
 	var integrations int
 	if err := tx.QueryRow(`SELECT count(*) FROM integration_candidates WHERE project_id=? AND mission_id=? AND state IN ('PENDING','PROMOTING')`,
 		projectID, missionID).Scan(&integrations); err != nil {

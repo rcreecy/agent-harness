@@ -92,12 +92,15 @@ func (t pausedThreadMetadata) isIdlePersistentThread() bool {
 }
 
 func provisionPausedThread(ctx context.Context, client *rpcClient, workspace, profile string) ProvisionResult {
+	return provisionPausedThreadWithPolicy(ctx, client, workspace, profile, profile != "")
+}
+
+func provisionPausedThreadWithPolicy(ctx context.Context, client *rpcClient, workspace, profile string, writable bool) ProvisionResult {
 	home, err := client.initialize()
 	if err != nil {
 		return ProvisionResult{State: Unknown, Reason: "initialization_unavailable"}
 	}
-	writable := profile != ""
-	if writable {
+	if profile != "" {
 		if !cleanLocalPath(home) || !sameLocalPath(filepath.Clean(home), profile) {
 			return ProvisionResult{State: Mismatch, Reason: "workspace_write_profile_mismatch"}
 		}

@@ -853,3 +853,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 ### Standalone pinned revision snapshot
 
 - GIT-07 added a durable Windows revision snapshot strategy. It recovers exact workspace identity and bytes, and tracks uncertain creation or unpreserved contents. Operator retirement rechecks local Git object availability and directory absence. Native reviewer-session binding and automated maintenance remain open. [GIT-07](WORKSPACE-RECONCILIATION.md#git-07--durable-revision-snapshot-lifecycle)
+
+### Native reviewer bound to a pinned revision snapshot
+
+- An explicit private runtime grant binds a read-only reviewer to the prepared snapshot and exact task version. Dispatch and definite retry verify Git bytes and native policy. Hand-off context records the pinned revision. The independent approval path checks the exact submitted report and rechecks the snapshot even when primary HEAD has moved. Archive fences mission completion and filesystem cleanup until observed.
+- NC-97 used the installed anonymous App Server to reject the primary checkout and a modified snapshot, queue once after exact restoration, and physically retire a separate snapshot after archive. The SQLite fixture exercised acceptance and a restart during archive bookkeeping. No live model turn or human approval occurred. A lost provisioning identity retains custody. Productive signed-in review, automatic cleanup and the connected Desktop workflow remain open. [NC-97](WORKSPACE-RECONCILIATION.md#nc-97--native-reviewer-routing-and-snapshot-archive)

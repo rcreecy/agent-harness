@@ -1024,14 +1024,14 @@ func taskCanaryAssignment(m Manifest) core.Assignment {
 }
 
 func Reconcile(m Manifest, codexPath string, limit int, confirm bool) (map[string]any, error) {
-	return reconcileWithQueueForMissionTask(m, "", "", 0, 0, codexPath, limit, confirm, true, nil, nativequeue.Queue, nil, "", "")
+	return reconcileWithQueueForMissionTask(m, "", "", 0, 0, codexPath, limit, confirm, true, nil, nativequeue.Queue, nil, "", "", nil)
 }
 
 func reconcileWithQueue(m Manifest, codexPath string, limit int, confirm bool, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
-	return reconcileWithQueueForMissionTask(m, "", "", 0, 0, codexPath, limit, confirm, false, nil, queue, nil, "", "")
+	return reconcileWithQueueForMissionTask(m, "", "", 0, 0, codexPath, limit, confirm, false, nil, queue, nil, "", "", nil)
 }
 
-func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID string, selectedVersion, dispatchEpoch int, codexPath string, limit int, confirm, requireNativeID bool, grant *store.CoordinatorGrant, queue func(context.Context, string, string, string) (nativequeue.Result, error), continuationDB *store.Store, continuationRequest, selectedSession string) (map[string]any, error) {
+func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID string, selectedVersion, dispatchEpoch int, codexPath string, limit int, confirm, requireNativeID bool, grant *store.CoordinatorGrant, queue func(context.Context, string, string, string) (nativequeue.Result, error), continuationDB *store.Store, continuationRequest, selectedSession string, verifySnapshot func(store.Workspace) error) (map[string]any, error) {
 	if !confirm {
 		return nil, errors.New("explicit confirmation is required")
 	}
@@ -1142,7 +1142,7 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 					return err
 				}
 				inspect := func(ctx context.Context, _, _, thread string) (nativecontrol.Inspection, error) {
-					return inspectDelegatedDispatchTarget(ctx, db, m, *grant, thread)
+					return inspectDelegatedDispatchTarget(ctx, db, m, *grant, thread, verifySnapshot)
 				}
 				checked, err := selectNativeDispatchTarget(grant.NativeSocket, m.ProjectRoot, pool, inspect)
 				if err != nil {
@@ -1240,32 +1240,36 @@ func dispatchCoordinator(db *store.Store, m Manifest) (string, error) {
 // decision selects a READY successor, performs one bounded native dispatch.
 // Unknown delivery is returned to the operator; it is never retried here.
 func ContinueMission(m Manifest, missionID, requestID, codexPath string, confirm bool) (map[string]any, error) {
-	return continueMission(m, missionID, requestID, codexPath, confirm, nil, nativequeue.Queue, false)
+	return continueMission(m, missionID, requestID, codexPath, confirm, nil, nativequeue.Queue, false, nil)
 }
 
 func ContinueDelegatedMission(m Manifest, grant store.CoordinatorGrant, requestID string) (map[string]any, error) {
+	return ContinueDelegatedMissionWithSnapshotVerifier(m, grant, requestID, nil)
+}
+
+func ContinueDelegatedMissionWithSnapshotVerifier(m Manifest, grant store.CoordinatorGrant, requestID string, verifySnapshot func(store.Workspace) error) (map[string]any, error) {
 	queue := nativequeue.Queue
 	if grant.NativeSocket != "" {
 		queue = func(ctx context.Context, codexPath, thread, message string) (nativequeue.Result, error) {
 			return nativequeue.QueueAtSocket(ctx, codexPath, thread, message, grant.NativeSocket)
 		}
 	}
-	return continueDelegatedMissionWithSlot(m, grant, requestID, queue, false)
+	return continueDelegatedMissionWithSlot(m, grant, requestID, queue, false, verifySnapshot)
 }
 
 func continueDelegatedMission(m Manifest, grant store.CoordinatorGrant, requestID string, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
-	return continueDelegatedMissionWithSlot(m, grant, requestID, queue, false)
+	return continueDelegatedMissionWithSlot(m, grant, requestID, queue, false, nil)
 }
 
-func continueDelegatedMissionWithSlot(m Manifest, grant store.CoordinatorGrant, requestID string, queue func(context.Context, string, string, string) (nativequeue.Result, error), batchSlot bool) (map[string]any, error) {
+func continueDelegatedMissionWithSlot(m Manifest, grant store.CoordinatorGrant, requestID string, queue func(context.Context, string, string, string) (nativequeue.Result, error), batchSlot bool, verifySnapshot func(store.Workspace) error) (map[string]any, error) {
 	if m.ProjectID != grant.ProjectID || m.CoordinatorSession != grant.SessionID ||
 		!m.CanaryVerified || !m.TaskCanaryVerified || m.NativeDelivery != "PASS" || m.Scheduler != "PASS" {
 		return nil, errors.New("delegated dispatch requires the bound coordinator and verified native activation")
 	}
-	return continueMission(m, grant.MissionID, requestID, grant.CodexExecutable, true, &grant, queue, batchSlot)
+	return continueMission(m, grant.MissionID, requestID, grant.CodexExecutable, true, &grant, queue, batchSlot, verifySnapshot)
 }
 
-func continueMission(m Manifest, missionID, requestID, codexPath string, confirm bool, grant *store.CoordinatorGrant, queue func(context.Context, string, string, string) (nativequeue.Result, error), batchSlot bool) (map[string]any, error) {
+func continueMission(m Manifest, missionID, requestID, codexPath string, confirm bool, grant *store.CoordinatorGrant, queue func(context.Context, string, string, string) (nativequeue.Result, error), batchSlot bool, verifySnapshot func(store.Workspace) error) (map[string]any, error) {
 	if !confirm {
 		return nil, errors.New("explicit confirmation is required")
 	}
@@ -1308,13 +1312,13 @@ func continueMission(m Manifest, missionID, requestID, codexPath string, confirm
 		if owned != batchSlot {
 			return errors.New("capacity slot IDs are reserved to the owning batch")
 		}
-		result, err = continueMissionLocked(db, m, missionID, requestID, codexPath, grant, queue)
+		result, err = continueMissionLocked(db, m, missionID, requestID, codexPath, grant, queue, verifySnapshot)
 		return err
 	})
 	return result, err
 }
 
-func continueMissionLocked(db *store.Store, m Manifest, missionID, requestID, codexPath string, grant *store.CoordinatorGrant, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
+func continueMissionLocked(db *store.Store, m Manifest, missionID, requestID, codexPath string, grant *store.CoordinatorGrant, queue func(context.Context, string, string, string) (nativequeue.Result, error), verifySnapshot func(store.Workspace) error) (map[string]any, error) {
 	coordinatorSession, err := dispatchCoordinator(db, m)
 	if err != nil {
 		return nil, err
@@ -1323,7 +1327,7 @@ func continueMissionLocked(db *store.Store, m Manifest, missionID, requestID, co
 	if grant == nil {
 		decision, err = db.ContinueNativeMission(m.ProjectID, missionID, requestID, coordinatorSession)
 	} else if grant.NativeSocket != "" {
-		decision, err = continueWithNativeRoutes(db, m, *grant, requestID)
+		decision, err = continueWithNativeRoutes(db, m, *grant, requestID, verifySnapshot)
 	} else {
 		decision, err = db.ContinueDelegatedNativeMission(*grant, requestID)
 	}
@@ -1362,7 +1366,7 @@ func continueMissionLocked(db *store.Store, m Manifest, missionID, requestID, co
 		}
 	}
 	target, _ := decision["target_session"].(string)
-	dispatch, err := reconcileWithQueueForMissionTask(m, missionID, taskID, taskVersion, dispatchEpoch, codexPath, 1, true, true, grant, queue, db, requestID, target)
+	dispatch, err := reconcileWithQueueForMissionTask(m, missionID, taskID, taskVersion, dispatchEpoch, codexPath, 1, true, true, grant, queue, db, requestID, target, verifySnapshot)
 	if err != nil {
 		return nil, err
 	}

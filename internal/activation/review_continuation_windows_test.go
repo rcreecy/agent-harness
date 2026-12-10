@@ -172,7 +172,7 @@ func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, g
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := continueDelegatedMissionWithSlot(current.Manifest, grant, batchReservation.NextSlot(), nil, true); err == nil {
+	if _, err := continueDelegatedMissionWithSlot(current.Manifest, grant, batchReservation.NextSlot(), nil, true, nil); err == nil {
 		t.Fatal("stale activation snapshot authorized capacity dispatch")
 	}
 	if err := writeManifest(manifestPath, current.Manifest); err != nil {

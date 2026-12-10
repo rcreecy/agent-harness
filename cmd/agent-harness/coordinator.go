@@ -33,6 +33,7 @@ func runCoordinator() error {
 	dispatchCodex := f.String("dispatch-codex", "", "explicitly delegate native dispatch via this approved absolute Codex executable")
 	workerSocket := f.String("worker-socket", "", "explicitly authorize read-only reviewer provisioning via this local runtime socket")
 	writableProfile := f.String("writable-worker-profile", "", "delegate one MXC implementation worker using this private Codex profile")
+	snapshotProfile := f.String("snapshot-reviewer-profile", "", "delegate exact revision snapshot reviewers in this private Codex profile")
 	workspaceWriters := f.Bool("workspace-writers", false, "delegate isolated managed worktree writers instead of a primary checkout writer")
 	workspacePool := f.String("workspace-pool", "", "delegate worktree preparation in this approved existing pool")
 	workspaceBase := f.String("workspace-base", "", "pin the exact commit for delegated worktree preparation")
@@ -60,6 +61,11 @@ func runCoordinator() error {
 	}
 	if (*integrationRecipePath != "" || *integrationRecipeCustody) && operation != "enable" {
 		return errors.New("integration recipe delegation requires coordinator enable")
+	}
+	if *snapshotProfile != "" && (operation != "enable" || *mission == "" || *workerSocket == "" || *dispatchCodex == "" ||
+		*artifactGit == "" || *recoverWriterProfile != "" || (*cleanupWorkspaces && !*workspaceWriters) ||
+		(*writableProfile != "" && *writableProfile != *snapshotProfile)) {
+		return errors.New("snapshot reviewer delegation requires an existing mission, private worker runtime, dispatch and approved Git")
 	}
 	if *teamArtifacts && (operation != "enable" || *mission == "" || *artifactGit == "" || *recoverWriterProfile != "" ||
 		(*cleanupWorkspaces && !*workspaceWriters)) {
@@ -175,6 +181,11 @@ func runCoordinator() error {
 				return err
 			}
 		}
+		if *snapshotProfile != "" {
+			if err := activation.ValidateWritableWorkspace(binding.Manifest, *snapshotProfile); err != nil {
+				return err
+			}
+		}
 		if *workspacePool != "" {
 			if err := checkCoordinatorWorktreePool(binding.Manifest, *workspacePool, *writableProfile, *workerSocket); err != nil {
 				return err
@@ -208,6 +219,16 @@ func runCoordinator() error {
 				WorkspacePrepareRoot: *workspacePool, WorkspacePrepareBase: *workspaceBase,
 				AllowUnusedWorktreeCleanup: *cleanupUnusedWorktrees,
 				AllowTeamArtifactAdmission: *teamArtifacts,
+				SnapshotReviewerProfile:    *snapshotProfile,
+			}, *expected)
+		} else if *snapshotProfile != "" {
+			grant, err = db.IssueCoordinatorSnapshotReviewerGrant(store.CoordinatorGrant{
+				ProjectID: project, MissionID: *mission, SessionID: session, MaxConcurrency: *ceiling,
+				CodexExecutable: *dispatchCodex, NativeSocket: *workerSocket, ArtifactGitExecutable: *artifactGit,
+				SnapshotReviewerProfile: *snapshotProfile, AllowReviewerInterrupt: *interruptReviewer,
+				AllowObjectiveAmendment: *amendObjective, AllowTeamArtifactAdmission: *teamArtifacts,
+				IntegrationTarget: *integrationTarget, AllowIntegrationAccept: *integrationAccept,
+				IntegrationRecipePath: *integrationRecipePath, IntegrationRecipeSHA256: recipeDigest,
 			}, *expected)
 		} else if *cleanupWorkspaces {
 			grant, err = db.IssueCoordinatorWorkspaceCleanupGrant(project, *mission, session, *expected, *artifactGit)
@@ -419,6 +440,10 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			}
 		}
 	}
+	var verifySnapshot func(store.Workspace) error
+	if grant.SnapshotReviewerProfile != "" {
+		verifySnapshot = snapshotRevisionVerifier(binding.Manifest.ProjectRoot, grant.ArtifactGitExecutable)
+	}
 	if grant.CodexExecutable != "" {
 		server.DispatchMission = func(requestID string) (map[string]any, error) {
 			current, err := activation.BindCoordinator(root)
@@ -428,7 +453,7 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			if current.Database != binding.Database {
 				return nil, errors.New("coordinator database binding changed")
 			}
-			return activation.ContinueDelegatedMission(current.Manifest, grant, requestID)
+			return activation.ContinueDelegatedMissionWithSnapshotVerifier(current.Manifest, grant, requestID, verifySnapshot)
 		}
 	}
 	if grant.CodexExecutable != "" && grant.WorkspaceWriters {
@@ -436,16 +461,16 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
 				return store.MissionDispatchBatch{}, err
 			}
-			return activation.FillApprovedReviewCapacity(binding, grant, evidenceID)
+			return activation.FillApprovedReviewCapacity(binding, grant, evidenceID, verifySnapshot)
 		}
 		server.FillCapacity = func(requestID string, limit int) (store.MissionDispatchBatch, error) {
-			return activation.FillDelegatedCapacity(binding, grant, requestID, limit)
+			return activation.FillDelegatedCapacity(binding, grant, requestID, limit, verifySnapshot)
 		}
 		server.FillAcceptedCapacity = func(evidenceID string, limit int) (store.MissionDispatchBatch, error) {
 			if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
 				return store.MissionDispatchBatch{}, err
 			}
-			return activation.FillAcceptedArtifactCapacity(binding, grant, evidenceID, limit)
+			return activation.FillAcceptedArtifactCapacity(binding, grant, evidenceID, limit, verifySnapshot)
 		}
 	}
 	if grant.NativeSocket != "" {
@@ -513,7 +538,15 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 				server.InterruptReviewer = func(reservationID, turnID, requestID string) (store.NativeInterruptAttempt, error) {
 					return db.CoordinatorInterruptReviewer(grant, reservationID, turnID, requestID, checkEnrollment,
 						func(socket, thread, turn string) (nativecontrol.InterruptResult, error) {
-							return nativecontrol.InterruptTurn(context.Background(), socket, binding.Manifest.ProjectRoot, thread, turn)
+							workspace := binding.Manifest.ProjectRoot
+							snapshot, found, err := db.NativeReviewerWorkspace(grant, thread)
+							if err != nil || (found && activation.ValidateSnapshotReviewerRoute(binding.Manifest, snapshot.Workspace, snapshot.Profile) != nil) {
+								return nativecontrol.InterruptResult{State: nativecontrol.Mismatch, Reason: "snapshot_reviewer_binding_unconfirmed", ThreadID: thread, TurnID: turn}, nil
+							}
+							if found {
+								workspace = snapshot.Workspace.Directory
+							}
+							return nativecontrol.InterruptTurn(context.Background(), socket, workspace, thread, turn)
 						})
 				}
 			}
@@ -555,7 +588,7 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 				if current.Database != binding.Database {
 					return nil, errors.New("coordinator database binding changed")
 				}
-				return activation.RetryDelegatedDirective(current.Manifest, grant, outboxID, requestID)
+				return activation.RetryDelegatedDirectiveWithSnapshotVerifier(current.Manifest, grant, outboxID, requestID, verifySnapshot)
 			}
 		}
 		server.InspectWorker = func(reservationID string) (any, error) {
@@ -578,6 +611,17 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		}
 	}
 	if grant.NativeSocket != "" && !grant.WriterArchiveRecoveryOnly() {
+		if grant.SnapshotReviewerProfile != "" {
+			server.ProvisionSnapshotReviewer = func(request, workspace, task string, version int) (store.NativeWorkerReservation, error) {
+				if !workspaceIDPattern.MatchString(workspace) {
+					return store.NativeWorkerReservation{}, errors.New("reviewer provisioning requires an exact workspace UUID")
+				}
+				if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+					return store.NativeWorkerReservation{}, err
+				}
+				return activation.ProvisionDelegatedSnapshotReviewer(binding, grant, request, workspace, task, version, verifySnapshot)
+			}
+		}
 		server.RetireReviewer = func(reservationID string) (any, error) {
 			current, err := activation.BindCoordinator(root)
 			if err != nil {
@@ -585,6 +629,11 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			}
 			if current.Database != binding.Database {
 				return nil, errors.New("coordinator database binding changed")
+			}
+			if grant.SnapshotReviewerProfile != "" {
+				if item, _, err := db.CoordinatorNativeWorker(grant, reservationID); err != nil || item.WorkspaceID != "" {
+					return activation.ArchiveDelegatedSnapshotReviewer(current, grant, reservationID)
+				}
 			}
 			return activation.RetireDelegatedReviewer(current, grant, reservationID)
 		}

@@ -43,6 +43,7 @@ const productiveTaskReadyFile = "AGENT_HARNESS_PRODUCTIVE_MCP_READY_FILE"
 const productiveTaskArtifactGit = "AGENT_HARNESS_PRODUCTIVE_MCP_ARTIFACT_GIT"
 const productiveTaskRecovery = "AGENT_HARNESS_PRODUCTIVE_MCP_RECOVERY"
 const productiveTaskWriter = "AGENT_HARNESS_PRODUCTIVE_MCP_WRITER"
+const snapshotReviewerPolicyProbe = "AGENT_HARNESS_SNAPSHOT_REVIEWER_POLICY_PROBE"
 
 // TestProductiveHarnessTask requires separate authorization for one reviewer
 // turn and trust for its one disposable generated project MCP registration.
@@ -65,6 +66,9 @@ func TestProductiveHarnessTask(t *testing.T) {
 	approvalTrial := trialSetting != ""
 	directTrial := trialSetting == "direct"
 	writerTrial := productiveTaskWriterEnabled()
+	if os.Getenv(snapshotReviewerPolicyProbe) == "1" && (preflight != "anonymous" || os.Getenv(productiveTaskRecovery) != "workspace-writers") {
+		t.Fatal("snapshot reviewer policy probe requires the isolated anonymous managed workspace fixture")
+	}
 	if writerTrial && (approvalTrial || preflight != "" || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("productive writer test requires a signed-in isolated profile and artifact Git")
 	}
@@ -114,6 +118,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			productiveTaskReadyFile+"="+os.Getenv(productiveTaskReadyFile),
 			productiveTaskArtifactGit+"="+os.Getenv(productiveTaskArtifactGit),
 			productiveTaskRecovery+"="+os.Getenv(productiveTaskRecovery),
+			snapshotReviewerPolicyProbe+"="+os.Getenv(snapshotReviewerPolicyProbe),
 			"AGENT_HARNESS_MXC_RETIREMENT_PROBE="+os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE"),
 			"AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE="+os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE"),
 			"AGENT_HARNESS_MXC_CAPTURE_REPLACEMENT_PROBE="+os.Getenv("AGENT_HARNESS_MXC_CAPTURE_REPLACEMENT_PROBE"),
@@ -380,6 +385,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		return
 	}
 	if os.Getenv(productiveTaskRecovery) == "workspace-writers" {
+		if os.Getenv(snapshotReviewerPolicyProbe) == "1" {
+			checkNativeSnapshotReviewerPolicy(t, ctx, harness, artifactGit, binding, grant, control, profile, artifactRevision)
+			return
+		}
 		if os.Getenv("AGENT_HARNESS_REVIEW_CONTINUATION_PROBE") == "1" {
 			checkNativeReviewContinuation(t, ctx, harness, artifactGit, binding, grant, control, artifactRevision, false)
 			return

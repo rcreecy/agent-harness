@@ -32,6 +32,22 @@ type ReviewAttestation struct {
 var reviewRevisionPattern = regexp.MustCompile("^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 var reviewDigestPattern = regexp.MustCompile("^[0-9a-f]{64}$")
 
+func (s *Store) ReviewHandoffSnapshot(projectID, taskID string, version int) (Workspace, bool, error) {
+	var id string
+	err := s.db.QueryRow(`SELECT r.workspace_id FROM workspace_native_reviewers r
+		JOIN assignments a ON a.id=r.assignment_id JOIN tasks t ON t.id=a.task_id AND t.generation=a.generation
+		JOIN missions m ON m.id=t.mission_id WHERE t.id=? AND t.version=? AND a.state='HANDOFF' AND m.project_id=?`,
+		taskID, version, projectID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Workspace{}, false, nil
+	}
+	if err != nil {
+		return Workspace{}, false, err
+	}
+	w, err := s.Workspace(projectID, id)
+	return w, err == nil, err
+}
+
 // recordReviewAttestation validates and records the operator claim inside the
 // acceptance transaction and returns the raw lowercase artifact SHA-256. The
 // caller must verify authorization and the current assignment's generation,
@@ -39,6 +55,15 @@ var reviewDigestPattern = regexp.MustCompile("^[0-9a-f]{64}$")
 func recordReviewAttestation(tx *sql.Tx, projectID string, a core.Assignment, evidenceID string, attestation ReviewAttestation, now string) (string, error) {
 	if !reviewRevisionPattern.MatchString(attestation.Revision) {
 		return "", errors.New("review requires an exact lowercase 40- or 64-hex revision")
+	}
+	var snapshotRevision string
+	err := tx.QueryRow(`SELECT w.base_revision FROM workspace_native_reviewers r JOIN workspaces w ON w.id=r.workspace_id
+		WHERE r.assignment_id=?`, a.ID).Scan(&snapshotRevision)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if err == nil && (snapshotRevision != attestation.Revision || !attestation.UseSubmittedArtifact) {
+		return "", errors.New("snapshot review requires its pinned revision and exact submitted report")
 	}
 	if a.Generation < 1 {
 		return "", core.ErrStaleGeneration
@@ -62,7 +87,6 @@ func recordReviewAttestation(tx *sql.Tx, projectID string, a core.Assignment, ev
 
 	var missionID, digest sql.NullString
 	var size int64
-	var err error
 	if attestation.UseSubmittedArtifact {
 		if attestation.ArtifactID != evidenceID {
 			return "", errors.New("submitted review artifact must match the evidence ID")

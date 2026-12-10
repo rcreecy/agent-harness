@@ -17,6 +17,9 @@ func (s *Store) RetireDelegatedReviewerWithLockHeld(grant CoordinatorGrant, work
 		return err
 	}
 	defer tx.Rollback()
+	if _, bound, err := readSnapshotReviewer(tx, worker.ID); err != nil || bound {
+		return errors.New("snapshot reviewer requires exact native archive before retirement")
+	}
 	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
 		return err
 	}

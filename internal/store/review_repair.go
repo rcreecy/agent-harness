@@ -231,6 +231,7 @@ func readReviewRepair(tx *sql.Tx, grant CoordinatorGrant, input ReviewRepairInpu
 			AND NOT EXISTS(SELECT 1 FROM directive_bindings other JOIN assignments oa ON oa.id=other.assignment_id
 				WHERE oa.session_id=s.id AND other.state IN ('PENDING','SUBMITTED_UNKNOWN','DELIVERED_UNKNOWN','UNKNOWN'))
 			AND NOT EXISTS(SELECT 1 FROM workspace_native_writers w WHERE w.reservation_id=?6 OR w.assignment_id=a.id)
+			AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.reservation_id=?6)
 			AND (`+noUnresolvedNativeGoalForRoute+` AND `+noUnresolvedNativeInterruptForRoute+`),
 			EXISTS(SELECT 1 FROM native_task_repairs prior WHERE prior.task_id=a.task_id)
 		FROM native_review_artifacts ar JOIN evidence e ON e.id=ar.evidence_id

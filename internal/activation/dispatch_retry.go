@@ -12,6 +12,10 @@ import (
 // RetryDelegatedDirective consumes at most one retry of the original durable
 // assignment. The adapter must have established that its first send did not run.
 func RetryDelegatedDirective(m Manifest, grant store.CoordinatorGrant, outboxID, requestID string) (map[string]any, error) {
+	return RetryDelegatedDirectiveWithSnapshotVerifier(m, grant, outboxID, requestID, nil)
+}
+
+func RetryDelegatedDirectiveWithSnapshotVerifier(m Manifest, grant store.CoordinatorGrant, outboxID, requestID string, verifySnapshot func(store.Workspace) error) (map[string]any, error) {
 	if grant.NativeSocket == "" || grant.CodexExecutable == "" {
 		return nil, errors.New("directive retry requires a bound native dispatch grant")
 	}
@@ -38,7 +42,7 @@ func RetryDelegatedDirective(m Manifest, grant store.CoordinatorGrant, outboxID,
 		if target.Replayed {
 			return nil
 		}
-		observation, err := inspectDelegatedDispatchTarget(context.Background(), db, m, grant, target.Assignment.SessionID)
+		observation, err := inspectDelegatedDispatchTarget(context.Background(), db, m, grant, target.Assignment.SessionID, verifySnapshot)
 		if err != nil {
 			return err
 		}

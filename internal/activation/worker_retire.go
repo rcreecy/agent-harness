@@ -272,6 +272,9 @@ func retireDelegatedReviewer(binding CoordinatorBinding, grant store.Coordinator
 		if current.Provision.Role != core.RoleReviewer {
 			return errors.New("retirement is available only for a delegated reviewer")
 		}
+		if current.Provision.WorkspaceID != "" {
+			return errors.New("snapshot reviewer requires exact native archive before retirement")
+		}
 		if current.Enrollment == core.SessionRetired {
 			result = current
 			return nil
