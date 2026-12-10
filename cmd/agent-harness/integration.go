@@ -675,6 +675,11 @@ func holdIntegrationRefs(g committedArtifactGit, c store.IntegrationCandidate, r
 	if !store.IsIntegrationPreparationRef(c.TargetRef) || !workspaceIDPattern.MatchString(c.ID) || !artifactGitOID.MatchString(c.Revision) {
 		return errors.New("invalid integration ref verification identity")
 	}
+	return holdVerifiedGitRefs(g, []string{c.TargetRef, c.Ref()}, c.Revision, run)
+}
+
+// Callers validate the exact ref names and revision before preparing the transaction.
+func holdVerifiedGitRefs(g committedArtifactGit, refs []string, revision string, run func(func() error) error) error {
 	args, err := g.scopedGitArgs(g.root, "", "-")
 	if err != nil {
 		return err
@@ -704,15 +709,19 @@ func holdIntegrationRefs(g committedArtifactGit, c store.IntegrationCandidate, r
 	}()
 	readback := bufio.NewScanner(out)
 	readback.Buffer(make([]byte, 256), 1024)
-	commands := "start\noption no-deref\nverify " + c.TargetRef + " " + c.Revision + "\noption no-deref\nverify " + c.Ref() + " " + c.Revision + "\nprepare\n"
+	commands := "start\n"
+	for _, ref := range refs {
+		commands += "option no-deref\nverify " + ref + " " + revision + "\n"
+	}
+	commands += "prepare\n"
 	if _, err := io.WriteString(in, commands); err != nil || !readback.Scan() || readback.Text() != "start: ok" ||
 		!readback.Scan() || readback.Text() != "prepare: ok" {
-		return errors.New("could not lock the exact promoted branch and candidate refs for acceptance")
+		return errors.New("could not lock the exact Git refs for verification")
 	}
 	prepared := time.Now()
 	runErr := run(func() error {
 		if ctx.Err() != nil || time.Since(prepared) >= 5*time.Second {
-			return errors.New("integration ref verification exceeded the bounded acceptance window")
+			return errors.New("Git ref verification exceeded its bounded window")
 		}
 		return nil
 	})
@@ -722,7 +731,7 @@ func holdIntegrationRefs(g committedArtifactGit, c store.IntegrationCandidate, r
 	waitErr := cmd.Wait()
 	finished = true
 	if writeErr != nil || waitErr != nil || !aborted {
-		return errors.Join(runErr, errors.New("integration ref verification lock release was unconfirmed; read back acceptance before retry"))
+		return errors.Join(runErr, errors.New("Git ref verification lock release was unconfirmed; reconcile before retry"))
 	}
 	return runErr
 }

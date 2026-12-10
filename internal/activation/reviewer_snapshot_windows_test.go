@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -130,6 +131,146 @@ func checkCaptureSnapshotReview(t *testing.T, ctx context.Context, harness, git 
 		t.Fatalf("exact capture provenance missing from reviewer context: %+v, %v", observed, err)
 	}
 	t.Logf("coordinator used preserved writer fixture capture %s to prepare snapshot %s and queue reviewer %s to %s. Observed exact SHA-256 %s in the snapshot and assignment context.", capture.Revision, snapshot.ID, reviewer.NativeSessionID, queue, capture.SHA256)
+	checkAcceptedSnapshotCleanup(t, ctx, harness, git, binding, db, grant, control, snapshot, reviewer, generic, assignment, outbox, queue, func(drift bool) {
+		if drift {
+			ref(source.BaseRevision, capture.Revision)
+			return
+		}
+		ref(capture.Revision, source.BaseRevision)
+	})
+}
+
+func checkAcceptedSnapshotCleanup(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, db *store.Store,
+	grant store.CoordinatorGrant, control *productiveTaskObserver, snapshot store.Workspace, reviewer, attester store.NativeWorkerReservation,
+	assignment core.Assignment, outbox, queue string, driftSource func(bool),
+) {
+	t.Helper()
+	cleanup := "coordinator_workspace_cleanup"
+	args := map[string]any{"workspace_id": snapshot.ID, "expected_version": snapshot.Version}
+	var result store.Workspace
+	if err := callProductiveCoordinator(ctx, control, cleanup, args, &result); err == nil {
+		t.Fatal("snapshot cleanup accepted a live unapproved reviewer")
+	}
+	// This anonymous runtime cannot run inference. An inert Goal turn makes
+	// native terminal and archive readback independently observable.
+	var goal struct{ Goal struct{ Status string } }
+	if err := control.call(ctx, "thread/goal/set", map[string]string{"threadId": reviewer.NativeSessionID, "status": "active"}, &goal); err != nil || goal.Goal.Status != "active" {
+		t.Fatalf("inert review turn unavailable: %+v, %v", goal, err)
+	}
+	var active WorkerStatus
+	for range 6 {
+		if err := callProductiveCoordinator(ctx, control, "coordinator_worker_status", map[string]string{"reservation_id": reviewer.ID}, &active); err != nil {
+			t.Fatal(err)
+		}
+		if active.Observation != nil && active.Observation.Turn != nil && active.Observation.Turn.Status == "inProgress" {
+			break
+		}
+	}
+	if active.Observation == nil || active.Observation.Turn == nil || active.Observation.Turn.Status != "inProgress" {
+		t.Fatal("inert reviewer exact turn was not observed")
+	}
+	if err := control.call(ctx, "thread/goal/set", map[string]string{"threadId": reviewer.NativeSessionID, "status": "paused"}, &goal); err != nil || goal.Goal.Status != "paused" {
+		t.Fatalf("inert review Goal did not pause: %+v, %v", goal, err)
+	}
+	var stopped store.NativeInterruptAttempt
+	if err := callProductiveCoordinator(ctx, control, "coordinator_interrupt_reviewer", map[string]string{
+		"reservation_id": reviewer.ID, "turn_id": active.Observation.Turn.ID, "request_id": "snapshot-cleanup-review-interrupt",
+	}, &stopped); err != nil || stopped.State != "OBSERVED" || stopped.Observation == nil || stopped.Observation.TurnStatus != "interrupted" {
+		t.Fatalf("inert reviewer was not interrupted: %+v, %v", stopped, err)
+	}
+	const body = "Disposable fixture review of the preserved snapshot."
+	handoff, err := db.CompleteNativeHandoff(store.NativeHandoff{ProjectID: grant.ProjectID, Assignment: assignment,
+		OutboxID: outbox, QueueID: queue, Receipt: "sha256:fixture", Payload: "Synthetic review handoff for cleanup test",
+		Kind: store.IndependentReviewGate, Outcome: "PASS", ReviewText: body})
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidenceID := handoff["evidence_id"]
+	report, err := db.CoordinatorNativeReviewArtifact(grant, assignment.TaskID, evidenceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	approve := exec.CommandContext(ctx, harness, "task", "approve-review", "--project-root", binding.Manifest.ProjectRoot, "--task", assignment.TaskID,
+		"--expected-version", fmt.Sprint(report.Version), "--evidence", evidenceID, "--reviewer", attester.NativeSessionID, "--revision", snapshot.BaseRevision,
+		"--git", git, "--review-sha256", report.SHA256, "--submitted-artifact", "--explanation", "Disposable fixture approval", "--confirm")
+	if output, err := approve.CombinedOutput(); err != nil {
+		t.Fatalf("fixture operator could not accept the exact snapshot review: %s, %v", output, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, cleanup, args, &result); err == nil {
+		t.Fatal("accepted review bypassed native archive custody")
+	}
+	var archived WorkerStatus
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", map[string]string{"reservation_id": reviewer.ID}, &archived); err != nil ||
+		archived.Execution != "OBSERVED_ARCHIVED" {
+		t.Fatalf("exact completed reviewer archive was unconfirmed: %s, %v", store.Marshal(archived), err)
+	}
+	driftSource(true)
+	if err := callProductiveCoordinator(ctx, control, cleanup, args, &result); err == nil {
+		t.Fatal("snapshot cleanup accepted a moved preservation ref")
+	}
+	if current, err := db.Workspace(grant.ProjectID, snapshot.ID); err != nil || current != snapshot {
+		t.Fatalf("failed preservation check spent a cleanup attempt: %+v, %v", current, err)
+	}
+	driftSource(false)
+	inject, err := sql.Open("sqlite", binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inject.Close()
+	if _, err := inject.Exec(`CREATE TRIGGER snapshot_fixture_fail_cleanup BEFORE UPDATE OF state ON workspaces
+		WHEN OLD.strategy='READ_ONLY_SNAPSHOT' AND NEW.state='REMOVED' BEGIN SELECT RAISE(ABORT,'fixture cleanup readback failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	passArgs := map[string]any{"request_id": "cleanup-accepted-snapshot", "limit": 1}
+	var pass struct {
+		Workspaces []struct {
+			ID    string `json:"workspace_id"`
+			State string `json:"state"`
+		}
+	}
+	const passTool = "coordinator_workspace_cleanup_pass"
+	if err := callProductiveCoordinator(ctx, control, passTool, passArgs, &pass); err != nil || len(pass.Workspaces) != 1 ||
+		pass.Workspaces[0].ID != snapshot.ID || pass.Workspaces[0].State != "UNCONFIRMED" {
+		t.Fatalf("cleanup pass did not retain the exact interrupted removal: %+v, %v", pass, err)
+	}
+	if _, err := os.Lstat(snapshot.Directory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("snapshot was not physically removed before interrupted finalization: %v", err)
+	}
+	if _, err := inject.Exec(`DROP TRIGGER snapshot_fixture_fail_cleanup`); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(snapshot.Directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(snapshot.Directory, "unrelated-replacement.txt")
+	if err := os.WriteFile(marker, []byte("unrelated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := callProductiveCoordinator(ctx, control, passTool, passArgs, &pass); err != nil || len(pass.Workspaces) != 1 ||
+		pass.Workspaces[0].ID != snapshot.ID || pass.Workspaces[0].State != "CLEANUP_PENDING" {
+		t.Fatalf("cleanup replay did not preserve the occupied path: %+v, %v", pass, err)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "unrelated" {
+		t.Fatalf("cleanup replay changed the replacement directory: %q, %v", data, err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(snapshot.Directory); err != nil {
+		t.Fatal(err)
+	}
+	if err := callProductiveCoordinator(ctx, control, passTool, passArgs, &pass); err != nil || len(pass.Workspaces) != 1 ||
+		pass.Workspaces[0].ID != snapshot.ID || pass.Workspaces[0].State != "REMOVED" {
+		t.Fatalf("cleanup pass failed to reconcile its exact original snapshot: %+v, %v", pass, err)
+	}
+	cleaned, err := db.Workspace(grant.ProjectID, snapshot.ID)
+	if err != nil || cleaned.State != "REMOVED" || cleaned.Attempts != 1 {
+		t.Fatalf("snapshot cleanup duplicated the physical attempt: %+v, %v", cleaned, err)
+	}
+	if stored, err := db.CoordinatorNativeReviewArtifact(grant, assignment.TaskID, evidenceID); err != nil || stored.Text != body {
+		t.Fatalf("snapshot cleanup lost the retained review: %+v, %v", stored, err)
+	}
+	t.Logf("scoped MCP observed archive of reviewer %s and removed snapshot %s. After an injected finalization failure, replay left a replacement directory untouched and recovered from physical absence in one attempt. Submitted review %s remained readable.", reviewer.NativeSessionID, snapshot.ID, evidenceID)
 }
 
 func checkNativeSnapshotReviewerPolicy(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,

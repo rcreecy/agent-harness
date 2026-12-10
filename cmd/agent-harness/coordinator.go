@@ -44,6 +44,7 @@ func runCoordinator() error {
 	pauseManagedGoal := f.Bool("allow-managed-goal-pause", false, "delegate status-only Goal pause for assigned managed worktree writers")
 	retireManaged := f.Bool("allow-managed-writer-retirement", false, "delegate archive of accepted managed writers with settled delivery in a private runtime under exclusive Harness control")
 	cleanupWorkspaces := f.Bool("allow-workspace-cleanup", false, "delegate preserved-worktree removal under exclusive Harness custody")
+	cleanupSnapshots := f.Bool("allow-snapshot-cleanup", false, "also delegate accepted and archived review snapshot removal under exclusive Harness custody")
 	cleanupUnusedWorktrees := f.Bool("allow-unused-worktree-cleanup", false, "delegate removal of unused worktrees from the pinned preparation pool under exclusive Harness custody")
 	captureWorkspaces := f.Bool("allow-workspace-capture", false, "delegate capture of approved managed writer handoffs under exclusive private runtime custody")
 	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
@@ -76,6 +77,10 @@ func runCoordinator() error {
 	}
 	if *cleanupUnusedWorktrees && (operation != "enable" || !*cleanupWorkspaces || *workspacePool == "") {
 		return errors.New("unused worktree cleanup requires coordinator enable with --allow-workspace-cleanup, --workspace-pool and --workspace-base")
+	}
+	if *cleanupSnapshots && (operation != "enable" || !*cleanupWorkspaces || *mission == "" ||
+		(*workspaceWriters && (*workspacePool == "" || *snapshotProfile == ""))) {
+		return errors.New("snapshot cleanup requires explicit workspace cleanup and an initialized mission with approved custody")
 	}
 	binding, err := activation.BindCoordinator(*root)
 	if err != nil {
@@ -212,6 +217,7 @@ func runCoordinator() error {
 				AllowManagedGoalPause:  *pauseManagedGoal,
 				AllowManagedRetirement: *retireManaged,
 				AllowWorkspaceCleanup:  *cleanupWorkspaces,
+				AllowSnapshotCleanup:   *cleanupSnapshots,
 				AllowWorkspaceCapture:  *captureWorkspaces,
 				IntegrationTarget:      *integrationTarget,
 				AllowIntegrationAccept: *integrationAccept,
@@ -230,6 +236,8 @@ func runCoordinator() error {
 				IntegrationTarget: *integrationTarget, AllowIntegrationAccept: *integrationAccept,
 				IntegrationRecipePath: *integrationRecipePath, IntegrationRecipeSHA256: recipeDigest,
 			}, *expected)
+		} else if *cleanupSnapshots {
+			grant, err = db.IssueCoordinatorSnapshotCleanupGrant(project, *mission, session, *expected, *artifactGit)
 		} else if *cleanupWorkspaces {
 			grant, err = db.IssueCoordinatorWorkspaceCleanupGrant(project, *mission, session, *expected, *artifactGit)
 		} else if *interruptReviewer {
@@ -407,6 +415,12 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			result := map[string]any{"workspace_id": id, "state": w.State, "version": w.Version, "cleanup": outcome, "retry_at": w.RetryAt, "cleanup_attempts": w.Attempts, "reason": w.Reason}
 			if w.Strategy == "READ_ONLY_SNAPSHOT" {
 				result["cleanup_authority"] = "OPERATOR_CONFIRMATION"
+				if snapshotCleanupInPool(binding.Manifest, grant, w) {
+					if proof, err := db.CoordinatorSnapshotCleanupSource(grant, w); err == nil &&
+						checkCoordinatorWorktreePool(binding.Manifest, filepath.Dir(w.Directory), proof.Profile, proof.Socket) == nil {
+						result["cleanup_authority"] = "DELEGATED_SNAPSHOT_CLEANUP"
+					}
+				}
 			}
 			return result, nil
 		}
@@ -670,6 +684,10 @@ func cleanupCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 		}
 		if obligation == "RETENTION_PINNED" {
 			return errors.New("workspace is pinned for retention")
+		}
+		if w.Strategy == "READ_ONLY_SNAPSHOT" {
+			result, err = cleanupCoordinatorSnapshot(db, binding, grant, w, version)
+			return err
 		}
 		unused := capture.Revision == ""
 		authorize := func(expected store.Workspace) error {

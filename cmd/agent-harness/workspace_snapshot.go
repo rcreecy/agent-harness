@@ -7,9 +7,97 @@ import (
 	"time"
 
 	"agent-harness/internal/activation"
+	"agent-harness/internal/core"
 	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/store"
 )
+
+// The caller holds the workspace lock. Keep the first effect and its custody
+// checks under the dispatch fence, with subsequent calls limited to readback.
+func cleanupCoordinatorSnapshot(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant,
+	w store.Workspace, version int,
+) (store.Workspace, error) {
+	m := binding.Manifest
+	pool := filepath.Dir(w.Directory)
+	if !snapshotCleanupInPool(m, grant, w) {
+		return w, errors.New("snapshot cleanup requires its approved pool and installed repository")
+	}
+	g := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: m.ProjectRoot}
+	err := db.WithDispatchLock(func() error {
+		installed, err := activation.BindCoordinator(m.ProjectRoot)
+		if err != nil || installed.Manifest.ProjectRoot != m.ProjectRoot || installed.Manifest.StateRoot != m.StateRoot || installed.Manifest.ArtifactRoot != m.ArtifactRoot {
+			return errors.New("snapshot cleanup installation roots changed")
+		}
+		if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+			return err
+		}
+		current, err := db.Workspace(grant.ProjectID, w.ID)
+		if err != nil || current != w || (w.State != "REMOVED" && w.Version != version) {
+			return core.ErrStaleVersion
+		}
+		proof, err := db.CoordinatorSnapshotCleanupSource(grant, w)
+		if err != nil {
+			return err
+		}
+		if err := checkCoordinatorWorktreePool(m, pool, proof.Profile, proof.Socket); err != nil {
+			return err
+		}
+		return withReadOnlyFileCustody([]string{pool}, func() error {
+			if !safeWorkspaceParent(m, pool) {
+				return errors.New("snapshot cleanup pool changed during custody check")
+			}
+			root, err := os.OpenRoot(pool)
+			if err != nil {
+				return err
+			}
+			defer root.Close()
+			switch w.State {
+			case "REMOVED":
+				if _, err := root.Lstat(w.ID); !errors.Is(err, os.ErrNotExist) {
+					return errors.New("removed snapshot path has reappeared or cannot be observed")
+				}
+				return nil
+			case "CLEANUP_PENDING", "CLEANUP_RETRY":
+				if w.Attempts < 1 {
+					return errors.New("snapshot has no recorded cleanup attempt")
+				}
+				if _, err := root.Lstat(w.ID); errors.Is(err, os.ErrNotExist) {
+					w, err = db.TransitionWorkspace(w, "REMOVED", w.AdminID, "exact snapshot directory is absent")
+					return err
+				}
+				return nil
+			case "READY":
+				if w.Attempts != 0 || w.AdminID == "" {
+					return errors.New("snapshot cleanup requires its first authorized attempt")
+				}
+				return withIntegrationGitConfig(g, func() error {
+					if !artifactGitOID.MatchString(proof.Capture.Revision) {
+						return errors.New("snapshot cleanup requires an exact preserved Git revision")
+					}
+					if err := verifyPreservedCleanupArtifact(g, proof.Workspace, proof.Capture); err != nil {
+						return err
+					}
+					return holdVerifiedGitRefs(g, []string{proof.Capture.Ref}, proof.Capture.Revision, func(stillHeld func() error) error {
+						var err error
+						w, err = retireRevisionSnapshot(db, g, w, root, true, stillHeld)
+						return err
+					})
+				})
+			case "QUARANTINED":
+				return nil
+			default:
+				return errors.New("snapshot cleanup awaits a ready or previously attempted workspace")
+			}
+		})
+	})
+	return w, err
+}
+
+func snapshotCleanupInPool(m activation.Manifest, grant store.CoordinatorGrant, w store.Workspace) bool {
+	pool := filepath.Dir(w.Directory)
+	return grant.AllowSnapshotCleanup && sameArtifactPath(w.Repository, m.ProjectRoot) && workspaceIDPattern.MatchString(w.ID) &&
+		w.Directory == filepath.Join(pool, w.ID) && (grant.WorkspaceCleanupOnly() || pool == grant.WorkspacePrepareRoot)
+}
 
 func prepareCoordinatorCaptureSnapshot(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant,
 	request, sourceID, taskID string,
@@ -187,7 +275,7 @@ func manageRevisionSnapshot(db *store.Store, g committedArtifactGit, w store.Wor
 		}
 		return db.TransitionWorkspace(w, "READY", w.AdminID, "")
 	case operation == "retire" || operation == "reconcile" && (w.State == "CLEANUP_PENDING" || w.State == "CLEANUP_RETRY"):
-		return retireRevisionSnapshot(db, g, w, root, confirm)
+		return retireRevisionSnapshot(db, g, w, root, confirm, nil)
 	}
 	return w, nil
 }
@@ -229,7 +317,7 @@ func provisionRevisionSnapshot(db *store.Store, g committedArtifactGit, w store.
 	return w, err
 }
 
-func retireRevisionSnapshot(db *store.Store, g committedArtifactGit, w store.Workspace, root *os.Root, authorized bool) (store.Workspace, error) {
+func retireRevisionSnapshot(db *store.Store, g committedArtifactGit, w store.Workspace, root *os.Root, authorized bool, confirmPreservation func() error) (store.Workspace, error) {
 	disposition, err := inspectRevisionSnapshot(g, w)
 	if err != nil {
 		return w, err
@@ -262,6 +350,11 @@ func retireRevisionSnapshot(db *store.Store, g committedArtifactGit, w store.Wor
 	}
 	if disposition != "ELIGIBLE" {
 		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, disposition)
+	}
+	if confirmPreservation != nil {
+		if err := confirmPreservation(); err != nil {
+			return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "snapshot preservation fence could not be confirmed")
+		}
 	}
 	if err := root.RemoveAll(w.ID); err != nil {
 		return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "snapshot removal could not be confirmed")

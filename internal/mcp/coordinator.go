@@ -837,6 +837,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"writer_interruption_delegated":        available && mission.MutationsAvailable && grant.AllowWriterInterrupt && s.InterruptWriter != nil,
 			"managed_writer_goal_pause_delegated":  available && mission.MutationsAvailable && grant.AllowManagedGoalPause && s.PauseManagedWriterGoal != nil,
 			"workspace_cleanup_delegated":          available && grant.AllowWorkspaceCleanup && s.CleanupWorkspace != nil,
+			"snapshot_cleanup_delegated":           available && grant.AllowSnapshotCleanup && s.CleanupWorkspace != nil,
 			"unused_worktree_cleanup_delegated":    available && grant.AllowUnusedWorktreeCleanup && s.CleanupWorkspace != nil,
 			"workspace_capture_delegated":          available && mission.MutationsAvailable && grant.AllowWorkspaceCapture && s.CaptureWorkspaceArtifact != nil,
 			"worker_dispatch_hold_delegated":       available && mission.MutationsAvailable && grant.NativeSocket != "" && grant.CodexExecutable != "",

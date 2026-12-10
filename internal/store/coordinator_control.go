@@ -41,6 +41,7 @@ type CoordinatorGrant struct {
 	AllowManagedGoalPause      bool   `json:"allow_managed_goal_pause,omitempty"`
 	AllowManagedRetirement     bool   `json:"allow_managed_retirement,omitempty"`
 	AllowWorkspaceCleanup      bool   `json:"allow_workspace_cleanup,omitempty"`
+	AllowSnapshotCleanup       bool   `json:"allow_snapshot_cleanup,omitempty"`
 	IntegrationTarget          string `json:"integration_target,omitempty"`
 	IntegrationRecipePath      string `json:"integration_recipe_path,omitempty"`
 	IntegrationRecipeSHA256    string `json:"integration_recipe_sha256,omitempty"`
@@ -84,6 +85,7 @@ func readCoordinatorGrant(db interface {
 		(grant.WorkspaceWriters && !validWorkspaceWriterGrant(grant)) ||
 		((grant.AllowManagedGoalPause || grant.AllowManagedRetirement || grant.AllowWorkspaceCapture) && !validWorkspaceWriterGrant(grant)) ||
 		(grant.AllowWorkspaceCleanup && !validWorkspaceCleanupGrant(grant)) ||
+		(grant.AllowSnapshotCleanup && !validSnapshotCleanupGrant(grant)) ||
 		!validWorkspacePreparationGrant(grant) || !validUnusedWorktreeCleanupGrant(grant) ||
 		!validTeamArtifactAdmissionGrant(grant) ||
 		!validIntegrationPreparationGrant(grant) || !validIntegrationCheckGrant(grant) || (grant.AllowIntegrationAccept && grant.IntegrationTarget == "") ||
@@ -183,6 +185,17 @@ func (s *Store) IssueCoordinatorWorkspaceCleanupGrant(project, mission, session 
 	return s.issueCoordinatorGrant(grant, expectedVersion)
 }
 
+func (s *Store) IssueCoordinatorSnapshotCleanupGrant(project, mission, session string, expectedVersion int, git string) (CoordinatorGrant, error) {
+	grant := CoordinatorGrant{ProjectID: project, MissionID: mission, SessionID: session, MaxConcurrency: 1,
+		ArtifactGitExecutable: git, AllowWorkspaceCleanup: true, AllowSnapshotCleanup: true}
+	return s.issueCoordinatorGrant(grant, expectedVersion)
+}
+
+func validSnapshotCleanupGrant(grant CoordinatorGrant) bool {
+	return grant.AllowWorkspaceCleanup && validWorkspaceCleanupGrant(grant) && (grant.WorkspaceCleanupOnly() ||
+		(grant.WorkspacePrepareRoot != "" && validWorkspacePreparationGrant(grant) && grant.SnapshotReviewerProfile != ""))
+}
+
 func validWorkspaceCleanupGrant(grant CoordinatorGrant) bool {
 	return !grant.InitializeMission && filepath.IsAbs(grant.ArtifactGitExecutable) &&
 		(validWorkspaceWriterGrant(grant) || (grant.WorkspaceCleanupOnly() && grant.MaxConcurrency == 1 &&
@@ -228,6 +241,9 @@ func (g CoordinatorGrant) WriterArchiveRecoveryOnly() bool {
 }
 
 func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
+	if grant.AllowSnapshotCleanup && !validSnapshotCleanupGrant(grant) {
+		return CoordinatorGrant{}, errors.New("snapshot cleanup requires explicit scope, custody and approved Git")
+	}
 	if grant.SnapshotReviewerProfile != "" && (grant.InitializeMission || grant.NativeSocket == "" || grant.CodexExecutable == "" ||
 		!filepath.IsAbs(grant.SnapshotReviewerProfile) || len(grant.SnapshotReviewerProfile) > 4096 ||
 		!filepath.IsAbs(grant.ArtifactGitExecutable) || grant.WorkspaceCleanupOnly() || grant.WriterArchiveRecoveryOnly()) {
@@ -389,6 +405,7 @@ func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason stri
 		"objective_amendment_delegated":    grant.Active && grant.AllowObjectiveAmendment,
 		"artifact_verification_delegated":  grant.Active && grant.ArtifactGitExecutable != "" && !grant.WorkspaceCleanupOnly(),
 		"workspace_cleanup_delegated":      grant.Active && grant.AllowWorkspaceCleanup,
+		"snapshot_cleanup_delegated":       grant.Active && grant.AllowSnapshotCleanup,
 		"workspace_capture_delegated":      grant.Active && grant.AllowWorkspaceCapture,
 		"integration_preparation_target":   grant.IntegrationTarget,
 		"integration_acceptance_delegated": grant.Active && grant.AllowIntegrationAccept,
