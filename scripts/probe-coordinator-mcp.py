@@ -17,7 +17,8 @@ Probe = runpy.run_path(str(Path(__file__).with_name("probe-native-control.py")))
 DELEGATED = {
     "coordinator_context", "coordinator_task_admit", "coordinator_set_concurrency",
     "coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock",
-    "coordinator_workstreams", "coordinator_workstream_create",
+    "coordinator_workstreams", "coordinator_workstream_create", "coordinator_workstream_set_hold",
+    "coordinator_integration_candidates",
 }
 READ_TOOLS = {"project_status", "status_get", "task_get", "knowledge_query"}
 
@@ -217,10 +218,32 @@ def run_probe(root, source, report, pending, amend, verify_artifact):
                     activated["mutations_available"] and not activated["initialization_pending"]
                     and activated["mission_id"] == initialized["mission_id"] == mission and activated["mission_state"] == "ACTIVE"
                 )
+                lane = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_workstream_create", {
+                    "request_id": "native-catalog-lane", "name": "Planning lane", "objective": "Verify dispatch hold readback",
+                })
+                lane_id = lane["workstream_id"]
                 admitted = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_task_admit", {
                     "request_id": "native-catalog-task", "objective": "Prepare the disposable planning lane",
-                    "required_gate": "TEST", "role": "implementation",
+                    "required_gate": "TEST", "role": "implementation", "workstream_id": lane_id,
                 })
+                held = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_workstream_set_hold", {
+                    "workstream_id": lane_id, "expected_version": 0, "held": True,
+                })
+                hold_listing = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_workstreams")
+                released = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_workstream_set_hold", {
+                    "workstream_id": lane_id, "expected_version": held["hold_version"], "held": False,
+                })
+                release_listing = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_workstreams")
+                report["native_workstream_hold"] = {
+                    "held": held, "released": released,
+                    "readback_confirmed": (
+                        len(hold_listing["items"]) == len(release_listing["items"]) == 1
+                        and hold_listing["items"][0]["workstream_id"] == release_listing["items"][0]["workstream_id"] == lane_id
+                        and hold_listing["items"][0]["held"] is True and hold_listing["items"][0]["hold_version"] == 1
+                        and release_listing["items"][0]["held"] is False and release_listing["items"][0]["hold_version"] == 2
+                        and hold_listing["items"][0]["task_counts"] == release_listing["items"][0]["task_counts"] == {"READY": 1}
+                    ),
+                }
                 task_before = read_tool(client, coordinator_thread, "agent_harness_control", "task_get", {
                     "project_id": manifest["project_id"], "task_id": admitted["task_id"],
                 })
@@ -347,6 +370,7 @@ def main():
         or not report["scoped_readback"]
         or report["workstream_readback"] != {"items": [], "truncated": False}
         or (pending and not all(report[k] for k in ("catalog_stable_after_initialization", "native_readback_after_initialization")))
+        or (pending and not report["native_workstream_hold"]["readback_confirmed"])
         or (pending and any(report["native_planning_readback"][key] != expected for key, expected in
                             {"state": "READY", "priority": 4, "effective_limit": 1, "live_assignments": 0}.items()))
         or (amend and not report["native_objective_readback"])

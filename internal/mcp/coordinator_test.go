@@ -20,6 +20,11 @@ func TestCoordinatorWorkstreamToolsRecoverPersistedMembership(t *testing.T) {
 	}
 	coordinator := &Server{Store: db, Project: "lab", Coordinator: &grant}
 	worker := &Server{Store: db, Project: "lab"}
+	const setHold = "coordinator_workstream_set_hold"
+	preinit, err := coordinator.dispatch("tools/list", nil)
+	if err != nil || !strings.Contains(store.Marshal(preinit), setHold) {
+		t.Fatalf("startup catalog omitted %s: %v", setHold, err)
+	}
 	create := map[string]any{"request_id": "lane", "name": "Recovery", "objective": "Verify restore readback"}
 	if _, err := callCoordinatorTaskFixture(t, worker, "coordinator_workstream_create", create); err == nil {
 		t.Fatal("worker created a workstream")
@@ -52,6 +57,20 @@ func TestCoordinatorWorkstreamToolsRecoverPersistedMembership(t *testing.T) {
 	listing, err := callCoordinatorTaskFixture(t, coordinator, "coordinator_workstreams", map[string]any{})
 	if err != nil || !strings.Contains(store.Marshal(listing), `"task_counts":{"READY":1}`) {
 		t.Fatalf("persisted workstream counts missing: %v, %v", listing, err)
+	}
+	update := map[string]any{"workstream_id": laneID, "expected_version": 0, "held": true}
+	if _, err := callCoordinatorTaskFixture(t, worker, setHold, update); err == nil {
+		t.Fatal("worker changed a coordinator workstream hold")
+	}
+	if _, err := callCoordinatorTaskFixture(t, coordinator, setHold, map[string]any{"workstream_id": laneID, "expected_version": 0}); err == nil {
+		t.Fatal("missing held value was accepted")
+	}
+	if hold, err := callCoordinatorTaskFixture(t, coordinator, setHold, update); err != nil || hold["held"] != true || hold["hold_version"] != float64(1) {
+		t.Fatalf("hold did not round-trip: %v, %v", hold, err)
+	}
+	if refreshed, err := callCoordinatorTaskFixture(t, coordinator, "coordinator_workstreams", map[string]any{}); err != nil ||
+		!strings.Contains(store.Marshal(refreshed), `"held":true,"hold_version":1`) {
+		t.Fatalf("workstream inventory omitted hold: %v, %v", refreshed, err)
 	}
 	snapshot, err := callCoordinatorTaskFixture(t, coordinator, "project_status", map[string]any{})
 	if err != nil || !strings.Contains(store.Marshal(snapshot), `"workstream_id":"`+laneID+`"`) {

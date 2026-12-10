@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"math"
 	"strings"
 	"time"
 	"unicode"
@@ -28,13 +29,96 @@ type Workstream struct {
 
 type WorkstreamSummary struct {
 	Workstream
-	TaskCounts map[string]int `json:"task_counts"`
-	TotalTasks int            `json:"total_tasks"`
+	TaskCounts  map[string]int `json:"task_counts"`
+	TotalTasks  int            `json:"total_tasks"`
+	Held        bool           `json:"held"`
+	HoldVersion int            `json:"hold_version"`
 }
 
 type WorkstreamListing struct {
 	Items     []WorkstreamSummary `json:"items"`
 	Truncated bool                `json:"truncated"`
+}
+
+var errWorkstreamHeld = errors.New("workstream is held from new harness dispatch")
+
+// The surrounding query supplies a task as t.
+const noWorkstreamHold = `NOT EXISTS(SELECT 1 FROM task_workstreams tw
+	JOIN workstream_holds h ON h.workstream_id=tw.workstream_id
+	WHERE tw.task_id=t.id AND h.held=1)`
+
+func requireWorkstreamDispatchAvailable(tx *sql.Tx, taskID string) error {
+	var available bool
+	if err := tx.QueryRow(`SELECT `+noWorkstreamHold+` FROM tasks t WHERE t.id=?`, taskID).Scan(&available); err != nil {
+		return err
+	}
+	if !available {
+		return errWorkstreamHeld
+	}
+	return nil
+}
+
+type WorkstreamHold struct {
+	WorkstreamID string `json:"workstream_id"`
+	Held         bool   `json:"held"`
+	Version      int    `json:"hold_version"`
+}
+
+// CoordinatorSetWorkstreamHold controls new dispatch without changing task
+// versions, lease ownership, or the disposition of prior native operations.
+func (s *Store) CoordinatorSetWorkstreamHold(grant CoordinatorGrant, workstreamID string, expectedVersion int, held bool) (WorkstreamHold, error) {
+	if err := validateCoordinatorIdentifier("workstream", workstreamID); err != nil {
+		return WorkstreamHold{}, err
+	}
+	if expectedVersion < 0 || expectedVersion == math.MaxInt {
+		return WorkstreamHold{}, errors.New("invalid expected workstream hold version")
+	}
+	var result WorkstreamHold
+	err := s.WithDispatchLock(func() error {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		mission, err := requireCoordinatorGrant(tx, grant)
+		if err != nil {
+			return err
+		}
+		current := WorkstreamHold{WorkstreamID: workstreamID}
+		err = tx.QueryRow(`SELECT COALESCE(h.held,0),COALESCE(h.version,0) FROM workstreams w
+			LEFT JOIN workstream_holds h ON h.workstream_id=w.id WHERE w.id=? AND w.mission_id=?`,
+			workstreamID, mission.MissionID).Scan(&current.Held, &current.Version)
+		if errors.Is(err, sql.ErrNoRows) {
+			return errors.New("workstream is not available in the granted mission")
+		}
+		if err != nil {
+			return err
+		}
+		if current.Version != expectedVersion {
+			return core.ErrStaleVersion
+		}
+		if current.Held != held {
+			current.Held = held
+			current.Version++
+			if _, err := tx.Exec(`INSERT INTO workstream_holds(workstream_id,held,version) VALUES(?,?,?)
+				ON CONFLICT(workstream_id) DO UPDATE SET held=excluded.held,version=excluded.version`,
+				workstreamID, held, current.Version); err != nil {
+				return err
+			}
+			if err := insertMissionEvent(tx, mission.MissionID, "WORKSTREAM_DISPATCH_HOLD_CHANGED", map[string]any{
+				"project_id": mission.ProjectID, "grant_version": grant.Version,
+				"coordinator_session_id": grant.SessionID, "workstream_hold": current,
+			}); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		result = current
+		return nil
+	})
+	return result, err
 }
 
 // CoordinatorCreateWorkstream records one scoped planning operation. Its
@@ -136,13 +220,15 @@ func (s *Store) CoordinatorWorkstreams(grant CoordinatorGrant) (WorkstreamListin
 		CASE WHEN length(CAST(w.name AS BLOB))<=128 THEN w.name END,
 		CASE WHEN length(CAST(w.objective AS BLOB))<=4000 THEN w.objective END,
 		CASE WHEN length(CAST(w.created_at AS BLOB))<=64 THEN w.created_at END,
+		COALESCE(h.held,0),COALESCE(h.version,0),
 		(SELECT json_group_object(task_state,entry_count) FROM (
 			SELECT CASE WHEN t.state IN ('PENDING','READY','ASSIGNED','RUNNING','VERIFYING','ACCEPTED','BLOCKED')
 				THEN t.state ELSE 'UNKNOWN' END AS task_state,count(*) AS entry_count
 			FROM task_workstreams tw JOIN tasks t ON t.id=tw.task_id AND t.mission_id=tw.mission_id
 			WHERE tw.workstream_id=w.id AND tw.mission_id=w.mission_id GROUP BY task_state
 		))
-	FROM recent w ORDER BY rtrim(w.created_at,'Z') DESC,w.id DESC`, mission.MissionID, coordinatorWorkstreamLimit+1)
+	FROM recent w LEFT JOIN workstream_holds h ON h.workstream_id=w.id
+	ORDER BY rtrim(w.created_at,'Z') DESC,w.id DESC`, mission.MissionID, coordinatorWorkstreamLimit+1)
 	if err != nil {
 		return WorkstreamListing{}, err
 	}
@@ -155,7 +241,7 @@ func (s *Store) CoordinatorWorkstreams(grant CoordinatorGrant) (WorkstreamListin
 		}
 		var item WorkstreamSummary
 		var counts string
-		if err := rows.Scan(&item.ID, &item.Name, &item.Objective, &item.CreatedAt, &counts); err != nil {
+		if err := rows.Scan(&item.ID, &item.Name, &item.Objective, &item.CreatedAt, &item.Held, &item.HoldVersion, &counts); err != nil {
 			return WorkstreamListing{}, err
 		}
 		item.ProjectID, item.MissionID = mission.ProjectID, mission.MissionID

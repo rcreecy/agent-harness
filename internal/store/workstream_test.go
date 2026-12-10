@@ -2,6 +2,7 @@ package store
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -9,6 +10,142 @@ import (
 
 	"agent-harness/internal/core"
 )
+
+func TestWorkstreamHoldFencesNewDispatchAndPreservesActiveHandoff(t *testing.T) {
+	s, grant, initial := sessionAuthorityFixture(t)
+	grant, err := s.IssueCoordinatorDispatchGrant(grant.ProjectID, grant.MissionID, grant.SessionID, grant.Version, 2, coordinatorExecutableFixture(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, worker := range []string{"held-worker", "peer-worker"} {
+		if err := s.EnrollSessionForProjectRole(worker, grant.ProjectID, core.RoleImplementation); err != nil {
+			t.Fatal(err)
+		}
+	}
+	lane, err := s.CoordinatorCreateWorkstream(grant, "lane", "Paused lane", "Work in one lane")
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, err := s.CoordinatorAdmitTaskInWorkstream(grant, "active", "Finish owned work", "TEST", core.RoleImplementation, nil, lane.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.ClaimIdempotentForProject(active.ID, grant.ProjectID, "held-worker", active.Version, "owner")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready, err := s.CoordinatorAdmitTaskInWorkstream(grant, "later", "Hold new work", "TEST", core.RoleImplementation, nil, lane.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, err := s.CoordinatorAdmitTask(grant, "peer", "Continue other work", "TEST", core.RoleImplementation, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hold, err := s.CoordinatorSetWorkstreamHold(grant, lane.ID, 0, true); err != nil || !hold.Held || hold.Version != 1 {
+		t.Fatalf("hold = %+v, %v", hold, err)
+	}
+	if hold, err := s.CoordinatorSetWorkstreamHold(grant, lane.ID, 1, true); err != nil || !hold.Held || hold.Version != 1 {
+		t.Fatalf("unchanged hold = %+v, %v", hold, err)
+	}
+	if _, err := s.CoordinatorSetWorkstreamHold(grant, lane.ID, 0, false); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("stale release = %v", err)
+	}
+	for name, list := range map[string]func() ([]core.Task, error){
+		"project": func() ([]core.Task, error) { return s.ReadyTasks(grant.ProjectID, 10) },
+		"mission": func() ([]core.Task, error) { return s.ReadyTasksForMission(grant.ProjectID, grant.MissionID, 10) },
+		"session": func() ([]core.Task, error) { return s.ReadyTasksForSession(grant.ProjectID, "peer-worker", 10) },
+		"native": func() ([]core.Task, error) {
+			return s.ReadyNativeTasks(grant.ProjectID, grant.MissionID, "", grant.SessionID, 10)
+		},
+		"delegated": func() ([]core.Task, error) { return s.ReadyDelegatedNativeTasks(grant, "", 10) },
+	} {
+		tasks, err := list()
+		if err != nil || (len(tasks) != 1 && len(tasks) != 2) {
+			t.Fatalf("%s eligibility = %+v, %v", name, tasks, err)
+		}
+		seenPeer := false
+		for _, task := range tasks {
+			if task.ID != peer.ID && task.ID != initial.ID {
+				t.Fatalf("%s listed held or unexpected task %s", name, task.ID)
+			}
+			seenPeer = seenPeer || task.ID == peer.ID
+		}
+		if !seenPeer {
+			t.Fatalf("%s stranded peer work", name)
+		}
+	}
+	if _, err := s.Claim(ready.ID, "peer-worker", ready.Version); !errors.Is(err, errWorkstreamHeld) {
+		t.Fatalf("cooperative claim during hold = %v", err)
+	}
+	if _, _, _, err := s.ClaimAndQueueTaskDirective(ready.ID, "peer-worker", grant.ProjectID, ready.Version, "held"); !errors.Is(err, errWorkstreamHeld) {
+		t.Fatalf("native claim during hold = %v", err)
+	}
+	if _, err := s.QueueTaskDirective(a, grant.ProjectID); !errors.Is(err, errWorkstreamHeld) {
+		t.Fatalf("new native directive for an existing claim during hold = %v", err)
+	}
+	if replay, err := s.ClaimIdempotentForProject(active.ID, grant.ProjectID, "held-worker", active.Version, "owner"); err != nil || replay != a {
+		t.Fatalf("ownership replay = %+v, %v", replay, err)
+	}
+	if _, err := s.Checkpoint(a, "handoff after workstream hold"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Claim(peer.ID, "peer-worker", peer.Version); err != nil {
+		t.Fatalf("peer did not progress: %v", err)
+	}
+	if _, err := s.CoordinatorBlockTask(grant, initial.ID, initial.Version, "FIXTURE", "fixture input pending", "input available"); err != nil {
+		t.Fatal(err)
+	}
+	decision, err := s.ContinueMission(grant.ProjectID, grant.MissionID, "only-held-ready")
+	if err != nil || decision["action"] != "WAIT" || decision["reason"] != "all ready tasks belong to held workstreams" {
+		t.Fatalf("held readiness decision = %+v, %v", decision, err)
+	}
+	reopened, err := Open(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	listing, err := reopened.CoordinatorWorkstreams(grant)
+	if err != nil || len(listing.Items) != 1 || !listing.Items[0].Held || listing.Items[0].HoldVersion != 1 {
+		t.Fatalf("persisted hold = %+v, %v", listing, err)
+	}
+	if release, err := reopened.CoordinatorSetWorkstreamHold(grant, lane.ID, 1, false); err != nil || release.Held || release.Version != 2 {
+		t.Fatalf("release = %+v, %v", release, err)
+	}
+	if tasks, err := reopened.ReadyTasksForMission(grant.ProjectID, grant.MissionID, 10); err != nil || len(tasks) != 1 || tasks[0].ID != ready.ID || tasks[0].Version != ready.Version {
+		t.Fatalf("release did not recover unchanged ready work = %+v, %v", tasks, err)
+	}
+	var events int
+	if err := reopened.db.QueryRow(`SELECT count(*) FROM events WHERE kind='WORKSTREAM_DISPATCH_HOLD_CHANGED'`).Scan(&events); err != nil || events != 2 {
+		t.Fatalf("hold audit events = %d, %v", events, err)
+	}
+}
+
+func TestWorkstreamHoldDefersFreshDirectiveRetry(t *testing.T) {
+	f := newDirectiveRetryFixture(t, false)
+	s, grant := f.db, f.grant
+	f.recordFailure(t)
+	lane, err := s.CoordinatorCreateWorkstream(grant, "retry-lane", "Retry lane", "Hold an owned prelaunch retry")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO task_workstreams(task_id,mission_id,workstream_id) VALUES(?,?,?)`,
+		f.assignment.TaskID, grant.MissionID, lane.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CoordinatorSetWorkstreamHold(grant, lane.ID, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.reserve("retry-once"); !errors.Is(err, errWorkstreamHeld) {
+		t.Fatalf("fresh retry during hold = %v", err)
+	}
+	if _, err := s.CoordinatorSetWorkstreamHold(grant, lane.ID, 1, false); err != nil {
+		t.Fatal(err)
+	}
+	if retry, err := f.reserve("retry-once"); err != nil || !retry.Fresh {
+		t.Fatalf("release did not preserve the retry budget = %+v, %v", retry, err)
+	}
+}
 
 func TestCoordinatorWorkstreamCreationAndTaskCountsAreDurable(t *testing.T) {
 	s, grant, _ := sessionAuthorityFixture(t)
@@ -109,11 +246,17 @@ func TestCoordinatorWorkstreamReadbackAndMembershipAreExactMissionScoped(t *test
 	if _, err := s.CoordinatorWorkstreams(firstGrant); err == nil {
 		t.Fatal("stale grant listed workstreams after replacement")
 	}
+	if _, err := s.CoordinatorSetWorkstreamHold(firstGrant, peer.ID, 0, true); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("displaced grant workstream hold = %v", err)
+	}
 	current, err := s.IssueCoordinatorGrant(firstGrant.ProjectID, firstGrant.MissionID, firstGrant.SessionID, peerGrant.Version, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, outOfScope := range []Workstream{peer, foreign} {
+		if _, err := s.CoordinatorSetWorkstreamHold(current, outOfScope.ID, 0, true); err == nil {
+			t.Fatal("changed hold outside the granted mission")
+		}
 		if _, err := s.CoordinatorAdmitTaskInWorkstream(current, "cross-scope", "out-of-scope work", "TEST", core.RoleImplementation, nil, outOfScope.ID); err == nil {
 			t.Fatal("admitted task to a workstream outside the granted mission")
 		}

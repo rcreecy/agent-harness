@@ -46,6 +46,9 @@ func readWorkspaceWriter(db interface {
 }
 
 func reserveWorkspaceWriter(tx *sql.Tx, grant CoordinatorGrant, reservation, workspace, task string, version int) error {
+	if err := requireWorkstreamDispatchAvailable(tx, task); err != nil {
+		return err
+	}
 	var eligible bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspaces w JOIN tasks t ON t.mission_id=w.mission_id
 		LEFT JOIN task_workstreams tw ON tw.task_id=t.id

@@ -96,6 +96,14 @@ version returned in project_status and stay within the delegated ceiling.
 Use coordinator_workstreams to recover the mission's existing lanes. Create a
 workstream with its own objective and pass the returned workstream ID when
 admitting its tasks. Use project_status or task_get to recover membership.
+To pause new assignments in one workstream, pass its `hold_version` as
+`expected_version` to `coordinator_workstream_set_hold` with `held=true`.
+Release it with `held=false` and the current version. Existing owners can
+finish and hand off, and other workstreams remain eligible. After release,
+use a fresh reconciliation request when you want to dispatch eligible work.
+During upgrades, restart all coordinator and worker MCP processes and use the
+upgraded CLI before relying on workstream holds. Older binaries do not enforce
+them.
 Use the current task version for priority, hold and release commands. Limit
 those changes to the granted mission. Check coordinator_context's availability
 and recent provisioning attempts before asking for another native reviewer.

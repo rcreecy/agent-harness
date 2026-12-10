@@ -27,7 +27,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	}
 	available = append(available, map[string]interface{}{
 		"name":        "coordinator_workstreams",
-		"description": "List recent workstreams in the delegated mission with task counts derived from persisted state.",
+		"description": "List recent workstreams in the delegated mission with task counts and current dispatch holds. Never-held workstreams have hold version zero.",
 		"inputSchema": objectSchemaRequired(map[string]string{}),
 	})
 	available = append(available, map[string]interface{}{
@@ -197,6 +197,11 @@ func (s *Server) coordinatorTools() []interface{} {
 			"name":        "coordinator_workstream_create",
 			"description": "Create one named workstream in the delegated mission using a stable request ID. Attach tasks using the returned workstream ID.",
 			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "name": "string", "objective": "string"}, "request_id", "name", "objective"),
+		},
+		map[string]interface{}{
+			"name":        "coordinator_workstream_set_hold",
+			"description": "Hold or release future dispatch for a workstream in the delegated mission at its current hold version. Existing assignments remain owned. Refresh coordinator_workstreams after a stale version.",
+			"inputSchema": objectSchemaRequired(map[string]string{"workstream_id": "string", "expected_version": "integer", "held": "boolean"}, "workstream_id", "expected_version", "held"),
 		},
 		map[string]interface{}{
 			"name": "coordinator_task_admit", "description": "Admit a bounded task to the delegated mission. A ready task becomes eligible for existing dispatch policy. Requires a durable request ID.",
@@ -464,6 +469,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"workspace_cleanup_delegated":          available && grant.AllowWorkspaceCleanup && s.CleanupWorkspace != nil,
 			"workspace_capture_delegated":          available && mission.MutationsAvailable && grant.AllowWorkspaceCapture && s.CaptureWorkspaceArtifact != nil,
 			"worker_dispatch_hold_delegated":       available && mission.MutationsAvailable && grant.NativeSocket != "" && grant.CodexExecutable != "",
+			"workstream_dispatch_hold_delegated":   available && mission.MutationsAvailable,
 			"objective_amendment_delegated":        available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
 			"artifact_verification_delegated":      artifactVerificationDelegated,
 			"integration_preparation_delegated":    available && mission.MutationsAvailable && grant.IntegrationTarget != "" && s.PrepareIntegration != nil,
@@ -703,6 +709,20 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = workstream
+	case "coordinator_workstream_set_hold":
+		var args struct {
+			WorkstreamID    string `json:"workstream_id"`
+			ExpectedVersion *int   `json:"expected_version"`
+			Held            *bool  `json:"held"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.WorkstreamID == "" || args.ExpectedVersion == nil || args.Held == nil {
+			return nil, errors.New("workstream dispatch hold requires the workstream ID, expected version, and held state")
+		}
+		hold, err := s.Store.CoordinatorSetWorkstreamHold(grant, args.WorkstreamID, *args.ExpectedVersion, *args.Held)
+		if err != nil {
+			return nil, err
+		}
+		result = hold
 	case "coordinator_initialize":
 		var args struct {
 			RequestID string `json:"request_id"`
