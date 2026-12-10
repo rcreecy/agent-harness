@@ -18,6 +18,27 @@ import (
 	"agent-harness/internal/store"
 )
 
+func TestProjectWakeVerificationRequiresExactQueueReceipt(t *testing.T) {
+	m := Manifest{CanaryScheduleID: "sch_trial", CoordinatorSession: "coordinator"}
+	result := scheduler.Result{ID: m.CanaryScheduleID, Thread: m.CoordinatorSession, QueuedMessageID: "01a2606f-26e2-7ab2-bf5b-58787d36fc41",
+		Status: "completed_unknown", DeliveryState: "turn_start_unknown"}
+	if !matchesProjectCanaryReceipt(m, result) {
+		t.Fatal("rejected exact terminal scheduler receipt")
+	}
+	for _, mutate := range []func(*scheduler.Result){
+		func(r *scheduler.Result) { r.ID = "sch_other" },
+		func(r *scheduler.Result) { r.Thread = "other-coordinator" },
+		func(r *scheduler.Result) { r.QueuedMessageID = "" },
+		func(r *scheduler.Result) { r.Status, r.DeliveryState = "registered", "not_due" },
+	} {
+		other := result
+		mutate(&other)
+		if matchesProjectCanaryReceipt(m, other) {
+			t.Fatalf("accepted mismatched or unsubmitted wake: %+v", other)
+		}
+	}
+}
+
 func TestReconcileCanceledCanaryRequiresExactTerminalReadback(t *testing.T) {
 	m := Manifest{StateRoot: t.TempDir(), DispatchMode: "CANARY", Revision: 5, CanaryScheduleID: "sch_expected", NativeDelivery: "PASS", Scheduler: "PASS", CoordinatorSession: "test-coordinator"}
 	run := func(result scheduler.Result) (Manifest, error) {

@@ -982,6 +982,9 @@ func verifyCanary(m Manifest, evidence string) (Manifest, scheduler.Result, erro
 	if err != nil {
 		return m, result, err
 	}
+	if m.CanaryProjectNamespace && !matchesProjectCanaryReceipt(m, result) {
+		return m, result, errors.New("project activation wake has no exact terminal queue receipt for the enrolled coordinator")
+	}
 	if result.Status == "failed" || result.Status == "canceled" || result.DeliveryState == "transport_failed" {
 		return m, result, errors.New("canary registration did not reach a usable terminal state")
 	}
@@ -993,6 +996,11 @@ func verifyCanary(m Manifest, evidence string) (Manifest, scheduler.Result, erro
 		return m, result, err
 	}
 	return m, result, nil
+}
+
+func matchesProjectCanaryReceipt(m Manifest, result scheduler.Result) bool {
+	return result.ID == m.CanaryScheduleID && result.Thread == m.CoordinatorSession && nativequeue.ValidThreadID(result.QueuedMessageID) &&
+		result.Status == "completed_unknown" && result.DeliveryState == "turn_start_unknown"
 }
 
 func StartTaskCanary(m Manifest, codexPath string, confirm bool) (Manifest, nativequeue.Result, error) {

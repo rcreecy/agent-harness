@@ -983,3 +983,7 @@ The installed isolated attempt `sch_7f5a1abefe144aa3a1f1` produced queue `01a260
 ### Activation wake now requests the evidence it needs
 
 Rechecked the original Desktop canary. It still has no follow-up marker or fresh status readback. The fixed one-shot activation directive previously requested only generic reconciliation, which left the chat to infer which readback to perform. The adapter now requests one `project_status` call and the required marker only when the project matches and the mode is CANARY. The no-dispatch directive remains, and recurring wake text remains unchanged. Regression, focused scheduler and activation suites, vet and the disposable build passed. The new directive applies to future registrations; it does not change the pending wake. Continue the exact already-delivered wake using the previously requested Desktop readback before issuing a task canary.
+
+### Project canary verification checks transport correlation
+
+Project-namespaced activation verification now requires the exact scheduler ID, the enrolled coordinator as scheduler target, and a native queue identifier in terminal scheduler readback. It rejects registered-only and mismatched records even when marker text is supplied. The operator-observed Desktop marker remains a separate gate. Legacy activation keeps its existing contract. Focused scheduler and activation tests, vet and the disposable build passed. The enrolled Desktop chat still has the original delivered wake and no follow-up marker. No duplicate wake or task canary was sent.

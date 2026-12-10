@@ -46,11 +46,13 @@ type TriggerSpec struct {
 }
 
 type Result struct {
-	ID            string `json:"id,omitempty"`
-	Status        string `json:"status,omitempty"`
-	DeliveryState string `json:"deliveryState,omitempty"`
-	Revision      int    `json:"revision,omitempty"`
-	Raw           string `json:"raw,omitempty"`
+	ID              string `json:"id,omitempty"`
+	Status          string `json:"status,omitempty"`
+	DeliveryState   string `json:"deliveryState,omitempty"`
+	Revision        int    `json:"revision,omitempty"`
+	Thread          string `json:"thread,omitempty"`
+	QueuedMessageID string `json:"queuedMessageId,omitempty"`
+	Raw             string `json:"raw,omitempty"`
 }
 
 type CommandRunner func(context.Context, []string) ([]byte, error)
@@ -164,10 +166,12 @@ func (a Adapter) invoke(ctx context.Context, args []string) (Result, error) {
 	var envelope struct {
 		OK       bool `json:"ok"`
 		Schedule struct {
-			ID            string `json:"id"`
-			Status        string `json:"status"`
-			DeliveryState string `json:"deliveryState"`
-			Revision      int    `json:"revision"`
+			ID              string `json:"id"`
+			Status          string `json:"status"`
+			DeliveryState   string `json:"deliveryState"`
+			Revision        int    `json:"revision"`
+			Thread          string `json:"thread"`
+			QueuedMessageID string `json:"queuedMessageId"`
 		} `json:"schedule"`
 	}
 	if err := json.Unmarshal(data, &envelope); err != nil {
@@ -176,7 +180,8 @@ func (a Adapter) invoke(ctx context.Context, args []string) (Result, error) {
 	if !envelope.OK || envelope.Schedule.ID == "" || envelope.Schedule.Status == "" || envelope.Schedule.Revision < 1 {
 		return Result{Raw: string(data)}, errors.New("scheduler rejected request")
 	}
-	return Result{ID: envelope.Schedule.ID, Status: envelope.Schedule.Status, DeliveryState: envelope.Schedule.DeliveryState, Revision: envelope.Schedule.Revision, Raw: string(data)}, nil
+	return Result{ID: envelope.Schedule.ID, Status: envelope.Schedule.Status, DeliveryState: envelope.Schedule.DeliveryState, Revision: envelope.Schedule.Revision,
+		Thread: envelope.Schedule.Thread, QueuedMessageID: envelope.Schedule.QueuedMessageID, Raw: string(data)}, nil
 }
 
 func validate(s TriggerSpec) error {
