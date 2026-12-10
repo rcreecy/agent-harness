@@ -121,11 +121,15 @@ type NativeWorkerReservation struct {
 // CoordinatorNativeWorker returns one scoped allocation and its current local
 // registration. It only enables native readback under the original grant.
 func (s *Store) CoordinatorNativeWorker(grant CoordinatorGrant, reservationID string) (NativeWorkerReservation, string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	return s.CoordinatorNativeWorkerWithContext(ctx, grant, reservationID)
+}
+
+func (s *Store) CoordinatorNativeWorkerWithContext(ctx context.Context, grant CoordinatorGrant, reservationID string) (NativeWorkerReservation, string, error) {
 	if err := validateCoordinatorIdentifier("reservation", reservationID); err != nil {
 		return NativeWorkerReservation{}, "", err
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return NativeWorkerReservation{}, "", err

@@ -8,6 +8,30 @@ import (
 	"agent-harness/internal/nativecontrol"
 )
 
+func TestNativeAssignmentApprovalNeedsInProgressTurn(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		observation *nativecontrol.Inspection
+		action      bool
+	}{
+		{"missing turn", &nativecontrol.Inspection{State: nativecontrol.Observed, TurnUnavailable: true}, false},
+		{"terminal turn", &nativecontrol.Inspection{State: nativecontrol.Observed, Turn: &nativecontrol.TurnState{ID: "fixture", Status: "completed"}}, false},
+		{"observed active turn", &nativecontrol.Inspection{State: nativecontrol.Observed, Turn: &nativecontrol.TurnState{ID: "fixture", Status: "inProgress"}}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var status NativeAssignmentStatus
+			status.applyObservation(WorkerStatus{Execution: "WAITING_ON_APPROVAL", Observation: tc.observation})
+			if tc.action {
+				if status.OperatorAction == "" || status.Execution != "WAITING_ON_APPROVAL" || status.TurnID != "fixture" {
+					t.Fatalf("actionable wait missing: %+v", status)
+				}
+			} else if status.OperatorAction != "" || status.Execution != "NATIVE_WAIT_UNCORRELATED" || status.TurnID != "" {
+				t.Fatalf("unconfirmed wait exposed an operator action: %+v", status)
+			}
+		})
+	}
+}
+
 func TestRuntimePoolDeadlinePreservesAnIndependentObservation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()

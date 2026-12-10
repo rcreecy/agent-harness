@@ -29,6 +29,12 @@ func InspectDelegatedWorker(binding CoordinatorBinding, grant store.CoordinatorG
 func inspectDelegatedWorker(binding CoordinatorBinding, grant store.CoordinatorGrant, reservationID string,
 	inspect func(context.Context, string, string, string) (nativecontrol.Inspection, error),
 ) (WorkerStatus, error) {
+	return inspectDelegatedWorkerWithContext(context.Background(), binding, grant, reservationID, inspect)
+}
+
+func inspectDelegatedWorkerWithContext(ctx context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant, reservationID string,
+	inspect func(context.Context, string, string, string) (nativecontrol.Inspection, error),
+) (WorkerStatus, error) {
 	session, err := binding.ApprovedSession()
 	if err != nil {
 		return WorkerStatus{}, err
@@ -41,7 +47,7 @@ func inspectDelegatedWorker(binding CoordinatorBinding, grant store.CoordinatorG
 		return WorkerStatus{}, err
 	}
 	defer db.Close()
-	item, enrollment, err := db.CoordinatorNativeWorker(grant, reservationID)
+	item, enrollment, err := db.CoordinatorNativeWorkerWithContext(ctx, grant, reservationID)
 	if err != nil {
 		return WorkerStatus{}, err
 	}
@@ -57,11 +63,11 @@ func inspectDelegatedWorker(binding CoordinatorBinding, grant store.CoordinatorG
 		}
 		workspace = writer.Workspace.Directory
 	}
-	inspection, err := inspect(context.Background(), grant.NativeSocket, workspace, item.NativeSessionID)
+	inspection, err := inspect(ctx, grant.NativeSocket, workspace, item.NativeSessionID)
 	if err != nil {
 		return WorkerStatus{}, err
 	}
-	current, currentEnrollment, err := db.CoordinatorNativeWorker(grant, reservationID)
+	current, currentEnrollment, err := db.CoordinatorNativeWorkerWithContext(ctx, grant, reservationID)
 	if err != nil || current != item || currentEnrollment != enrollment {
 		return WorkerStatus{}, errors.New("worker authorization changed during native inspection")
 	}

@@ -1,0 +1,126 @@
+package activation
+
+import (
+	"context"
+	"errors"
+	"slices"
+	"time"
+
+	"agent-harness/internal/core"
+	"agent-harness/internal/nativecontrol"
+	"agent-harness/internal/store"
+)
+
+type NativeAssignmentStatus struct {
+	store.NativeAssignmentInventoryItem
+	Execution      string `json:"execution"`
+	CheckedAt      string `json:"checked_at,omitempty"`
+	TurnID         string `json:"turn_id,omitempty"`
+	TurnStatus     string `json:"turn_status,omitempty"`
+	OperatorAction string `json:"operator_action,omitempty"`
+}
+
+type NativeAssignmentInventory struct {
+	Assignments []NativeAssignmentStatus `json:"assignments"`
+	Truncated   bool                     `json:"truncated"`
+}
+
+func InspectNativeAssignmentInventory(binding CoordinatorBinding, grant store.CoordinatorGrant) (NativeAssignmentInventory, error) {
+	return inspectNativeAssignmentInventory(binding, grant, nativecontrol.InspectWithTurn)
+}
+
+func inspectNativeAssignmentInventory(binding CoordinatorBinding, grant store.CoordinatorGrant,
+	inspect func(context.Context, string, string, string) (nativecontrol.Inspection, error),
+) (NativeAssignmentInventory, error) {
+	session, err := binding.ApprovedSession()
+	if err != nil || session != grant.SessionID || binding.Manifest.ProjectID != grant.ProjectID {
+		return NativeAssignmentInventory{}, errors.New("native assignment status requires the installed coordinator")
+	}
+	db, err := store.OpenReadOnly(binding.Database)
+	if err != nil {
+		return NativeAssignmentInventory{}, err
+	}
+	defer db.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	items, more, err := db.CoordinatorNativeAssignmentInventory(ctx, grant)
+	if err != nil {
+		return NativeAssignmentInventory{}, err
+	}
+	result := NativeAssignmentInventory{Assignments: make([]NativeAssignmentStatus, 0, len(items)), Truncated: more}
+	type observation struct {
+		index  int
+		worker WorkerStatus
+		err    error
+	}
+	observations := make(chan observation, len(items))
+	started := 0
+	for index, item := range items {
+		status := NativeAssignmentStatus{NativeAssignmentInventoryItem: item, Execution: "PRIOR_GRANT_UNOBSERVED"}
+		if item.CurrentGrant && item.Enrollment != core.SessionEnrolled {
+			status.Execution = "ENROLLMENT_UNCONFIRMED"
+		}
+		if item.CurrentGrant && item.Enrollment == core.SessionEnrolled {
+			status.Execution = "OBSERVATION_BUDGET_EXHAUSTED"
+			if ctx.Err() == nil {
+				started++
+				go func() {
+					worker, err := inspectDelegatedWorkerWithContext(ctx, binding, grant, item.ReservationID, inspect)
+					observations <- observation{index, worker, err}
+				}()
+			}
+		}
+		result.Assignments = append(result.Assignments, status)
+	}
+	record := func(obs observation) {
+		status := &result.Assignments[obs.index]
+		if obs.err == nil {
+			status.applyObservation(obs.worker)
+		} else if ctx.Err() == nil {
+			status.Execution = "RUNTIME_UNCONFIRMED"
+		}
+	}
+collect:
+	for range started {
+		select {
+		case obs := <-observations:
+			record(obs)
+		case <-ctx.Done():
+			for len(observations) > 0 {
+				record(<-observations)
+			}
+			break collect
+		}
+	}
+	validateCtx, cancelValidation := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancelValidation()
+	current, truncated, err := db.CoordinatorNativeAssignmentInventory(validateCtx, grant)
+	if err != nil || truncated != more || !slices.Equal(current, items) {
+		return NativeAssignmentInventory{}, errors.New("native assignment inventory changed during observation; refresh status")
+	}
+	installed, err := BindCoordinator(binding.Manifest.ProjectRoot)
+	if err != nil || installed.Database != binding.Database || installed.Manifest.ProjectID != grant.ProjectID {
+		return NativeAssignmentInventory{}, errors.New("native assignment inventory lost its installed project binding")
+	}
+	if session, err := installed.ApprovedSession(); err != nil || session != grant.SessionID {
+		return NativeAssignmentInventory{}, errors.New("native assignment inventory lost its installed coordinator enrollment")
+	}
+	return result, nil
+}
+
+func (status *NativeAssignmentStatus) applyObservation(worker WorkerStatus) {
+	status.Execution, status.CheckedAt = worker.Execution, worker.CheckedAt
+	if worker.Observation != nil && worker.Observation.Turn != nil {
+		status.TurnID, status.TurnStatus = worker.Observation.Turn.ID, worker.Observation.Turn.Status
+	}
+	if status.Execution != "WAITING_ON_APPROVAL" && status.Execution != "WAITING_ON_USER_INPUT" {
+		return
+	}
+	if worker.Observation == nil || worker.Observation.State != nativecontrol.Observed || worker.Observation.TurnUnavailable ||
+		status.TurnID == "" || status.TurnStatus != "inProgress" {
+		status.Execution = "NATIVE_WAIT_UNCORRELATED"
+		status.TurnID, status.TurnStatus = "", ""
+		return
+	}
+	status.OperatorAction = "Review the waiting worker's prompt using the native Codex client connected to its runtime."
+}

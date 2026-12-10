@@ -253,6 +253,31 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 		}
 		confirmWait(l)
 	}
+	if threeLanes {
+		const tool = "coordinator_native_assignments"
+		if err := callProductiveCoordinator(ctx, control, tool, map[string]string{"mission_id": "override"}, nil); err == nil {
+			t.Fatal("native inventory accepted a caller-supplied mission")
+		}
+		var inventory NativeAssignmentInventory
+		if err := callProductiveCoordinator(ctx, control, tool, map[string]string{}, &inventory); err != nil || inventory.Truncated || len(inventory.Assignments) != len(lanes) {
+			t.Fatalf("native assignment inventory: %+v, %v", inventory, err)
+		}
+		for _, l := range lanes {
+			var matched bool
+			for _, observed := range inventory.Assignments {
+				if observed.AssignmentID == l.assignment.ID {
+					matched = observed.TaskID == l.task.ID && observed.WorkstreamID == l.workstream && observed.WorkspaceID == l.workspace.ID &&
+						observed.ReservationID == l.writer.ID && observed.Generation == l.assignment.Generation && observed.CurrentGrant &&
+						observed.DeliveryState == "SUBMITTED_UNKNOWN" && observed.Execution == "WAITING_ON_APPROVAL" &&
+						observed.TurnID == l.observer.started.ID && observed.TurnStatus == "inProgress" && observed.CheckedAt != "" && observed.OperatorAction != ""
+				}
+			}
+			if !matched {
+				t.Fatalf("inventory did not correlate the exact approval wait for assignment %s: %+v", l.assignment.ID, inventory)
+			}
+		}
+		t.Logf("one scoped inventory reported all %d exact active approval waits and their unconfirmed deliveries", len(inventory.Assignments))
+	}
 	if os.Getenv(productiveTaskWriter) == "worktree-coordinator-replacement" {
 		var assignments []activeWriterAssignment
 		for _, l := range lanes {

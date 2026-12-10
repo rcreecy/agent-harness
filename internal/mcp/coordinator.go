@@ -127,6 +127,12 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
 		})
 	}
+	if s.InspectNativeAssignments != nil {
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_native_assignments", "description": "List active assignments on workers provisioned by Harness in this mission, their recorded delivery state, and fresh bounded observations of approval or input waits. Prior-grant assignments are shown without live observation. This read cannot answer native prompts.",
+			"inputSchema": objectSchemaRequired(map[string]string{}),
+		})
+	}
 	if s.Coordinator.NativeSocket != "" && s.RetireReviewer != nil {
 		available = append(available, map[string]interface{}{
 			"name": "coordinator_retire_reviewer", "description": "Retire Harness enrollment for one idle reviewer in this grant with no current assignment or unresolved effects. Keeps the native thread available for inspection.",
@@ -380,6 +386,16 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 	decoder.DisallowUnknownFields()
 	var result any
 	switch name {
+	case "coordinator_native_assignments":
+		var args struct{}
+		if s.InspectNativeAssignments == nil || decoder.Decode(&args) != nil {
+			return nil, errors.New("native assignment inventory takes no arguments and requires a mission runtime grant")
+		}
+		inventory, err := s.InspectNativeAssignments()
+		if err != nil {
+			return nil, err
+		}
+		result = inventory
 	case "coordinator_continue_approved_review":
 		var args struct {
 			Evidence string `json:"evidence_id"`
@@ -677,6 +693,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"workspace_writer_delegated":           available && mission.MutationsAvailable && grant.WorkspaceWriters && s.ProvisionWorkspaceWriter != nil,
 			"workspace_preparation_delegated":      available && mission.State == core.MissionActive && grant.WorkspacePrepareRoot != "" && s.PrepareWorkspace != nil,
 			"worker_status_available":              available && grant.NativeSocket != "" && s.InspectWorker != nil,
+			"native_assignments_available":         available && s.InspectNativeAssignments != nil,
 			"reviewer_retirement_delegated":        available && grant.NativeSocket != "" && s.RetireReviewer != nil,
 			"unused_writer_retirement_delegated":   available && grant.WritableCodexProfile != "" && grant.CodexExecutable != "" && s.RetireUnusedWriter != nil,
 			"writer_retirement_recovery_delegated": available && grant.WritableCodexProfile != "" && s.RetireUnusedWriter != nil,

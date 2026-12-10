@@ -555,6 +555,14 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			}
 			return activation.InspectDelegatedWorker(current, grant, reservationID)
 		}
+		if !grant.WorkspaceCleanupOnly() && !grant.WriterArchiveRecoveryOnly() {
+			server.InspectNativeAssignments = func() (activation.NativeAssignmentInventory, error) {
+				if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+					return activation.NativeAssignmentInventory{}, err
+				}
+				return activation.InspectNativeAssignmentInventory(binding, grant)
+			}
+		}
 	}
 	if grant.NativeSocket != "" && !grant.WriterArchiveRecoveryOnly() {
 		server.RetireReviewer = func(reservationID string) (any, error) {
