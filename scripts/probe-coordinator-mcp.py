@@ -21,6 +21,7 @@ DELEGATED = {
     "coordinator_integration_candidates",
     "coordinator_workspace_history",
     "coordinator_teams", "coordinator_team_definition", "coordinator_team_publish", "coordinator_team_instantiate",
+    "coordinator_team_set_state",
 }
 READ_TOOLS = {"project_status", "status_get", "task_get", "knowledge_query"}
 
@@ -280,6 +281,16 @@ def run_probe(root, source, report, pending, amend, verify_artifact):
                     "name": "reviewed-work", "version": 1,
                 })
                 inventory = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_teams")
+                hold = {"team_id": team["team_id"], "expected_version": 0, "state": "PAUSED"}
+                paused = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_set_state", hold)
+                resumed = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_set_state",
+                                    dict(hold, expected_version=1, state="ACTIVE"))
+                report["native_team_lifecycle"] = (
+                    team["lifecycle"] == {"state": "ACTIVE", "lifecycle_version": 0}
+                    and paused["lifecycle"] == {"state": "PAUSED", "lifecycle_version": 1}
+                    and resumed["lifecycle"] == {"state": "ACTIVE", "lifecycle_version": 2}
+                    and team["stages"] == paused["stages"] == resumed["stages"]
+                )
                 report["native_team_readback"] = {
                     "team": team, "confirmed": (
                         exact == definition and team == replay and team["workstream_id"] == lane_id
@@ -399,6 +410,7 @@ def main():
         or (pending and not all(report[k] for k in ("catalog_stable_after_initialization", "native_readback_after_initialization")))
         or (pending and not report["native_workstream_hold"]["readback_confirmed"])
         or (pending and not report["native_team_readback"]["confirmed"])
+        or (pending and not report["native_team_lifecycle"])
         or (pending and any(report["native_planning_readback"][key] != expected for key, expected in
                             {"state": "READY", "priority": 4, "effective_limit": 1, "live_assignments": 0}.items()))
         or (amend and not report["native_objective_readback"])

@@ -47,13 +47,18 @@ const noWorkstreamHold = `NOT EXISTS(SELECT 1 FROM task_workstreams tw
 	JOIN workstream_holds h ON h.workstream_id=tw.workstream_id
 	WHERE tw.task_id=t.id AND h.held=1)`
 
-func requireWorkstreamDispatchAvailable(tx *sql.Tx, taskID string) error {
-	var available bool
-	if err := tx.QueryRow(`SELECT `+noWorkstreamHold+` FROM tasks t WHERE t.id=?`, taskID).Scan(&available); err != nil {
+const noDispatchHold = `(` + noWorkstreamHold + ` AND ` + noTeamHold + `)`
+
+func requireTaskDispatchAvailable(tx *sql.Tx, taskID string) error {
+	var workstreamAvailable, teamAvailable bool
+	if err := tx.QueryRow(`SELECT `+noWorkstreamHold+`,`+noTeamHold+` FROM tasks t WHERE t.id=?`, taskID).Scan(&workstreamAvailable, &teamAvailable); err != nil {
 		return err
 	}
-	if !available {
+	if !workstreamAvailable {
 		return errWorkstreamHeld
+	}
+	if !teamAvailable {
+		return errTeamHeld
 	}
 	return nil
 }

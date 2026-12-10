@@ -44,6 +44,12 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"name": "string", "version": "integer"}, "name", "version"),
 		},
 	)
+	if !s.Coordinator.WorkspaceCleanupOnly() && !s.Coordinator.WriterArchiveRecoveryOnly() {
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_team_set_state", "description": "Pause or resume future dispatch for one team, or retire it once all stages are accepted and assignments settled. Requires its current lifecycle version.",
+			"inputSchema": objectSchemaRequired(map[string]string{"team_id": "string", "expected_version": "integer", "state": "string"}, "team_id", "expected_version", "state"),
+		})
+	}
 	available = append(available, map[string]interface{}{
 		"name": "coordinator_integration_candidates", "description": "Read recent integration candidates and historical dispositions in the delegated mission. Target freshness is unobserved by this inventory.",
 		"inputSchema": objectSchemaRequired(map[string]string{}),
@@ -437,6 +443,20 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			}
 			result = response
 		}
+	case "coordinator_team_set_state":
+		var args struct {
+			ID      string `json:"team_id"`
+			Version *int   `json:"expected_version"`
+			State   string `json:"state"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.Version == nil || args.ID == "" || args.State == "" {
+			return nil, errors.New("team state change requires team ID, expected version, and state")
+		}
+		team, err := s.Store.CoordinatorSetTeamState(grant, args.ID, *args.Version, args.State)
+		if err != nil {
+			return nil, err
+		}
+		result = team
 	case "coordinator_teams":
 		var args struct{}
 		if err := decoder.Decode(&args); err != nil {

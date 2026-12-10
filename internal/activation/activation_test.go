@@ -792,6 +792,78 @@ func TestDelegatedNativeContinuationSubmitsOnceAndHonorsRevocation(t *testing.T)
 	}
 }
 
+func TestContinuationSkipsUnlinkedHeldTeamWithoutSending(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	m, err := Setup(t.TempDir(), "disposable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.CoordinatorSession, m.DispatchMode, m.RollbackOwner = core.NewID(), "ACTIVE", "fixture;procedure=pause"
+	m.CanaryVerified, m.TaskCanaryVerified = true, true
+	m.NativeDelivery, m.Scheduler = "PASS", "PASS"
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.EnrollSessionForProject(m.CoordinatorSession, m.ProjectID); err != nil {
+		t.Fatal(err)
+	}
+	mission, peer, err := db.AdmitProjectTask(m.ProjectID, "Continue the peer task", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	codex, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorDispatchGrant(m.ProjectID, mission.MissionID, m.CoordinatorSession, 0, 2, codex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewer := core.NewID()
+	if err := db.EnrollSessionForProjectRole(reviewer, m.ProjectID, core.RoleImplementation); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CoordinatorPublishTeamDefinition(grant, "hold-fixture", 0, []store.TeamStage{{
+		ID: "stage", Objective: "Wait for a confirmed route", Role: core.RoleImplementation, Gate: store.IndependentReviewGate,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	team, err := db.CoordinatorInstantiateTeam(grant, "team", store.TeamInstanceInput{Name: "team", DefinitionName: "hold-fixture",
+		DefinitionVersion: 1, Objective: "Recover one selected team task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := team.Stages[0]
+	if _, err := db.CoordinatorSetTaskPriority(grant, stage.TaskID, stage.Version, 10); err != nil {
+		t.Fatal(err)
+	}
+	const request = "interrupted-team-dispatch"
+	if decision, err := db.ContinueDelegatedNativeMission(grant, request); err != nil || decision["task_id"] != stage.TaskID {
+		t.Fatalf("initial decision = %+v, %v", decision, err)
+	}
+	if _, err := db.CoordinatorSetTeamState(grant, team.ID, 0, core.MissionPaused); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		result, err := continueDelegatedMission(m, grant, request, func(context.Context, string, string, string) (nativequeue.Result, error) {
+			t.Fatal("replayed held decision sent a directive")
+			return nativequeue.Result{}, nil
+		})
+		encoded := store.Marshal(result)
+		if err != nil || !strings.Contains(encoded, `"state":"SKIPPED"`) || !strings.Contains(encoded, `"reason":"TEAM_HOLD"`) {
+			t.Fatalf("skipped continuation = %s, %v", encoded, err)
+		}
+		if stop, err := dispatchBatchStop(result); err != nil || stop != "" {
+			t.Fatalf("skipped hold stopped independent capacity: %q, %v", stop, err)
+		}
+	}
+	if decision, err := db.ContinueDelegatedNativeMission(grant, "peer-next"); err != nil || decision["task_id"] != peer.ID {
+		t.Fatalf("independent peer not selected = %+v, %v", decision, err)
+	}
+}
+
 func TestContinuationRecoversExactDispatchAfterRestart(t *testing.T) {
 	for _, receipt := range []bool{false, true} {
 		t.Run(fmt.Sprint("queue-receipt=", receipt), func(t *testing.T) {

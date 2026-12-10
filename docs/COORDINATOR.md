@@ -122,6 +122,12 @@ stage states. Use `coordinator_team_definition` to read the pinned definition.
 Stage roles use the current implementation and reviewer routes. A TEST stage
 requires a cooperative acceptance route. Use `INDEPENDENT_REVIEW` for an
 implementation task that requires an operator-attested independent review.
+Use `coordinator_team_set_state` with the instance's `lifecycle_version`
+to set `PAUSED` or `ACTIVE`. Pausing fences new assignments and native
+launches for that team. Current assignments can finish and hand off. A team
+sharing its workstream stays eligible. Use `RETIRED` after all stages have
+been accepted and assignment ownership has settled. Retirement keeps the
+team and its task history available.
 Use the current task version for priority, hold and release commands. Limit
 those changes to the granted mission. Check coordinator_context's availability
 and recent provisioning attempts before asking for another native reviewer.

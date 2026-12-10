@@ -105,13 +105,19 @@ func dispatchBatchStop(outcome map[string]any) (string, error) {
 			return "", errors.New("capacity slot returned no dispatch disposition")
 		}
 		var results []struct {
-			State string `json:"state"`
+			State  string `json:"state"`
+			Reason string `json:"reason"`
 		}
 		encoded, err := json.Marshal(dispatch["results"])
 		if err != nil || json.Unmarshal(encoded, &results) != nil || len(results) != 1 {
 			return "", errors.New("capacity slot returned an invalid bounded dispatch")
 		}
 		switch results[0].State {
+		case "SKIPPED":
+			if results[0].Reason == "TEAM_HOLD" || results[0].Reason == "WORKSTREAM_HOLD" {
+				return "", nil
+			}
+			return "DISPATCH_WAIT", nil
 		case "SUBMITTED_UNKNOWN", "DELIVERED_UNKNOWN", "DELIVERED", "FAILED_DEFINITE", "RECONCILED_UNKNOWN", "UNKNOWN", "PENDING":
 			// Each effected slot has its own durable assignment and outbox.
 			// Subsequent slots can select independent, still eligible workers.

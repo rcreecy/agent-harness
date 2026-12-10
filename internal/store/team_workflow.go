@@ -61,6 +61,7 @@ type TeamInstance struct {
 	DefinitionVersion int             `json:"definition_version"`
 	WorkstreamID      string          `json:"workstream_id,omitempty"`
 	Objective         string          `json:"objective"`
+	Lifecycle         TeamLifecycle   `json:"lifecycle"`
 	Stages            []TeamStageTask `json:"stages"`
 }
 
@@ -301,9 +302,10 @@ func (s *Store) CoordinatorInstantiateTeam(grant CoordinatorGrant, requestID str
 
 func readTeamInstance(tx *sql.Tx, grant CoordinatorGrant, id string) (TeamInstance, error) {
 	result := TeamInstance{ID: id, MissionID: grant.MissionID}
-	err := tx.QueryRow(`SELECT name,definition_name,definition_version,coalesce(workstream_id,''),json_extract(input,'$.objective')
-		FROM team_instances WHERE id=? AND project_id=? AND mission_id=?`, id, grant.ProjectID, grant.MissionID).
-		Scan(&result.Name, &result.DefinitionName, &result.DefinitionVersion, &result.WorkstreamID, &result.Objective)
+	err := tx.QueryRow(`SELECT i.name,i.definition_name,i.definition_version,coalesce(i.workstream_id,''),json_extract(i.input,'$.objective'),
+		coalesce(l.state,'ACTIVE'),coalesce(l.version,0)
+		FROM team_instances i LEFT JOIN team_lifecycle l ON l.team_id=i.id WHERE i.id=? AND i.project_id=? AND i.mission_id=?`, id, grant.ProjectID, grant.MissionID).
+		Scan(&result.Name, &result.DefinitionName, &result.DefinitionVersion, &result.WorkstreamID, &result.Objective, &result.Lifecycle.State, &result.Lifecycle.Version)
 	if errors.Is(err, sql.ErrNoRows) {
 		return TeamInstance{}, errors.New("team instance is not registered in the delegated mission")
 	}

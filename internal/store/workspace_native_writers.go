@@ -49,7 +49,7 @@ func reserveWorkspaceWriter(tx *sql.Tx, grant CoordinatorGrant, reservation, wor
 	if err := requireTeamNativeDispatch(tx, task); err != nil {
 		return err
 	}
-	if err := requireWorkstreamDispatchAvailable(tx, task); err != nil {
+	if err := requireTaskDispatchAvailable(tx, task); err != nil {
 		return err
 	}
 	var eligible bool

@@ -1085,6 +1085,14 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 		if status["state"] == core.Ready && status["version"] == selectedVersion {
 			if err := db.CheckMissionDispatchEpoch(m.ProjectID, missionID, dispatchEpoch); err != nil {
 				results = append(results, map[string]any{"task_id": selectedTaskID, "state": "SKIPPED", "error": err.Error()})
+			} else if continuationDB != nil && continuationRequest != "" {
+				reason, err := db.SelectedTaskDispatchHold(m.ProjectID, missionID, selectedTaskID, selectedVersion)
+				if err != nil {
+					return nil, err
+				}
+				if reason != "" {
+					results = append(results, map[string]any{"task_id": selectedTaskID, "state": "SKIPPED", "reason": reason})
+				}
 			}
 		}
 	}
