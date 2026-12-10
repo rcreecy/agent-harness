@@ -891,6 +891,11 @@ CREATE TABLE IF NOT EXISTS workspace_writer_runtime_routes (
   reservation_id TEXT PRIMARY KEY REFERENCES workspace_native_writers(reservation_id), socket_path TEXT NOT NULL, profile_path TEXT NOT NULL,
   provision_grant_version INTEGER NOT NULL, provision_coordinator_session_id TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS workspace_cleanup_passes (
+  project_id TEXT NOT NULL, mission_id TEXT NOT NULL, coordinator_session_id TEXT NOT NULL, grant_version INTEGER NOT NULL,
+  request_id TEXT NOT NULL, item_limit INTEGER NOT NULL CHECK(item_limit BETWEEN 1 AND 4), after_workspace_id TEXT NOT NULL,
+  items TEXT NOT NULL, truncated INTEGER NOT NULL, PRIMARY KEY(project_id,mission_id,request_id)
+);
 CREATE TABLE IF NOT EXISTS mission_dispatch_batches (
   project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), request_id TEXT NOT NULL,
   coordinator_session_id TEXT NOT NULL, grant_version INTEGER NOT NULL, nonce TEXT NOT NULL UNIQUE,

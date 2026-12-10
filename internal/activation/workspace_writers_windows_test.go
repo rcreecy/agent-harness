@@ -624,16 +624,10 @@ func checkPreservedWorkspaceCleanup(t *testing.T, ctx context.Context, harness, 
 		Version  int
 		Attempts int `json:"cleanup_attempts"`
 	}
-	run := func(version int, expectedError bool) cleanupResult {
+	run := func(version int) cleanupResult {
 		t.Helper()
 		var result cleanupResult
 		err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup", map[string]any{"workspace_id": w.ID, "expected_version": version}, &result)
-		if expectedError {
-			if err == nil {
-				t.Fatalf("cleanup finalization ignored injected fault: %+v", result)
-			}
-			return cleanupResult{}
-		}
 		if err != nil || result.State != "REMOVED" {
 			t.Fatalf("physical cleanup did not converge: %+v, %v", result, err)
 		}
@@ -643,7 +637,18 @@ func checkPreservedWorkspaceCleanup(t *testing.T, ctx context.Context, harness, 
 		WHEN NEW.state='REMOVED' BEGIN SELECT RAISE(ABORT,'fixture interrupts cleanup bookkeeping'); END`); err != nil {
 		t.Fatal(err)
 	}
-	run(w.Version, true)
+	const cleanupPass = "coordinator_workspace_cleanup_pass"
+	args := map[string]any{"limit": 1, "request_id": "recover-exact-removal"}
+	var crashed struct {
+		Workspaces []struct {
+			ID    string `json:"workspace_id"`
+			State string `json:"state"`
+		}
+	}
+	if err := callProductiveCoordinator(ctx, control, cleanupPass, args, &crashed); err != nil || len(crashed.Workspaces) != 1 ||
+		crashed.Workspaces[0].ID != w.ID || crashed.Workspaces[0].State != "UNCONFIRMED" {
+		t.Fatalf("cleanup pass did not expose interrupted finalization: %+v, %v", crashed, err)
+	}
 	if _, err := injector.Exec(`DROP TRIGGER fixture_interrupt_cleanup_finish`); err != nil {
 		t.Fatal(err)
 	}
@@ -664,9 +669,34 @@ func checkPreservedWorkspaceCleanup(t *testing.T, ctx context.Context, harness, 
 	if current, err := db.Workspace(w.ProjectID, w.ID); err != nil || current != pending {
 		t.Fatalf("temporary Git error changed the pending obligation: %+v, %v", current, err)
 	}
-	final := run(pending.Version, false)
-	if replay := run(w.Version, false); final != replay || replay.Attempts != 1 {
+	if err := callProductiveCoordinator(ctx, recoveryControl, cleanupPass, map[string]any{"limit": 1, "request_id": "unauthorized-cleanup"}, nil); err == nil {
+		t.Fatal("archive-only grant authorized a cleanup pass")
+	}
+	if err := callProductiveCoordinator(ctx, control, cleanupPass, map[string]any{"limit": 5, "request_id": "oversize-cleanup"}, nil); err == nil {
+		t.Fatal("cleanup pass accepted a limit outside its bound")
+	}
+	var pass struct {
+		Workspaces []struct {
+			ID       string `json:"workspace_id"`
+			State    string `json:"state"`
+			Attempts int    `json:"cleanup_attempts"`
+		}
+		Truncated bool `json:"truncated"`
+	}
+	if err := callProductiveCoordinator(ctx, control, cleanupPass, args, &pass); err != nil ||
+		pass.Truncated || len(pass.Workspaces) != 1 || pass.Workspaces[0].ID != w.ID ||
+		pass.Workspaces[0].State != "REMOVED" || pass.Workspaces[0].Attempts != 1 {
+		t.Fatalf("bounded pass did not record exact observed absence: %+v, %v", pass, err)
+	}
+	final := run(pending.Version)
+	if replay := run(w.Version); final != replay || replay.Attempts != 1 {
 		t.Fatalf("cleanup replay changed terminal state: %+v, %+v", final, replay)
+	}
+	if err := callProductiveCoordinator(ctx, control, cleanupPass, args, &pass); err != nil || len(pass.Workspaces) != 1 || pass.Workspaces[0].ID != w.ID || pass.Workspaces[0].State != "REMOVED" {
+		t.Fatalf("replaying exact cleanup pass changed its target: %+v, %v", pass, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, cleanupPass, map[string]any{"limit": 1, "request_id": "new-cleanup-pass"}, &pass); err != nil || len(pass.Workspaces) != 0 {
+		t.Fatalf("settled workspace was selected again: %+v, %v", pass, err)
 	}
 	cmd = exec.CommandContext(ctx, git, "-C", w.Repository, "show", capture.Ref+":"+capture.Path)
 	read, err := cmd.Output()

@@ -110,6 +110,10 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"workspace_id": "string", "expected_version": "integer"}, "workspace_id", "expected_version"),
 		})
 		available = append(available, map[string]interface{}{
+			"name": "coordinator_workspace_cleanup_pass", "description": "Run a bounded cleanup pass over archived writer workspaces with accepted preserved artifacts. Reuses exact workspace custody and version checks. Retained and still-active work are left alone. An uncertain earlier removal can be observed without resending it.",
+			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "limit": "integer", "after_workspace_id": "string"}, "request_id", "limit"),
+		})
+		available = append(available, map[string]interface{}{
 			"name": "coordinator_workspace_set_retention", "description": "Pin or release a workspace before destructive cleanup starts. Requires its current version. Release restores ordinary cleanup eligibility checks.",
 			"inputSchema": objectSchemaRequired(map[string]string{"workspace_id": "string", "expected_version": "integer", "pinned": "boolean"}, "workspace_id", "expected_version", "pinned"),
 		})
@@ -639,6 +643,47 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		result = map[string]any{"workspace_id": workspace.ID, "state": workspace.State, "version": workspace.Version,
 			"cleanup_attempts": workspace.Attempts, "retry_at": workspace.RetryAt, "reason": workspace.Reason,
 			"destructive_retry_requires_custody_confirmation": workspace.State == "CLEANUP_PENDING" || workspace.State == "CLEANUP_RETRY"}
+	case "coordinator_workspace_cleanup_pass":
+		var args struct {
+			Request string `json:"request_id"`
+			Limit   int    `json:"limit"`
+			After   string `json:"after_workspace_id"`
+		}
+		if !grant.AllowWorkspaceCleanup || s.CleanupWorkspace == nil || decoder.Decode(&args) != nil || args.Request == "" || args.Limit < 1 || args.Limit > 4 {
+			return nil, errors.New("workspace cleanup pass requires current cleanup delegation and a limit from one through four")
+		}
+		items, more, err := s.Store.ReservePreservedCleanupPass(grant, args.Request, args.Limit, args.After)
+		if err != nil {
+			return nil, err
+		}
+		outcomes := make([]map[string]any, 0, len(items))
+		for _, item := range items {
+			outcome := map[string]any{"workspace_id": item.ID, "expected_version": item.Version}
+			w, err := s.CleanupWorkspace(item.ID, item.Version)
+			if err != nil {
+				// A previous attempt may have advanced the pinned item. The
+				// exact cleanup tool only observes absence in these states.
+				current, _, _, readErr := s.Store.CoordinatorWorkspaceCleanup(grant, item.ID)
+				if readErr == nil && current.Version > item.Version && (current.State == "CLEANUP_PENDING" || current.State == "CLEANUP_RETRY") {
+					w, err = s.CleanupWorkspace(current.ID, current.Version)
+				}
+			}
+			if err == nil {
+				outcome["state"], outcome["version"], outcome["cleanup_attempts"], outcome["retry_at"] = w.State, w.Version, w.Attempts, w.RetryAt
+				outcome["destructive_retry_requires_custody_confirmation"] = w.State == "CLEANUP_PENDING" || w.State == "CLEANUP_RETRY"
+			} else {
+				outcome["state"] = "UNCONFIRMED"
+			}
+			outcomes = append(outcomes, outcome)
+		}
+		if err := s.Store.ValidateCoordinatorGrant(grant); err != nil {
+			return nil, err
+		}
+		response := map[string]any{"request_id": args.Request, "workspaces": outcomes, "truncated": more}
+		if more {
+			response["next_after_workspace_id"] = items[len(items)-1].ID
+		}
+		result = response
 	case "coordinator_workspace_capture_artifact":
 		if !grant.AllowWorkspaceCapture || s.CaptureWorkspaceArtifact == nil {
 			return nil, errors.New("workspace artifact capture is unavailable on this coordinator connection")

@@ -822,3 +822,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - `coordinator_native_assignments` joins current provision-backed assignments to their recorded delivery state and bounded, parallel native observations. Prior-grant, mismatched and retired enrollment states remain visible without a live probe. A sampled wait without an observed active turn offers no operator action. The read rechecks recorded ownership, enrollment and installed coordinator authority before returning.
 - NC-90 read all three actual approval waits in one scoped MCP call while their receipt states remained `SUBMITTED_UNKNOWN`. No approval was answered. Prompt routing and decisions from the connected Desktop coordinator remain open. [NC-90](WORKSPACE-RECONCILIATION.md#nc-90--one-coordinator-read-of-three-native-approval-waits)
+
+### Bounded cleanup passes for preserved workspace obligations
+
+- The installed scheduler digest remains `847C855E6AA5D2A7F94C389C1D4B1943B1F20EE8C8D3A4542216B4FFDC353DC1`. Source inspection confirmed a native queue target and no fixed local callback. The available recurring route still requires an observed default-profile coordinator and a model turn. No scheduler jobs or configuration were changed.
+- The scoped cleanup pass pins up to four archived, accepted and preserved workspaces before performing effects. Replay cannot select another workspace, even across grant rotation. An interrupted removal rechecks physical absence without another destructive send. A page cursor allows progress past an unresolved item. NC-91 observed native archive, exact Git removal and resumed MCP finalization. [NC-91](WORKSPACE-RECONCILIATION.md#nc-91--bounded-preserved-workspace-cleanup-pass)
