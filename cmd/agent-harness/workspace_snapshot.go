@@ -51,25 +51,7 @@ func cleanupCoordinatorSnapshot(db *store.Store, binding activation.CoordinatorB
 				return err
 			}
 			defer root.Close()
-			switch w.State {
-			case "REMOVED":
-				if _, err := root.Lstat(w.ID); !errors.Is(err, os.ErrNotExist) {
-					return errors.New("removed snapshot path has reappeared or cannot be observed")
-				}
-				return nil
-			case "CLEANUP_PENDING", "CLEANUP_RETRY":
-				if w.Attempts < 1 {
-					return errors.New("snapshot has no recorded cleanup attempt")
-				}
-				if _, err := root.Lstat(w.ID); errors.Is(err, os.ErrNotExist) {
-					w, err = db.TransitionWorkspace(w, "REMOVED", w.AdminID, "exact snapshot directory is absent")
-					return err
-				}
-				return nil
-			case "READY":
-				if w.Attempts != 0 || w.AdminID == "" {
-					return errors.New("snapshot cleanup requires its first authorized attempt")
-				}
+			withPreservedSource := func(action func(func() error) error) error {
 				return withIntegrationGitConfig(g, func() error {
 					if !artifactGitOID.MatchString(proof.Capture.Revision) {
 						return errors.New("snapshot cleanup requires an exact preserved Git revision")
@@ -77,14 +59,41 @@ func cleanupCoordinatorSnapshot(db *store.Store, binding activation.CoordinatorB
 					if err := verifyPreservedCleanupArtifact(g, proof.Workspace, proof.Capture); err != nil {
 						return err
 					}
-					return holdVerifiedGitRefs(g, []string{proof.Capture.Ref}, proof.Capture.Revision, func(stillHeld func() error) error {
-						var err error
-						w, err = retireRevisionSnapshot(db, g, w, root, true, stillHeld)
-						return err
-					})
+					return holdVerifiedGitRefs(g, []string{proof.Capture.Ref}, proof.Capture.Revision, action)
 				})
-			case "QUARANTINED":
+			}
+			switch w.State {
+			case "REMOVED":
+				if _, err := root.Lstat(w.ID); !errors.Is(err, os.ErrNotExist) {
+					return errors.New("removed snapshot path has reappeared or cannot be observed")
+				}
 				return nil
+			case "CLEANUP_PENDING", "CLEANUP_RETRY", "QUARANTINED":
+				if w.State != "QUARANTINED" && w.Attempts < 1 {
+					return errors.New("snapshot has no recorded cleanup attempt")
+				}
+				if _, err := root.Lstat(w.ID); !errors.Is(err, os.ErrNotExist) {
+					return err
+				}
+				return withPreservedSource(func(stillHeld func() error) error {
+					if err := stillHeld(); err != nil {
+						return err
+					}
+					if _, err := root.Lstat(w.ID); !errors.Is(err, os.ErrNotExist) {
+						return errors.New("snapshot path reappeared or absence could not be confirmed")
+					}
+					w, err = db.TransitionWorkspace(w, "REMOVED", w.AdminID, "exact snapshot directory is absent and source is preserved")
+					return err
+				})
+			case "READY":
+				if w.Attempts != 0 || w.AdminID == "" {
+					return errors.New("snapshot cleanup requires its first authorized attempt")
+				}
+				return withPreservedSource(func(stillHeld func() error) error {
+					var err error
+					w, err = retireRevisionSnapshot(db, g, w, root, true, stillHeld)
+					return err
+				})
 			default:
 				return errors.New("snapshot cleanup awaits a ready or previously attempted workspace")
 			}
@@ -242,6 +251,11 @@ func manageRevisionSnapshot(db *store.Store, g committedArtifactGit, w store.Wor
 		}
 		if obligation != "" {
 			return w, errors.New("snapshot has a retention or ownership obligation")
+		}
+		if captured, err := db.SnapshotHasCapturedReview(w); err != nil {
+			return w, err
+		} else if captured {
+			return w, errors.New("captured review snapshot requires scoped coordinator cleanup with verified source preservation")
 		}
 	}
 	switch {

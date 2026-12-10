@@ -122,6 +122,8 @@ For several archived writers with accepted, preserved handoffs, `coordinator_wor
 
 When its delegated MCP process starts, Harness independently checks up to four of the mission’s oldest recorded cleanup attempts and can settle confirmed absence. Present or uncertain resources retain their obligations. MCP requests can proceed during the check. If the startup summary reports a truncated check, use the cleanup pass cursor to inspect remaining obligations, including when the same older attempts remain outstanding across restarts.
 
+For a capture snapshot that was assigned to a reviewer, use the scoped coordinator cleanup after archive and accepted review. If a removal was interrupted and the source ref moved or became unreadable, resolve the preserved source first. Harness keeps the obligation pending and verifies both the exact source and the path’s absence on restart or replay. For a quarantined capture snapshot whose path is already absent, explicitly request that same scoped cleanup after establishing exclusive custody. An unused snapshot can still be retired with the operator workspace command.
+
 Add `--allow-unused-worktree-cleanup` to the managed writer grant with cleanup and worktree preparation to cover clean unused worktrees from its exact pool and revision. The unused path requires zero writer, candidate, and artifact capture records. The operator can still use the existing recovery tools for other worktrees.
 
 Before removal starts, ask the coordinator to retain or release a workspace.

@@ -2,6 +2,18 @@ package store
 
 import "errors"
 
+// SnapshotHasCapturedReview reports whether the snapshot was assigned to a
+// native reviewer of the preserved source. Assigned snapshots need scoped
+// cleanup proof. Other obligations still protect unassigned live reviewers.
+func (s *Store) SnapshotHasCapturedReview(w Workspace) (bool, error) {
+	var found bool
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM coordinator_capture_snapshot_requests c
+		JOIN workspace_native_reviewers r ON r.workspace_id=c.workspace_id
+		WHERE c.workspace_id=? AND c.project_id=? AND c.mission_id=? AND r.assignment_id IS NOT NULL)`,
+		w.ID, w.ProjectID, w.MissionID).Scan(&found)
+	return found, err
+}
+
 // The outer workspace alias is w. A durable independent decision and the
 // preserved submitted report must describe the same released native review.
 const snapshotCleanupProofRows = `

@@ -46,6 +46,30 @@ func TestSnapshotReviewerRouteAndCustody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	source, err := f.db.ReserveWorktree(grant.ProjectID, grant.MissionID, "", "repo", "pool", revision, "source")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.db.Exec(`INSERT INTO workspace_candidates(workspace_id,revision,git_ref,state,created_at)
+		VALUES(?,?,'refs/agent-harness/candidates/fixture','PRESERVED','fixture')`, source.ID, revision); err != nil {
+		t.Fatal(err)
+	}
+	const origin = "fixture-capture-assignment"
+	if _, err := f.db.db.Exec(`INSERT INTO assignments(id,task_id,session_id,generation,state,created_at)
+		VALUES(?,?,?,1,'RELEASED','fixture')`, origin, other.ID, generic); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.db.Exec(`INSERT INTO workspace_artifact_captures(workspace_id,task_id,assignment_id,generation,task_version,path,sha256)
+		VALUES(?,?,?,1,1,'fixture.txt','fixture')`, source.ID, other.ID, origin); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.db.Exec(`INSERT INTO coordinator_capture_snapshot_requests(project_id,mission_id,request_id,source_workspace_id,review_task_id,workspace_id)
+		VALUES(?,?,'pin-capture-fixture',?,?,?)`, w.ProjectID, w.MissionID, source.ID, pinned.ID, w.ID); err != nil {
+		t.Fatal(err)
+	}
+	if assigned, err := f.db.SnapshotHasCapturedReview(w); err != nil || assigned {
+		t.Fatalf("unassigned reviewer spent the capture snapshot cleanup path: %t, %v", assigned, err)
+	}
 	if err := f.db.RecordSnapshotReviewerNativeIdentity(grant, reservation.ID, generic); err == nil {
 		t.Fatal("checkpoint adopted an enrolled generic reviewer")
 	}
@@ -98,6 +122,9 @@ func TestSnapshotReviewerRouteAndCustody(t *testing.T) {
 	a, outbox, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(grant, pinned.ID, worker, pinned.Version+1, "dispatch")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if assigned, err := f.db.SnapshotHasCapturedReview(w); err != nil || !assigned {
+		t.Fatalf("consumed snapshot lost captured review custody: %t, %v", assigned, err)
 	}
 	if err := f.db.SetOutboxSubmittedUnknown(outbox, "queue-fixture"); err != nil {
 		t.Fatal(err)

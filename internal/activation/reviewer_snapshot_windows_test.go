@@ -13,7 +13,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"agent-harness/internal/core"
 	"agent-harness/internal/nativecontrol"
@@ -270,6 +272,35 @@ func checkAcceptedSnapshotCleanup(t *testing.T, ctx context.Context, harness, gi
 	if err := os.Remove(snapshot.Directory); err != nil {
 		t.Fatal(err)
 	}
+	driftSource(true)
+	if err := callProductiveCoordinator(ctx, control, passTool, passArgs, &pass); err != nil || len(pass.Workspaces) != 1 ||
+		pass.Workspaces[0].ID != snapshot.ID || pass.Workspaces[0].State != "UNCONFIRMED" {
+		t.Fatalf("snapshot absence bypassed verification of its preserved source: %+v, %v", pass, err)
+	}
+	if pending, err := db.Workspace(grant.ProjectID, snapshot.ID); err != nil || pending.State != "CLEANUP_PENDING" || pending.Attempts != 1 {
+		t.Fatalf("drifted source changed the cleanup obligation: %+v, %v", pending, err)
+	}
+	reconcile := exec.CommandContext(ctx, harness, "workspace", "reconcile", "--project-root", binding.Manifest.ProjectRoot, "--git", git, "--id", snapshot.ID)
+	if out, err := reconcile.CombinedOutput(); err == nil || !strings.Contains(string(out), "verified source preservation") {
+		t.Fatalf("CLI did not enforce source preservation on captured review recovery: %s, %v", out, err)
+	}
+	driftSource(false)
+	control = connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
+	var reconnect map[string]any
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &reconnect); err != nil || reconnect["available"] != true {
+		t.Fatalf("reconnected coordinator MCP did not start: %v", err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		current, err := db.Workspace(grant.ProjectID, snapshot.ID)
+		if err == nil && current.State == "REMOVED" && current.Attempts == 1 {
+			break
+		}
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("coordinator startup did not reconcile the snapshot after preservation was restored: %+v, %v", current, err)
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 	if err := callProductiveCoordinator(ctx, control, passTool, passArgs, &pass); err != nil || len(pass.Workspaces) != 1 ||
 		pass.Workspaces[0].ID != snapshot.ID || pass.Workspaces[0].State != "REMOVED" {
 		t.Fatalf("cleanup pass failed to reconcile its exact original snapshot: %+v, %v", pass, err)
@@ -281,7 +312,7 @@ func checkAcceptedSnapshotCleanup(t *testing.T, ctx context.Context, harness, gi
 	if stored, err := db.CoordinatorNativeReviewArtifact(grant, assignment.TaskID, evidenceID); err != nil || stored.Text != body {
 		t.Fatalf("snapshot cleanup lost the retained review: %+v, %v", stored, err)
 	}
-	t.Logf("scoped MCP observed archive of reviewer %s and removed snapshot %s. After an injected finalization failure, replay left a replacement directory untouched and recovered from physical absence in one attempt. Submitted review %s remained readable.", reviewer.NativeSessionID, snapshot.ID, evidenceID)
+	t.Logf("scoped MCP observed archive of reviewer %s and removed snapshot %s. Replay preserved an occupied path and refused absence confirmation during source drift. MCP startup confirmed removal after source restoration, with one recorded attempt. Submitted review %s remained readable.", reviewer.NativeSessionID, snapshot.ID, evidenceID)
 }
 
 func checkNativeSnapshotReviewerPolicy(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
