@@ -21,6 +21,19 @@ func FillDelegatedCapacity(binding CoordinatorBinding, grant store.CoordinatorGr
 func fillDelegatedCapacity(binding CoordinatorBinding, grant store.CoordinatorGrant, request string, limit int,
 	queue func(context.Context, string, string, string) (nativequeue.Result, error),
 ) (store.MissionDispatchBatch, error) {
+	return runDelegatedCapacity(binding, grant, request, "", limit, queue)
+}
+
+func FillAcceptedArtifactCapacity(binding CoordinatorBinding, grant store.CoordinatorGrant, evidenceID string, limit int) (store.MissionDispatchBatch, error) {
+	return runDelegatedCapacity(binding, grant, store.ArtifactCapacityRequestID(evidenceID), evidenceID, limit,
+		func(ctx context.Context, path, thread, message string) (nativequeue.Result, error) {
+			return nativequeue.QueueAtSocket(ctx, path, thread, message, grant.NativeSocket)
+		})
+}
+
+func runDelegatedCapacity(binding CoordinatorBinding, grant store.CoordinatorGrant, request, evidenceID string, limit int,
+	queue func(context.Context, string, string, string) (nativequeue.Result, error),
+) (store.MissionDispatchBatch, error) {
 	if !grant.WorkspaceWriters || grant.NativeSocket == "" || grant.CodexExecutable == "" ||
 		binding.Manifest.ProjectID != grant.ProjectID || binding.Manifest.CoordinatorSession != grant.SessionID {
 		return store.MissionDispatchBatch{}, errors.New("capacity fill requires a bound managed-workspace coordinator")
@@ -33,7 +46,11 @@ func fillDelegatedCapacity(binding CoordinatorBinding, grant store.CoordinatorGr
 	var batch store.MissionDispatchBatch
 	err = db.WithDispatchBatchLock(grant, request, func() error {
 		var err error
-		batch, err = db.ReserveDispatchBatch(grant, request, limit)
+		if evidenceID == "" {
+			batch, err = db.ReserveDispatchBatch(grant, request, limit)
+		} else {
+			batch, err = db.ReserveArtifactDispatchBatch(grant, evidenceID, limit)
+		}
 		if err != nil {
 			return err
 		}

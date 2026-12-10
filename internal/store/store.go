@@ -906,6 +906,8 @@ CREATE TABLE IF NOT EXISTS mission_dispatch_links (
 		{"tasks", "priority", "INTEGER NOT NULL DEFAULT 0"},
 		{"tasks", "native_required", "INTEGER NOT NULL DEFAULT 0 CHECK(native_required IN (0,1))"},
 		{"committed_artifact_continuations", "request_id", "TEXT"},
+		{"committed_artifact_continuations", "capacity_limit", "INTEGER NOT NULL DEFAULT 0 CHECK(capacity_limit BETWEEN 0 AND 4)"},
+		{"mission_dispatch_batches", "artifact_evidence_id", "TEXT"},
 		{"writable_worker_retirements", "runtime_socket", "TEXT"},
 		{"writable_worker_retirements", "runtime_profile", "TEXT"},
 		{"evidence", "source", "TEXT NOT NULL DEFAULT 'LEGACY' CHECK(source IN ('LEGACY','WORKER','LOCAL'))"},

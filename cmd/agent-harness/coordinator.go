@@ -317,6 +317,9 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		server.FillCapacity = func(requestID string, limit int) (store.MissionDispatchBatch, error) {
 			return activation.FillDelegatedCapacity(binding, grant, requestID, limit)
 		}
+		server.FillAcceptedCapacity = func(evidenceID string, limit int) (store.MissionDispatchBatch, error) {
+			return activation.FillAcceptedArtifactCapacity(binding, grant, evidenceID, limit)
+		}
 	}
 	if grant.NativeSocket != "" {
 		if grant.AllowManagedRetirement || grant.WriterArchiveRecoveryOnly() {

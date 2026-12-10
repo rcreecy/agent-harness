@@ -24,6 +24,7 @@ type Server struct {
 	Coordinator                   *store.CoordinatorGrant
 	DispatchMission               func(requestID string) (map[string]any, error)
 	FillCapacity                  func(requestID string, limit int) (store.MissionDispatchBatch, error)
+	FillAcceptedCapacity          func(evidenceID string, limit int) (store.MissionDispatchBatch, error)
 	RetryDirective                func(outboxID, requestID string) (map[string]any, error)
 	VerifyArtifact                func(taskID string, version int, revision string) (map[string]any, error)
 	VerifyArtifactForContinuation func(taskID string, version int, revision string) (map[string]any, error)

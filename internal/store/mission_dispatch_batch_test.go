@@ -1,11 +1,72 @@
 package store
 
 import (
+	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"agent-harness/internal/core"
 )
+
+func TestAcceptedArtifactCapacityIntentSurvivesCompletionBeforeBatch(t *testing.T) {
+	s := openCoordinatorFixture(t)
+	const project, coordinator = "lab", "coordinator"
+	if err := s.EnrollSessionForProject(coordinator, project); err != nil {
+		t.Fatal(err)
+	}
+	target, observation := coordinatorArtifactHandoff(t, s, project, "writer")
+	executable := artifactExecutableFixture(t)
+	grant, err := s.IssueCoordinatorArtifactGrant(project, target.MissionID, coordinator, 0, 3, executable, "", executable, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant.WorkspaceWriters = true
+	grant.WritableCodexProfile = filepath.Join(t.TempDir(), "private-profile")
+	grant = issueNativeWorkerFixture(t, s, grant)
+	if _, err := s.ReserveDispatchBatch(grant, ArtifactCapacityRequestID("absent"), 3); err == nil {
+		t.Fatal("reserved capacity namespace accepted a request without acceptance")
+	}
+	drift := errors.New("fixture HEAD changed")
+	if _, err := s.CoordinatorAcceptArtifactForContinuation(grant, target, observation, func() error { return drift }); !errors.Is(err, drift) {
+		t.Fatalf("could not exercise acceptance rollback: %v", err)
+	}
+	if pending, _, err := s.CoordinatorPendingArtifactContinuations(grant); err != nil || len(pending) != 0 {
+		t.Fatalf("rolled-back acceptance retained a capacity intent: %+v, %v", pending, err)
+	}
+	evidence, err := s.CoordinatorAcceptArtifactForContinuation(grant, target, observation, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := ArtifactCapacityRequestID(evidence)
+	if _, err := s.ReserveArtifactDispatchBatch(grant, evidence, 2); err == nil {
+		t.Fatal("accepted capacity request permitted a different limit")
+	}
+	if _, err := s.db.Exec(`UPDATE missions SET status=? WHERE id=?`, core.MissionCompleted, grant.MissionID); err != nil {
+		t.Fatal(err)
+	}
+	pending, more, err := s.CoordinatorPendingArtifactContinuations(grant)
+	if err != nil || more || len(pending) != 1 || pending[0].EvidenceID != evidence || pending[0].CapacityLimit != 3 {
+		t.Fatalf("completed mission lost its unstarted accepted batch: %+v, %v", pending, err)
+	}
+	b, err := s.ReserveArtifactDispatchBatch(grant, evidence, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReserveDispatchBatch(grant, request, 3); err == nil {
+		t.Fatal("generic replay entered an accepted artifact batch")
+	}
+	outcome, completed, err := s.ResolveStoppedDispatchBatchSlot(grant, b)
+	if err != nil || !completed || !strings.Contains(Marshal(outcome), `"action":"COMPLETE"`) {
+		t.Fatalf("batch did not read back completion without a send: %+v, %v", outcome, err)
+	}
+	if _, err := s.RecordDispatchBatchSlot(grant, b, outcome, "MISSION_DECISION"); err != nil {
+		t.Fatal(err)
+	}
+	if pending, _, err := s.CoordinatorPendingArtifactContinuations(grant); err != nil || len(pending) != 0 {
+		t.Fatalf("terminal capacity result remained pending: %+v, %v", pending, err)
+	}
+}
 
 func makeDispatchBatchFixture(t *testing.T) (*workerHoldFixture, CoordinatorGrant) {
 	t.Helper()
@@ -52,6 +113,24 @@ func TestDispatchBatchRecoversTerminalCompletionAfterReopen(t *testing.T) {
 	b, err = f.db.RecordDispatchBatchSlot(g, b, outcome, "MISSION_DECISION")
 	if err != nil || b.StopReason != "MISSION_DECISION" || len(b.Results) != 1 {
 		t.Fatalf("recovered batch did not terminate: %+v, %v", b, err)
+	}
+}
+
+func TestDispatchBatchKeepsLegacyStandalonePrefixReplay(t *testing.T) {
+	f, grant := makeDispatchBatchFixture(t)
+	batch, err := f.db.ReserveDispatchBatch(grant, "legacy", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := ArtifactCapacityRequestID("legacy-before-prefix-reservation")
+	if _, err := f.db.db.Exec(`UPDATE mission_dispatch_batches SET request_id=? WHERE project_id=? AND mission_id=? AND request_id=?`,
+		request, grant.ProjectID, grant.MissionID, batch.RequestID); err != nil {
+		t.Fatal(err)
+	}
+	f.reopen(t)
+	replay, err := f.db.ReserveDispatchBatch(grant, request, 1)
+	if err != nil || replay.nonce != batch.nonce || replay.artifactEvidence != "" {
+		t.Fatalf("legacy request lost its standalone replay: %+v, %v", replay, err)
 	}
 }
 

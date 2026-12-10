@@ -55,14 +55,25 @@ type CommittedArtifactHandoff struct {
 }
 
 type PendingArtifactContinuation struct {
-	TaskID     string `json:"task_id"`
-	Version    int    `json:"expected_version"`
-	Revision   string `json:"revision"`
-	EvidenceID string `json:"evidence_id"`
+	TaskID        string `json:"task_id"`
+	Version       int    `json:"expected_version"`
+	Revision      string `json:"revision"`
+	EvidenceID    string `json:"evidence_id"`
+	CapacityLimit int    `json:"capacity_limit,omitempty"`
 }
 
 func ArtifactContinuationRequestID(evidenceID string) string {
 	return fmt.Sprintf("artifact-accepted-%x", sha256.Sum256([]byte(evidenceID)))
+}
+
+const artifactCapacityPrefix = "artifact-capacity-"
+
+func IsArtifactCapacityRequest(request string) bool {
+	return strings.HasPrefix(request, artifactCapacityPrefix)
+}
+
+func ArtifactCapacityRequestID(evidenceID string) string {
+	return fmt.Sprintf("%s%x", artifactCapacityPrefix, sha256.Sum256([]byte(evidenceID)))
 }
 
 // Existing markers already authorize the deterministic request ID used before
@@ -114,25 +125,30 @@ func (s *Store) CoordinatorPendingArtifactContinuations(grant CoordinatorGrant) 
 	}
 	defer tx.Rollback()
 	if err := requireCoordinatorDispatch(tx, grant, ""); err != nil {
-		return nil, false, err
+		mission, bindingErr := requireCoordinatorGrantBinding(tx, grant)
+		if !grant.WorkspaceWriters || bindingErr != nil || mission.status != core.MissionCompleted {
+			return nil, false, err
+		}
 	}
 	if grant.ArtifactGitExecutable == "" {
 		return nil, false, errors.New("artifact continuation discovery requires verification authority")
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT c.task_id,t.version-1,v.revision,c.evidence_id FROM committed_artifact_continuations c
+	rows, err := tx.QueryContext(ctx, `SELECT c.task_id,t.version-1,v.revision,c.evidence_id,c.capacity_limit FROM committed_artifact_continuations c
 		JOIN committed_artifact_verifications v ON v.task_id=c.task_id AND v.evidence_id=c.evidence_id
 		JOIN tasks t ON t.id=c.task_id JOIN missions m ON m.id=t.mission_id
 		WHERE m.project_id=?1 AND m.id=?2 AND c.coordinator_session_id=?3 AND c.grant_version=?4
 		AND t.state='ACCEPTED' AND t.required_gate=?5 AND t.version>1
-		AND c.request_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM idempotency i
+		AND c.request_id IS NOT NULL AND ((c.capacity_limit=0 AND m.status<>?8 AND NOT EXISTS(SELECT 1 FROM idempotency i
 			WHERE i.scope='mission_continue/'||m.id AND i.request_id=c.request_id AND i.payload_hash=?6
 			AND CASE WHEN length(CAST(i.response AS BLOB))<=16384 AND json_valid(i.response)
 				THEN json_extract(i.response,'$.project_id')=?1 AND json_extract(i.response,'$.mission_id')=?2
 					AND json_extract(i.response,'$.coordinator_session')=?3
 					AND NOT (json_extract(i.response,'$.action')='DISPATCH' AND json_type(i.response,'$.dispatch') IS NULL)
-				ELSE 0 END)
+				ELSE 0 END)) OR (c.capacity_limit>0 AND NOT EXISTS(SELECT 1 FROM mission_dispatch_batches b
+				WHERE b.project_id=?1 AND b.mission_id=?2 AND b.coordinator_session_id=?3 AND b.grant_version=?4
+				AND b.request_id=c.request_id AND b.artifact_evidence_id=c.evidence_id AND b.slot_limit=c.capacity_limit AND b.stop_reason<>'')))
 		ORDER BY v.verified_at,c.task_id LIMIT ?7`, grant.ProjectID, grant.MissionID, grant.SessionID, grant.Version, CommittedArtifactGate,
-		hashMissionContinuation(grant.ProjectID, grant.MissionID), limit+1)
+		hashMissionContinuation(grant.ProjectID, grant.MissionID), limit+1, core.MissionCompleted)
 	if err != nil {
 		return nil, false, err
 	}
@@ -140,11 +156,12 @@ func (s *Store) CoordinatorPendingArtifactContinuations(grant CoordinatorGrant) 
 	var pending []PendingArtifactContinuation
 	for rows.Next() {
 		var item PendingArtifactContinuation
-		if err := rows.Scan(&item.TaskID, &item.Version, &item.Revision, &item.EvidenceID); err != nil {
+		if err := rows.Scan(&item.TaskID, &item.Version, &item.Revision, &item.EvidenceID, &item.CapacityLimit); err != nil {
 			return nil, false, err
 		}
 		if validateCoordinatorIdentifier("task", item.TaskID) != nil || !reviewRevisionPattern.MatchString(item.Revision) ||
-			validateCoordinatorIdentifier("evidence", item.EvidenceID) != nil {
+			validateCoordinatorIdentifier("evidence", item.EvidenceID) != nil || item.CapacityLimit < 0 || item.CapacityLimit > grant.MaxConcurrency ||
+			(item.CapacityLimit > 0 && !grant.WorkspaceWriters) {
 			return nil, false, errors.New("invalid persisted artifact continuation")
 		}
 		if len(pending) == limit {
@@ -202,17 +219,25 @@ func (s *Store) CoordinatorAcceptedArtifact(grant CoordinatorGrant, taskID strin
 	if acceptance.Status != "RECORDED" || (revision != "" && acceptance.Revision != revision) {
 		return nil, errors.New("recorded artifact acceptance does not match the exact handoff and revision")
 	}
-	var requested bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM committed_artifact_continuations c
-		WHERE c.task_id=? AND c.evidence_id=? AND c.coordinator_session_id=? AND c.grant_version=?)`,
-		taskID, acceptance.EvidenceID, grant.SessionID, grant.Version).Scan(&requested); err != nil {
-		return nil, err
-	}
-	if !requested {
+	var capacity int
+	err = tx.QueryRowContext(ctx, `SELECT capacity_limit FROM committed_artifact_continuations c
+		WHERE c.task_id=? AND c.evidence_id=? AND c.coordinator_session_id=? AND c.grant_version=?`,
+		taskID, acceptance.EvidenceID, grant.SessionID, grant.Version).Scan(&capacity)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errors.New("the recorded artifact was accepted without continuation authority under this grant")
 	}
-	return map[string]any{"task_id": taskID, "state": core.Accepted, "evidence_id": acceptance.EvidenceID,
-		"revision": acceptance.Revision, "assurance": acceptance.Assurance}, nil
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]any{"task_id": taskID, "state": core.Accepted, "evidence_id": acceptance.EvidenceID,
+		"revision": acceptance.Revision, "assurance": acceptance.Assurance}
+	if capacity > 0 {
+		if !grant.WorkspaceWriters || capacity > grant.MaxConcurrency {
+			return nil, errors.New("recorded artifact capacity exceeds the current grant")
+		}
+		result["capacity_limit"] = capacity
+	}
+	return result, nil
 }
 
 // CoordinatorCompletedArtifactContinuation recovers a recorded decision on
@@ -494,8 +519,14 @@ func (s *Store) acceptCommittedArtifact(grant *CoordinatorGrant, target Committe
 		return "", err
 	}
 	if continuation {
-		if _, err := tx.Exec(`INSERT INTO committed_artifact_continuations(task_id,evidence_id,coordinator_session_id,grant_version,request_id)
-			VALUES(?,?,?,?,?)`, current.TaskID, evidenceID, grant.SessionID, grant.Version, ArtifactContinuationRequestID(evidenceID)); err != nil {
+		capacity := 0
+		request := ArtifactContinuationRequestID(evidenceID)
+		if grant.WorkspaceWriters {
+			capacity = grant.MaxConcurrency
+			request = ArtifactCapacityRequestID(evidenceID)
+		}
+		if _, err := tx.Exec(`INSERT INTO committed_artifact_continuations(task_id,evidence_id,coordinator_session_id,grant_version,request_id,capacity_limit)
+			VALUES(?,?,?,?,?,?)`, current.TaskID, evidenceID, grant.SessionID, grant.Version, request, capacity); err != nil {
 			return "", err
 		}
 	}

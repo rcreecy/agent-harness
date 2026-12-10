@@ -26,12 +26,13 @@ func (s *Store) OwnsDispatchBatchSlot(project, mission, request string) (bool, e
 }
 
 type MissionDispatchBatch struct {
-	RequestID  string           `json:"request_id"`
-	MissionID  string           `json:"mission_id"`
-	Limit      int              `json:"limit"`
-	Results    []map[string]any `json:"results"`
-	StopReason string           `json:"stop_reason,omitempty"`
-	nonce      string
+	RequestID        string           `json:"request_id"`
+	MissionID        string           `json:"mission_id"`
+	Limit            int              `json:"limit"`
+	Results          []map[string]any `json:"results"`
+	StopReason       string           `json:"stop_reason,omitempty"`
+	nonce            string
+	artifactEvidence string
 }
 
 func (b MissionDispatchBatch) NextSlot() string {
@@ -43,6 +44,17 @@ func (s *Store) WithDispatchBatchLock(grant CoordinatorGrant, request string, fn
 }
 
 func (s *Store) ReserveDispatchBatch(grant CoordinatorGrant, request string, limit int) (MissionDispatchBatch, error) {
+	return s.reserveDispatchBatch(grant, request, limit, "")
+}
+
+func (s *Store) ReserveArtifactDispatchBatch(grant CoordinatorGrant, evidenceID string, limit int) (MissionDispatchBatch, error) {
+	if err := validateCoordinatorIdentifier("evidence", evidenceID); err != nil {
+		return MissionDispatchBatch{}, err
+	}
+	return s.reserveDispatchBatch(grant, ArtifactCapacityRequestID(evidenceID), limit, evidenceID)
+}
+
+func (s *Store) reserveDispatchBatch(grant CoordinatorGrant, request string, limit int, evidenceID string) (MissionDispatchBatch, error) {
 	if !grant.WorkspaceWriters || limit < 1 || limit > grant.MaxConcurrency || IsDispatchBatchSlot(request) {
 		return MissionDispatchBatch{}, errors.New("capacity fill requires a managed workspace grant, external request ID and limit within delegation")
 	}
@@ -57,9 +69,24 @@ func (s *Store) ReserveDispatchBatch(grant CoordinatorGrant, request string, lim
 	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
 		return MissionDispatchBatch{}, err
 	}
+	if evidenceID != "" {
+		var authorized bool
+		err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM committed_artifact_continuations c
+			JOIN committed_artifact_verifications v ON v.task_id=c.task_id AND v.evidence_id=c.evidence_id
+			JOIN tasks t ON t.id=c.task_id JOIN missions m ON m.id=t.mission_id
+			WHERE m.project_id=? AND m.id=? AND c.coordinator_session_id=? AND c.grant_version=?
+			AND t.state='ACCEPTED' AND c.request_id=? AND c.capacity_limit=? AND c.evidence_id=?)`,
+			grant.ProjectID, grant.MissionID, grant.SessionID, grant.Version, request, limit, evidenceID).Scan(&authorized)
+		if err != nil {
+			return MissionDispatchBatch{}, err
+		}
+		if !authorized {
+			return MissionDispatchBatch{}, errors.New("artifact capacity request has no matching accepted continuation")
+		}
+	}
 	batch, err := readDispatchBatch(tx, grant, request)
 	if err == nil {
-		if batch.Limit != limit {
+		if batch.Limit != limit || batch.artifactEvidence != evidenceID {
 			return MissionDispatchBatch{}, errors.New("capacity request already has a different limit")
 		}
 		return batch, nil
@@ -67,14 +94,20 @@ func (s *Store) ReserveDispatchBatch(grant CoordinatorGrant, request string, lim
 	if !errors.Is(err, sql.ErrNoRows) {
 		return MissionDispatchBatch{}, err
 	}
+	if evidenceID == "" && IsArtifactCapacityRequest(request) {
+		return MissionDispatchBatch{}, errors.New("artifact capacity namespace is reserved for accepted continuation")
+	}
 	if err := requireCoordinatorDispatch(tx, grant, ""); err != nil {
-		return MissionDispatchBatch{}, err
+		mission, bindingErr := requireCoordinatorGrantBinding(tx, grant)
+		if evidenceID == "" || bindingErr != nil || mission.status != core.MissionCompleted {
+			return MissionDispatchBatch{}, err
+		}
 	}
 	batch = MissionDispatchBatch{RequestID: request, MissionID: grant.MissionID, Limit: limit,
-		nonce: core.NewID(), Results: make([]map[string]any, 0, limit)}
+		nonce: core.NewID(), Results: make([]map[string]any, 0, limit), artifactEvidence: evidenceID}
 	_, err = tx.Exec(`INSERT INTO mission_dispatch_batches(project_id,mission_id,request_id,coordinator_session_id,
-		grant_version,nonce,slot_limit,results,created_at) VALUES(?,?,?,?,?,?,?,'[]',?)`,
-		grant.ProjectID, grant.MissionID, request, grant.SessionID, grant.Version, batch.nonce, limit, time.Now().UTC().Format(time.RFC3339Nano))
+		grant_version,nonce,slot_limit,results,created_at,artifact_evidence_id) VALUES(?,?,?,?,?,?,?,'[]',?,NULLIF(?,''))`,
+		grant.ProjectID, grant.MissionID, request, grant.SessionID, grant.Version, batch.nonce, limit, time.Now().UTC().Format(time.RFC3339Nano), evidenceID)
 	if err != nil {
 		return MissionDispatchBatch{}, err
 	}
@@ -85,9 +118,9 @@ func readDispatchBatch(tx *sql.Tx, grant CoordinatorGrant, request string) (Miss
 	b := MissionDispatchBatch{RequestID: request, MissionID: grant.MissionID}
 	var owner, raw string
 	var version int
-	err := tx.QueryRow(`SELECT coordinator_session_id,grant_version,nonce,slot_limit,results,stop_reason
+	err := tx.QueryRow(`SELECT coordinator_session_id,grant_version,nonce,slot_limit,results,stop_reason,COALESCE(artifact_evidence_id,'')
 		FROM mission_dispatch_batches WHERE project_id=? AND mission_id=? AND request_id=?`,
-		grant.ProjectID, grant.MissionID, request).Scan(&owner, &version, &b.nonce, &b.Limit, &raw, &b.StopReason)
+		grant.ProjectID, grant.MissionID, request).Scan(&owner, &version, &b.nonce, &b.Limit, &raw, &b.StopReason, &b.artifactEvidence)
 	if err != nil {
 		return MissionDispatchBatch{}, err
 	}
@@ -219,7 +252,7 @@ func (s *Store) CoordinatorUnfinishedCapacityRequests(grant CoordinatorGrant) ([
 		return nil, false, err
 	}
 	rows, err := tx.Query(`SELECT request_id,slot_limit FROM mission_dispatch_batches
-		WHERE project_id=? AND mission_id=? AND coordinator_session_id=? AND grant_version=? AND stop_reason=''
+		WHERE project_id=? AND mission_id=? AND coordinator_session_id=? AND grant_version=? AND stop_reason='' AND artifact_evidence_id IS NULL
 		ORDER BY created_at,request_id LIMIT ?`, grant.ProjectID, grant.MissionID, grant.SessionID, grant.Version, maximum+1)
 	if err != nil {
 		return nil, false, err

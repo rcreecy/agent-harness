@@ -115,6 +115,16 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "limit": "integer"}, "request_id", "limit"),
 		})
 	}
+	if s.Coordinator.CodexExecutable != "" && s.DispatchMission != nil && s.VerifyArtifactForContinuation != nil && s.VerifyArtifact != nil &&
+		(mission.MutationsAvailable || s.Coordinator.WorkspaceWriters && mission.State == core.MissionCompleted) {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_verify_and_continue",
+			"description": "Verify a handed-off committed artifact, then reconcile the mission. Managed workspace grants fill eligible capacity in a bounded batch. Repeat the original task version and revision after an uncertain result.",
+			"inputSchema": objectSchemaRequired(map[string]string{
+				"task_id": "string", "expected_version": "integer", "revision": "string",
+			}, "task_id", "expected_version"),
+		})
+	}
 	if !mission.InitializationPending && !mission.MutationsAvailable {
 		return available
 	}
@@ -126,15 +136,6 @@ func (s *Server) coordinatorTools() []interface{} {
 				"task_id": "string", "expected_version": "integer", "revision": "string",
 			}, "task_id", "expected_version"),
 		})
-		if s.Coordinator.CodexExecutable != "" && s.DispatchMission != nil && s.VerifyArtifactForContinuation != nil {
-			available = append(available, map[string]interface{}{
-				"name":        "coordinator_verify_and_continue",
-				"description": "Verify a handed-off committed artifact, then reconcile the mission once. Requires both artifact verification and native dispatch grants. Repeat the original task version and revision after an uncertain result.",
-				"inputSchema": objectSchemaRequired(map[string]string{
-					"task_id": "string", "expected_version": "integer", "revision": "string",
-				}, "task_id", "expected_version"),
-			})
-		}
 	}
 	if s.Coordinator.AllowObjectiveAmendment {
 		available = append(available, map[string]interface{}{
@@ -374,7 +375,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 					context["artifact_handoffs_truncated"] = more
 				}
 			}
-			if context["verify_and_continue_delegated"] == true {
+			if context["verify_and_continue_delegated"] == true || grant.WorkspaceWriters && mission.State == core.MissionCompleted && s.FillAcceptedCapacity != nil && s.VerifyArtifactForContinuation != nil {
 				pending, more, err := s.Store.CoordinatorPendingArtifactContinuations(grant)
 				if err != nil {
 					context["pending_artifact_continuations_status"] = "UNKNOWN"
@@ -808,6 +809,21 @@ func (s *Server) verifyAndContinue(grant store.CoordinatorGrant, taskID string, 
 	}
 	request := store.ArtifactContinuationRequestID(evidence)
 	result := map[string]any{"acceptance": accepted, "continuation_request_id": request}
+	if capacity, _ := accepted["capacity_limit"].(int); capacity > 0 {
+		request = store.ArtifactCapacityRequestID(evidence)
+		result["continuation_request_id"] = request
+		if s.FillAcceptedCapacity == nil {
+			result["continuation_status"] = "UNCONFIRMED"
+			return result, nil
+		}
+		batch, err := s.FillAcceptedCapacity(evidence, capacity)
+		if err != nil {
+			result["continuation_status"] = "UNCONFIRMED"
+			return result, nil
+		}
+		result["continuation_status"], result["capacity_batch"] = "RECORDED", batch
+		return result, nil
+	}
 	continuation, err := s.Store.CoordinatorCompletedArtifactContinuation(grant, request)
 	if err == nil && continuation == nil {
 		continuation, err = s.DispatchMission(request)

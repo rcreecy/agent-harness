@@ -88,6 +88,11 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		}
 	}
 	t.Log("cleanup previews reported both clean worktrees, then the writer obligations, without changing their workspace versions")
+	if os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE") == "1" {
+		checkWorkspaceArtifactCapacityContinuation(t, ctx, binding, db, grant, control, base,
+			[]store.NativeWorkerReservation{lanes[0].writer, lanes[1].writer}, []core.Task{lanes[0].task, lanes[1].task})
+		return
+	}
 	if lanes[0].writer.NativeSessionID == lanes[1].writer.NativeSessionID {
 		t.Fatal("independent workspaces shared native identity")
 	}
@@ -275,6 +280,113 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		drifted = false
 		checkRetireAcceptedManagedWriter(t, ctx, harness, git, binding, db, grant, control, target.writer, target.workspace, assignments[0], outboxes[0], queues[0], peer.writer, cleanupProbe)
 	}
+}
+
+func checkWorkspaceArtifactCapacityContinuation(t *testing.T, ctx context.Context, binding CoordinatorBinding,
+	db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver, revision string,
+	writers []store.NativeWorkerReservation, tasks []core.Task,
+) {
+	t.Helper()
+	// A fixture handoff stands in for prior productive execution. The two
+	// real worktree workers remain unassigned until the acceptance call.
+	const artifact = "Agent Harness independent committed evidence fixture\n"
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(artifact)))
+	_, task, err := db.AdmitCommittedArtifactTask(grant.ProjectID, grant.MissionID, "Verify before filling capacity",
+		core.RoleReviewer, productiveArtifactPath, digest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const reviewer = "fixture-capacity-reviewer"
+	if err := db.EnrollSessionForProjectRole(reviewer, grant.ProjectID, core.RoleReviewer); err != nil {
+		t.Fatal(err)
+	}
+	a, err := db.ClaimIdempotentForProject(task.ID, grant.ProjectID, reviewer, task.Version, "fixture-capacity-handoff")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CheckpointForSession(grant.ProjectID, a, "fixture capacity handoff"); err != nil {
+		t.Fatal(err)
+	}
+	target, err := db.CoordinatorCommittedArtifactTarget(grant, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	injector, err := sql.Open("sqlite", binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer injector.Close()
+	if _, err := injector.Exec(`CREATE TRIGGER fixture_interrupt_accepted_batch BEFORE UPDATE OF results ON mission_dispatch_batches
+		WHEN OLD.request_id LIKE 'artifact-capacity-%' AND OLD.results='[]'
+		BEGIN SELECT RAISE(ABORT,'fixture interrupts accepted capacity bookkeeping'); END`); err != nil {
+		t.Fatal(err)
+	}
+	args := map[string]any{"task_id": task.ID, "expected_version": target.Version, "revision": revision}
+	const operation = "coordinator_verify_and_continue"
+	var response struct {
+		Status     string `json:"continuation_status"`
+		Request    string `json:"continuation_request_id"`
+		Acceptance map[string]any
+		Batch      store.MissionDispatchBatch `json:"capacity_batch"`
+	}
+	if err := callProductiveCoordinator(ctx, control, operation, args, &response); err != nil || response.Status != "UNCONFIRMED" ||
+		!store.IsArtifactCapacityRequest(response.Request) || response.Acceptance["state"] != core.Accepted {
+		t.Fatalf("interrupted continuation lost independent acceptance: %+v, %v", response, err)
+	}
+	readBack, err := db.ProjectSnapshot(grant.ProjectID)
+	if err != nil || readBack.AssignmentCapacity["live_assignments"] != 1 || readBack.NativeDelivery.States["SUBMITTED_UNKNOWN"] != 1 {
+		t.Fatalf("first native receipt was not durably retained: %+v, %v", readBack.NativeDelivery, err)
+	}
+	if _, err := injector.Exec(`DROP TRIGGER fixture_interrupt_accepted_batch`); err != nil {
+		t.Fatal(err)
+	}
+	fresh := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
+	var inventory struct {
+		Pending    []store.PendingArtifactContinuation `json:"pending_artifact_continuations"`
+		Standalone []store.UnfinishedCapacityRequest   `json:"unfinished_capacity_requests"`
+	}
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_context", map[string]any{}, &inventory); err != nil ||
+		len(inventory.Pending) != 1 || inventory.Pending[0].TaskID != task.ID || inventory.Pending[0].CapacityLimit != grant.MaxConcurrency || len(inventory.Standalone) != 0 {
+		t.Fatalf("fresh connection lost pending accepted capacity: %+v, %v", inventory, err)
+	}
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_fill_capacity", map[string]any{"request_id": response.Request, "limit": grant.MaxConcurrency}, nil); err == nil {
+		t.Fatal("generic capacity tool accepted a reserved artifact continuation key")
+	}
+	if err := callProductiveCoordinator(ctx, fresh, operation, args, &response); err != nil || response.Status != "RECORDED" || len(response.Batch.Results) != 3 {
+		t.Fatalf("one acceptance replay did not fill both independent slots: %+v, %v", response, err)
+	}
+	queues := make(map[string]bool)
+	queuedTasks := make(map[string]bool)
+	for _, slot := range response.Batch.Results[:2] {
+		var matched bool
+		decision, _ := slot["decision"].(map[string]any)
+		for i, task := range tasks {
+			if decision["task_id"] == task.ID {
+				_, _, queue := productiveTaskDispatch(t, slot, task.ID, writers[i].NativeSessionID)
+				if queues[queue] || queuedTasks[task.ID] {
+					t.Fatal("acceptance replay duplicated a native queue receipt or task")
+				}
+				queues[queue], matched = true, true
+				queuedTasks[task.ID] = true
+			}
+		}
+		if !matched {
+			t.Fatalf("capacity selected a different task: %+v", decision)
+		}
+	}
+	first := store.Marshal(response)
+	if err := callProductiveCoordinator(ctx, fresh, operation, args, &response); err != nil || store.Marshal(response) != first {
+		t.Fatalf("accepted capacity replay changed its durable results: %+v, %v", response, err)
+	}
+	inventory.Pending = nil
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_context", map[string]any{}, &inventory); err != nil || len(inventory.Pending) != 0 {
+		t.Fatalf("finished batch remained pending: %+v, %v", inventory, err)
+	}
+	readBack, err = db.ProjectSnapshot(grant.ProjectID)
+	if err != nil || readBack.AssignmentCapacity["live_assignments"] != 2 || readBack.NativeDelivery.States["SUBMITTED_UNKNOWN"] != 2 {
+		t.Fatalf("accepted continuation did not retain exactly two assignments and receipts: %+v, %v", readBack.NativeDelivery, err)
+	}
+	t.Logf("accepted artifact %s, replayed %s, and observed two distinct native queue acknowledgements", response.Acceptance["evidence_id"], response.Request)
 }
 
 func checkPreservedWorkspaceCleanup(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
