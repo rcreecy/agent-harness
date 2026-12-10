@@ -20,7 +20,9 @@ import (
 func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
 	grant store.CoordinatorGrant, control *productiveTaskObserver, revision string, productive bool) {
 	t.Helper()
-	replacementTrial := !productive && os.Getenv("AGENT_HARNESS_REVIEW_CONTINUATION_PROBE") == "replacement"
+	mode := os.Getenv("AGENT_HARNESS_REVIEW_CONTINUATION_PROBE")
+	replacementTrial := !productive && (mode == "replacement" || mode == "replacement-reserved")
+	reservedTrial := mode == "replacement-reserved"
 	db, err := store.Open(binding.Database)
 	if err != nil {
 		t.Fatal(err)
@@ -140,7 +142,7 @@ func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, g
 	defer inject.Close()
 	trigger := `CREATE TRIGGER fixture_fail_review_batch BEFORE UPDATE OF results ON mission_dispatch_batches
 		WHEN OLD.request_id LIKE 'review-capacity-%' AND OLD.results='[]' BEGIN SELECT RAISE(ABORT,'fixture interrupted review bookkeeping'); END`
-	if replacementTrial {
+	if replacementTrial && !reservedTrial {
 		trigger = `CREATE TRIGGER fixture_fail_review_batch BEFORE INSERT ON mission_dispatch_batches
 			WHEN NEW.request_id LIKE 'review-capacity-%' BEGIN SELECT RAISE(ABORT,'fixture interrupted before reservation'); END`
 	}
@@ -165,7 +167,7 @@ func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, g
 		t.Fatal(err)
 	}
 	if replacementTrial {
-		checkUnstartedReviewReplacement(t, ctx, harness, git, binding, db, grant, control, task.ID, next.ID, evidence)
+		checkReviewReplacement(t, ctx, harness, git, binding, db, grant, control, task.ID, next.ID, evidence, reservedTrial)
 		return
 	}
 	// A stale activation snapshot cannot submit any fresh capacity slot.
@@ -210,6 +212,12 @@ func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, g
 		snapshot.NativeDelivery.States["SUBMITTED_UNKNOWN"] != 1 {
 		t.Fatalf("expected exactly one native successor assignment and receipt: %+v, %v", snapshot.NativeDelivery, err)
 	}
+	var finalized store.ReviewContinuationReadback
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_review_continuation_status", args, &finalized); err != nil ||
+		finalized.State != "BATCH_FINALIZED" || len(finalized.Deliveries) != 1 ||
+		finalized.Deliveries[0]["state"] != "SUBMITTED_UNKNOWN" || finalized.Deliveries[0]["queued_message_id"] != nextQueue {
+		t.Fatalf("finalized batch readback lost the unconfirmed delivery: %+v, %v", finalized, err)
+	}
 	inventory.Pending = nil
 	if err := callProductiveCoordinator(ctx, fresh, "coordinator_context", map[string]string{}, &inventory); err != nil || len(inventory.Pending) != 0 {
 		t.Fatalf("completed review continuation remained pending: %+v, %v", inventory, err)
@@ -245,14 +253,18 @@ func checkNativeReviewContinuation(t *testing.T, ctx context.Context, harness, g
 		t.Logf("signed-in successor %s produced its exact isolated file in turn %s and reached native approval", worker.NativeSessionID, observer.started.ID)
 	}
 }
-func checkUnstartedReviewReplacement(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
-	db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver, taskID, nextID, evidence string,
+func checkReviewReplacement(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
+	db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver, taskID, nextID, evidence string, reserved bool,
 ) {
 	t.Helper()
-	if status, err := db.StatusForProject(nextID, grant.ProjectID); err != nil || status["state"] != core.Ready {
+	wantTask, wantLive := core.Ready, 0
+	if reserved {
+		wantTask, wantLive = core.Assigned, 1
+	}
+	if status, err := db.StatusForProject(nextID, grant.ProjectID); err != nil || status["state"] != wantTask {
 		t.Fatalf("approval did not release the successor before dispatch: %+v, %v", status, err)
 	}
-	if snapshot, err := db.ProjectSnapshot(grant.ProjectID); err != nil || snapshot.AssignmentCapacity["live_assignments"] != 0 {
+	if snapshot, err := db.ProjectSnapshot(grant.ProjectID); err != nil || snapshot.AssignmentCapacity["live_assignments"] != wantLive {
 		t.Fatalf("approval fault left an unexpected live assignment: %+v, %v", snapshot.AssignmentCapacity, err)
 	}
 	native, err := nativecontrol.ProvisionPaused(ctx, grant.NativeSocket, binding.Manifest.ProjectRoot)
@@ -288,10 +300,15 @@ func checkUnstartedReviewReplacement(t *testing.T, ctx context.Context, harness,
 		t.Fatalf("rotate the approved review grant: %s, %v", out, err)
 	}
 	const operation = "coordinator_continue_approved_review"
+	const readback = "coordinator_review_continuation_status"
 	args := map[string]string{"evidence_id": evidence}
 	var batch store.MissionDispatchBatch
 	if err := callProductiveCoordinator(ctx, control, operation, args, &batch); err == nil {
 		t.Fatal("displaced connection could reserve the approval continuation")
+	}
+	var status store.ReviewContinuationReadback
+	if err := callProductiveCoordinator(ctx, control, readback, args, &status); err == nil {
+		t.Fatal("displaced connection still read approval continuation receipts")
 	}
 	grant = replacement.Grant
 	fresh := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
@@ -300,8 +317,39 @@ func checkUnstartedReviewReplacement(t *testing.T, ctx context.Context, harness,
 		Status  string                            `json:"pending_review_continuations_status"`
 	}
 	if err := callProductiveCoordinator(ctx, fresh, "coordinator_context", map[string]any{}, &inventory); err != nil || len(inventory.Pending) != 1 ||
-		inventory.Pending[0] != (store.PendingReviewContinuation{TaskID: taskID, EvidenceID: evidence, PriorGrant: true, Unstarted: true}) {
+		inventory.Pending[0] != (store.PendingReviewContinuation{TaskID: taskID, EvidenceID: evidence, PriorGrant: true, Unstarted: !reserved}) {
 		t.Fatalf("replacement did not discover the unstarted continuation: %+v, %v", inventory, err)
+	}
+	if reserved {
+		if err := callProductiveCoordinator(ctx, fresh, operation, args, &batch); err == nil {
+			t.Fatal("replacement resumed an already reserved prior-grant batch")
+		}
+		if err := callProductiveCoordinator(ctx, fresh, readback, args, &status); err != nil || status.State != "RESERVED" || len(status.Deliveries) != 1 {
+			t.Fatalf("replacement did not recover the reserved batch receipt: %+v, %v", status, err)
+		}
+		var unrelated store.ReviewContinuationReadback
+		if err := callProductiveCoordinator(ctx, fresh, readback, map[string]string{"evidence_id": core.NewID()}, &unrelated); err == nil {
+			t.Fatal("replacement read a continuation from unrelated evidence")
+		}
+		delivery := status.Deliveries[0]
+		a := core.Assignment{TaskID: nextID}
+		generation, _ := delivery["generation"].(float64)
+		a.Generation = int(generation)
+		a.ID, _ = delivery["assignment_id"].(string)
+		a.SessionID, _ = delivery["session_id"].(string)
+		outbox, _ := delivery["outbox_id"].(string)
+		receipt, err := db.HistoricalDirectiveStatus(grant.ProjectID, a, outbox)
+		if err != nil || receipt["state"] != "SUBMITTED_UNKNOWN" || receipt["queued_message_id"] == "" ||
+			delivery["state"] != receipt["state"] || delivery["queued_message_id"] != receipt["queued_message_id"] {
+			t.Fatalf("replacement receipt did not match the durable successor: %+v, %+v, %v", delivery, receipt, err)
+		}
+		if snapshot, err := db.ProjectSnapshot(grant.ProjectID); err != nil || snapshot.AssignmentCapacity["live_assignments"] != 1 ||
+			snapshot.NativeDelivery.States["SUBMITTED_UNKNOWN"] != 1 {
+			t.Fatalf("readback changed recorded dispatch or assignment: %+v, %v", snapshot.NativeDelivery, err)
+		}
+		t.Logf("replacement coordinator %s read reserved approval %s and original assignment %s, outbox %s, queue %s; batch adoption was denied",
+			grant.SessionID, evidence, a.ID, outbox, receipt["queued_message_id"])
+		return
 	}
 	var worker store.NativeWorkerReservation
 	if err := callProductiveCoordinator(ctx, fresh, "coordinator_provision_reviewer", map[string]string{"request_id": "replacement-successor"}, &worker); err != nil || worker.State != store.NativeWorkerObserved {

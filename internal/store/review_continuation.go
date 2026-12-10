@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"errors"
@@ -22,6 +23,70 @@ type PendingReviewContinuation struct {
 	EvidenceID string `json:"evidence_id"`
 	PriorGrant bool   `json:"prior_grant,omitempty"`
 	Unstarted  bool   `json:"unstarted_prior_grant,omitempty"`
+}
+
+type ReviewContinuationReadback struct {
+	RequestID  string           `json:"request_id"`
+	State      string           `json:"state"`
+	Deliveries []map[string]any `json:"deliveries"`
+}
+
+// CoordinatorReviewContinuationReadback reads linked delivery receipts under
+// the original recorded owner without replaying or adopting its dispatch.
+func (s *Store) CoordinatorReviewContinuationReadback(grant CoordinatorGrant, evidence string) (ReviewContinuationReadback, error) {
+	if err := validateCoordinatorIdentifier("evidence", evidence); err != nil {
+		return ReviewContinuationReadback{}, err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return ReviewContinuationReadback{}, err
+	}
+	defer tx.Rollback()
+	if err := requireReviewContinuationGrant(tx, grant); err != nil {
+		return ReviewContinuationReadback{}, err
+	}
+	request := ReviewCapacityRequestID(evidence)
+	var owner string
+	var version, limit int
+	if err := tx.QueryRow(`SELECT c.coordinator_session_id,c.grant_version,c.capacity_limit`+acceptedReviewContinuation+`
+		AND c.request_id=?3 AND c.evidence_id=?4`, grant.ProjectID, grant.MissionID, request, evidence).Scan(&owner, &version, &limit); err != nil {
+		return ReviewContinuationReadback{}, err
+	}
+	if limit < 1 || limit > instanceConcurrencyLimit || version < 1 || version > grant.Version ||
+		validateCoordinatorIdentifier("original coordinator", owner) != nil {
+		return ReviewContinuationReadback{}, errors.New("review continuation has invalid recorded authority")
+	}
+	result := ReviewContinuationReadback{RequestID: request, State: "UNRESERVED", Deliveries: []map[string]any{}}
+	var batchOwner, nonce, batchEvidence, stop string
+	var batchVersion, batchLimit int
+	err = tx.QueryRow(`SELECT coordinator_session_id,grant_version,nonce,slot_limit,COALESCE(artifact_evidence_id,''),stop_reason
+		FROM mission_dispatch_batches WHERE project_id=? AND mission_id=? AND request_id=?`, grant.ProjectID, grant.MissionID, request).
+		Scan(&batchOwner, &batchVersion, &nonce, &batchLimit, &batchEvidence, &stop)
+	if errors.Is(err, sql.ErrNoRows) {
+		return result, nil
+	}
+	if err != nil || batchOwner != owner || batchVersion != version || batchLimit != limit || batchEvidence != evidence ||
+		validateCoordinatorIdentifier("batch nonce", nonce) != nil {
+		return ReviewContinuationReadback{}, errors.New("review continuation batch binding could not be verified")
+	}
+	result.State = "RESERVED"
+	if stop != "" {
+		result.State = "BATCH_FINALIZED"
+	}
+	for i := 1; i <= limit; i++ {
+		delivery, err := readLinkedMissionDispatch(tx, grant.ProjectID, MissionDispatch{MissionID: grant.MissionID,
+			RequestID: fmt.Sprintf("%s%s/%d", batchSlotPrefix, nonce, i), Coordinator: owner}, true)
+		if err != nil {
+			return ReviewContinuationReadback{}, err
+		}
+		if delivery != nil {
+			delivery["slot"] = i
+			result.Deliveries = append(result.Deliveries, delivery)
+		}
+	}
+	return result, nil
 }
 
 func requireReviewContinuationGrant(tx *sql.Tx, grant CoordinatorGrant) error {

@@ -157,6 +157,21 @@ func TestReviewContinuationRollsBackAndFencesGrantReplacement(t *testing.T) {
 	if _, err := db.ReserveReviewDispatchBatch(nextGrant, evidence); err == nil {
 		t.Fatal("replacement adopted a reserved batch with potentially unresolved effects")
 	}
+	if status, err := db.CoordinatorReviewContinuationReadback(nextGrant, evidence); err != nil || status.State != "RESERVED" || len(status.Deliveries) != 0 {
+		t.Fatalf("empty reserved batch was misreported: %+v, %v", status, err)
+	}
+	if _, err := db.CoordinatorReviewContinuationReadback(replacement, evidence); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("displaced grant read prior continuation: %v", err)
+	}
+	if _, err := db.CoordinatorReviewContinuationReadback(nextGrant, "unrelated-evidence"); err == nil {
+		t.Fatal("unbound evidence returned a continuation")
+	}
+	if _, err := db.db.Exec(`UPDATE mission_dispatch_batches SET artifact_evidence_id=NULL WHERE request_id=?`, ReviewCapacityRequestID(evidence)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CoordinatorReviewContinuationReadback(nextGrant, evidence); err == nil {
+		t.Fatal("readback accepted a mismatched batch binding")
+	}
 	if _, err := db.db.Exec(`DROP TABLE workspace_native_reviewers`); err != nil {
 		t.Fatal(err)
 	}

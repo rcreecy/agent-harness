@@ -197,6 +197,9 @@ func (s *Store) ResolveStoppedDispatchBatchSlot(grant CoordinatorGrant, batch Mi
 					if err != nil {
 						return nil, false, err
 					}
+					if recorded.Finalized {
+						return nil, false, errors.New("continuation has no unfinished dispatch decision")
+					}
 					var epoch int
 					if err := tx.QueryRow(`SELECT dispatch_epoch FROM missions WHERE id=? AND project_id=?`, grant.MissionID, grant.ProjectID).Scan(&epoch); err != nil {
 						return nil, false, err

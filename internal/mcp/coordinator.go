@@ -36,6 +36,10 @@ func (s *Server) coordinatorTools() []interface{} {
 		available = append(available, map[string]interface{}{
 			"name": "coordinator_continue_approved_review", "description": "Recover the bounded native dispatch authorized by an independent review approval. A replacement with the same approved capacity can recover an unstarted prior-grant continuation. A prior-grant batch that was already reserved remains fenced. Replay the same evidence ID after a lost response.",
 			"inputSchema": objectSchemaRequired(map[string]string{"evidence_id": "string"}, "evidence_id"),
+		}, map[string]interface{}{
+			"name": "coordinator_review_continuation_status", "description": "Read the exact approved continuation's reservation state and linked delivery receipts, including prior grants. This operation never adopts or resends a batch.",
+			"inputSchema": objectSchemaRequired(map[string]string{"evidence_id": "string"}, "evidence_id"),
+			"annotations": map[string]bool{"readOnlyHint": true, "openWorldHint": false},
 		})
 	}
 	available = append(available, map[string]interface{}{
@@ -478,6 +482,18 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = inventory
+	case "coordinator_review_continuation_status":
+		var args struct {
+			Evidence string `json:"evidence_id"`
+		}
+		if s.FillApprovedReviewCapacity == nil || decoder.Decode(&args) != nil || args.Evidence == "" {
+			return nil, errors.New("review continuation status requires the exact approved evidence ID and managed dispatch grant")
+		}
+		status, err := s.Store.CoordinatorReviewContinuationReadback(grant, args.Evidence)
+		if err != nil {
+			return nil, err
+		}
+		result = status
 	case "coordinator_continue_approved_review":
 		var args struct {
 			Evidence string `json:"evidence_id"`
