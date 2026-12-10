@@ -6,9 +6,78 @@ import (
 	"path/filepath"
 	"time"
 
+	"agent-harness/internal/activation"
 	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/store"
 )
+
+func prepareCoordinatorCaptureSnapshot(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant,
+	request, sourceID, taskID string,
+) (store.Workspace, error) {
+	if !workspaceIDPattern.MatchString(sourceID) || !workspaceIDPattern.MatchString(taskID) {
+		return store.Workspace{}, errors.New("capture snapshot requires exact source workspace and review task UUIDs")
+	}
+	m := binding.Manifest
+	g := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: m.ProjectRoot}
+	pool := grant.WorkspacePrepareRoot
+	check := func() error {
+		if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+			return err
+		}
+		return checkCoordinatorWorktreePool(m, pool, grant.SnapshotReviewerProfile, grant.NativeSocket)
+	}
+	var w store.Workspace
+	err := db.WithDispatchLock(func() error {
+		if err := check(); err != nil {
+			return err
+		}
+		var err error
+		w, err = db.CoordinatorReserveCaptureSnapshot(grant, request, sourceID, taskID)
+		return err
+	})
+	if err != nil {
+		return w, err
+	}
+	err = db.WithWorkspaceLock(w.ID, func() error {
+		return db.WithDispatchLock(func() error {
+			if err := check(); err != nil {
+				return err
+			}
+			current, err := db.CoordinatorReserveCaptureSnapshot(grant, request, sourceID, taskID)
+			if err != nil {
+				return err
+			}
+			if current.ID != w.ID || !workspaceIDPattern.MatchString(w.ID) || !sameArtifactPath(current.Repository, m.ProjectRoot) ||
+				current.Directory != filepath.Join(pool, w.ID) {
+				return errors.New("capture snapshot changed its installed repository or approved directory")
+			}
+			w = current
+			if w.State != "RESERVED" && w.State != "PROVISIONING" && w.State != "READY" {
+				return nil
+			}
+			source, capture, err := db.CoordinatorCaptureSnapshotSource(grant, sourceID)
+			if err != nil || !sameArtifactPath(source.Repository, m.ProjectRoot) || capture.Revision != w.BaseRevision {
+				return errors.New("capture snapshot source or revision changed")
+			}
+			return withIntegrationGitConfig(g, func() error {
+				return withReadOnlyFileCustody([]string{pool}, func() error {
+					if err := check(); err != nil {
+						return err
+					}
+					if err := verifyPreservedCleanupArtifact(g, source, capture); err != nil {
+						return errors.New("capture snapshot requires the observed exact preserved writer artifact")
+					}
+					if w.State == "READY" {
+						return snapshotRevisionVerifier(m.ProjectRoot, grant.ArtifactGitExecutable)(w)
+					}
+					w, err = manageRevisionSnapshot(db, g, w, "prepare-snapshot", true)
+					return err
+				})
+			})
+		})
+	})
+	return w, err
+}
 
 func snapshotRevisionVerifier(root, git string) func(store.Workspace) error {
 	return func(w store.Workspace) error {
@@ -131,25 +200,33 @@ func provisionRevisionSnapshot(db *store.Store, g committedArtifactGit, w store.
 	if err := root.Mkdir(w.ID, 0700); err != nil {
 		return db.TransitionWorkspace(w, "QUARANTINED", "", "snapshot directory creation could not be confirmed")
 	}
-	if !nativecontrol.IsDirectLocalDirectory(w.Directory) {
-		return db.TransitionWorkspace(w, "QUARANTINED", "", "snapshot directory is indirect")
-	}
-	identity, err := nativecontrol.SnapshotDirectoryIdentity(w.Directory)
-	if err != nil {
-		return db.TransitionWorkspace(w, "QUARANTINED", "", "snapshot directory identity could not be recorded")
-	}
-	w, err = db.RecordRevisionSnapshotDirectory(w, identity)
-	if err != nil {
-		return w, err
-	}
-	if err := materializeIntegrationSnapshot(g, w.Directory, w.BaseRevision); err != nil {
-		return db.TransitionWorkspace(w, "QUARANTINED", identity, "snapshot materialization could not be verified")
-	}
-	current, err := nativecontrol.SnapshotDirectoryIdentity(w.Directory)
-	if err != nil || current != identity {
-		return db.TransitionWorkspace(w, "QUARANTINED", identity, "snapshot identity changed during materialization")
-	}
-	return db.TransitionWorkspace(w, "READY", identity, "")
+	err = withReadOnlyFileCustody([]string{w.Directory}, func() error {
+		if !nativecontrol.IsDirectLocalDirectory(w.Directory) {
+			w, err = db.TransitionWorkspace(w, "QUARANTINED", "", "snapshot directory is indirect")
+			return err
+		}
+		identity, err := nativecontrol.SnapshotDirectoryIdentity(w.Directory)
+		if err != nil {
+			return err
+		}
+		recorded, err := db.RecordRevisionSnapshotDirectory(w, identity)
+		if err != nil {
+			return err
+		}
+		w = recorded
+		if err := materializeIntegrationSnapshot(g, w.Directory, w.BaseRevision); err != nil {
+			w, err = db.TransitionWorkspace(w, "QUARANTINED", identity, "snapshot materialization could not be verified")
+			return err
+		}
+		current, err := nativecontrol.SnapshotDirectoryIdentity(w.Directory)
+		if err != nil || current != identity {
+			w, err = db.TransitionWorkspace(w, "QUARANTINED", identity, "snapshot identity changed during materialization")
+			return err
+		}
+		w, err = db.TransitionWorkspace(w, "READY", identity, "")
+		return err
+	})
+	return w, err
 }
 
 func retireRevisionSnapshot(db *store.Store, g committedArtifactGit, w store.Workspace, root *os.Root, authorized bool) (store.Workspace, error) {

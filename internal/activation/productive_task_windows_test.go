@@ -66,7 +66,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 	approvalTrial := trialSetting != ""
 	directTrial := trialSetting == "direct"
 	writerTrial := productiveTaskWriterEnabled()
-	if os.Getenv(snapshotReviewerPolicyProbe) == "1" && (preflight != "anonymous" || os.Getenv(productiveTaskRecovery) != "workspace-writers") {
+	if os.Getenv(snapshotReviewerPolicyProbe) != "" && (preflight != "anonymous" || os.Getenv(productiveTaskRecovery) != "workspace-writers") {
 		t.Fatal("snapshot reviewer policy probe requires the isolated anonymous managed workspace fixture")
 	}
 	if writerTrial && (approvalTrial || preflight != "" || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) == "") {

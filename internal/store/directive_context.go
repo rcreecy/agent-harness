@@ -8,14 +8,21 @@ import (
 )
 
 type DirectiveTaskContext struct {
-	Objective        string                   `json:"objective"`
-	RequiredGate     string                   `json:"required_gate"`
-	AgentDefinition  *AgentDefinition         `json:"agent_definition,omitempty"`
-	SnapshotRevision string                   `json:"snapshot_revision,omitempty"`
-	ReviewRepair     *ReviewRepairContext     `json:"review_repair,omitempty"`
-	Artifact         *committedArtifactPolicy `json:"committed_artifact_policy,omitempty"`
-	Prerequisites    []DirectivePrerequisite  `json:"prerequisites,omitempty"`
-	PrereqsTruncated bool                     `json:"prerequisites_truncated,omitempty"`
+	SnapshotCapture  *DirectiveSnapshotCapture `json:"snapshot_capture,omitempty"`
+	Objective        string                    `json:"objective"`
+	RequiredGate     string                    `json:"required_gate"`
+	AgentDefinition  *AgentDefinition          `json:"agent_definition,omitempty"`
+	SnapshotRevision string                    `json:"snapshot_revision,omitempty"`
+	ReviewRepair     *ReviewRepairContext      `json:"review_repair,omitempty"`
+	Artifact         *committedArtifactPolicy  `json:"committed_artifact_policy,omitempty"`
+	Prerequisites    []DirectivePrerequisite   `json:"prerequisites,omitempty"`
+	PrereqsTruncated bool                      `json:"prerequisites_truncated,omitempty"`
+}
+
+type DirectiveSnapshotCapture struct {
+	SourceTaskID string `json:"source_task_id"`
+	Path         string `json:"relative_path"`
+	SHA256       string `json:"sha256"`
 }
 
 type DirectivePrerequisite struct {
@@ -60,6 +67,19 @@ func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, 
 	}
 	if task.SnapshotRevision != "" && !reviewRevisionPattern.MatchString(task.SnapshotRevision) {
 		return task, errors.New("assignment snapshot has an invalid revision")
+	}
+	if task.SnapshotRevision != "" {
+		var capture DirectiveSnapshotCapture
+		err := tx.QueryRow(`SELECT c.task_id,c.path,c.sha256 FROM workspace_native_reviewers r
+			JOIN assignments a ON a.id=r.assignment_id JOIN coordinator_capture_snapshot_requests s ON s.workspace_id=r.workspace_id AND s.review_task_id=a.task_id
+			JOIN workspace_artifact_captures c ON c.workspace_id=s.source_workspace_id
+			WHERE a.task_id=? AND a.generation=? AND a.state IN ('CLAIMED','ACTIVE','HANDOFF')`, taskID, generation).
+			Scan(&capture.SourceTaskID, &capture.Path, &capture.SHA256)
+		if err == nil {
+			task.SnapshotCapture = &capture
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return task, err
+		}
 	}
 	if task.RequiredGate == IndependentReviewGate && generation > 1 {
 		task.ReviewRepair, err = readReviewRepairContext(tx, taskID, generation)

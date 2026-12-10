@@ -409,6 +409,14 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "workstream_id": "string"}, "request_id"),
 		})
 	}
+	if mission.State == core.MissionActive && s.PrepareCaptureSnapshot != nil {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_prepare_capture_snapshot",
+			"description": "Prepare a read-only snapshot of an exact preserved managed-writer capture for one native review task in the same workstream. Repeat the request after a lost response.",
+			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "source_workspace_id": "string", "review_task_id": "string"},
+				"request_id", "source_workspace_id", "review_task_id"),
+		})
+	}
 	return available
 }
 
@@ -816,6 +824,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"mission_dispatch_paused":              available && mission.State == core.MissionPaused,
 			"reviewer_provisioning_delegated":      available && mission.MutationsAvailable && grant.NativeSocket != "" && s.ProvisionReviewer != nil,
 			"snapshot_reviewer_delegated":          dispatchDelegated && grant.SnapshotReviewerProfile != "" && s.ProvisionSnapshotReviewer != nil,
+			"capture_snapshot_delegated":           available && mission.State == core.MissionActive && s.PrepareCaptureSnapshot != nil,
 			"writable_worker_delegated":            available && mission.MutationsAvailable && grant.WritableCodexProfile != "" && grant.CodexExecutable != "" && s.ProvisionImplementation != nil,
 			"workspace_writer_delegated":           available && mission.MutationsAvailable && grant.WorkspaceWriters && s.ProvisionWorkspaceWriter != nil,
 			"workspace_preparation_delegated":      available && mission.State == core.MissionActive && grant.WorkspacePrepareRoot != "" && s.PrepareWorkspace != nil,
@@ -1315,6 +1324,20 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, errors.New("worktree preparation requires a request ID and optional workstream ID")
 		}
 		workspace, err := s.PrepareWorkspace(args.RequestID, args.WorkstreamID)
+		if err != nil {
+			return nil, err
+		}
+		result = workspace
+	case "coordinator_prepare_capture_snapshot":
+		var args struct {
+			Request string `json:"request_id"`
+			Source  string `json:"source_workspace_id"`
+			Task    string `json:"review_task_id"`
+		}
+		if s.PrepareCaptureSnapshot == nil || decoder.Decode(&args) != nil || args.Request == "" || args.Source == "" || args.Task == "" {
+			return nil, errors.New("capture snapshot requires delegation, a request ID, a source workspace and a review task")
+		}
+		workspace, err := s.PrepareCaptureSnapshot(args.Request, args.Source, args.Task)
 		if err != nil {
 			return nil, err
 		}

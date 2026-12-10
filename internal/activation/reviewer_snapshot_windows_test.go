@@ -4,8 +4,10 @@ package activation
 
 import (
 	"context"
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"fmt"
 	"net/url"
 	"os"
 	"os/exec"
@@ -16,6 +18,119 @@ import (
 	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/store"
 )
+
+func checkCaptureSnapshotReview(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, db *store.Store,
+	grant store.CoordinatorGrant, control *productiveTaskObserver, source store.Workspace, capture store.WorkspaceArtifactCapture,
+) {
+	t.Helper()
+	var task struct {
+		ID      string `json:"task_id"`
+		Version int    `json:"admitted_version"`
+	}
+	admit := func(request string) {
+		t.Helper()
+		if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]string{
+			"request_id": request, "objective": "Independently review the preserved writer artifact in your pinned snapshot",
+			"required_gate": store.IndependentReviewGate, "role": core.RoleReviewer,
+		}, &task); err != nil || task.ID == "" {
+			t.Fatalf("review admission was unconfirmed: %+v, %v", task, err)
+		}
+	}
+	admit("capture-review")
+	target := task
+	admit("unrelated-review")
+	const tool = "coordinator_prepare_capture_snapshot"
+	args := map[string]string{"request_id": "exact-capture-review", "source_workspace_id": source.ID, "review_task_id": target.ID}
+	for field, value := range map[string]string{"revision": source.BaseRevision, "directory": grant.WorkspacePrepareRoot} {
+		args[field] = value
+		if err := callProductiveCoordinator(ctx, control, tool, args, nil); err == nil {
+			t.Fatalf("capture snapshot accepted caller-controlled %s", field)
+		}
+		delete(args, field)
+	}
+	ref := func(newRevision, oldRevision string) {
+		t.Helper()
+		cmd := exec.CommandContext(ctx, git, "-C", binding.Manifest.ProjectRoot, "update-ref", capture.Ref, newRevision, oldRevision)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("fixture could not change exact ref: %s, %v", out, err)
+		}
+	}
+	ref(source.BaseRevision, capture.Revision)
+	if err := callProductiveCoordinator(ctx, control, tool, args, nil); err == nil {
+		t.Fatal("capture snapshot followed a changed ref")
+	}
+	ref(capture.Revision, source.BaseRevision)
+	var snapshot, replay store.Workspace
+	if err := callProductiveCoordinator(ctx, control, tool, args, &snapshot); err != nil || snapshot.State != "READY" ||
+		snapshot.BaseRevision != capture.Revision || snapshot.Strategy != "READ_ONLY_SNAPSHOT" || samePath(snapshot.Directory, source.Directory) {
+		t.Fatalf("exact preserved snapshot unavailable: %+v, %v", snapshot, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, tool, args, &replay); err != nil || replay != snapshot {
+		t.Fatalf("capture snapshot replay changed its workspace: %+v, %v", replay, err)
+	}
+	args["review_task_id"] = task.ID
+	if err := callProductiveCoordinator(ctx, control, tool, args, nil); err == nil {
+		t.Fatal("snapshot request was rebound to a different review task")
+	}
+	data, err := os.ReadFile(filepath.Join(snapshot.Directory, capture.Path))
+	if err != nil || fmt.Sprintf("%x", sha256.Sum256(data)) != capture.SHA256 {
+		t.Fatalf("snapshot file did not match the preserved digest: %v", err)
+	}
+	var generic store.NativeWorkerReservation
+	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_reviewer", map[string]string{"request_id": "unrelated-reviewer"}, &generic); err != nil || generic.NativeSessionID == "" {
+		t.Fatalf("could not provision unrelated reviewer: %+v, %v", generic, err)
+	}
+	if _, _, _, err := db.ClaimAndQueueDelegatedTaskDirective(grant, target.ID, generic.NativeSessionID, target.Version, "wrong-capture-route"); err == nil {
+		t.Fatal("a generic reviewer bypassed the persisted capture snapshot route")
+	}
+	retire := exec.CommandContext(ctx, harness, "workspace", "retire", "--project-root", binding.Manifest.ProjectRoot, "--git", git, "--id", snapshot.ID, "--confirm")
+	var retired store.Workspace
+	if out, err := retire.Output(); err != nil || json.Unmarshal(out, &retired) != nil || retired.State != "REMOVED" {
+		t.Fatalf("fixture could not retire the unused snapshot: %+v, %v", retired, err)
+	}
+	if _, _, _, err := db.ClaimAndQueueDelegatedTaskDirective(grant, target.ID, generic.NativeSessionID, target.Version, "wrong-retired-route"); err == nil {
+		t.Fatal("physical removal released the pinned review task to a generic reviewer")
+	}
+	args["request_id"], args["review_task_id"] = "exact-capture-replacement", target.ID
+	if err := callProductiveCoordinator(ctx, control, tool, args, &snapshot); err != nil || snapshot.State != "READY" || snapshot.ID == retired.ID ||
+		snapshot.BaseRevision != retired.BaseRevision {
+		t.Fatalf("removed snapshot could not be replaced with the same pinned capture: %+v, %v", snapshot, err)
+	}
+	const provision = "coordinator_provision_snapshot_reviewer"
+	provisionArgs := map[string]any{"request_id": "capture-snapshot-reviewer", "workspace_id": snapshot.ID, "task_id": task.ID, "expected_version": task.Version}
+	if err := callProductiveCoordinator(ctx, control, provision, provisionArgs, nil); err == nil {
+		t.Fatal("captured snapshot provision accepted another review task")
+	}
+	provisionArgs["task_id"], provisionArgs["expected_version"] = target.ID, target.Version
+	var reviewer store.NativeWorkerReservation
+	if err := callProductiveCoordinator(ctx, control, provision, provisionArgs, &reviewer); err != nil || reviewer.State != store.NativeWorkerObserved {
+		t.Fatalf("capture snapshot reviewer was not provisioned: %+v, %v", reviewer, err)
+	}
+	var capacity struct{ Limit int }
+	if err := callProductiveCoordinator(ctx, control, "coordinator_set_concurrency", map[string]int{"expected_version": 1, "limit": 3}, &capacity); err != nil || capacity.Limit != 3 {
+		t.Fatalf("could not open review capacity: %+v, %v", capacity, err)
+	}
+	var priority map[string]any
+	if err := callProductiveCoordinator(ctx, control, "coordinator_task_set_priority", map[string]any{"task_id": target.ID, "expected_version": target.Version, "priority": 8}, &priority); err != nil {
+		t.Fatal(err)
+	}
+	var dispatch map[string]any
+	if err := callProductiveCoordinator(ctx, control, "coordinator_reconcile", map[string]string{"request_id": "dispatch-capture-review"}, &dispatch); err != nil {
+		t.Fatal(err)
+	}
+	if decision, _ := dispatch["decision"].(map[string]any); decision["action"] != "DISPATCH" {
+		t.Fatalf("capture review did not dispatch: %s", store.Marshal(dispatch))
+	}
+	assignment, outbox, queue := productiveTaskDispatch(t, dispatch, target.ID, reviewer.NativeSessionID)
+	assignment.Generation = 1
+	delivery, err := db.DirectiveStatusForWorker(grant.ProjectID, assignment, outbox)
+	observed, _ := delivery["task_context"].(store.DirectiveTaskContext)
+	if err != nil || observed.SnapshotRevision != capture.Revision || observed.SnapshotCapture == nil ||
+		*observed.SnapshotCapture != (store.DirectiveSnapshotCapture{SourceTaskID: capture.TaskID, Path: capture.Path, SHA256: capture.SHA256}) {
+		t.Fatalf("exact capture provenance missing from reviewer context: %+v, %v", observed, err)
+	}
+	t.Logf("coordinator used preserved writer fixture capture %s to prepare snapshot %s and queue reviewer %s to %s. Observed exact SHA-256 %s in the snapshot and assignment context.", capture.Revision, snapshot.ID, reviewer.NativeSessionID, queue, capture.SHA256)
+}
 
 func checkNativeSnapshotReviewerPolicy(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
 	grant store.CoordinatorGrant, control *productiveTaskObserver, profile, revision string,

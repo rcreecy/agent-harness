@@ -1042,7 +1042,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if os.Getenv(productiveTaskRecovery) == "runtime-outage" || workspaceWriters {
 		ceiling = "2"
 	}
-	if os.Getenv(productiveTaskWriter) == productiveThreeWorkstreams {
+	if os.Getenv(productiveTaskWriter) == productiveThreeWorkstreams || os.Getenv(snapshotReviewerPolicyProbe) == "capture" {
 		ceiling = "3"
 	}
 	args := []string{"coordinator", "enable", "--project-root", manifest.ProjectRoot,
@@ -1059,7 +1059,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	}
 	if workspaceWriters {
 		args = append(args, "--workspace-writers")
-		if os.Getenv(snapshotReviewerPolicyProbe) == "1" {
+		if os.Getenv(snapshotReviewerPolicyProbe) != "" {
 			args = append(args, "--snapshot-reviewer-profile", writerProfile)
 		}
 		if productiveWorktrees {
@@ -1067,7 +1067,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		} else {
 			args = append(args, "--allow-managed-goal-pause")
 		}
-		if os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE") == "1" || os.Getenv(productiveTaskWriter) == productiveReviewSuccessor {
+		if os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE") == "1" || os.Getenv(productiveTaskWriter) == productiveReviewSuccessor || os.Getenv(snapshotReviewerPolicyProbe) == "capture" {
 			pool := filepath.Join(filepath.Dir(manifest.ProjectRoot), "wt")
 			if err := os.Mkdir(pool, 0700); err != nil {
 				t.Fatal(err)

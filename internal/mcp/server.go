@@ -35,6 +35,7 @@ type Server struct {
 	AcceptIntegration             func(id, revision string, continueAfter bool) (store.IntegrationAcceptance, error)
 	ProvisionReviewer             func(requestID string) (store.NativeWorkerReservation, error)
 	ProvisionSnapshotReviewer     func(requestID, workspaceID, taskID string, version int) (store.NativeWorkerReservation, error)
+	PrepareCaptureSnapshot        func(requestID, sourceWorkspaceID, reviewTaskID string) (store.Workspace, error)
 	ProvisionImplementation       func(requestID string) (store.NativeWorkerReservation, error)
 	ProvisionWorkspaceWriter      func(request, workspaceID, taskID string, version int) (store.NativeWorkerReservation, error)
 	AdoptUnassignedWriter         func(reservationID string) (store.NativeWorkerReservation, error)
@@ -204,7 +205,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		switch p.Name {
 		case "coordinator_context", "coordinator_integration_candidates", "coordinator_integration_inputs", "coordinator_integration_prepare", "coordinator_integration_check", "coordinator_integration_accept", "coordinator_integration_accept_and_continue", "coordinator_workspace_capture_artifact", "coordinator_initialize", "coordinator_amend_objective", "coordinator_task_admit", "coordinator_set_concurrency",
 			"coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock", "coordinator_reconcile", "coordinator_fill_capacity", "coordinator_provision_reviewer", "coordinator_provision_snapshot_reviewer", "coordinator_provision_implementation",
-			"coordinator_workstreams", "coordinator_workstream_create", "coordinator_workstream_set_hold", "coordinator_worker_status", "coordinator_native_assignments", "coordinator_retry_prelaunch", "coordinator_provision_workspace_writer", "coordinator_workspace_prepare", "coordinator_adopt_unassigned_writer",
+			"coordinator_workstreams", "coordinator_workstream_create", "coordinator_workstream_set_hold", "coordinator_worker_status", "coordinator_native_assignments", "coordinator_retry_prelaunch", "coordinator_provision_workspace_writer", "coordinator_workspace_prepare", "coordinator_prepare_capture_snapshot", "coordinator_adopt_unassigned_writer",
 			"coordinator_teams", "coordinator_team_definition", "coordinator_team_publish", "coordinator_team_publish_reference", "coordinator_team_instantiate", "coordinator_team_set_state", "coordinator_review_artifact", "coordinator_continue_approved_review",
 			"coordinator_agent_definitions", "coordinator_agent_definition", "coordinator_agent_publish",
 			"coordinator_worker_dispatch_hold", "coordinator_set_worker_dispatch_hold", "coordinator_verify_artifact", "coordinator_verify_and_continue", "coordinator_set_mission_paused",

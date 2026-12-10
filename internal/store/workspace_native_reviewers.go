@@ -287,6 +287,9 @@ func reserveSnapshotReviewer(tx *sql.Tx, grant CoordinatorGrant, reservation, wo
 		WHERE w.id=? AND w.project_id=? AND w.mission_id=? AND w.strategy='READ_ONLY_SNAPSHOT' AND w.state='READY' AND w.admin_id<>''
 		AND t.version=? AND t.state IN ('READY','PENDING') AND t.required_role='reviewer' AND t.required_gate='INDEPENDENT_REVIEW' AND t.native_required=1
 		AND COALESCE(w.workstream_id,'')=COALESCE((SELECT w2.workstream_id FROM task_workstreams w2 WHERE w2.task_id=t.id),'')
+	AND NOT EXISTS(SELECT 1 FROM coordinator_capture_snapshot_requests r WHERE r.workspace_id=w.id AND r.review_task_id<>t.id)
+	AND (NOT EXISTS(SELECT 1 FROM coordinator_capture_snapshot_requests r WHERE r.review_task_id=t.id)
+		OR EXISTS(SELECT 1 FROM coordinator_capture_snapshot_requests r WHERE r.review_task_id=t.id AND r.workspace_id=w.id))
 		AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers other JOIN native_worker_provisions p ON p.id=other.reservation_id
 			WHERE (other.workspace_id=w.id OR other.task_id=t.id) AND p.state<>'FAILED_DEFINITE' AND other.archived=0)`,
 		reservation, grant.NativeSocket, grant.SnapshotReviewerProfile, task, workspace, grant.ProjectID, grant.MissionID, version)
@@ -307,6 +310,7 @@ const snapshotReviewerRoute = `(NOT EXISTS(SELECT 1 FROM workspace_native_review
 		AND sr.archived=0 AND sw.state='READY' AND sw.strategy='READ_ONLY_SNAPSHOT'
 		AND NOT EXISTS(SELECT 1 FROM snapshot_reviewer_archive_attempts a WHERE a.reservation_id=sr.reservation_id)))
 	AND (NOT EXISTS(SELECT 1 FROM workspace_native_reviewers pinned WHERE pinned.task_id=t.id)
+		AND NOT EXISTS(SELECT 1 FROM coordinator_capture_snapshot_requests r WHERE r.review_task_id=t.id)
 		OR EXISTS(SELECT 1 FROM workspace_native_reviewers own WHERE own.task_id=t.id AND own.reservation_id=p.id))`
 
 func attachSnapshotReviewerAssignment(tx *sql.Tx, grant *CoordinatorGrant, assignment core.Assignment, version int) error {
@@ -314,7 +318,8 @@ func attachSnapshotReviewerAssignment(tx *sql.Tx, grant *CoordinatorGrant, assig
 	var required bool
 	err := tx.QueryRow(`SELECT COALESCE((SELECT sr.reservation_id FROM workspace_native_reviewers sr
 		JOIN native_worker_provisions p ON p.id=sr.reservation_id WHERE p.native_session_id=?),''),
-		EXISTS(SELECT 1 FROM workspace_native_reviewers sr WHERE sr.task_id=?)`,
+		(EXISTS(SELECT 1 FROM workspace_native_reviewers sr WHERE sr.task_id=?2)
+		OR EXISTS(SELECT 1 FROM coordinator_capture_snapshot_requests r WHERE r.review_task_id=?2))`,
 		assignment.SessionID, assignment.TaskID).Scan(&reservation, &required)
 	if err != nil {
 		return err

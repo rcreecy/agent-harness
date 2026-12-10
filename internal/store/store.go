@@ -902,6 +902,12 @@ CREATE TABLE IF NOT EXISTS snapshot_reviewer_archive_attempts (
 CREATE TABLE IF NOT EXISTS snapshot_reviewer_goal_checkpoints (
   reservation_id TEXT PRIMARY KEY REFERENCES workspace_native_reviewers(reservation_id),
   thread_id TEXT NOT NULL UNIQUE, attempted_at TEXT);
+CREATE TABLE IF NOT EXISTS coordinator_capture_snapshot_requests (
+  project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), request_id TEXT NOT NULL,
+  source_workspace_id TEXT NOT NULL REFERENCES workspace_artifact_captures(workspace_id),
+  review_task_id TEXT NOT NULL REFERENCES tasks(id),
+  workspace_id TEXT NOT NULL UNIQUE REFERENCES workspaces(id),
+  PRIMARY KEY(project_id,mission_id,request_id));
 CREATE TABLE IF NOT EXISTS workspace_native_writers (
   workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id), reservation_id TEXT NOT NULL UNIQUE REFERENCES native_worker_provisions(id),
   task_id TEXT NOT NULL REFERENCES tasks(id), requested_version INTEGER NOT NULL, task_version INTEGER NOT NULL,

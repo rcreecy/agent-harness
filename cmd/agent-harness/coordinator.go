@@ -328,6 +328,11 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			server.PrepareWorkspace = func(request, workstream string) (store.Workspace, error) {
 				return prepareCoordinatorWorktree(db, binding, grant, request, workstream)
 			}
+			if grant.SnapshotReviewerProfile != "" && grant.AllowWorkspaceCapture {
+				server.PrepareCaptureSnapshot = func(request, source, task string) (store.Workspace, error) {
+					return prepareCoordinatorCaptureSnapshot(db, binding, grant, request, source, task)
+				}
+			}
 		}
 		if grant.AllowWorkspaceCapture {
 			server.CaptureWorkspaceArtifact = func(workspace, task string, version int) (store.WorkspaceArtifactCapture, error) {

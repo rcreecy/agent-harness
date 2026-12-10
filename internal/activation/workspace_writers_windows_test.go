@@ -29,9 +29,10 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 	defer db.Close()
 	parent := filepath.Join(filepath.Dir(binding.Manifest.ProjectRoot), "wt")
 	prepareViaMCP := os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE") == "1"
+	captureSnapshot := os.Getenv(snapshotReviewerPolicyProbe) == "capture"
 	if prepareViaMCP {
 		checkUnusedWorktreeCleanupThroughMCP(t, ctx, control, db, grant, git)
-	} else {
+	} else if !captureSnapshot {
 		if err := os.Mkdir(parent, 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -847,6 +848,10 @@ func checkRetireAcceptedManagedWriter(t *testing.T, ctx context.Context, harness
 			t.Fatalf("workspace capture replay changed the preserved candidate: %+v, %v", replay, err)
 		}
 		t.Logf("coordinator captured worktree %s assignment %s and recovered candidate %s after interrupted finalization", workspace.ID, assignment.ID, capture.Revision)
+		if os.Getenv(snapshotReviewerPolicyProbe) == "capture" {
+			checkCaptureSnapshotReview(t, ctx, harness, git, binding, db, grant, control, workspace, capture)
+			return
+		}
 		cmd := exec.CommandContext(ctx, git, "-C", binding.Manifest.ProjectRoot, "update-ref", "HEAD", capture.Revision, workspace.BaseRevision)
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("could not set the fixture integration target: %q, %v", output, err)
