@@ -1028,3 +1028,9 @@ The delegated chat received the bounded setup request in turn `01a26091-9f17-700
 ### Grant 2 exact verifier smoke check
 
 While the connected setup request awaits direct operator confirmation, validated the exact grant 2 recipe executable and literal inline argument against disposable files. Missing A and corrupted B failed with exit 7. Correct A and correct A+B passed. The fixture was removed. The installed client also accepted the private Unix endpoint and exact-session resume syntax in help mode. It has not yet attached to a writer because the grant 2 chat has not created one. The trial still has one registered repository checkout.
+
+### Verified task canary releases assignment capacity
+
+While the connected setup still awaited direct operator confirmation, scoped status showed one live assignment. It was the read-only task canary, not productive work. The original marker verification had left the task ASSIGNED and its directive unresolved. The verification path now closes the exact reserved canary task, claim and receipt in a transaction, retains a dedicated operator-confirmed event, and uses bounded directive binding validation. The general acceptance view does not attribute ordinary acceptance evidence to this specialized event. Review caught a risk of closing a canary mission that later acquired other work. The revised path releases dependents and completes only an isolated canary mission after the existing completion blocker checks.
+
+Replayed the already observed Desktop marker for the exact prior task and queue through the installed disposable binary. The verified task became ACCEPTED and live assignment count fell from one to zero, with activation still ACTIVE. No native send was made. The final build replayed the terminal closeout successfully. Focused canary tests and vet passed. The separate direct operator confirmation in the connected coordinator chat remains pending.

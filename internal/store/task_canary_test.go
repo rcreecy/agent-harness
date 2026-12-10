@@ -59,6 +59,39 @@ func TestTaskCanaryReservationReplaysAcrossRestart(t *testing.T) {
 	assertCanaryStateCounts(t, reopened, 1, 1, 1, 1, 1)
 }
 
+func TestCanaryCloseoutPreservesOtherMissionWork(t *testing.T) {
+	s, err := Open(filepath.Join(t.TempDir(), "canary.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.EnrollSessionForProject("coordinator", "lab"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := s.ReserveTaskCanary("lab", "coordinator", "wake")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, dependent, err := s.AdmitTaskForMission("lab", r.MissionID, "Retain added work", "TEST", core.RoleImplementation, []string{r.TaskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetOutboxSubmittedUnknown(r.OutboxID, "queue"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.CompleteVerifiedTaskCanary("lab", "coordinator", "wake", r.TaskID, r.AssignmentID, r.OutboxID, "queue", "observed marker"); err != nil {
+		t.Fatal(err)
+	}
+	var state string
+	if err := s.db.QueryRow("SELECT status FROM missions WHERE id=?", r.MissionID).Scan(&state); err != nil || state != core.MissionActive {
+		t.Fatalf("canary closed an expanded mission: %s, %v", state, err)
+	}
+	result, err := s.StatusForProject(dependent.ID, "lab")
+	if err != nil || result["state"] != core.Ready {
+		t.Fatalf("canary failed to release the dependent: %+v, %v", result, err)
+	}
+}
+
 func TestTaskCanaryReservationRejectsUnapprovedScopeAndRollsBackCapacityFailure(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "canary.db"))
 	if err != nil {

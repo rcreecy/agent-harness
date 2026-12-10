@@ -1055,16 +1055,15 @@ func TestTaskCanaryReplaysWithoutAnotherNativeSend(t *testing.T) {
 					t.Fatalf("operator marker verification failed: %v", err)
 				}
 				receipt, err := db.HistoricalDirectiveStatus(verified.ProjectID, taskCanaryAssignment(verified), verified.TaskCanaryOutboxID)
-				if err != nil || receipt["state"] != "SUBMITTED_UNKNOWN" {
-					t.Fatalf("marker verification changed receipt eligibility: %v, %v", receipt, err)
+				if err != nil || receipt["state"] != "DELIVERED" {
+					t.Fatalf("verified canary receipt did not settle: %v, %v", receipt, err)
 				}
-				a := taskCanaryAssignment(verified)
-				if _, err := db.AcknowledgeDirectiveDelivery(verified.ProjectID, a.TaskID, a.ID, a.Generation, a.SessionID,
-					verified.TaskCanaryOutboxID, "message-1", "sha256:fixture", "canary-receipt"); err != nil {
-					t.Fatal(err)
+				status, err := db.StatusForProject(verified.TaskCanaryTaskID, verified.ProjectID)
+				if err != nil || status["state"] != core.Accepted {
+					t.Fatalf("verified canary still owns work: %v, %v", status, err)
 				}
 				if _, err := VerifyTaskCanary(replay, evidence, true); err != nil {
-					t.Fatalf("canary verification could not replay after acknowledgment: %v", err)
+					t.Fatalf("canary verification could not replay after closeout: %v", err)
 				}
 			}
 		})

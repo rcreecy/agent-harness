@@ -13,6 +13,86 @@ import (
 
 const taskCanaryScope = "task_canary/"
 
+// CompleteVerifiedTaskCanary closes only the reserved read-only activation
+// task. The caller verifies the native marker and holds the dispatch lock.
+func (s *Store) CompleteVerifiedTaskCanary(project, session, wake, taskID, assignment, outbox, queue, evidence string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := requireTaskCanaryCoordinator(tx, project, session); err != nil {
+		return err
+	}
+	var response string
+	if err := tx.QueryRow(`SELECT response FROM idempotency WHERE scope=? AND request_id=? AND length(CAST(response AS BLOB))<=8192`,
+		taskCanaryScope+project, wake).Scan(&response); err != nil {
+		return err
+	}
+	r, err := readTaskCanaryReservation(response, project, session)
+	if err != nil || r.TaskID != taskID || r.AssignmentID != assignment || r.OutboxID != outbox {
+		return errors.New("task canary completion does not match its reservation")
+	}
+	var taskState, assignmentState, missionState string
+	err = tx.QueryRow(`SELECT t.state,a.state,m.status
+		FROM tasks t JOIN missions m ON m.id=t.mission_id JOIN assignments a ON a.task_id=t.id
+		WHERE m.project_id=? AND m.id=? AND t.id=? AND a.id=? AND a.session_id=?
+		AND t.required_gate='CANARY' AND t.generation=? AND a.generation=?`,
+		project, r.MissionID, taskID, assignment, session, r.Generation, r.Generation).
+		Scan(&taskState, &assignmentState, &missionState)
+	if err != nil {
+		return err
+	}
+	binding := core.Assignment{ID: assignment, TaskID: taskID, SessionID: session, Generation: r.Generation}
+	directive, outboxState, err := readDirectiveBinding(tx, outbox)
+	if err != nil || validateBoundedIdentifier("queued message", queue) != nil || directive.QueuedMessageID != queue || !directive.matches(project, binding) {
+		return errors.New("task canary queue receipt does not match its directive")
+	}
+	if taskState == core.Accepted && assignmentState == "RELEASED" && outboxState == "DELIVERED" {
+		return nil
+	}
+	if taskState != core.Assigned || assignmentState != "CLAIMED" || missionState != core.MissionActive ||
+		(outboxState != "SUBMITTED_UNKNOWN" && outboxState != "DELIVERED_UNKNOWN" && outboxState != "DELIVERED") {
+		return errors.New("task canary completion requires its exact active claim and queue receipt")
+	}
+	for _, update := range []struct{ query, id string }{
+		{`UPDATE outbox SET state='DELIVERED' WHERE id=?`, outbox},
+		{`UPDATE assignments SET state='RELEASED' WHERE id=?`, assignment},
+		{`UPDATE tasks SET state='ACCEPTED',version=version+1 WHERE id=?`, taskID},
+	} {
+		if _, err := tx.Exec(update.query, update.id); err != nil {
+			return err
+		}
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	if err := recordEffect(tx, "TASK_CANARY_VERIFIED", taskID, assignment, r.Generation,
+		Marshal(map[string]string{"outbox_id": outbox, "queued_message_id": queue, "evidence": evidence}), now); err != nil {
+		return err
+	}
+	if err := releaseReadyDependents(tx, taskID, now); err != nil {
+		return err
+	}
+	var otherTasks bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks WHERE mission_id=? AND id<>?)`, r.MissionID, taskID).Scan(&otherTasks); err != nil {
+		return err
+	}
+	if !otherTasks {
+		blockers, err := missionCompletionBlockers(tx, project, r.MissionID)
+		if err != nil && !errors.Is(err, errUnattributedMissionDirective) {
+			return err
+		}
+		if err == nil && !hasMissionCompletionBlockers(blockers) {
+			if _, err := tx.Exec(`UPDATE missions SET status='COMPLETED',version=version+1 WHERE id=?`, r.MissionID); err != nil {
+				return err
+			}
+			if err := insertMissionEvent(tx, r.MissionID, "MISSION_COMPLETED", map[string]any{"task_canary_id": taskID}); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
 // TaskCanaryReservation is durable local intent for one native canary. Fresh
 // identifies the caller that committed the reservation. An authorized native
 // attempt can only start from that result; replays only expose the reservation.

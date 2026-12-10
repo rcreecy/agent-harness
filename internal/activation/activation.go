@@ -1092,7 +1092,7 @@ func VerifyTaskCanary(m Manifest, evidence string, confirm bool) (Manifest, erro
 	if !confirm {
 		return m, errors.New("explicit confirmation is required")
 	}
-	db, err := store.OpenReadOnly(filepath.Join(m.StateRoot, "agent-harness.db"))
+	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
 	if err != nil {
 		return m, err
 	}
@@ -1120,6 +1120,12 @@ func VerifyTaskCanary(m Manifest, evidence string, confirm bool) (Manifest, erro
 		status, err := db.HistoricalDirectiveStatus(m.ProjectID, taskCanaryAssignment(m), m.TaskCanaryOutboxID)
 		if err != nil || status["queued_message_id"] != m.TaskCanaryQueueID {
 			return errors.New("task canary queue readback could not be verified")
+		}
+		if m.TaskCanaryWakeID != "" {
+			if err := db.CompleteVerifiedTaskCanary(m.ProjectID, m.CoordinatorSession, m.TaskCanaryWakeID, m.TaskCanaryTaskID,
+				m.TaskCanaryAssignID, m.TaskCanaryOutboxID, m.TaskCanaryQueueID, evidence); err != nil {
+				return err
+			}
 		}
 		if m.TaskCanaryVerified {
 			return nil
