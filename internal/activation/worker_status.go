@@ -69,6 +69,9 @@ func classifyNativeExecution(inspection nativecontrol.Inspection) string {
 		return "BINDING_MISMATCH"
 	}
 	if inspection.Thread == nil {
+		if runtimeSocketUnavailable(inspection) {
+			return "RUNTIME_UNAVAILABLE"
+		}
 		return "RUNTIME_UNCONFIRMED"
 	}
 	switch inspection.Thread.Status {
@@ -92,6 +95,9 @@ func classifyNativeExecution(inspection nativecontrol.Inspection) string {
 }
 
 func unavailableNativeDispatchTarget(inspection nativecontrol.Inspection) string {
+	if runtimeSocketUnavailable(inspection) {
+		return "NATIVE_RUNTIME_UNAVAILABLE"
+	}
 	if inspection.State != nativecontrol.Observed || inspection.Thread == nil {
 		return "NATIVE_TARGET_UNCONFIRMED"
 	}
@@ -115,6 +121,18 @@ func unavailableNativeDispatchTarget(inspection nativecontrol.Inspection) string
 		}
 	}
 	return ""
+}
+
+func runtimeSocketUnavailable(inspection nativecontrol.Inspection) bool {
+	if inspection.State != nativecontrol.Unknown {
+		return false
+	}
+	switch inspection.Reason {
+	case "control_socket_directory_unavailable", "control_socket_unavailable", "control_socket_upgrade_unavailable":
+		return true
+	default:
+		return false
+	}
 }
 
 type nativeDispatchTargetCheck struct {

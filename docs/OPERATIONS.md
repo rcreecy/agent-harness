@@ -40,7 +40,7 @@ Coordinator replacement checks unanswered wake canaries against the old binding.
 | Condition | Response |
 |---|---|
 | Service restart | Acquire exclusive instance lock; validate schema and state, reconcile pending external operations, then process eligible events; do not replay ATTEMPTING as new send |
-| Codex host/daemon unavailable | Record capability unavailable and delivery state; pause dependent work; no second server or unauthorized restart |
+| Codex host/daemon unavailable | The bound MCP reports `NATIVE_RUNTIME_UNAVAILABLE` when it cannot reach the configured socket. Keep existing assignments and reconcile receipt uncertainty. After the authorized runtime returns, replay the original request for readback and use a fresh request to check independent eligible work. |
 | Hook or MCP outage | Mark observation gap when detected; native session can continue under native controls; required acceptance remains unresolved until actual evidence recovered |
 | Scheduler unavailable | Disable auto wake; keep manual/material-event reconciliation; no duplicate temporal engine |
 | Unknown queue/registration/cancel outcome | Inspect actual target/scheduler state, record evidence; if cannot resolve, quarantine and request operator decision |

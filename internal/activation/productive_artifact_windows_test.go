@@ -858,6 +858,138 @@ func checkNativeContinuationRestart(t *testing.T, ctx context.Context, socket, p
 	t.Logf("fresh native coordinator %s recovered one existing submission %s for assignment %s and outbox %s; delivery remains unconfirmed", reader.threadID, queued, assignment.ID, outbox)
 }
 
+func checkNativeRuntimeOutage(t *testing.T, ctx context.Context, harness, codex string, serverArgs []string, binding CoordinatorBinding,
+	grant store.CoordinatorGrant, control *productiveTaskObserver, worker store.NativeWorkerReservation, stop func(),
+) {
+	t.Helper()
+	const reconcile = "coordinator_reconcile"
+	// Keep an independent ready route available so WAIT proves that the
+	// unavailable native runtime gated dispatch, rather than capacity.
+	peer, err := nativecontrol.ProvisionPaused(ctx, grant.NativeSocket, binding.Manifest.ProjectRoot)
+	if err != nil || peer.State != nativecontrol.Observed {
+		t.Fatalf("outage peer provisioning: %+v, %v", peer, err)
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	reservation, err := db.ReserveNativeWorker(grant, "outage-peer", core.RoleImplementation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.FinishNativeWorker(grant, reservation.ID, store.NativeWorkerObserved, peer.ThreadID); err != nil {
+		t.Fatal(err)
+	}
+	var capacity map[string]int
+	policy, err := db.ProjectConcurrency(grant.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_set_concurrency", map[string]int{
+		"limit": 2, "expected_version": policy["version"],
+	}, &capacity); err != nil || capacity["limit"] != 2 {
+		t.Fatalf("outage capacity fixture: %+v, %v", capacity, err)
+	}
+	first, err := db.CoordinatorAdmitTask(grant, "first-outage-task", "Verify replay across native runtime outage", "TEST", core.RoleReviewer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var reply map[string]any
+	firstArgs := map[string]string{"request_id": "queue-before-outage"}
+	if err := callProductiveCoordinator(ctx, control, reconcile, firstArgs, &reply); err != nil {
+		t.Fatal(err)
+	}
+	a, outbox, queue := productiveTaskDispatch(t, reply, first.ID, worker.NativeSessionID)
+	second, err := db.CoordinatorAdmitTask(grant, "outage-peer-task", "Proceed only when the private runtime returns", "TEST", core.RoleImplementation, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop()
+	// Use the exact installed stdio entry point while its App Server is down.
+	call := func(name string, args any, target any) {
+		t.Helper()
+		callOutageCoordinatorStdio(t, ctx, harness, binding, grant, name, args, target)
+	}
+	var status WorkerStatus
+	call("coordinator_worker_status", map[string]string{"reservation_id": worker.ID}, &status)
+	if status.Execution != "RUNTIME_UNAVAILABLE" || status.DispatchWait != "NATIVE_RUNTIME_UNAVAILABLE" {
+		t.Fatalf("worker status did not classify native socket loss: %+v", status)
+	}
+	call(reconcile, firstArgs, &reply)
+	got, gotOutbox, gotQueue := productiveTaskDispatch(t, reply, first.ID, worker.NativeSessionID)
+	if got.ID != a.ID || gotOutbox != outbox || gotQueue != queue {
+		t.Fatal("outage replay did not preserve the original queue receipt")
+	}
+	waitArgs := map[string]string{"request_id": "observe-runtime-outage"}
+	var wait struct {
+		Decision map[string]any
+	}
+	call(reconcile, waitArgs, &wait)
+	if wait.Decision["action"] != "WAIT" || wait.Decision["dispatch"] != nil || !strings.Contains(store.Marshal(wait.Decision), "NATIVE_RUNTIME_UNAVAILABLE") {
+		t.Fatalf("reconciliation during runtime loss did not record WAIT: %+v", wait)
+	}
+	beforeRestart := store.Marshal(wait.Decision)
+	view, err := db.ProjectSnapshot(grant.ProjectID)
+	if err != nil || view.AssignmentCapacity["live_assignments"] != 1 || view.TaskStates[core.Ready] != 1 {
+		t.Fatalf("outage changed durable ownership: %+v, %v", view.AssignmentCapacity, err)
+	}
+	restart := exec.CommandContext(ctx, codex, serverArgs...)
+	restart.Dir = binding.Manifest.ProjectRoot
+	if err := restart.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = restart.Process.Kill(); _ = restart.Wait() }()
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if observed, err := nativecontrol.Inspect(ctx, grant.NativeSocket, binding.Manifest.ProjectRoot, peer.ThreadID); err == nil && observed.State == nativecontrol.Observed {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("private App Server did not recover the peer after restart")
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	wait.Decision = nil
+	call(reconcile, waitArgs, &wait)
+	if store.Marshal(wait.Decision) != beforeRestart {
+		t.Fatalf("outage request replay changed after restart: %+v", wait)
+	}
+	var fresh map[string]any
+	call(reconcile, map[string]string{"request_id": "reconcile-restored-runtime"}, &fresh)
+	b, _, peerQueue := productiveTaskDispatch(t, fresh, second.ID, peer.ThreadID)
+	if a.ID == b.ID || queue == peerQueue {
+		t.Fatal("restored runtime did not yield a distinct peer assignment and queue receipt")
+	}
+	view, err = db.ProjectSnapshot(grant.ProjectID)
+	if err != nil || view.AssignmentCapacity["live_assignments"] != 2 || view.NativeDelivery.States["SUBMITTED_UNKNOWN"] != 2 {
+		t.Fatalf("runtime recovery duplicated or lost ownership: %+v, %v", view.AssignmentCapacity, err)
+	}
+	t.Logf("native outage preserved assignment %s and queue %s; WAIT replayed after restart and fresh reconciliation queued exactly one peer %s as %s",
+		a.ID, queue, b.ID, peerQueue)
+}
+
+func callOutageCoordinatorStdio(t *testing.T, ctx context.Context, harness string, binding CoordinatorBinding, grant store.CoordinatorGrant,
+	name string, args any, target any,
+) {
+	t.Helper()
+	input := store.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": name, "arguments": args}})
+	cmd := exec.CommandContext(ctx, harness, "mcp", "--coordinator-root", binding.Manifest.ProjectRoot, "--grant-version", fmt.Sprint(grant.Version))
+	cmd.Dir = binding.Workspace(grant.Version)
+	cmd.Stdin = strings.NewReader(input + "\n")
+	raw, err := cmd.Output()
+	var frame struct {
+		Result struct {
+			Content []struct{ Text string }
+		}
+	}
+	if err != nil || json.Unmarshal(raw, &frame) != nil || len(frame.Result.Content) != 1 ||
+		json.Unmarshal([]byte(frame.Result.Content[0].Text), target) != nil {
+		t.Fatalf("outage coordinator stdio %s: %v (%.2048s)", name, err, raw)
+	}
+}
+
 func prepareProductiveArtifact(t *testing.T, ctx context.Context, git, workspace string) (string, string) {
 	t.Helper()
 	if err := nativecontrol.ValidateExecutable(git); err != nil {
@@ -890,8 +1022,12 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if err := writeManifest(filepath.Join(manifest.StateRoot, "manifest.json"), manifest); err != nil {
 		t.Fatal(err)
 	}
+	ceiling := "1"
+	if os.Getenv(productiveTaskRecovery) == "runtime-outage" {
+		ceiling = "2"
+	}
 	args := []string{"coordinator", "enable", "--project-root", manifest.ProjectRoot,
-		"--mission", plan.MissionID, "--expected-version", fmt.Sprint(plan.Version), "--max-concurrency", "1", "--dispatch-codex", codex,
+		"--mission", plan.MissionID, "--expected-version", fmt.Sprint(plan.Version), "--max-concurrency", ceiling, "--dispatch-codex", codex,
 		"--worker-socket", socket, "--artifact-git", git, "--confirm"}
 	interrupt := os.Getenv(productiveTaskRecovery) == "reviewer-interrupt"
 	if interrupt {

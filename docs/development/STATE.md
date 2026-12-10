@@ -579,3 +579,7 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - Worker status reports the current native dispatch wait separately from execution. The dispatch guard honors native limited status and observed usage at or above a reported budget, including a paused Goal.
 - NC-48 observed a signed-in Goal reach `budgetLimited` from actual usage. The final probe recorded one turn, 4,634 reported tokens under a budget of 1, and zero Harness assignments after repeated reconciliation. The separate anonymous peer probe preserved independent route eligibility. Productive multi-worker exhaustion, native unavailability during recovery and a global resource budget remain open. [NC-48](COORDINATOR-MCP-PROBE.md#nc-48--runtime-triggered-goal-budget-exhaustion)
+
+## 2026-12-09 checkpoint — private runtime outage and restart
+
+- Native socket loss now reports a runtime-unavailable reason distinct from an unconfirmed thread read. NC-49 killed and reaped a disposable App Server after a real queue acknowledgement. The installed MCP subprocess recovered that receipt and recorded WAIT for a separate eligible task without claiming it. After the exact private runtime restarted, the original WAIT replay stayed stable and one fresh request queued the independent peer. Productive connected Desktop recovery still needs verification. [NC-49](COORDINATOR-MCP-PROBE.md#nc-49--private-app-server-outage-and-restart)

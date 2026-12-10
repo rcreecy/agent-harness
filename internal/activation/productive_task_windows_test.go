@@ -74,7 +74,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 	if preflight == "native-budget" && os.Getenv(productiveTaskArtifactGit) == "" {
 		t.Fatal("native budget observation requires the isolated coordinator MCP fixture")
 	}
-	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt" && mode != "coordinator-replacement" && mode != "writable-worker" && mode != "writer-archive-recovery" && mode != "artifact-continuation") || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
+	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt" && mode != "coordinator-replacement" && mode != "writable-worker" && mode != "writer-archive-recovery" && mode != "artifact-continuation" && mode != "runtime-outage") || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("recovery probes require the anonymous artifact preflight")
 	}
 	if os.Getenv(productiveTaskProcess) != "1" {
@@ -388,6 +388,16 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if preflight != "" {
 		if control != nil && preflight == "anonymous" {
 			checkProductiveMissionPause(t, ctx, control)
+			if os.Getenv(productiveTaskRecovery) == "runtime-outage" {
+				checkNativeRuntimeOutage(t, ctx, harness, codex, args, binding, grant, control, reviewer, func() {
+					if err := server.Process.Kill(); err != nil {
+						t.Fatal(err)
+					}
+					<-serverExit
+					serverReaped = true
+				})
+				return
+			}
 			if os.Getenv(productiveTaskRecovery) == "1" {
 				checkNativeContinuationRestart(t, ctx, socket, profile, codex, binding, grant, reviewer)
 				return

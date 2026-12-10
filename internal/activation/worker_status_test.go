@@ -30,6 +30,7 @@ func TestWorkerExecutionClassificationUsesThreadActivity(t *testing.T) {
 		want       string
 	}{
 		{"unavailable", nativecontrol.Inspection{State: nativecontrol.Unknown}, "RUNTIME_UNCONFIRMED"},
+		{"socket unavailable", nativecontrol.Inspection{State: nativecontrol.Unknown, Reason: "control_socket_unavailable"}, "RUNTIME_UNAVAILABLE"},
 		{"scope mismatch", nativecontrol.Inspection{State: nativecontrol.Mismatch}, "BINDING_MISMATCH"},
 		{"approval with no Goal read", nativecontrol.Inspection{State: nativecontrol.Unknown,
 			Thread: &nativecontrol.ThreadState{Status: "active", ActiveFlags: []string{"waitingOnApproval"}}}, "WAITING_ON_APPROVAL"},
