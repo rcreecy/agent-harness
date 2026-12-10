@@ -8,6 +8,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 
 	"agent-harness/internal/activation"
 	"agent-harness/internal/core"
@@ -297,6 +298,11 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			return activation.ObservedProjectRuntime(binding.Database, grant.ProjectID)
 		}}
 	if grant.ArtifactGitExecutable != "" {
+		if runtime.GOOS == "windows" && (grant.WorkspaceWriters || grant.AllowWorkspaceCleanup) {
+			server.ObserveWorkspaceStorage = func() (any, error) {
+				return observeCoordinatorWorkspaceStorage(db, binding, grant)
+			}
+		}
 		if grant.WorkspacePrepareRoot != "" {
 			server.PrepareWorkspace = func(request, workstream string) (store.Workspace, error) {
 				return prepareCoordinatorWorktree(db, binding, grant, request, workstream)

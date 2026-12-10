@@ -104,6 +104,12 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"workspace_id": "string"}, "workspace_id"),
 		})
 	}
+	if s.ObserveWorkspaceStorage != nil {
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_workspace_storage", "description": "Read bounded worktree logical file sizes, local volume free space, and the oldest outstanding workspace in this mission. No deletion or reclaimable-space estimate.",
+			"inputSchema": objectSchemaRequired(map[string]string{}),
+		})
+	}
 	if s.Coordinator.AllowWorkspaceCleanup && s.CleanupWorkspace != nil {
 		available = append(available, map[string]interface{}{
 			"name": "coordinator_workspace_cleanup", "description": "Remove one eligible worktree under delegated exclusive custody or reconcile observed absence. Requires its exact preview version and either an archived writer with accepted preserved capture or an explicit unused cleanup grant for the approved preparation pool. A destructive retry requires renewed operator custody confirmation.",
@@ -390,6 +396,16 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 	decoder.DisallowUnknownFields()
 	var result any
 	switch name {
+	case "coordinator_workspace_storage":
+		var args struct{}
+		if s.ObserveWorkspaceStorage == nil || decoder.Decode(&args) != nil {
+			return nil, errors.New("workspace storage observation takes no arguments and requires a workspace grant")
+		}
+		inventory, err := s.ObserveWorkspaceStorage()
+		if err != nil {
+			return nil, err
+		}
+		result = inventory
 	case "coordinator_native_assignments":
 		var args struct{}
 		if s.InspectNativeAssignments == nil || decoder.Decode(&args) != nil {

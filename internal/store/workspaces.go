@@ -204,6 +204,24 @@ func (s *Store) CoordinatorWorkspaces(grant CoordinatorGrant) ([]Workspace, bool
 	return listWorkspaces(tx, s.workspaceReadColumns(), grant.ProjectID, grant.MissionID)
 }
 
+func (s *Store) CoordinatorOldestWorkspace(grant CoordinatorGrant) (string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+		return "", err
+	}
+	var id string
+	err = tx.QueryRow(`SELECT id FROM workspaces WHERE project_id=? AND mission_id=? AND state<>'REMOVED' ORDER BY rtrim(created_at,'Z'),id LIMIT 1`,
+		grant.ProjectID, grant.MissionID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return id, err
+}
+
 // CoordinatorWorkspaceCleanup reads the workspace and its durable cleanup
 // obligations in the same authorized snapshot.
 func (s *Store) CoordinatorWorkspaceCleanup(grant CoordinatorGrant, id string) (Workspace, string, WorkspaceArtifactCapture, error) {

@@ -104,6 +104,27 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		}
 	}
 	t.Log("cleanup previews reported both clean worktrees, then the writer obligations, without changing their workspace versions")
+	var storage struct {
+		Workspaces []struct {
+			ID           string `json:"workspace_id"`
+			LogicalBytes int64  `json:"observed_regular_file_bytes"`
+			FreeBytes    uint64 `json:"volume_free_bytes_available"`
+		}
+		Oldest string `json:"oldest_outstanding_workspace_id"`
+	}
+	const storageTool = "coordinator_workspace_storage"
+	if err := callProductiveCoordinator(ctx, control, storageTool, map[string]string{"path": binding.Manifest.ProjectRoot}, nil); err == nil {
+		t.Fatal("storage observation accepted a caller-supplied filesystem path")
+	}
+	if err := callProductiveCoordinator(ctx, control, storageTool, map[string]string{}, &storage); err != nil || len(storage.Workspaces) != 2 || storage.Oldest == "" {
+		t.Fatalf("worktree storage inventory: %+v, %v", storage, err)
+	}
+	for _, row := range storage.Workspaces {
+		if row.ID == "" || row.LogicalBytes <= 0 || row.FreeBytes == 0 {
+			t.Fatalf("missing worktree or volume observation: %+v", row)
+		}
+	}
+	t.Logf("scoped storage inventory observed logical bytes and volume free space for %d registered worktrees", len(storage.Workspaces))
 	if os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE") == "1" {
 		checkWorkspaceArtifactCapacityContinuation(t, ctx, binding, db, grant, control, base,
 			[]store.NativeWorkerReservation{lanes[0].writer, lanes[1].writer}, []core.Task{lanes[0].task, lanes[1].task})
