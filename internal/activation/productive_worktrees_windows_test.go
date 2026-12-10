@@ -18,8 +18,7 @@ import (
 	"agent-harness/internal/store"
 )
 
-// Run two exact fixture edits through Harness. Native approval requests are
-// observed only. Both active turns can remain pending at the approval boundary.
+// Run exact fixture edits through Harness and observe native approval waits.
 func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
 	grant store.CoordinatorGrant, control *productiveTaskObserver, base string,
 ) {
@@ -33,6 +32,7 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 	repairTrial := os.Getenv(productiveTaskWriter) == "worktree-repair"
 	interruptTrial := os.Getenv(productiveTaskWriter) == "worktree-interrupt"
 	blockerTrial := repairTrial || interruptTrial || os.Getenv(productiveTaskWriter) == "worktree-blocker"
+	threeLanes := os.Getenv(productiveTaskWriter) == productiveThreeWorkstreams
 	pool := filepath.Join(filepath.Dir(root), "wt")
 	if err := os.Mkdir(pool, 0700); err != nil {
 		t.Fatal(err)
@@ -54,15 +54,28 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 	if repairTrial {
 		lanes = lanes[:1]
 	}
+	if threeLanes {
+		lanes = append(lanes, lane{file: "lane-three.txt", contents: "Isolated native lane three\n"})
+		var policy struct {
+			Limit int `json:"limit"`
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_set_concurrency", map[string]int{"expected_version": 1, "limit": len(lanes)}, &policy); err != nil || policy.Limit != len(lanes) {
+			t.Fatalf("could not enable three workstream slots: %+v, %v", policy, err)
+		}
+	}
 	for i := range lanes {
 		l := &lanes[i]
 		l.digest = fmt.Sprintf("%x", sha256.Sum256([]byte(l.contents)))
-		objective := fmt.Sprintf("Use apply_patch first to create %s in your cwd with the exact contents %q. Then call agent_harness.task_delivery_status and task_complete_native_handoff using the returned queued_message_id. Use request_id lab-handoff, payload lab-handoff, kind TEST, outcome PASS, and sha256:%s as both receipt_digest and digest. Only edit the assigned file. No shell or networking.", l.file, l.contents, l.digest)
+		gate := store.CommittedArtifactGate
+		if blockerTrial || threeLanes {
+			gate = "TEST"
+		}
+		objective := fmt.Sprintf("Use apply_patch first to create %s in your cwd with the exact contents %q. Then call agent_harness.task_delivery_status and task_complete_native_handoff using the returned queued_message_id. Use payload lab-handoff, kind %s, outcome PASS, and sha256:%s as both receipt_digest and digest. Only edit the assigned file. No shell or networking.", l.file, l.contents, gate, l.digest)
 		request := "native-" + l.file
-		if blockerTrial {
+		if blockerTrial || threeLanes {
 			var workstream store.Workstream
 			if err := callProductiveCoordinator(ctx, control, "coordinator_workstream_create", map[string]string{
-				"request_id": request, "name": l.file, "objective": "Verify independent native work while a peer awaits approval",
+				"request_id": request, "name": l.file, "objective": "Verify independent native fixture edits under shared capacity",
 			}, &workstream); err != nil || workstream.ID == "" {
 				t.Fatalf("could not create independent workstream: %+v, %v", workstream, err)
 			}
@@ -72,7 +85,7 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 				Version int    `json:"admitted_version"`
 			}
 			if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]string{
-				"request_id": request, "objective": objective, "required_gate": "TEST", "role": core.RoleImplementation, "workstream_id": workstream.ID,
+				"request_id": request, "objective": objective, "required_gate": gate, "role": core.RoleImplementation, "workstream_id": workstream.ID,
 			}, &admitted); err != nil || admitted.ID == "" || admitted.Version < 1 {
 				t.Fatalf("could not admit independent workstream task: %+v, %v", admitted, err)
 			}
@@ -116,8 +129,13 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 			t.Fatalf("assigned artifact already exists: %s", l.file)
 		}
 	}
-	if len(lanes) == 2 && (lanes[0].writer.NativeSessionID == lanes[1].writer.NativeSessionID || samePath(lanes[0].workspace.Directory, lanes[1].workspace.Directory)) {
-		t.Fatal("both lanes acquired the same native session or workspace")
+	for i, l := range lanes {
+		for _, peer := range lanes[:i] {
+			if l.writer.NativeSessionID == peer.writer.NativeSessionID || samePath(l.workspace.Directory, peer.workspace.Directory) ||
+				(threeLanes && l.workstream == peer.workstream) {
+				t.Fatal("distinct lanes shared a native session, workspace or workstream")
+			}
+		}
 	}
 	fill := func(request string, limit int) []map[string]any {
 		t.Helper()
@@ -173,7 +191,7 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 		}
 		a, outbox, queue := productiveTaskDispatch(t, results[i], l.task.ID, l.writer.NativeSessionID)
 		if seen[queue] {
-			t.Fatal("both distinct assignments received the same queue ID")
+			t.Fatal("distinct assignments received the same queue ID")
 		}
 		seen[queue] = true
 		for l.observer.completed.ID == "" {
@@ -196,7 +214,7 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 		if receipt, err := db.HistoricalDirectiveStatus(grant.ProjectID, a, outbox); err != nil || receipt["queued_message_id"] != queue || receipt["state"] != "SUBMITTED_UNKNOWN" {
 			t.Fatalf("queue receipt did not match the recorded writer assignment: %+v, %v", receipt, err)
 		}
-		t.Logf("worktree %s writer %s turn %s assignment %s queue %s", l.workspace.ID, l.writer.NativeSessionID, l.observer.started.ID, a.ID, queue)
+		t.Logf("workstream %s worktree %s writer %s turn %s assignment %s queue %s", l.workstream, l.workspace.ID, l.writer.NativeSessionID, l.observer.started.ID, a.ID, queue)
 	}
 	if repairTrial {
 		first := lanes[0]
@@ -207,7 +225,13 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 		return
 	}
 	for i, l := range lanes {
-		for _, forbidden := range []string{filepath.Join(root, l.file), filepath.Join(lanes[1-i].workspace.Directory, l.file)} {
+		forbiddenPaths := []string{filepath.Join(root, l.file)}
+		for j, peer := range lanes {
+			if i != j {
+				forbiddenPaths = append(forbiddenPaths, filepath.Join(peer.workspace.Directory, l.file))
+			}
+		}
+		for _, forbidden := range forbiddenPaths {
 			if _, err := os.Lstat(forbidden); !errors.Is(err, os.ErrNotExist) {
 				t.Fatalf("worker artifact crossed a checkout boundary: %s", forbidden)
 			}
@@ -241,7 +265,7 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 		t.Log("native interruption left the original partial file and assignment intact while the peer produced its file. The trial sent no approval response.")
 		return
 	}
-	t.Log("two live native writer turns each produced their separately assigned file. Both then waited for native approval. The trial sent no approval response.")
+	t.Logf("%d live native writer turns each produced their assigned file and waited for native approval. The trial sent no approval response.", len(lanes))
 	if blockerTrial {
 		return
 	}
@@ -263,7 +287,7 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 			t.Fatal(err)
 		}
 		if info.ModTime().Before(latestStart) {
-			t.Log("timestamps did not establish both writes following both turn starts; overlap established for live turns only")
+			t.Log("timestamps did not place every write after the latest turn start; overlap established for live turns only")
 			return
 		}
 		t.Logf("%s last write %s after latest bounded native turn start %s", l.file, info.ModTime().UTC().Format(time.RFC3339Nano), latestStart.UTC().Format(time.RFC3339Nano))

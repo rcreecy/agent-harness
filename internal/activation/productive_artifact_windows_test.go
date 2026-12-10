@@ -23,6 +23,7 @@ import (
 )
 
 const productiveArtifactPath = "review-fixture.txt"
+const productiveThreeWorkstreams = "worktree-three-lanes"
 
 func productiveTaskWritableRecovery() bool {
 	mode := os.Getenv(productiveTaskRecovery)
@@ -36,7 +37,7 @@ func productiveTaskWriterEnabled() bool {
 
 func productiveWorktreeWriters() bool {
 	mode := os.Getenv(productiveTaskWriter)
-	return mode == "worktrees" || mode == "worktree-blocker" || mode == "worktree-interrupt" || mode == "worktree-repair" || mode == "worktree-coordinator-replacement"
+	return mode == "worktrees" || mode == "worktree-blocker" || mode == "worktree-interrupt" || mode == "worktree-repair" || mode == "worktree-coordinator-replacement" || mode == productiveThreeWorkstreams
 }
 
 func checkProductiveWriterHandoff(t *testing.T, ctx context.Context, socket, profile string, binding CoordinatorBinding,
@@ -1039,6 +1040,9 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	workspaceWriters := os.Getenv(productiveTaskRecovery) == "workspace-writers" || productiveWorktrees
 	if os.Getenv(productiveTaskRecovery) == "runtime-outage" || workspaceWriters {
 		ceiling = "2"
+	}
+	if os.Getenv(productiveTaskWriter) == productiveThreeWorkstreams {
+		ceiling = "3"
 	}
 	args := []string{"coordinator", "enable", "--project-root", manifest.ProjectRoot,
 		"--mission", plan.MissionID, "--expected-version", fmt.Sprint(plan.Version), "--max-concurrency", ceiling, "--dispatch-codex", codex,
