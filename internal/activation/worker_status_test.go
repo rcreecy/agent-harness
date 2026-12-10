@@ -41,6 +41,27 @@ func TestNativeAssignmentApprovalNeedsInProgressTurn(t *testing.T) {
 	}
 }
 
+func TestNativeAssignmentGoalResourcesPreserveUnobservedAndAbsentStates(t *testing.T) {
+	budget := int64(100)
+	goal := &nativecontrol.GoalState{Status: "paused", TokenBudget: &budget}
+	var status NativeAssignmentStatus
+	for _, tc := range []struct {
+		observation *nativecontrol.Inspection
+		state       string
+		resources   *nativecontrol.GoalState
+	}{
+		{&nativecontrol.Inspection{State: nativecontrol.Observed, Goal: goal}, "OBSERVED", goal},
+		{&nativecontrol.Inspection{State: nativecontrol.Unknown, Goal: goal}, "UNCONFIRMED", nil},
+		{&nativecontrol.Inspection{State: nativecontrol.Observed}, "ABSENT", nil},
+		{nil, "UNCONFIRMED", nil},
+	} {
+		status.applyObservation(WorkerStatus{Observation: tc.observation})
+		if status.NativeGoalStatus != tc.state || status.NativeGoal != tc.resources {
+			t.Fatalf("goal resource state = %q, %+v, want %q, %+v", status.NativeGoalStatus, status.NativeGoal, tc.state, tc.resources)
+		}
+	}
+}
+
 func TestRuntimePoolDeadlinePreservesAnIndependentObservation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
 	defer cancel()

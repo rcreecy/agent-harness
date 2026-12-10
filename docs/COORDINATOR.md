@@ -293,6 +293,8 @@ If `coordinator_worker_status` reports `WAITING_ON_APPROVAL`, report the exact o
 
 “Which assignments are waiting for my approval?” uses `coordinator_native_assignments` to read the current mission in one call. The result pairs recorded task, workstream, assignment and delivery state with a timestamped native observation. A confirmed wait includes the exact native session and turn IDs and `NATIVE_CLIENT_REQUIRED`. Use the native client connected to that runtime to inspect and act on the prompt. A changed or unreadable wait appears as `NATIVE_WAIT_UNCORRELATED`. After coordinator replacement, the same read can recover waits on enrolled Git worktree writers if the current managed-writer grant names the original private socket and profile. The original assignment and delivery remain in place. [MCP contract](CONTRACTS.md)
 
+“What resource usage can you confirm for active assignments?” uses the same tool. Report each assignment’s recorded creation time and any observed native Goal counters with the observation time. Goal counters cover the current Goal. Per-assignment inference totals and subscription utilization require separate measurements. Treat an unconfirmed Goal read as unknown.
+
 Report `native_dispatch_wait` separately from activity and assignment ownership. At `NATIVE_GOAL_LIMIT_REACHED`, use the reported Goal budget and tokens used. The delegated route holds future dispatch. Codex can exceed the threshold within a turn, and these counters describe one Goal.
 
 ## Emergency recovery

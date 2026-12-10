@@ -14,13 +14,15 @@ import (
 
 type NativeAssignmentStatus struct {
 	store.NativeAssignmentInventoryItem
-	Execution         string `json:"execution"`
-	CheckedAt         string `json:"checked_at,omitempty"`
-	TurnID            string `json:"turn_id,omitempty"`
-	TurnStatus        string `json:"turn_status,omitempty"`
-	NativeSessionID   string `json:"native_session_id,omitempty"`
-	NativeInteraction string `json:"native_interaction,omitempty"`
-	OperatorAction    string `json:"operator_action,omitempty"`
+	Execution         string                   `json:"execution"`
+	CheckedAt         string                   `json:"checked_at,omitempty"`
+	TurnID            string                   `json:"turn_id,omitempty"`
+	TurnStatus        string                   `json:"turn_status,omitempty"`
+	NativeSessionID   string                   `json:"native_session_id,omitempty"`
+	NativeInteraction string                   `json:"native_interaction,omitempty"`
+	OperatorAction    string                   `json:"operator_action,omitempty"`
+	NativeGoal        *nativecontrol.GoalState `json:"native_goal,omitempty"`
+	NativeGoalStatus  string                   `json:"native_goal_observation"`
 }
 
 type NativeAssignmentInventory struct {
@@ -59,7 +61,7 @@ func inspectNativeAssignmentInventory(binding CoordinatorBinding, grant store.Co
 	observations := make(chan observation, len(items))
 	started := 0
 	for index, item := range items {
-		status := NativeAssignmentStatus{NativeAssignmentInventoryItem: item, Execution: "PRIOR_GRANT_UNOBSERVED"}
+		status := NativeAssignmentStatus{NativeAssignmentInventoryItem: item, Execution: "PRIOR_GRANT_UNOBSERVED", NativeGoalStatus: "UNCONFIRMED"}
 		if item.CurrentGrant && item.Enrollment != core.SessionEnrolled {
 			status.Execution = "ENROLLMENT_UNCONFIRMED"
 		}
@@ -135,6 +137,14 @@ func inspectPriorAssignmentWriter(ctx context.Context, db *store.Store, binding 
 
 func (status *NativeAssignmentStatus) applyObservation(worker WorkerStatus) {
 	status.Execution, status.CheckedAt = worker.Execution, worker.CheckedAt
+	status.NativeGoal, status.NativeGoalStatus = nil, "UNCONFIRMED"
+	if worker.Observation != nil && worker.Observation.State == nativecontrol.Observed {
+		status.NativeGoal = worker.Observation.Goal
+		status.NativeGoalStatus = "ABSENT"
+		if status.NativeGoal != nil {
+			status.NativeGoalStatus = "OBSERVED"
+		}
+	}
 	if worker.Observation != nil && worker.Observation.Turn != nil {
 		status.TurnID, status.TurnStatus = worker.Observation.Turn.ID, worker.Observation.Turn.Status
 	}

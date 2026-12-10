@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"time"
 )
 
 type NativeAssignmentInventoryItem struct {
@@ -13,6 +14,7 @@ type NativeAssignmentInventoryItem struct {
 	Generation            int    `json:"generation"`
 	TaskState             string `json:"task_state"`
 	AssignmentState       string `json:"assignment_state"`
+	AssignedAt            string `json:"assigned_at,omitempty"`
 	DeliveryState         string `json:"delivery_state"`
 	ReservationID         string `json:"reservation_id"`
 	Role                  string `json:"role"`
@@ -39,6 +41,7 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 	}
 	rows, err := tx.QueryContext(ctx, nativeDirectiveBindings+`
 		SELECT t.id,COALESCE(tw.workstream_id,''),a.id,a.generation,t.state,a.state,
+		CASE WHEN length(CAST(a.created_at AS BLOB)) BETWEEN 20 AND 40 THEN a.created_at ELSE '' END,
 		CASE WHEN count(d.id)=1 THEN min(d.state) ELSE 'UNKNOWN' END,p.id,p.role,COALESCE(w.id,''),
 		p.grant_version=?3 AND p.coordinator_session_id=?4,
 		CASE WHEN s.status IN ('ENROLLED','PROVISIONAL','RETIRED') THEN s.status ELSE 'MISMATCH' END,
@@ -73,9 +76,12 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		}
 		var item NativeAssignmentInventoryItem
 		if err := rows.Scan(&item.TaskID, &item.WorkstreamID, &item.AssignmentID, &item.Generation, &item.TaskState,
-			&item.AssignmentState, &item.DeliveryState, &item.ReservationID, &item.Role, &item.WorkspaceID, &item.CurrentGrant, &item.Enrollment,
+			&item.AssignmentState, &item.AssignedAt, &item.DeliveryState, &item.ReservationID, &item.Role, &item.WorkspaceID, &item.CurrentGrant, &item.Enrollment,
 			&item.PriorWriterSession, &item.PriorWorkspaceVersion); err != nil {
 			return nil, false, err
+		}
+		if _, err := time.Parse(time.RFC3339Nano, item.AssignedAt); err != nil {
+			item.AssignedAt = ""
 		}
 		items = append(items, item)
 	}

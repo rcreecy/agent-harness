@@ -1352,6 +1352,20 @@ func checkNativeCapacityAfterStaleSlot(t *testing.T, ctx context.Context, db *st
 		t.Fatalf("batch did not recover the stale slot and continue: %+v, %v", result, err)
 	}
 	assignment, _, queue := productiveTaskDispatch(t, result.Results[1], peer.ID, peerWorker)
+	var inventory NativeAssignmentInventory
+	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]any{}, &inventory); err != nil ||
+		inventory.Truncated || len(inventory.Assignments) != 1 {
+		t.Fatalf("native assignment resource readback was unavailable: %+v, %v", inventory, err)
+	}
+	current := inventory.Assignments[0]
+	if _, err := time.Parse(time.RFC3339Nano, current.AssignedAt); err != nil ||
+		current.AssignmentID != assignment.ID || current.CheckedAt == "" || current.NativeGoalStatus != "OBSERVED" ||
+		current.NativeGoal == nil || current.NativeGoal.Status != "paused" || current.NativeGoal.TokenBudget == nil ||
+		*current.NativeGoal.TokenBudget != 100 || current.NativeGoal.TokensUsed != 0 || current.NativeGoal.TimeUsedSeconds != 0 {
+		t.Fatalf("resource readback did not match the exact paused worker Goal: %+v, %v", current, err)
+	}
+	t.Logf("assignment %s recorded at %s observed paused native Goal budget %d, tokens used %d and seconds used %d at %s",
+		assignment.ID, current.AssignedAt, *current.NativeGoal.TokenBudget, current.NativeGoal.TokensUsed, current.NativeGoal.TimeUsedSeconds, current.CheckedAt)
 	if err := callProductiveCoordinator(ctx, control, fill, args, &replay); err != nil || store.Marshal(result) != store.Marshal(replay) {
 		t.Fatalf("batch replay changed the disposition or native receipt: %+v, %v", replay, err)
 	}

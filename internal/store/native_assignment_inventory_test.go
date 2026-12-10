@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"agent-harness/internal/core"
 )
@@ -104,11 +105,21 @@ func TestNativeAssignmentInventorySeparatesCurrentAndDisplacedOwners(t *testing.
 		}
 	}
 	check(grant, true)
+	items, _, err := f.db.CoordinatorNativeAssignmentInventory(context.Background(), grant)
+	if err != nil || len(items) != 1 {
+		t.Fatalf("assignment timestamp unavailable: %+v, %v", items, err)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, items[0].AssignedAt); err != nil {
+		t.Fatalf("invalid recorded assignment timestamp: %q", items[0].AssignedAt)
+	}
+	if _, err := f.db.db.Exec(`UPDATE assignments SET created_at=? WHERE id=?`, strings.Repeat("x", 64), a.ID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := f.db.db.Exec(`UPDATE sessions SET status='RETIRED' WHERE id=?`, worker.NativeSessionID); err != nil {
 		t.Fatal(err)
 	}
-	items, _, err := f.db.CoordinatorNativeAssignmentInventory(context.Background(), grant)
-	if err != nil || len(items) != 1 || items[0].Enrollment != core.SessionRetired || items[0].AssignmentID != a.ID {
+	items, _, err = f.db.CoordinatorNativeAssignmentInventory(context.Background(), grant)
+	if err != nil || len(items) != 1 || items[0].Enrollment != core.SessionRetired || items[0].AssignmentID != a.ID || items[0].AssignedAt != "" {
 		t.Fatalf("lost enrollment hid existing ownership: %+v, %v", items, err)
 	}
 	replacement := issueNativeWorkerFixture(t, f.db, grant)
