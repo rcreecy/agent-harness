@@ -1063,3 +1063,14 @@ This rules out the default alone as a sufficient explanation for the connected t
 Both exact writers still failed the managed policy check immediately after closing their idle terminal clients. Kept the original App Server, paused Goals and worktrees. Read native status until both threads became notLoaded, then resumed each exact thread with its bound worktree CWD, workspace-write sandbox, on-request approval and user reviewer. App Server returned workspaceWrite with the exact restricted policy for each. The production guard also passed after official native clients reattached. No task turn ran. The previous v1 dispatch remains a recorded WAIT with no effects.
 
 Coordinator-2 turn `01a2611a-711a-71d1-a1d3-478106a26369` declined the relayed retry and requested direct operator authorization for v2 in that chat. It did not call MCP or queue work. Recheck the exact managed policies before the next bounded dispatch and keep both original writer bindings.
+
+### Connected Desktop dispatched both recovered writers
+
+Directly authorized Desktop turn `01a2611a-f476-77e3-af45-42bc7b6c98e1` used one `trial-concurrent-dispatch-v2` capacity-two call. Both native turns overlapped and produced the expected file digests independently confirmed on disk: A `0b1db5858d3c9266641c913f9d7d1cc0dc6048a02ee408055f29a7b69df662b7`, B `520b93a5d8bf9d6075770fb1dd53502b5e66b48dcef097bcdf46156c15e90a80`. Both original worktrees and paused goals remained bound.
+
+| Lane | Assignment | Queue | Native turn |
+|---|---|---|---|
+| A | 5cee081c-e8b5-4abe-a5ee-2f1587c874a8 | 01a2611b-28f3-7353-bb11-b6381d7348f7 | 01a2611b-28f4-7cb0-9961-d24a6c75201b |
+| B | 37785cc3-a46c-4d47-bb9d-4f8c06570f9f | 01a2611b-2a11-7103-9071-2d701f926683 | 01a2611b-2a12-71a3-90a8-34f3fa5c2ce0 |
+
+At 09:58:43 PST, scoped inventory showed both exact turns in progress and WAITING_ON_APPROVAL. Both deliveries were still SUBMITTED_UNKNOWN. The operator was asked to review only Lane A in its native client, approve the handoff if the prompt matches, and leave Lane B waiting for the staggered review and cleanup demonstration. Exact prompt contents and operator decision remain unconfirmed. No second dispatch was attempted.
