@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -8,6 +9,92 @@ import (
 
 	"agent-harness/internal/core"
 )
+
+type ManagedWriterRepairStatus struct {
+	TaskID       string `json:"task_id"`
+	TaskVersion  int    `json:"task_version"`
+	AssignmentID string `json:"assignment_id"`
+	Generation   int    `json:"generation"`
+	WorkspaceID  string `json:"workspace_id"`
+	SessionID    string `json:"session_id"`
+	TurnID       string `json:"turn_id"`
+	OutboxID     string `json:"outbox_id"`
+	Delivery     string `json:"delivery_state"`
+	AttemptID    string `json:"archive_attempt_id,omitempty"`
+	State        string `json:"state"`
+}
+
+// CoordinatorManagedWriterRepairs reports actionable history for the current
+// mission. States describe recorded obligations. Native custody and eligibility
+// still require the separately authorized operation and its fresh checks.
+func (s *Store) CoordinatorManagedWriterRepairs(grant CoordinatorGrant) ([]ManagedWriterRepairStatus, bool, error) {
+	const limit = 8
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+		return nil, false, err
+	}
+	rows, err := tx.QueryContext(ctx, nativeDirectiveBindings+` SELECT t.id,t.version,a.id,a.generation,w.id,p.native_session_id,i.turn_id,
+		d.id,d.state,COALESCE(r.repair_attempt_id,''),CASE
+		WHEN a.state IN ('CLAIMED','ACTIVE') THEN 'INTERRUPTED_ASSIGNMENT_RETAINED'
+		WHEN d.state NOT IN ('RECONCILED_UNKNOWN','DELIVERED','FAILED_DEFINITE') THEN 'DIRECTIVE_DISPOSITION_REQUIRED'
+		WHEN r.finished_at IS NOT NULL AND EXISTS(SELECT 1 FROM native_task_repairs past
+			WHERE past.task_id=t.id AND past.assignment_id<>a.id) THEN 'REPAIR_BUDGET_EXHAUSTED'
+		WHEN (SELECT value FROM runtime_state WHERE key='dispatch_mode')<>'PAUSED' THEN 'DISPATCH_PAUSE_REQUIRED'
+		WHEN r.finished_at IS NOT NULL THEN 'REPAIR_AUTHORIZATION_REQUIRED'
+		WHEN r.repair_attempt_id IS NOT NULL THEN 'ARCHIVE_READBACK_REQUIRED'
+		WHEN p.grant_version<>?3 OR p.coordinator_session_id<>?4 THEN 'ORIGINAL_RUNTIME_GRANT_REQUIRED'
+		ELSE 'WRITER_ARCHIVE_REQUIRED' END,
+		CASE WHEN length(CAST(i.response AS BLOB))<=8192 THEN i.response END,p.id
+		FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
+		JOIN workspaces w ON w.id=ww.workspace_id AND w.project_id=p.project_id AND w.mission_id=p.mission_id
+		JOIN assignments a ON a.id=ww.assignment_id AND a.task_id=ww.task_id AND a.session_id=p.native_session_id
+		JOIN tasks t ON t.id=a.task_id AND t.mission_id=p.mission_id AND t.generation=a.generation
+		LEFT JOIN writable_worker_retirements r ON r.reservation_id=p.id
+		JOIN directive_bindings d ON d.id=COALESCE(r.repair_outbox_id,(SELECT item.id FROM directive_bindings item WHERE item.assignment_id=a.id
+			AND item.project_id=p.project_id AND item.mission_id=p.mission_id ORDER BY item.created_at DESC,item.id DESC LIMIT 1))
+			AND d.assignment_id=a.id AND d.mission_id=p.mission_id AND d.project_id=p.project_id
+		JOIN native_turn_interrupts i ON i.request_id=(SELECT observed.request_id FROM native_turn_interrupts observed
+			WHERE observed.project_id=p.project_id AND observed.mission_id=p.mission_id AND observed.session_id=p.native_session_id
+			AND observed.state='OBSERVED' AND rtrim(observed.created_at,'Z')>=rtrim(a.created_at,'Z')
+			AND (r.repair_turn_id IS NULL OR observed.turn_id=r.repair_turn_id)
+			ORDER BY observed.created_at DESC,observed.request_id DESC LIMIT 1)
+			AND i.project_id=p.project_id AND i.mission_id=p.mission_id
+		WHERE p.project_id=?1 AND p.mission_id=?2 AND p.state='OBSERVED' AND p.role='implementation'
+		AND ((a.state IN ('CLAIMED','ACTIVE') AND t.state='ASSIGNED') OR (a.state='QUARANTINED' AND (
+			EXISTS(SELECT 1 FROM task_blockers b WHERE b.task_id=t.id AND b.blocked_version=t.version
+				AND b.cause='`+nativeRecoveryCause+`' AND b.resolved_at IS NULL)
+			OR (r.finished_at IS NULL AND EXISTS(SELECT 1 FROM native_task_repairs repair
+				WHERE repair.outbox_id=d.id AND repair.assignment_id=a.id AND repair.generation=a.generation)))))
+		ORDER BY i.created_at DESC,a.id LIMIT ?5`, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, limit+1)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var items []ManagedWriterRepairStatus
+	for rows.Next() {
+		if len(items) == limit {
+			return items, true, nil
+		}
+		var item ManagedWriterRepairStatus
+		var response sql.NullString
+		var provision string
+		if err := rows.Scan(&item.TaskID, &item.TaskVersion, &item.AssignmentID, &item.Generation, &item.WorkspaceID,
+			&item.SessionID, &item.TurnID, &item.OutboxID, &item.Delivery, &item.AttemptID, &item.State, &response, &provision); err != nil {
+			return nil, false, err
+		}
+		if !observedManagedRepairInterrupt(response, grant.ProjectID, grant.MissionID, provision, item.SessionID, item.TurnID) {
+			return nil, false, errors.New("managed writer repair history has an unconfirmed interruption binding")
+		}
+		items = append(items, item)
+	}
+	return items, false, rows.Err()
+}
 
 // ManagedWriterRepair identifies the exact stopped execution whose workspace
 // and history will be retained after its native session is archived.
@@ -44,9 +131,10 @@ func readManagedWriterRepair(tx *sql.Tx, project, outbox, turn string) (ManagedW
 	var requested, retirement, interruptResponse, attemptID sql.NullString
 	// Repair remains an operator operation under paused dispatch. The archived
 	// path can replay after repair advances the task or the grant changes.
+	var mission string
 	err := tx.QueryRow(nativeDirectiveBindings+` SELECT p.id,s.id,r.runtime_socket,r.runtime_profile,r.repair_turn_id,
 		r.repair_outbox_id,r.requested_at,r.finished_at,
-		CASE WHEN length(CAST(i.response AS BLOB))<=8192 THEN i.response END,r.repair_attempt_id
+		CASE WHEN length(CAST(i.response AS BLOB))<=8192 THEN i.response END,r.repair_attempt_id,p.mission_id
 		FROM directive_bindings d JOIN assignments a ON a.id=d.assignment_id JOIN tasks t ON t.id=a.task_id
 		JOIN workspace_native_writers ww ON ww.assignment_id=a.id AND ww.task_id=t.id
 		JOIN workspaces w ON w.id=ww.workspace_id AND w.project_id=d.project_id AND w.mission_id=d.mission_id
@@ -67,18 +155,14 @@ func readManagedWriterRepair(tx *sql.Tx, project, outbox, turn string) (ManagedW
 			AND NOT EXISTS(SELECT 1 FROM assignments other WHERE other.task_id=t.id AND other.generation>d.generation)
 			AND (SELECT value FROM runtime_state WHERE key='dispatch_mode')='PAUSED'
 			AND `+noUnresolvedNativeGoalForRoute+` AND `+noUnresolvedNativeInterruptForRoute+`))`,
-		outbox, project, turn).Scan(&reservation, &session, &currentSocket, &currentProfile, &priorTurn, &priorOutbox, &requested, &retirement, &interruptResponse, &attemptID)
+		outbox, project, turn).Scan(&reservation, &session, &currentSocket, &currentProfile, &priorTurn, &priorOutbox, &requested, &retirement, &interruptResponse, &attemptID, &mission)
 	if errors.Is(err, sql.ErrNoRows) {
 		return target, errors.New("repair archive requires paused dispatch and the exact quarantined writer, settled directive and observed interrupted turn")
 	}
 	if err != nil {
 		return target, err
 	}
-	var interruption NativeInterruptAttempt
-	if !interruptResponse.Valid || json.Unmarshal([]byte(interruptResponse.String), &interruption) != nil ||
-		interruption.ProjectID != project || interruption.ProvisionID != reservation || interruption.SessionID != session || interruption.TurnID != turn ||
-		interruption.State != "OBSERVED" || interruption.Observation == nil || interruption.Observation.State != "OBSERVED" || !interruption.Observation.Attempted ||
-		interruption.Observation.ThreadID != session || interruption.Observation.TurnID != turn || interruption.Observation.TurnStatus != "interrupted" {
+	if !observedManagedRepairInterrupt(interruptResponse, project, mission, reservation, session, turn) {
 		return target, errors.New("repair archive requires observed native interruption evidence for the exact writer and turn")
 	}
 	target.Worker, err = readNativeWorker(tx.QueryRow(`SELECT `+nativeWorkerColumns+` FROM native_worker_provisions WHERE id=?`, reservation))
@@ -107,6 +191,15 @@ func readManagedWriterRepair(tx *sql.Tx, project, outbox, turn string) (ManagedW
 	}
 	target.Socket, target.Profile = grant.NativeSocket, grant.WritableCodexProfile
 	return target, nil
+}
+
+func observedManagedRepairInterrupt(response sql.NullString, project, mission, reservation, session, turn string) bool {
+	var interruption NativeInterruptAttempt
+	return response.Valid && json.Unmarshal([]byte(response.String), &interruption) == nil &&
+		interruption.ProjectID == project && interruption.MissionID == mission && interruption.ProvisionID == reservation &&
+		interruption.SessionID == session && interruption.TurnID == turn && interruption.State == "OBSERVED" &&
+		interruption.Observation != nil && interruption.Observation.State == "OBSERVED" && interruption.Observation.Attempted &&
+		interruption.Observation.ThreadID == session && interruption.Observation.TurnID == turn && interruption.Observation.TurnStatus == "interrupted"
 }
 
 func (s *Store) ReserveManagedWriterRepairArchiveWithLockHeld(target ManagedWriterRepair, alreadyArchived bool) (string, error) {

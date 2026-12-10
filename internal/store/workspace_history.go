@@ -88,7 +88,7 @@ func (s *Store) CoordinatorWorkspaceHistory(grant CoordinatorGrant, id string) (
 		CASE WHEN json_valid(payload) AND length(CAST(payload AS BLOB))<=8192 THEN payload END
 		FROM events WHERE kind IN ('WORKSPACE_TRANSITION','WORKSPACE_RESERVED','WORKSPACE_RETENTION_CHANGED')
 		AND CASE WHEN json_valid(payload) THEN coalesce(json_extract(payload,'$.workspace_id'),json_extract(payload,'$.result.workspace_id')) END=?
-		ORDER BY created_at DESC,id DESC LIMIT ?`, id, limit+1)
+		ORDER BY rtrim(created_at,'Z') DESC,rowid DESC LIMIT ?`, id, limit+1)
 	if err != nil {
 		return WorkspaceHistory{}, err
 	}

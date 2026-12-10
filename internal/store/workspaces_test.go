@@ -187,6 +187,19 @@ func TestWorkspaceRetentionFencesCleanupAcrossReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Windows can give consecutive commits the same timestamp. Force that
+	// case with IDs that would put CLEANUP_PENDING ahead of REMOVED.
+	var terminalTime string
+	if err := reopened.db.QueryRow(`SELECT created_at FROM events WHERE kind='WORKSPACE_TRANSITION'
+		AND json_extract(payload,'$.workspace_id')=? AND json_extract(payload,'$.to')='REMOVED'`, removed.ID).Scan(&terminalTime); err != nil {
+		t.Fatal(err)
+	}
+	for state, id := range map[string]string{"CLEANUP_PENDING": "zz-pending-history", "REMOVED": "aa-removed-history"} {
+		if _, err := reopened.db.Exec(`UPDATE events SET id=?,created_at=?
+			WHERE kind='WORKSPACE_TRANSITION' AND json_extract(payload,'$.workspace_id')=? AND json_extract(payload,'$.to')=?`, id, terminalTime, removed.ID, state); err != nil {
+			t.Fatal(err)
+		}
+	}
 	history, err := reopened.CoordinatorWorkspaceHistory(cleanup, removed.ID)
 	if err != nil || history.State != "REMOVED" || history.Attempts != 1 || len(history.Events) != 6 || history.Truncated ||
 		history.Events[0].To != "REMOVED" || history.Events[0].Reason != "absence observed" || history.Events[0].CleanupAttempts == nil ||

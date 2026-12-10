@@ -276,6 +276,22 @@ func checkProductiveManagedRepair(t *testing.T, ctx context.Context, harness, gi
 	if _, err := db.ReconcileUnknownOutbox(grant.ProjectID, outbox, "settle-interrupted-writer", "fixture operator settled exact interrupted delivery under exclusive runtime custody"); err != nil {
 		t.Fatal(err)
 	}
+	checkRecoveryView := func(expected string) {
+		t.Helper()
+		var context struct {
+			Repairs []store.ManagedWriterRepairStatus `json:"managed_writer_repairs"`
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &context); err != nil || len(context.Repairs) != 1 {
+			t.Fatalf("missing scoped managed repair information: %+v, %v", context, err)
+		}
+		item := context.Repairs[0]
+		if item.State != expected || item.OutboxID != outbox || item.TurnID != observer.started.ID || item.AssignmentID != assignment.ID ||
+			item.WorkspaceID != old.ID || item.Generation != assignment.Generation || (item.AttemptID != "") != (expected == "REPAIR_AUTHORIZATION_REQUIRED") {
+			t.Fatalf("wrong scoped managed repair information: %+v", item)
+		}
+		t.Logf("scoped coordinator recovery status %s for task %s and turn %s", item.State, item.TaskID, item.TurnID)
+	}
+	checkRecoveryView("WRITER_ARCHIVE_REQUIRED")
 	observer.conn.CloseNow()
 	root := binding.Manifest.ProjectRoot
 	archiveArgs := []string{"task", "archive-interrupted-writer", "--project-root", root, "--outbox", outbox,
@@ -292,6 +308,7 @@ func checkProductiveManagedRepair(t *testing.T, ctx context.Context, harness, gi
 	}
 	archive("OBSERVED_ARCHIVED")
 	archive("ARCHIVE_RECORDED")
+	checkRecoveryView("REPAIR_AUTHORIZATION_REQUIRED")
 	checkProductiveWriterFile(t, observer.writerArtifact, contents)
 	version, ok := quarantine["version"].(int)
 	if !ok {

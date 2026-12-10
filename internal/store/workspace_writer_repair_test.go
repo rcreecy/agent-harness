@@ -71,6 +71,16 @@ func checkManagedWriterRepairRoute(t *testing.T, legacyRepair, abandon bool) {
 		}); err != nil {
 		t.Fatal(err)
 	}
+	assertRecoveryView := func(viewGrant CoordinatorGrant, expectedState, attempt string) {
+		t.Helper()
+		rows, more, err := f.db.CoordinatorManagedWriterRepairs(viewGrant)
+		if err != nil || more || len(rows) != 1 || rows[0].State != expectedState || rows[0].AttemptID != attempt ||
+			rows[0].AssignmentID != a.ID || rows[0].WorkspaceID != old.ID || rows[0].TaskID != task.ID || rows[0].Generation != a.Generation ||
+			rows[0].OutboxID != outbox || rows[0].TurnID != fixtureInterruptTurn {
+			t.Fatalf("expected %s exact repair readback: %+v %v", expectedState, rows, err)
+		}
+	}
+	assertRecoveryView(grant, "INTERRUPTED_ASSIGNMENT_RETAINED", "")
 	recovery, err := f.db.RecoverStaleAssignment(grant.ProjectID, task.ID, a.Generation, "operator confirmed exact interrupt")
 	if err != nil || recovery["state"] != core.Blocked {
 		t.Fatalf("quarantine failed: %+v, %v", recovery, err)
@@ -79,12 +89,14 @@ func checkManagedWriterRepairRoute(t *testing.T, legacyRepair, abandon bool) {
 	if err := f.db.PauseDispatch(); err != nil {
 		t.Fatal(err)
 	}
+	assertRecoveryView(grant, "DIRECTIVE_DISPOSITION_REQUIRED", "")
 	if _, err := f.db.ManagedWriterRepairForArchive(grant.ProjectID, outbox, fixtureInterruptTurn); err == nil {
 		t.Fatal("unsettled directive authorized a repair archive")
 	}
 	if _, err := f.db.ReconcileUnknownOutbox(grant.ProjectID, outbox, "disposed", "operator settled the exact interrupted directive"); err != nil {
 		t.Fatal(err)
 	}
+	assertRecoveryView(grant, "WRITER_ARCHIVE_REQUIRED", "")
 	if _, err := f.db.ManagedWriterRepairForArchive(grant.ProjectID, outbox, fixtureSecondInterruptTurn); err == nil {
 		t.Fatal("wrong turn authorized a repair archive")
 	}
@@ -121,6 +133,18 @@ func checkManagedWriterRepairRoute(t *testing.T, legacyRepair, abandon bool) {
 	}
 	target.Attempt = attempt
 	f.reopen(t)
+	assertRecoveryView(grant, "ARCHIVE_READBACK_REQUIRED", attempt)
+	if legacyRepair {
+		previous := grant
+		grant = issueNativeWorkerFixture(t, f.db, grant)
+		assertRecoveryView(grant, "ARCHIVE_READBACK_REQUIRED", attempt)
+		if _, _, err := f.db.CoordinatorManagedWriterRepairs(previous); err == nil {
+			t.Fatal("displaced coordinator retained repair readback")
+		}
+		if err := f.db.AbandonManagedWriterRepairArchiveWithLockHeld(target); err == nil {
+			t.Fatal("replacement grant enabled abandonment of the original attempt")
+		}
+	}
 	if _, err := repair(); err == nil && !legacyRepair {
 		t.Fatal("unconfirmed archive released the route after restart")
 	}
@@ -147,6 +171,9 @@ func checkManagedWriterRepairRoute(t *testing.T, legacyRepair, abandon bool) {
 	}
 	if err := f.db.FinishManagedWriterRepairArchiveWithLockHeld(target); err != nil {
 		t.Fatal(err)
+	}
+	if !legacyRepair {
+		assertRecoveryView(grant, "REPAIR_AUTHORIZATION_REQUIRED", target.Attempt)
 	}
 	if err := f.db.EnrollSessionForProjectRole(workerFixtureUUID, grant.ProjectID, core.RoleImplementation); err == nil {
 		t.Fatal("archived repair worker was reenrolled")
@@ -191,5 +218,44 @@ func checkManagedWriterRepairRoute(t *testing.T, legacyRepair, abandon bool) {
 	}
 	if _, err := f.db.TransitionWorkspace(old, "CLEANUP_PENDING", old.AdminID, ""); err == nil {
 		t.Fatal("repair authorized unsafe old workspace removal")
+	}
+	if items, more, err := f.db.CoordinatorManagedWriterRepairs(grant); err != nil || more || len(items) != 0 {
+		t.Fatalf("resolved repair still reported actionable: %+v, %v", items, err)
+	}
+	if legacyRepair {
+		return
+	}
+	if err := f.db.SetOutboxSubmittedUnknown(newOutbox, "second-queue"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.CoordinatorInterruptWriter(grant, newWorker.ID, fixtureSecondInterruptTurn, "stop-second", func() error { return nil },
+		func(_, thread, turn string) (nativecontrol.InterruptResult, error) {
+			return observedInterrupt(thread, turn), nil
+		}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.RecoverStaleAssignment(grant.ProjectID, task.ID, newAssignment.Generation, "operator confirmed second interrupt"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.PauseDispatch(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ReconcileUnknownOutbox(grant.ProjectID, newOutbox, "disposed-second", "operator checked second delivery"); err != nil {
+		t.Fatal(err)
+	}
+	second, err := f.db.ManagedWriterRepairForArchive(grant.ProjectID, newOutbox, fixtureSecondInterruptTurn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second.Attempt, err = f.db.ReserveManagedWriterRepairArchiveWithLockHeld(second, false)
+	if err != nil || second.Attempt == "" {
+		t.Fatalf("second archive reservation: %s, %v", second.Attempt, err)
+	}
+	if err := f.db.FinishManagedWriterRepairArchiveWithLockHeld(second); err != nil {
+		t.Fatal(err)
+	}
+	items, more, err := f.db.CoordinatorManagedWriterRepairs(grant)
+	if err != nil || more || len(items) != 1 || items[0].State != "REPAIR_BUDGET_EXHAUSTED" || items[0].Generation != newAssignment.Generation {
+		t.Fatalf("exhausted repair was advertised as actionable: %+v, %v", items, err)
 	}
 }

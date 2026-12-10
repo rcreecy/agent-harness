@@ -729,6 +729,13 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			} else {
 				context["interruptions_status"] = "NONE"
 			}
+			repairs, more, err := s.Store.CoordinatorManagedWriterRepairs(grant)
+			if err != nil {
+				context["managed_writer_repairs_status"] = "UNKNOWN"
+			} else if len(repairs) > 0 {
+				context["managed_writer_repairs"] = repairs
+				context["managed_writer_repairs_truncated"] = more
+			}
 			if mission.MutationsAvailable && grant.CodexExecutable != "" && grant.NativeSocket != "" && s.RetryDirective != nil {
 				failures, err := s.Store.CoordinatorDefiniteDirectiveFailures(grant)
 				if err != nil {

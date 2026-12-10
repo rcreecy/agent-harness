@@ -55,11 +55,13 @@ For an existing mission with operator-admitted `COMMITTED_ARTIFACT` tasks, add `
 
 When both artifact verification and native dispatch are delegated, `coordinator_verify_and_continue` verifies the handoff, then reconciles the mission once. It reports acceptance separately from the continuation outcome. A queue receipt leaves delivery unconfirmed until the worker acknowledges it. Repeat the same handoff version and revision under the same grant after a lost reply.
 
-For combined integration preparation, also add `--integration-target refs/heads/agent-harness/<name>` to the existing mission grant. `coordinator_context` shows the exact delegated target. Preparation preserves a combined candidate and leaves the target branch at its current revision. Independent verification and operator-controlled promotion are separate steps. [Integration procedure](OPERATIONS.md#verify-a-combined-integration-revision)
+For integration preparation, also add `--integration-target refs/heads/agent-harness/<name>` to the existing mission grant. `coordinator_context` shows the exact delegated target. Preparation preserves the candidate and leaves the target branch at its current revision. Independent verification and operator-controlled promotion are separate steps. [Integration procedure](OPERATIONS.md#verify-an-integration-revision)
 
 Run `coordinator status --project-root <project-root>` during maintenance to read the current grant version. Approving a replacement retires the old coordinator's enrollment and revokes its grant. Stop any recurring wake and reconcile recorded canaries before replacement. Read the new grant version after approval and grant the replacement access to the existing mission. Use its returned workspace for a fresh chat. Repeat native activation checks for the replacement before enabling dispatch.
 
 An unfinished unused-writer archive can be recovered before enabling dispatch. With an operator-granted archive recovery workspace, use `coordinator_context` to discover the recorded reservation and ask the coordinator to verify its native archive. A verified archive releases the checkout. Unconfirmed readback leaves it fenced. [Writer recovery procedure](OPERATIONS.md#reconcile-and-resume-an-activated-instance)
+
+After a managed worktree writer is interrupted, ask “What does Harness need to replace the stopped writer, and what work can continue?” The coordinator reads `managed_writer_repairs` and reports the current disposition, exact workstream obligations and the required operator action. An archive in flight has an attempt ID for exact reconciliation. The original worktree remains tracked. Once the operator records the authorized repair and resumes dispatch, the coordinator can prepare and provision the replacement in the same workstream when delegated. [Repair procedure](OPERATIONS.md#reconcile-and-resume-an-activated-instance)
 
 ## Initialization prompt
 
