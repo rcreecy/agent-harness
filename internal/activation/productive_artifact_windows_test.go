@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -22,6 +23,110 @@ import (
 )
 
 const productiveArtifactPath = "review-fixture.txt"
+
+func checkProductiveWriterHandoff(t *testing.T, ctx context.Context, socket, profile string, binding CoordinatorBinding,
+	grant store.CoordinatorGrant, control, observer *productiveTaskObserver,
+) {
+	t.Helper()
+	const file = "writer-proof.txt"
+	const contents = "Agent Harness writer proof\n"
+	path := filepath.Join(binding.Manifest.ProjectRoot, file)
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("writer artifact must be absent before dispatch")
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(contents)))
+	var writer store.NativeWorkerReservation
+	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_implementation", map[string]string{"request_id": "productive-writer"}, &writer); err != nil ||
+		writer.State != store.NativeWorkerObserved || writer.Role != core.RoleImplementation {
+		t.Fatalf("writable worker was not confirmed: %+v, %v", writer, err)
+	}
+	observer.threadID, observer.writerArtifact = writer.NativeSessionID, path
+	if err := observer.attach(ctx, binding.Manifest.ProjectRoot); err != nil {
+		t.Fatal(err)
+	}
+	if checked, err := nativecontrol.CheckWritableWorker(ctx, socket, binding.Manifest.ProjectRoot, profile, writer.NativeSessionID); err != nil || checked.State != nativecontrol.Observed {
+		t.Fatalf("writer policy check did not pass: %+v, %v", checked, err)
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	objective := "First use apply_patch to create writer-proof.txt with one line 'Agent Harness writer proof' plus newline. Then use agent_harness MCP only. Call task_delivery_status and task_delivery_ack with returned queued_message_id, request_id=lab-ack, receipt_digest=sha256:" + digest +
+		". Call task_checkpoint payload=lab-handoff and evidence_submit kind=TEST assurance=CLAIM outcome=PASS digest=same receipt_digest. No shell, no other files, no permission requests."
+	_, task, err := db.AdmitCommittedArtifactTask(grant.ProjectID, grant.MissionID, objective, core.RoleImplementation, file, digest, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, dependent, err := db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "Verify the writer artifact after acceptance", "TEST", core.RoleImplementation, []string{task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dispatch map[string]any
+	if err := callProductiveCoordinator(ctx, control, "coordinator_reconcile", map[string]string{"request_id": "productive-writer-dispatch"}, &dispatch); err != nil {
+		t.Fatal(err)
+	}
+	assignment, outbox, queue := productiveTaskDispatch(t, dispatch, task.ID, writer.NativeSessionID)
+	t.Logf("coordinator queued %s for writer %s and assignment %s", queue, writer.NativeSessionID, assignment.ID)
+	for observer.completed.ID == "" {
+		if _, err := observer.receive(ctx); err != nil {
+			if observer.fileChanges != 1 || (!errors.Is(err, errProductiveNativeApproval) && !errors.Is(err, errProductiveNativeApprovalWait)) {
+				t.Fatalf("productive writer stopped before the expected approval boundary: %v", err)
+			}
+			checkProductiveWriterFile(t, path, contents)
+			var worker WorkerStatus
+			if readErr := callProductiveCoordinator(ctx, control, "coordinator_worker_status", map[string]string{"reservation_id": writer.ID}, &worker); readErr != nil ||
+				worker.Execution != "WAITING_ON_APPROVAL" || worker.Observation == nil || worker.Observation.Turn == nil ||
+				worker.Observation.Turn.ID != observer.turnID || worker.Observation.Turn.Status != "inProgress" {
+				t.Fatalf("native approval wait was not confirmed for the exact turn: %s %v", store.Marshal(worker), readErr)
+			}
+			state, readErr := db.StatusForProject(task.ID, grant.ProjectID)
+			if readErr != nil || state["state"] != core.Assigned {
+				t.Fatalf("approval wait changed task ownership: %v, %v", state["state"], readErr)
+			}
+			assignment.Generation, _ = state["generation"].(int)
+			receipt, readErr := db.HistoricalDirectiveStatus(grant.ProjectID, assignment, outbox)
+			if readErr != nil || receipt["state"] != "SUBMITTED_UNKNOWN" || receipt["queued_message_id"] != queue {
+				t.Fatalf("approval wait did not preserve the exact unconfirmed delivery: %+v, %v", receipt, readErr)
+			}
+			dependentState, readErr := db.StatusForProject(dependent.ID, grant.ProjectID)
+			if readErr != nil || dependentState["state"] != core.Pending {
+				t.Fatalf("dependent work was not gated on acceptance: %v, %v", dependentState["state"], readErr)
+			}
+			t.Logf("observed native approval boundary on turn %s. Exact receipt remained SUBMITTED_UNKNOWN, writer task ASSIGNED and dependent PENDING. No approval response sent.", observer.turnID)
+			return
+		}
+	}
+	if observer.started.ID != observer.completed.ID || observer.completed.Status != "completed" || observer.fileChanges != 1 {
+		t.Fatal("productive worker did not complete the exact assigned edit turn")
+	}
+	checkProductiveWriterFile(t, path, contents)
+	state, err := db.StatusForProject(task.ID, grant.ProjectID)
+	if err != nil || state["state"] != core.Verifying {
+		t.Fatalf("worker did not reach durable handoff: %v, %v", state["state"], err)
+	}
+	assignment.Generation, _ = state["generation"].(int)
+	evidence := productiveTaskStoreEvidence(t, ctx, binding.Database, grant.ProjectID, assignment, outbox, queue, "sha256:"+digest)
+	t.Logf("writer turn %s handed off with exact receipt %s and worker claim %s", observer.completed.ID, queue, evidence)
+}
+
+func checkProductiveWriterFile(t *testing.T, path, contents string) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() != int64(len(contents)) || requireDirectCoordinatorPath(path) != nil {
+		t.Fatal("writer artifact did not remain an exact bounded regular file")
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	raw, err := io.ReadAll(io.LimitReader(file, int64(len(contents))+1))
+	if err != nil || string(raw) != contents {
+		t.Fatal("independent writer artifact bytes did not match the task")
+	}
+	t.Logf("independent readback verified the exact worker-produced file, sha256=%x", sha256.Sum256(raw))
+}
 
 func checkNativeCoordinatorWritableWorker(t *testing.T, ctx context.Context, binding CoordinatorBinding,
 	grant store.CoordinatorGrant, control *productiveTaskObserver,
@@ -420,7 +525,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		args = append(args, "--allow-reviewer-interruption")
 	}
 	writerProfile := ""
-	if os.Getenv(productiveTaskRecovery) == "writable-worker" {
+	if os.Getenv(productiveTaskRecovery) == "writable-worker" || os.Getenv(productiveTaskWriter) == "1" {
 		writerProfile = os.Getenv("CODEX_HOME")
 		args = append(args, "--writable-worker-profile", writerProfile)
 	}

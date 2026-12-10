@@ -82,6 +82,8 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 
 | AH-003, AH-005, AH-008, AH-011, AH-016–017 / V-05, V-08–10, V-14, V-20 | `TestUnusedWriterRetirementKeepsFenceUntilObservedCompletion`, `TestUnusedWritableArchiveDoesNotResendAnUncertainMutation`, native writer replacement probe | Installed anonymous MXC App Server and SQLite, fixture activation | Expected exact archive, unloaded readback, durable retirement and distinct replacement. Native test confirmed release before first assignment or turn and queue to the replacement. Local tests preserved fence on lost acknowledgement and excluded a re-enrolled retired session. | Verified unused writer retirement only. Used-writer recovery remains open. [NC-40](COORDINATOR-MCP-PROBE.md#nc-40--archive-and-replace-an-unused-writable-worker) |
 
+| AH-001, AH-005, AH-008–011, AH-016 / V-08–10, V-14–15, V-17, V-19–20 | `TestProductiveHarnessTask` signed-in writer mode | Private authenticated MXC App Server and installed coordinator MCP, fixture activation | Expected real writer creation and exact status at the first approval boundary. The worker wrote verified bytes, the native turn waited, the queue remained `SUBMITTED_UNKNOWN`, the task stayed `ASSIGNED`, and the dependent stayed `PENDING`. | Verified productive file creation from Harness dispatch and accurate approval reporting. Handoff, independent Git integration, and successor remain open. [NC-41](COORDINATOR-MCP-PROBE.md#nc-41--productive-writer-dispatch-to-native-approval) |
+
 ## Next gates
 
 1. Extend the verified single productive task to connected-coordinator dispatch and independent acceptance. NC-26 verified exact receipt, evidence and handoff. NC-23 closed connected planning.

@@ -42,6 +42,7 @@ const productiveTaskConsoleHelper = "AGENT_HARNESS_PRODUCTIVE_MCP_CONSOLE_HELPER
 const productiveTaskReadyFile = "AGENT_HARNESS_PRODUCTIVE_MCP_READY_FILE"
 const productiveTaskArtifactGit = "AGENT_HARNESS_PRODUCTIVE_MCP_ARTIFACT_GIT"
 const productiveTaskRecovery = "AGENT_HARNESS_PRODUCTIVE_MCP_RECOVERY"
+const productiveTaskWriter = "AGENT_HARNESS_PRODUCTIVE_MCP_WRITER"
 
 // TestProductiveHarnessTask requires separate authorization for one reviewer
 // turn and trust for its one disposable generated project MCP registration.
@@ -63,7 +64,11 @@ func TestProductiveHarnessTask(t *testing.T) {
 	}
 	approvalTrial := trialSetting != ""
 	directTrial := trialSetting == "direct"
-	if os.Getenv(productiveTaskArtifactGit) != "" && !directTrial && preflight != "anonymous" {
+	writerTrial := os.Getenv(productiveTaskWriter) == "1"
+	if writerTrial && (approvalTrial || preflight != "" || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) == "") {
+		t.Fatal("productive writer test requires a signed-in isolated profile and artifact Git")
+	}
+	if os.Getenv(productiveTaskArtifactGit) != "" && !directTrial && preflight != "anonymous" && !writerTrial {
 		t.Fatal("artifact continuation requires anonymous preflight or the direct native approval trial")
 	}
 	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt" && mode != "coordinator-replacement" && mode != "writable-worker") || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
@@ -106,10 +111,11 @@ func TestProductiveHarnessTask(t *testing.T) {
 			productiveTaskReadyFile+"="+os.Getenv(productiveTaskReadyFile),
 			productiveTaskArtifactGit+"="+os.Getenv(productiveTaskArtifactGit),
 			productiveTaskRecovery+"="+os.Getenv(productiveTaskRecovery),
+			productiveTaskWriter+"="+os.Getenv(productiveTaskWriter),
 			"AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE="+profile,
 			"AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX="+os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX"),
 			"AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS="+os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"))
-		if os.Getenv(productiveTaskRecovery) == "writable-worker" {
+		if writerTrial || os.Getenv(productiveTaskRecovery) == "writable-worker" {
 			home, err := os.UserHomeDir()
 			if err != nil || !filepath.IsAbs(home) {
 				t.Fatal("writable worker preflight requires an observed local user profile path")
@@ -249,7 +255,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if productiveTaskAnonymous(preflight) {
 		args = append(args, "-c", `openai_base_url="http://127.0.0.1:0/v1"`, "-c", `chatgpt_base_url="http://127.0.0.1:0/backend-api/"`)
 	}
-	if os.Getenv(productiveTaskRecovery) == "writable-worker" {
+	if os.Getenv(productiveTaskRecovery) == "writable-worker" || os.Getenv(productiveTaskWriter) == "1" {
 		args = append(args, "-c", `windows.sandbox="mxc"`, "-c", "sandbox_workspace_write.network_access=false",
 			"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true")
 	}
@@ -338,6 +344,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	}
 	if os.Getenv(productiveTaskRecovery) == "writable-worker" {
 		checkNativeCoordinatorWritableWorker(t, ctx, binding, grant, control)
+		return
+	}
+	if os.Getenv(productiveTaskWriter) == "1" {
+		checkProductiveWriterHandoff(t, ctx, socket, profile, binding, grant, control, observer)
 		return
 	}
 	var reviewer store.NativeWorkerReservation
@@ -976,6 +986,7 @@ func productiveTaskStoreEvidence(t *testing.T, ctx context.Context, database, pr
 type productiveTaskItem struct {
 	Type, Server, Tool, Status, Text, Phase string
 	Content                                 []struct{ Type, Text string }
+	Changes                                 []struct{ Path string }
 }
 
 type productiveTaskTurn struct {
@@ -1013,6 +1024,8 @@ type productiveTaskObserver struct {
 	usage              *productiveTaskUsage
 	discovery          string
 	approval           *productiveTaskApproval
+	writerArtifact     string
+	fileChanges        int
 }
 
 type productiveTaskApproval struct {
@@ -1024,6 +1037,8 @@ type productiveTaskApproval struct {
 }
 
 var productiveTaskAllowedTools = []string{"task_delivery_status", "task_delivery_ack", "task_checkpoint", "evidence_submit"}
+var errProductiveNativeApproval = errors.New("native server requested authorization or interaction; no response was sent")
+var errProductiveNativeApprovalWait = errors.New("native worker is waiting on approval or other input")
 
 func connectProductiveTaskObserver(ctx context.Context, socket, profile string, anonymous bool) (*productiveTaskObserver, error) {
 	transport := &http.Transport{DisableKeepAlives: true, MaxResponseHeaderBytes: 16 << 10,
@@ -1071,6 +1086,10 @@ func connectProductiveTaskObserver(ctx context.Context, socket, profile string, 
 }
 
 func (o *productiveTaskObserver) attach(ctx context.Context, workspace string) error {
+	mode, expected := "read-only", "readOnly"
+	if o.writerArtifact != "" {
+		mode, expected = "workspace-write", "workspaceWrite"
+	}
 	var resumed struct {
 		Thread                            productiveTaskThread
 		ApprovalPolicy, ApprovalsReviewer string
@@ -1079,12 +1098,12 @@ func (o *productiveTaskObserver) attach(ctx context.Context, workspace string) e
 			NetworkAccess bool
 		}
 	}
-	err := o.call(ctx, "thread/resume", map[string]any{"threadId": o.threadID, "cwd": workspace, "sandbox": "read-only",
+	err := o.call(ctx, "thread/resume", map[string]any{"threadId": o.threadID, "cwd": workspace, "sandbox": mode,
 		"approvalPolicy": "on-request", "approvalsReviewer": "user"}, &resumed)
 	if err != nil || resumed.Thread.ID != o.threadID || !samePath(resumed.Thread.CWD, workspace) || resumed.Thread.Status.Type != "idle" ||
 		resumed.Thread.Ephemeral == nil || *resumed.Thread.Ephemeral || len(resumed.Thread.Turns) != 0 ||
-		resumed.ApprovalPolicy != "on-request" || resumed.ApprovalsReviewer != "user" || resumed.Sandbox.Type != "readOnly" || resumed.Sandbox.NetworkAccess {
-		return errors.New("native observer could not attach to the exact idle read-only reviewer with on-request user approval")
+		resumed.ApprovalPolicy != "on-request" || resumed.ApprovalsReviewer != "user" || resumed.Sandbox.Type != expected || resumed.Sandbox.NetworkAccess {
+		return errors.New("native observer could not attach to the exact idle worker with its intended sandbox and on-request user approval")
 	}
 	return o.discover(ctx)
 }
@@ -1189,15 +1208,15 @@ func (o *productiveTaskObserver) receive(ctx context.Context) (productiveTaskRPC
 	o.frames++
 	if frame.Method != "" && frame.ID != nil {
 		if o.approval == nil {
-			return frame, errors.New("native server requested authorization or interaction; no response was sent")
+			return frame, errProductiveNativeApproval
 		}
 		return frame, o.observeProductiveApproval(frame)
 	}
 	switch frame.Method {
 	case "thread/status/changed", "turn/started", "turn/completed", "item/started", "item/completed", "thread/tokenUsage/updated", "serverRequest/resolved":
 	case "item/autoApprovalReview/started", "item/autoApprovalReview/completed":
-		if o.approval != nil {
-			return frame, errors.New("native terminal trial observed unexpected automatic approval activity")
+		if o.approval != nil || o.writerArtifact != "" {
+			return frame, errors.New("native trial observed unexpected automatic approval activity")
 		}
 		return frame, nil
 	default:
@@ -1250,6 +1269,17 @@ func (o *productiveTaskObserver) receive(ctx context.Context) (productiveTaskRPC
 		}
 		o.completed = event.Turn
 	case "item/started", "item/completed":
+		if o.writerArtifact != "" && event.Item.Type == "fileChange" {
+			if frame.Method == "item/completed" {
+				if event.Item.Status != "completed" || len(event.Item.Changes) != 1 ||
+					(!samePath(event.Item.Changes[0].Path, o.writerArtifact) && event.Item.Changes[0].Path != filepath.Base(o.writerArtifact)) ||
+					o.fileChanges != 0 {
+					return frame, errors.New("native writer did not complete exactly the assigned file change")
+				}
+				o.fileChanges++
+			}
+			return frame, nil
+		}
 		if !productiveTaskAllowedItem(event.Item) {
 			return frame, errors.New("native observer saw a tool or item outside the authorized Harness task")
 		}
@@ -1270,7 +1300,7 @@ func (o *productiveTaskObserver) receive(ctx context.Context) (productiveTaskRPC
 
 func (o *productiveTaskObserver) observeProductiveApprovalWait(flags []string) error {
 	if o.approval == nil {
-		return errors.New("native reviewer is waiting on approval or other input")
+		return errProductiveNativeApprovalWait
 	}
 	for _, flag := range flags {
 		if flag != "waitingOnApproval" && flag != "waitingOnUserInput" {

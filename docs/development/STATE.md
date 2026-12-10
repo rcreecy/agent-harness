@@ -534,3 +534,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - Scoped coordinator MCP durably reserves one archive attempt for an unused implementation worker. If native archive is uncertain, the existing checkout fence remains and prevents further dispatch. Separate readback of the archived, unloaded thread and empty turn history precedes local retirement and transactional fence release. Re-enrolling the old UUID does not restore its earlier route.
 - NC-40 exercised archive and replacement through installed native MCP. The checkout accepted one distinct replacement and one native queue submission. Store and RPC fixtures cover lost acknowledgements, process reopen and assignment/turn-history rejection. Productive writer retirement, independent Git integration and connected Desktop recovery remain open. [NC-40](COORDINATOR-MCP-PROBE.md#nc-40--archive-and-replace-an-unused-writable-worker)
+
+## 2026-12-09 checkpoint — productive writer through coordinator dispatch
+
+- NC-41 used an isolated signed-in App Server. The real coordinator MCP provisioned a writable implementation worker and submitted one durable assignment. The exact turn created one file, and independent bounded readback verified its bytes.
+- A separate coordinator status read confirmed `WAITING_ON_APPROVAL` for the exact in-progress turn. The correlated receipt remained `SUBMITTED_UNKNOWN`, the task stayed `ASSIGNED`, and the dependent stayed `PENDING`. The probe ended without answering the approval. Productive handoff and independent Git integration remain unverified. [NC-41](COORDINATOR-MCP-PROBE.md#nc-41--productive-writer-dispatch-to-native-approval)
