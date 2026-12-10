@@ -99,19 +99,9 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 		if err := read(); err != nil {
 			return err
 		}
-		disposition, inspectErr := inspectWorkspaceCleanup(g, w)
-		if inspectErr != nil {
-			return inspectErr
-		}
-		if _, captured, err := db.WorkspaceArtifactCapture(w); err != nil {
+		disposition, err := previewWorkspaceCleanup(db, g, w)
+		if err != nil {
 			return err
-		} else if captured && w.State != "QUARANTINED" {
-			disposition = "RETAINED_ARTIFACT_WORKSPACE"
-		}
-		if bound, err := db.WorkspaceWriterObligation(w); err != nil {
-			return err
-		} else if bound {
-			disposition = "NATIVE_WRITER_RETIREMENT_REQUIRED"
 		}
 		_, err = fmt.Fprintln(output, store.Marshal(map[string]any{"workspace": w, "cleanup": disposition}))
 		return err
@@ -142,6 +132,13 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 	}
 	_, err = fmt.Fprintln(output, store.Marshal(w))
 	return err
+}
+
+func previewWorkspaceCleanup(db *store.Store, git committedArtifactGit, w store.Workspace) (string, error) {
+	if blocked, err := db.WorkspaceCleanupObligation(w); err != nil || blocked != "" {
+		return blocked, err
+	}
+	return inspectWorkspaceCleanup(git, w)
 }
 
 func safeWorkspaceParent(m activation.Manifest, parent string) bool {
@@ -254,12 +251,14 @@ func inspectWorkspaceCleanup(g committedArtifactGit, w store.Workspace) (string,
 	if err := verifyPristineWorkspaceAdmin(filepath.Join(g.root, ".git", "worktrees", admin), w.BaseRevision); err != nil {
 		return "UNPRESERVED_ADMINISTRATIVE_STATE", nil
 	}
-	status, err := g.scopedGit(w.Directory, "", admin, nil, 1<<20, "status", "--porcelain=v1", "-z",
-		"--untracked-files=all", "--ignored=traditional", "--ignore-submodules=none")
+	// Inspect the index without asking Git to enter a nested worktree. The
+	// raw inventory below classifies tracked, untracked and ignored bytes.
+	staged, err := g.scopedGit(w.Directory, "", admin, nil, 1<<20, "diff-index", "--cached", "--raw", "-z",
+		"--no-ext-diff", "--no-textconv", "--ignore-submodules=none", w.BaseRevision, "--")
 	if err != nil {
 		return "", err
 	}
-	if len(status) != 0 {
+	if len(staged) != 0 {
 		return "UNPRESERVED_FILES", nil
 	}
 	return compareWorkspaceFiles(g, w)

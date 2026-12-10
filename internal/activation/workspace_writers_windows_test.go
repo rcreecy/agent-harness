@@ -49,10 +49,23 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		if err != nil || json.Unmarshal(out, &current.workspace) != nil || current.workspace.State != "READY" {
 			t.Fatalf("worktree fixture could not be prepared: %q, %v", out, err)
 		}
+		var preview struct {
+			Cleanup string
+			Version int
+		}
+		previewArgs := map[string]string{"workspace_id": current.workspace.ID}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup_preview", previewArgs, &preview); err != nil ||
+			preview.Cleanup != "ELIGIBLE" || preview.Version != current.workspace.Version {
+			t.Fatalf("MCP did not preview the clean worktree: %+v, %v", preview, err)
+		}
 		args := map[string]any{"request_id": request, "workspace_id": current.workspace.ID, "task_id": task.ID, "expected_version": task.Version}
 		if err := callProductiveCoordinator(ctx, control, "coordinator_provision_workspace_writer", args, &current.writer); err != nil ||
 			current.writer.State != "OBSERVED" || current.writer.WorkspaceID != current.workspace.ID || current.writer.NativeSessionID == "" {
 			t.Fatalf("installed MCP did not observe workspace writer: %+v, %v", current.writer, err)
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup_preview", previewArgs, &preview); err != nil ||
+			preview.Cleanup != "NATIVE_WRITER_RETIREMENT_REQUIRED" || preview.Version != current.workspace.Version {
+			t.Fatalf("MCP did not report the native writer obligation: %+v, %v", preview, err)
 		}
 		writer, bound, err := db.NativeWriterWorkspace(grant, current.writer.NativeSessionID)
 		if err != nil || !bound || writer.Workspace.ID != current.workspace.ID || writer.TaskID != task.ID {
@@ -64,6 +77,7 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 			t.Fatalf("provisioning replay changed native identity: %+v, %v", replay, err)
 		}
 	}
+	t.Log("cleanup previews reported both clean worktrees, then the writer obligations, without changing their workspace versions")
 	if lanes[0].writer.NativeSessionID == lanes[1].writer.NativeSessionID {
 		t.Fatal("independent workspaces shared native identity")
 	}

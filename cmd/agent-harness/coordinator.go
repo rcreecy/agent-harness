@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"path/filepath"
 
 	"agent-harness/internal/activation"
 	"agent-harness/internal/mcp"
@@ -205,6 +206,47 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			return activation.ObservedProjectRuntime(binding.Database, grant.ProjectID)
 		}}
 	if grant.ArtifactGitExecutable != "" {
+		server.PreviewWorkspaceCleanup = func(id string) (any, error) {
+			if !workspaceIDPattern.MatchString(id) {
+				return nil, errors.New("workspace cleanup preview requires the exact workspace UUID")
+			}
+			checkBinding := func() error {
+				current, err := activation.BindCoordinator(root)
+				if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID {
+					return errors.New("coordinator database binding changed")
+				}
+				if approved, err := current.ApprovedSession(); err != nil || approved != grant.SessionID {
+					return errors.New("coordinator enrollment binding changed")
+				}
+				return nil
+			}
+			if err := checkBinding(); err != nil {
+				return nil, err
+			}
+			w, obligation, err := db.CoordinatorWorkspaceCleanup(grant, id)
+			if err != nil {
+				return nil, err
+			}
+			m := binding.Manifest
+			if w.Strategy != "GIT_WORKTREE" || w.ID != filepath.Base(w.Directory) || !sameArtifactPath(m.ProjectRoot, w.Repository) || !safeWorkspaceParent(m, filepath.Dir(w.Directory)) {
+				return nil, errors.New("workspace is outside its installed project or approved directory boundary")
+			}
+			git := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: m.ProjectRoot}
+			outcome := obligation
+			if outcome == "" {
+				outcome, err = inspectWorkspaceCleanup(git, w)
+				if err != nil {
+					return nil, err
+				}
+			}
+			if err := checkBinding(); err != nil {
+				return nil, err
+			}
+			if current, currentObligation, err := db.CoordinatorWorkspaceCleanup(grant, id); err != nil || current != w || currentObligation != obligation {
+				return nil, errors.New("workspace changed during cleanup inspection")
+			}
+			return map[string]any{"workspace_id": id, "state": w.State, "version": w.Version, "cleanup": outcome, "retry_at": w.RetryAt, "cleanup_attempts": w.Attempts, "reason": w.Reason}, nil
+		}
 		verify := func(taskID string, version int, revision string, continuation bool) (map[string]any, error) {
 			current, err := activation.BindCoordinator(root)
 			if err != nil {

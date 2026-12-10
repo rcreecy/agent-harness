@@ -30,6 +30,12 @@ func (s *Server) coordinatorTools() []interface{} {
 		"description": "List recent workstreams in the delegated mission with task counts derived from persisted state.",
 		"inputSchema": objectSchemaRequired(map[string]string{}),
 	})
+	if s.Coordinator.ArtifactGitExecutable != "" && s.PreviewWorkspaceCleanup != nil {
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_workspace_cleanup_preview", "description": "Inspect the current cleanup disposition for one workspace in this mission. Read-only observation. Does not establish writer custody or authorize cleanup.",
+			"inputSchema": objectSchemaRequired(map[string]string{"workspace_id": "string"}, "workspace_id"),
+		})
+	}
 	if s.Coordinator.NativeSocket != "" && s.InspectWorker != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_worker_status",
@@ -233,6 +239,21 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 	decoder.DisallowUnknownFields()
 	var result any
 	switch name {
+	case "coordinator_workspace_cleanup_preview":
+		if grant.ArtifactGitExecutable == "" || s.PreviewWorkspaceCleanup == nil {
+			return nil, errors.New("workspace cleanup preview is unavailable on this connection")
+		}
+		var args struct {
+			WorkspaceID string `json:"workspace_id"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.WorkspaceID == "" {
+			return nil, errors.New("workspace cleanup preview requires the workspace ID")
+		}
+		preview, err := s.PreviewWorkspaceCleanup(args.WorkspaceID)
+		if err != nil {
+			return nil, err
+		}
+		result = preview
 	case "coordinator_context":
 		var args struct{}
 		if err := decoder.Decode(&args); err != nil {

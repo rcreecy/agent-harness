@@ -95,6 +95,16 @@ func TestWorkspaceGitLifecycle(t *testing.T) {
 	hidden := prepare("hidden-change")
 	metadata := prepare("extra-metadata")
 	stream := prepare("alternate-data")
+	gitlink := prepare("staged-gitlink")
+	nested := filepath.Join(gitlink.Directory, "nested")
+	fixtureGitRun(t, git, repo, "worktree", "add", "--detach", nested, base)
+	fixtureGitRun(t, git, gitlink.Directory, "update-index", "--add", "--cacheinfo", "160000,"+base+",nested")
+	if result := run("preview", "--id", gitlink.ID); !bytes.Contains(result.Bytes(), []byte("UNPRESERVED_FILES")) {
+		t.Fatalf("staged gitlink did not block preview: %s", result.String())
+	}
+	if current := fixtureGitRun(t, git, nested, "rev-parse", "HEAD"); current != base {
+		t.Fatalf("nested unrelated worktree was changed: %s", current)
+	}
 	if replay := prepare("clean"); replay != clean {
 		t.Fatalf("prepare did not replay: %+v vs %+v", replay, clean)
 	}

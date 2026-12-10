@@ -104,6 +104,44 @@ func (s *Store) CoordinatorWorkspaces(grant CoordinatorGrant) ([]Workspace, bool
 	return listWorkspaces(tx, grant.ProjectID, grant.MissionID)
 }
 
+// CoordinatorWorkspaceCleanup reads the workspace and its durable cleanup
+// obligations in the same authorized snapshot.
+func (s *Store) CoordinatorWorkspaceCleanup(grant CoordinatorGrant, id string) (Workspace, string, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return Workspace{}, "", err
+	}
+	defer tx.Rollback()
+	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+		return Workspace{}, "", err
+	}
+	w, err := scanWorkspace(tx.QueryRow("SELECT "+workspaceColumns+" FROM workspaces WHERE id=? AND project_id=? AND mission_id=?",
+		id, grant.ProjectID, grant.MissionID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Workspace{}, "", errors.New("workspace is not recorded in the delegated mission")
+	}
+	if err != nil {
+		return Workspace{}, "", err
+	}
+	obligation, err := workspaceCleanupObligation(tx, w)
+	return w, obligation, err
+}
+
+func (s *Store) WorkspaceCleanupObligation(w Workspace) (string, error) {
+	return workspaceCleanupObligation(s.db, w)
+}
+
+func workspaceCleanupObligation(db interface{ QueryRow(string, ...any) *sql.Row }, w Workspace) (string, error) {
+	var disposition string
+	err := db.QueryRow(`SELECT CASE
+		WHEN EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
+			WHERE ww.workspace_id=w.id AND p.state<>'FAILED_DEFINITE') THEN 'NATIVE_WRITER_RETIREMENT_REQUIRED'
+		WHEN w.state<>'QUARANTINED' AND EXISTS(SELECT 1 FROM workspace_artifact_captures a WHERE a.workspace_id=w.id)
+			THEN 'RETAINED_ARTIFACT_WORKSPACE' ELSE '' END
+		FROM workspaces w WHERE w.id=? AND w.project_id=? AND w.version=?`, w.ID, w.ProjectID, w.Version).Scan(&disposition)
+	return disposition, err
+}
+
 func listWorkspaces(db interface {
 	Query(string, ...any) (*sql.Rows, error)
 }, project, mission string) ([]Workspace, bool, error) {

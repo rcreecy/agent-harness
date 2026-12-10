@@ -129,6 +129,7 @@ requires intervention and what evidence would resolve the gap.
 - “Let this reviewer finish its current work, then hold its next assignment. Keep the other reviewers eligible.” This requires private runtime provisioning and native dispatch on the current grant.
 - “Interrupt the reviewer working on build verification. Tell me whether Codex stopped the turn and who still owns the assignment.” This requires the interruption opt-in and a paused or absent native Goal.
 - “Stop the writer’s current turn. Report whether Codex confirmed the interruption and what remains assigned.” This requires the writer interruption opt-in.
+- “Preview cleanup for the recovery workstream’s workspace. Tell me what is blocking it and when it can be retried.” The preview uses the mission’s workspace inventory and approved Git readback. It leaves the workspace untouched.
 - “Verify the handed-off committed artifact against its pinned policy. Report the observed revision and whether dependent work is ready.” This requires the artifact verification grant for the current mission.
 - “Verify the handed-off artifact and continue the mission once if authorized. Report the acceptance evidence and the dispatch result separately.”
 - “Reconcile the mission once and tell me which eligible task was submitted, if any.”
