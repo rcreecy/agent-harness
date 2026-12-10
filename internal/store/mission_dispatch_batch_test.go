@@ -250,3 +250,64 @@ func TestDispatchBatchDisposesUnlinkedDecisionAfterPause(t *testing.T) {
 		t.Fatalf("stale decision changed task state: %+v, %v", state, err)
 	}
 }
+
+func TestUnlinkedSelectionCannotCrossTeamPauseAndResume(t *testing.T) {
+	f, grant := makeDispatchBatchFixture(t)
+	f.grant = grant
+	worker := f.provision(t, "reviewer", workerFixtureUUID, core.RoleReviewer)
+	if _, err := f.db.CoordinatorPublishTeamDefinition(grant, "dispatch-fixture", 0, []TeamStage{{
+		ID: "review", Objective: "Review the fixture", Role: core.RoleReviewer, Gate: IndependentReviewGate,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	team, err := f.db.CoordinatorInstantiateTeam(grant, "team", TeamInstanceInput{
+		Name: "team", DefinitionName: "dispatch-fixture", DefinitionVersion: 1, Objective: "Verify team steering",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := team.Stages[0]
+	batch, err := f.db.ReserveDispatchBatch(grant, "team-capacity", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := batch.NextSlot()
+	probe := func(_ []string) (string, string, error) { return worker.NativeSessionID, "", nil }
+	if decision, err := f.db.ContinueDelegatedNativeMissionWithProbe(grant, slot, probe); err != nil || decision["task_id"] != task.TaskID {
+		t.Fatalf("team task selection was unconfirmed: %+v, %v", decision, err)
+	}
+	const legacy = "legacy-unlinked-selection"
+	if _, err := f.db.db.Exec(`INSERT INTO idempotency(scope,request_id,payload_hash,response,created_at)
+		SELECT scope,?,payload_hash,json_remove(response,'$.dispatch_policy_versions'),created_at
+		FROM idempotency WHERE scope=? AND request_id=?`, legacy, "mission_continue/"+grant.MissionID, slot); err != nil {
+		t.Fatal(err)
+	}
+	for version, state := range []string{core.MissionPaused, core.MissionActive} {
+		if _, err := f.db.CoordinatorSetTeamState(grant, team.ID, version, state); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, request := range []string{slot, legacy} {
+		if _, _, _, err := f.db.ClaimAndQueueMissionDispatch(grant.ProjectID, task.TaskID, worker.NativeSessionID, task.Version, "obsolete",
+			&grant, MissionDispatch{MissionID: grant.MissionID, RequestID: request, Coordinator: grant.SessionID}); err == nil ||
+			!strings.Contains(err.Error(), "dispatch policy changed") {
+			t.Fatalf("obsolete decision %s reached the resumed task: %v", request, err)
+		}
+	}
+	outcome, stop, err := f.db.ResolveStoppedDispatchBatchSlot(grant, batch)
+	if err != nil || stop != "" || !strings.Contains(Marshal(outcome), "TASK_DISPATCH_POLICY_CHANGED") {
+		t.Fatalf("could not recover unlinked team slot: %+v, %q, %v", outcome, stop, err)
+	}
+	batch, err = f.db.RecordDispatchBatchSlot(grant, batch, outcome, stop)
+	if err != nil || batch.StopReason != "" {
+		t.Fatalf("obsolete selection stopped all work: %+v, %v", batch, err)
+	}
+	slot = batch.NextSlot()
+	if decision, err := f.db.ContinueDelegatedNativeMissionWithProbe(grant, slot, probe); err != nil || decision["task_id"] != task.TaskID {
+		t.Fatalf("team task did not become eligible in the next slot: %+v, %v", decision, err)
+	}
+	if _, _, _, err := f.db.ClaimAndQueueMissionDispatch(grant.ProjectID, task.TaskID, worker.NativeSessionID, task.Version, "current",
+		&grant, MissionDispatch{MissionID: grant.MissionID, RequestID: slot, Coordinator: grant.SessionID}); err != nil {
+		t.Fatalf("current decision could not claim the resumed task: %v", err)
+	}
+}

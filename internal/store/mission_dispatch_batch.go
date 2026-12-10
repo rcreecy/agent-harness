@@ -202,14 +202,26 @@ func (s *Store) ResolveStoppedDispatchBatchSlot(grant CoordinatorGrant, batch Mi
 						if err != nil {
 							return nil, "", err
 						}
-						if version <= recorded.TaskVersion {
+						reason := ""
+						if version > recorded.TaskVersion {
+							reason = "TASK_VERSION_CHANGED"
+						} else {
+							policy, err := readTaskDispatchPolicyVersions(tx, grant.MissionID, recorded.TaskID)
+							if err != nil {
+								return nil, "", err
+							}
+							if policy != recorded.PolicyVersions {
+								reason = "TASK_DISPATCH_POLICY_CHANGED"
+							}
+						}
+						if reason == "" {
 							return nil, "", nil
 						}
 						// This request has no linked delivery and its exact selected
 						// version can no longer be claimed. A later slot can reselect.
 						decision["dispatch"] = map[string]any{"project_id": grant.ProjectID, "mission_id": grant.MissionID,
 							"mode": "ACTIVE", "limit": 1, "considered": 1, "results": []map[string]any{{
-								"task_id": recorded.TaskID, "state": "SKIPPED", "reason": "TASK_VERSION_CHANGED",
+								"task_id": recorded.TaskID, "state": "SKIPPED", "reason": reason,
 							}}}
 						stop = ""
 					} else {

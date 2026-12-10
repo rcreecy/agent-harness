@@ -62,9 +62,19 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 	cleanupProbe := os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE") == "1"
 	for i := range lanes {
 		var task core.Task
+		workstreamID := ""
 		if cleanupProbe && i == 0 {
 			_, task, err = db.AdmitCommittedArtifactTask(grant.ProjectID, grant.MissionID, "Preserve an exact fixture artifact",
 				core.RoleImplementation, productiveArtifactPath, fmt.Sprintf("%x", sha256.Sum256([]byte(managedCleanupFixtureContent))), nil)
+		} else if capacityProbe == "held-slot" {
+			var stream store.Workstream
+			stream, err = db.CoordinatorCreateWorkstream(grant, fmt.Sprintf("fixture-lane-%d", i), fmt.Sprintf("Fixture lane %d", i), "Exercise independent dispatch")
+			if err != nil {
+				t.Fatal(err)
+			}
+			workstreamID = stream.ID
+			task, err = db.CoordinatorAdmitTaskInWorkstream(grant, fmt.Sprintf("fixture-task-%d", i),
+				"Inert workstream fixture", "TEST", core.RoleImplementation, nil, stream.ID)
 		} else {
 			_, task, err = db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "Inert workspace route fixture", "TEST", core.RoleImplementation, nil)
 		}
@@ -79,6 +89,9 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		} else {
 			cmd := exec.CommandContext(ctx, harness, "workspace", "prepare", "--project-root", binding.Manifest.ProjectRoot,
 				"--workspace-root", parent, "--mission", grant.MissionID, "--base", base, "--git", git, "--request-id", request, "--confirm")
+			if workstreamID != "" {
+				cmd.Args = append(cmd.Args, "--workstream", workstreamID)
+			}
 			out, err := cmd.CombinedOutput()
 			if err != nil || json.Unmarshal(out, &current.workspace) != nil || current.workspace.State != "READY" {
 				t.Fatalf("worktree fixture could not be prepared: %q, %v", out, err)
@@ -141,8 +154,9 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		}
 	}
 	t.Logf("scoped storage inventory observed logical bytes and volume free space for %d registered worktrees", len(storage.Workspaces))
-	if capacityProbe == "stale-slot" {
-		checkNativeCapacityAfterStaleSlot(t, ctx, db, grant, control, lanes[0].task, lanes[1].task, lanes[0].writer.NativeSessionID, lanes[1].writer.NativeSessionID)
+	if capacityProbe == "stale-slot" || capacityProbe == "held-slot" {
+		checkNativeCapacityAfterStaleSlot(t, ctx, db, grant, control, lanes[0].task, lanes[1].task, lanes[0].writer.NativeSessionID,
+			lanes[1].writer.NativeSessionID, lanes[0].workspace.WorkstreamID)
 		return
 	}
 	if capacityProbe == "adopted-pool" {
@@ -1312,7 +1326,7 @@ func checkWorkspaceArtifactCapacityContinuation(t *testing.T, ctx context.Contex
 }
 
 func checkNativeCapacityAfterStaleSlot(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
-	control *productiveTaskObserver, selected, peer core.Task, selectedWorker, peerWorker string,
+	control *productiveTaskObserver, selected, peer core.Task, selectedWorker, peerWorker, workstream string,
 ) {
 	t.Helper()
 	const request = "fixture-interrupt-before-claim"
@@ -1331,8 +1345,7 @@ func checkNativeCapacityAfterStaleSlot(t *testing.T, ctx context.Context, db *st
 	if err != nil {
 		t.Fatal(err)
 	}
-	// The fixture stops after storing a selected slot and before any native
-	// effect. Real MCP reprioritization then invalidates the selected version.
+	// The fixture stops after storing a selection and before any native effect.
 	decision, err := db.ContinueDelegatedNativeMissionWithProbe(grant, initial.NextSlot(), func(pool []string) (string, string, error) {
 		if len(pool) != 1 || pool[0] != selectedWorker {
 			t.Fatalf("fixture selected an unexpected writer: %v", pool)
@@ -1342,16 +1355,29 @@ func checkNativeCapacityAfterStaleSlot(t *testing.T, ctx context.Context, db *st
 	if err != nil || decision["task_id"] != selected.ID || decision["action"] != "DISPATCH" {
 		t.Fatalf("fixture did not prepare an unlinked slot: %+v, %v", decision, err)
 	}
-	selected.Version = pin(selected, -10)
+	reason, nextTask, nextWorker := "TASK_VERSION_CHANGED", peer, peerWorker
+	if workstream == "" {
+		selected.Version = pin(selected, -10)
+	} else {
+		for version, held := range []bool{true, false} {
+			var observed store.WorkstreamHold
+			if err := callProductiveCoordinator(ctx, control, "coordinator_workstream_set_hold", map[string]any{
+				"workstream_id": workstream, "expected_version": version, "held": held,
+			}, &observed); err != nil || observed.Held != held || observed.Version != version+1 {
+				t.Fatalf("workstream hold change was unconfirmed: %+v, %v", observed, err)
+			}
+		}
+		reason, nextTask, nextWorker = "TASK_DISPATCH_POLICY_CHANGED", selected, selectedWorker
+	}
 	args := map[string]any{"request_id": request, "limit": 2}
 	var result, replay store.MissionDispatchBatch
 	const fill = "coordinator_fill_capacity"
 	if err := callProductiveCoordinator(ctx, control, fill, args, &result); err != nil ||
 		len(result.Results) != 2 || result.StopReason != "LIMIT_REACHED" ||
-		!strings.Contains(store.Marshal(result.Results[0]), `"reason":"TASK_VERSION_CHANGED"`) {
+		!strings.Contains(store.Marshal(result.Results[0]), `"reason":"`+reason+`"`) {
 		t.Fatalf("batch did not recover the stale slot and continue: %+v, %v", result, err)
 	}
-	assignment, _, queue := productiveTaskDispatch(t, result.Results[1], peer.ID, peerWorker)
+	assignment, _, queue := productiveTaskDispatch(t, result.Results[1], nextTask.ID, nextWorker)
 	var inventory NativeAssignmentInventory
 	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]any{}, &inventory); err != nil ||
 		inventory.Truncated || len(inventory.Assignments) != 1 {
@@ -1373,10 +1399,15 @@ func checkNativeCapacityAfterStaleSlot(t *testing.T, ctx context.Context, db *st
 		snapshot.NativeDelivery.States["SUBMITTED_UNKNOWN"] != 1 {
 		t.Fatalf("recovery created unexpected delivery or ownership: %+v, %v", snapshot.NativeDelivery, err)
 	}
-	if state, err := db.StatusForProject(selected.ID, grant.ProjectID); err != nil || state["state"] != core.Ready || state["version"] != selected.Version {
-		t.Fatalf("recovery changed the original task: %+v, %v", state, err)
+	unassigned := selected
+	if workstream != "" {
+		unassigned = peer
 	}
-	t.Logf("capacity replay recorded an obsolete selection for task %s without sending and dispatched peer assignment %s, queue %s", selected.ID, assignment.ID, queue)
+	if state, err := db.StatusForProject(unassigned.ID, grant.ProjectID); err != nil || state["state"] != core.Ready || state["version"] != unassigned.Version {
+		t.Fatalf("recovery changed the unassigned task: %+v, %v", state, err)
+	}
+	t.Logf("capacity replay recorded %s for task %s without sending and selected assignment %s in a later slot, queue %s",
+		reason, selected.ID, assignment.ID, queue)
 }
 
 func checkNativeProvisionBudget(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver) {

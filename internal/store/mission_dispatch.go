@@ -78,7 +78,24 @@ func (s *Store) ClaimAndQueueMissionDispatch(projectID, taskID, sessionID string
 type missionDispatchDecision struct {
 	TaskID, Coordinator, Target string
 	TaskVersion, DispatchEpoch  int
+	PolicyVersions              taskDispatchPolicyVersions
 	Finalized                   bool
+}
+
+type taskDispatchPolicyVersions struct {
+	Workstream int `json:"workstream"`
+	Team       int `json:"team"`
+}
+
+func readTaskDispatchPolicyVersions(tx *sql.Tx, missionID, taskID string) (taskDispatchPolicyVersions, error) {
+	var versions taskDispatchPolicyVersions
+	err := tx.QueryRow(`SELECT COALESCE(h.version,0),COALESCE(l.version,0)
+		FROM tasks t LEFT JOIN task_workstreams tw ON tw.task_id=t.id AND tw.mission_id=t.mission_id
+		LEFT JOIN workstream_holds h ON h.workstream_id=tw.workstream_id
+		LEFT JOIN team_stage_tasks st ON st.task_id=t.id
+		LEFT JOIN team_lifecycle l ON l.team_id=st.team_id
+		WHERE t.id=? AND t.mission_id=?`, taskID, missionID).Scan(&versions.Workstream, &versions.Team)
+	return versions, err
 }
 
 func readMissionDispatchDecision(tx *sql.Tx, projectID, missionID, requestID string) (missionDispatchDecision, error) {
@@ -88,22 +105,23 @@ func readMissionDispatchDecision(tx *sql.Tx, projectID, missionID, requestID str
 		return missionDispatchDecision{}, err
 	}
 	var value struct {
-		ProjectID     string `json:"project_id"`
-		MissionID     string `json:"mission_id"`
-		TaskID        string `json:"task_id"`
-		Coordinator   string `json:"coordinator_session"`
-		Target        string `json:"target_session"`
-		TaskVersion   int    `json:"task_version"`
-		DispatchEpoch int    `json:"dispatch_epoch"`
-		Action        string `json:"action"`
-		Dispatch      json.RawMessage
+		ProjectID      string                     `json:"project_id"`
+		MissionID      string                     `json:"mission_id"`
+		TaskID         string                     `json:"task_id"`
+		Coordinator    string                     `json:"coordinator_session"`
+		Target         string                     `json:"target_session"`
+		TaskVersion    int                        `json:"task_version"`
+		DispatchEpoch  int                        `json:"dispatch_epoch"`
+		PolicyVersions taskDispatchPolicyVersions `json:"dispatch_policy_versions"`
+		Action         string                     `json:"action"`
+		Dispatch       json.RawMessage
 	}
 	if json.Unmarshal([]byte(raw), &value) != nil || value.ProjectID != projectID || value.MissionID != missionID ||
 		value.Action != "DISPATCH" || value.Coordinator == "" || value.TaskID == "" || value.TaskVersion < 1 || value.DispatchEpoch < 0 {
 		return missionDispatchDecision{}, errors.New("continuation has no valid dispatch decision")
 	}
 	return missionDispatchDecision{TaskID: value.TaskID, Coordinator: value.Coordinator, Target: value.Target,
-		TaskVersion: value.TaskVersion, DispatchEpoch: value.DispatchEpoch, Finalized: len(value.Dispatch) != 0}, nil
+		TaskVersion: value.TaskVersion, DispatchEpoch: value.DispatchEpoch, PolicyVersions: value.PolicyVersions, Finalized: len(value.Dispatch) != 0}, nil
 }
 
 func linkMissionDispatch(tx *sql.Tx, projectID, missionID string, version int, scope MissionDispatch, a core.Assignment, outboxID string) error {
@@ -121,6 +139,15 @@ func linkMissionDispatch(tx *sql.Tx, projectID, missionID string, version int, s
 	if decision.Finalized || decision.TaskID != a.TaskID || decision.TaskVersion != version || decision.DispatchEpoch != epoch || decision.Coordinator != scope.Coordinator ||
 		(decision.Target != "" && decision.Target != a.SessionID) {
 		return errors.New("continuation decision does not match the current claim")
+	}
+	// Legacy selections did not record policy versions. They remain usable
+	// before any scoped policy change. Linked receipts bypass this claim check.
+	current, err := readTaskDispatchPolicyVersions(tx, missionID, a.TaskID)
+	if err != nil {
+		return err
+	}
+	if current != decision.PolicyVersions {
+		return errors.New("team or workstream dispatch policy changed after selection")
 	}
 	_, err = tx.Exec(`INSERT INTO mission_dispatch_links(mission_id,request_id,assignment_id,outbox_id) VALUES(?,?,?,?)`,
 		missionID, scope.RequestID, a.ID, outboxID)

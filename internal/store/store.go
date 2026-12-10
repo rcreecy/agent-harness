@@ -1336,6 +1336,13 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 			result["task_id"] = task.ID
 			result["task_version"] = task.Version
 			result["dispatch_epoch"] = dispatchEpoch
+			if coordinator != "" {
+				policy, err := readTaskDispatchPolicyVersions(tx, missionID, task.ID)
+				if err != nil {
+					return nil, err
+				}
+				result["dispatch_policy_versions"] = map[string]int{"workstream": policy.Workstream, "team": policy.Team}
+			}
 			result["required_gate"] = task.RequiredGate
 			result["required_role"] = task.RequiredRole
 			if target != "" {
