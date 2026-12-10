@@ -16,7 +16,7 @@ import (
 // ProvisionDelegatedReviewer prepares one read-only worker through the
 // operator-approved local runtime. The worker starts idle with a paused Goal.
 func ProvisionDelegatedReviewer(binding CoordinatorBinding, grant store.CoordinatorGrant, requestID string) (store.NativeWorkerReservation, error) {
-	return provisionDelegatedWorker(binding, grant, requestID, core.RoleReviewer, func() (nativecontrol.ProvisionResult, error) {
+	return provisionDelegatedWorker(binding, grant, requestID, core.RoleReviewer, func(store.NativeWorkerReservation) (nativecontrol.ProvisionResult, error) {
 		return nativecontrol.ProvisionPaused(context.Background(), grant.NativeSocket, binding.Manifest.ProjectRoot)
 	}, nil)
 }
@@ -94,7 +94,7 @@ func ProvisionDelegatedImplementation(binding CoordinatorBinding, grant store.Co
 	if err := ValidateWritableWorkspace(binding.Manifest, grant.WritableCodexProfile); err != nil {
 		return store.NativeWorkerReservation{}, err
 	}
-	return provisionDelegatedWorker(binding, grant, requestID, core.RoleImplementation, func() (nativecontrol.ProvisionResult, error) {
+	return provisionDelegatedWorker(binding, grant, requestID, core.RoleImplementation, func(store.NativeWorkerReservation) (nativecontrol.ProvisionResult, error) {
 		return nativecontrol.ProvisionPausedWritable(context.Background(), grant.NativeSocket, binding.Manifest.ProjectRoot, grant.WritableCodexProfile)
 	}, nil)
 }
@@ -103,7 +103,7 @@ func ProvisionDelegatedWorkspaceWriter(binding CoordinatorBinding, grant store.C
 	check func(store.Workspace) error,
 ) (store.NativeWorkerReservation, error) {
 	var workspace store.Workspace
-	return provisionDelegatedWorker(binding, grant, request, core.RoleImplementation, func() (nativecontrol.ProvisionResult, error) {
+	return provisionDelegatedWorker(binding, grant, request, core.RoleImplementation, func(store.NativeWorkerReservation) (nativecontrol.ProvisionResult, error) {
 		return nativecontrol.ProvisionPausedWritable(context.Background(), grant.NativeSocket, workspace.Directory, grant.WritableCodexProfile)
 	}, func(db *store.Store) (store.NativeWorkerReservation, error) {
 		// Read a persisted identity before inspecting mutable workspace
@@ -244,7 +244,7 @@ func workspaceWriterMetadataMatches(path, expected string) bool {
 }
 
 func provisionDelegatedWorker(binding CoordinatorBinding, grant store.CoordinatorGrant, requestID, role string,
-	provision func() (nativecontrol.ProvisionResult, error),
+	provision func(store.NativeWorkerReservation) (nativecontrol.ProvisionResult, error),
 	reserve func(*store.Store) (store.NativeWorkerReservation, error),
 ) (store.NativeWorkerReservation, error) {
 	session, err := binding.ApprovedSession()
@@ -284,7 +284,7 @@ func provisionDelegatedWorker(binding CoordinatorBinding, grant store.Coordinato
 			outcome = reservation
 			return nil
 		}
-		observation, err := provision()
+		observation, err := provision(reservation)
 		state := "UNKNOWN"
 		switch {
 		case err != nil || !observation.Attempted:

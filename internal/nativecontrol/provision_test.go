@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -13,6 +14,21 @@ import (
 	"testing"
 	"time"
 )
+
+func TestProvisionStopsBeforeGoalWhenIdentityCheckpointFails(t *testing.T) {
+	workspace := t.TempDir()
+	var sent bytes.Buffer
+	client := newRPCClient(strings.NewReader(strings.Join(provisionReplies(workspace), "\n")+"\n"), &sent)
+	var recorded string
+	result := provisionPausedThreadWithPolicy(context.Background(), client, workspace, "", false, func(id string) error {
+		recorded = id
+		return errors.New("fixture checkpoint failure")
+	})
+	if recorded != testThread || result.State != Unknown || !result.Attempted || result.ThreadID != testThread ||
+		result.Reason != "native_thread_identity_checkpoint_unconfirmed" || strings.Contains(sent.String(), "thread/goal/") {
+		t.Fatalf("native allocation escaped the checkpoint: %+v", result)
+	}
+}
 
 func TestProvisionPausedThreadRequiresExactReadback(t *testing.T) {
 	workspace := t.TempDir()

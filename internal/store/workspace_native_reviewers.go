@@ -3,9 +3,11 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"agent-harness/internal/core"
+	"agent-harness/internal/nativequeue"
 )
 
 type SnapshotReviewer struct {
@@ -15,6 +17,42 @@ type SnapshotReviewer struct {
 	TaskVersion      int
 	Socket, Profile  string
 	Archived         bool
+}
+
+// RecordSnapshotReviewerNativeIdentity records the confirmed thread/start
+// reply before requesting a Goal. It neither enrolls nor dispatches a worker.
+func (s *Store) RecordSnapshotReviewerNativeIdentity(grant CoordinatorGrant, reservation, threadID string) error {
+	if !nativequeue.ValidThreadID(threadID) || threadID == "00000000-0000-0000-0000-000000000000" {
+		return errors.New("snapshot provisioning checkpoint requires an exact native thread UUID")
+	}
+	threadID = strings.ToLower(threadID)
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil || grant.SnapshotReviewerProfile == "" {
+		return errors.New("snapshot provisioning checkpoint requires the active snapshot grant")
+	}
+	result, err := tx.Exec(`UPDATE native_worker_provisions SET native_session_id=?
+		WHERE id=? AND project_id=? AND mission_id=? AND grant_version=? AND coordinator_session_id=?
+		AND role='reviewer' AND state='PENDING' AND native_session_id IS NULL
+		AND EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.reservation_id=native_worker_provisions.id
+			AND r.socket_path=? AND r.profile_path=? AND r.archived=0)
+		AND NOT EXISTS(SELECT 1 FROM sessions s WHERE lower(s.id)=?)`,
+		threadID, reservation, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, grant.NativeSocket, grant.SnapshotReviewerProfile, threadID)
+	if err != nil {
+		return err
+	}
+	if changed, err := result.RowsAffected(); err != nil || changed != 1 {
+		return errors.New("native thread identity already exists or its snapshot reservation changed")
+	}
+	if err := insertMissionEvent(tx, grant.MissionID, "SNAPSHOT_REVIEWER_NATIVE_IDENTITY_RECORDED", map[string]any{
+		"project_id": grant.ProjectID, "reservation_id": reservation, "native_session_id": threadID, "grant_version": grant.Version,
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // SnapshotReviewerForArchive recovers the originally bound runtime even
@@ -34,7 +72,7 @@ func snapshotReviewerForArchive(tx *sql.Tx, grant CoordinatorGrant, reservation 
 	}
 	item, err := readNativeWorker(tx.QueryRow("SELECT "+nativeWorkerColumns+` FROM native_worker_provisions
 		WHERE id=? AND project_id=? AND mission_id=? AND role='reviewer' AND native_session_id IS NOT NULL
-		AND state IN ('OBSERVED','UNKNOWN','RECONCILED_UNKNOWN')`, reservation, grant.ProjectID, grant.MissionID))
+		AND state IN ('PENDING','OBSERVED','UNKNOWN','RECONCILED_UNKNOWN')`, reservation, grant.ProjectID, grant.MissionID))
 	if err != nil {
 		return item, SnapshotReviewer{}, err
 	}
@@ -110,11 +148,13 @@ func (s *Store) FinishSnapshotReviewerArchive(grant CoordinatorGrant, reservatio
 	if count, err := change.RowsAffected(); err != nil || count != 1 {
 		return errors.New("snapshot reviewer has no recorded archive attempt")
 	}
-	if _, err := tx.Exec(`UPDATE sessions SET status='RETIRED' WHERE id=? AND project_id=? AND role='reviewer'`,
-		worker.NativeSessionID, grant.ProjectID); err != nil {
-		return err
+	if worker.State == NativeWorkerObserved {
+		if _, err := tx.Exec(`UPDATE sessions SET status='RETIRED' WHERE id=? AND project_id=? AND role='reviewer'`,
+			worker.NativeSessionID, grant.ProjectID); err != nil {
+			return err
+		}
 	}
-	if worker.State == NativeWorkerUnknown {
+	if worker.State == NativeWorkerPending || worker.State == NativeWorkerUnknown {
 		if _, err := tx.Exec(`UPDATE native_worker_provisions SET state='RECONCILED_UNKNOWN',finished_at=? WHERE id=?`,
 			time.Now().UTC().Format(time.RFC3339Nano), reservation); err != nil {
 			return err

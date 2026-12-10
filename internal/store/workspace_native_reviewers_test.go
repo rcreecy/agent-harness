@@ -46,6 +46,20 @@ func TestSnapshotReviewerRouteAndCustody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if err := f.db.RecordSnapshotReviewerNativeIdentity(grant, reservation.ID, generic); err == nil {
+		t.Fatal("checkpoint adopted an enrolled generic reviewer")
+	}
+	if err := f.db.RecordSnapshotReviewerNativeIdentity(grant, reservation.ID, worker); err != nil {
+		t.Fatal(err)
+	}
+	f.reopen(t)
+	if provision, enrollment, err := f.db.CoordinatorNativeWorker(grant, reservation.ID); err != nil ||
+		provision.NativeSessionID != worker || provision.State != NativeWorkerPending || enrollment != "UNCONFIRMED" {
+		t.Fatalf("checkpoint did not survive restart as a non-enrolled reservation: %+v, %q, %v", provision, enrollment, err)
+	}
+	if _, err := f.db.FinishNativeWorker(grant, reservation.ID, NativeWorkerFailedDefinite, ""); err == nil {
+		t.Fatal("checkpointed allocation accepted a definite no-attempt outcome")
+	}
 	if _, err := f.db.FinishNativeWorker(grant, reservation.ID, NativeWorkerObserved, worker); err != nil {
 		t.Fatal(err)
 	}

@@ -422,10 +422,13 @@ func (s *Store) FinishNativeWorker(grant CoordinatorGrant, reservationID, state,
 		}
 		return NativeWorkerReservation{}, errors.New("native provisioning reservation already has a different outcome")
 	}
+	if reservation.NativeSessionID != "" && reservation.NativeSessionID != nativeSessionID {
+		return NativeWorkerReservation{}, errors.New("native provisioning outcome differs from the recorded thread identity")
+	}
 	if nativeSessionID != "" {
 		var used bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sessions WHERE lower(id)=?) OR
-			EXISTS(SELECT 1 FROM native_worker_provisions WHERE native_session_id=?)`, nativeSessionID, nativeSessionID).Scan(&used); err != nil {
+			EXISTS(SELECT 1 FROM native_worker_provisions WHERE native_session_id=? AND id<>?)`, nativeSessionID, nativeSessionID, reservation.ID).Scan(&used); err != nil {
 			return NativeWorkerReservation{}, err
 		}
 		if used {

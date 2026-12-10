@@ -92,10 +92,10 @@ func (t pausedThreadMetadata) isIdlePersistentThread() bool {
 }
 
 func provisionPausedThread(ctx context.Context, client *rpcClient, workspace, profile string) ProvisionResult {
-	return provisionPausedThreadWithPolicy(ctx, client, workspace, profile, profile != "")
+	return provisionPausedThreadWithPolicy(ctx, client, workspace, profile, profile != "", nil)
 }
 
-func provisionPausedThreadWithPolicy(ctx context.Context, client *rpcClient, workspace, profile string, writable bool) ProvisionResult {
+func provisionPausedThreadWithPolicy(ctx context.Context, client *rpcClient, workspace, profile string, writable bool, recordIdentity func(string) error) ProvisionResult {
 	home, err := client.initialize()
 	if err != nil {
 		return ProvisionResult{State: Unknown, Reason: "initialization_unavailable"}
@@ -150,6 +150,10 @@ func provisionPausedThreadWithPolicy(ctx context.Context, client *rpcClient, wor
 	}
 	if writable && !started.Sandbox.matchesWorkspaceWrite(workspace) {
 		result.State, result.Reason = Mismatch, "workspace_write_policy_mismatch"
+		return result
+	}
+	if recordIdentity != nil && recordIdentity(result.ThreadID) != nil {
+		result.Reason = "native_thread_identity_checkpoint_unconfirmed"
 		return result
 	}
 

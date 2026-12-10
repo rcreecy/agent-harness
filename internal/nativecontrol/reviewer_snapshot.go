@@ -9,7 +9,10 @@ import (
 
 // ProvisionSnapshotReviewer pins the isolated MXC profile while requesting a
 // read-only thread. A mismatch before thread/start has no native effect.
-func ProvisionSnapshotReviewer(ctx context.Context, socket, workspace, profile string) (ProvisionResult, error) {
+func ProvisionSnapshotReviewer(ctx context.Context, socket, workspace, profile string, recordIdentity func(string) error) (ProvisionResult, error) {
+	if recordIdentity == nil {
+		return ProvisionResult{}, errors.New("snapshot reviewer requires a durable native identity checkpoint")
+	}
 	if err := validateWritablePaths(socket, workspace, profile); err != nil {
 		return ProvisionResult{}, err
 	}
@@ -23,7 +26,7 @@ func ProvisionSnapshotReviewer(ctx context.Context, socket, workspace, profile s
 		return ProvisionResult{State: Unknown, Reason: "control_socket_upgrade_unavailable"}, nil
 	}
 	defer conn.CloseNow()
-	return provisionPausedThreadWithPolicy(ctx, newSocketRPC(ctx, conn), workspace, profile, false), nil
+	return provisionPausedThreadWithPolicy(ctx, newSocketRPC(ctx, conn), workspace, profile, false, recordIdentity), nil
 }
 
 // CheckSnapshotReviewer confirms that resuming the exact snapshot session

@@ -4,7 +4,9 @@ package activation
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -92,6 +94,43 @@ func checkNativeSnapshotReviewerPolicy(t *testing.T, ctx context.Context, harnes
 		t.Fatalf("archived snapshot was not removed: %+v", retired)
 	}
 	t.Log("coordinator MCP replayed one observed native archive. Operator-scoped custody check physically removed the snapshot only after archive. No assignment or model turn started.")
+
+	crash := operation("prepare-snapshot", "--workspace-root", pool, "--mission", grant.MissionID, "--base", revision, "--request-id", "snapshot-checkpoint-probe", "--confirm")
+	if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]any{
+		"request_id": "snapshot-checkpoint-task", "objective": "Exercise scoped reviewer provisioning recovery", "role": core.RoleReviewer, "required_gate": store.IndependentReviewGate,
+	}, &task); err != nil {
+		t.Fatal(err)
+	}
+	uri := url.URL{Scheme: "file", Path: "/" + filepath.ToSlash(binding.Database), RawQuery: "mode=rw"}
+	injection, err := sql.Open("sqlite", uri.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer injection.Close()
+	if _, err := injection.Exec(`CREATE TRIGGER snapshot_fixture_finish_failure BEFORE UPDATE OF state ON native_worker_provisions
+		WHEN NEW.state='OBSERVED' AND NEW.request_id='snapshot-checkpoint-native' BEGIN SELECT RAISE(ABORT,'fixture finish failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	checkpointArgs := map[string]any{"request_id": "snapshot-checkpoint-native", "workspace_id": crash.ID, "task_id": task.ID, "expected_version": task.Version}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_snapshot_reviewer", checkpointArgs, nil); err == nil {
+		t.Fatal("native provisioning finalization failure was not injected")
+	}
+	if _, err := injection.Exec(`DROP TRIGGER snapshot_fixture_finish_failure`); err != nil {
+		t.Fatal(err)
+	}
+	var checkpoint store.NativeWorkerReservation
+	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_snapshot_reviewer", checkpointArgs, &checkpoint); err != nil ||
+		checkpoint.State != store.NativeWorkerPending || checkpoint.NativeSessionID == "" || checkpoint.Fresh {
+		t.Fatalf("lost finalization did not preserve the true native identity: %+v, %v", checkpoint, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", map[string]string{"reservation_id": checkpoint.ID}, &archived); err != nil ||
+		archived.Execution != "OBSERVED_ARCHIVED" || archived.Enrollment != "NOT_ENROLLED" || archived.Provision.State != store.NativeWorkerReconciled {
+		t.Fatalf("checkpointed snapshot reviewer could not be archived: %s, %v", store.Marshal(archived), err)
+	}
+	if retired := operation("retire", "--id", crash.ID, "--confirm"); retired.State != "REMOVED" {
+		t.Fatalf("checkpointed reviewer snapshot was not removed: %+v", retired)
+	}
+	t.Logf("injected finalization failure preserved un-enrolled native thread %s. Replay sent no new thread start. Exact archive released snapshot custody.", checkpoint.NativeSessionID)
 
 	w = operation("prepare-snapshot", "--workspace-root", pool, "--mission", grant.MissionID, "--base", revision, "--request-id", "snapshot-dispatch-probe", "--confirm")
 	if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]any{

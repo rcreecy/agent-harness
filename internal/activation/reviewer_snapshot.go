@@ -60,8 +60,10 @@ func ProvisionDelegatedSnapshotReviewer(binding CoordinatorBinding, grant store.
 	err = db.WithWorkspaceLock(workspaceID, func() error {
 		var workspace store.Workspace
 		var err error
-		worker, err = provisionDelegatedWorker(binding, grant, request, core.RoleReviewer, func() (nativecontrol.ProvisionResult, error) {
-			return nativecontrol.ProvisionSnapshotReviewer(context.Background(), grant.NativeSocket, workspace.Directory, grant.SnapshotReviewerProfile)
+		worker, err = provisionDelegatedWorker(binding, grant, request, core.RoleReviewer, func(reservation store.NativeWorkerReservation) (nativecontrol.ProvisionResult, error) {
+			return nativecontrol.ProvisionSnapshotReviewer(context.Background(), grant.NativeSocket, workspace.Directory, grant.SnapshotReviewerProfile, func(session string) error {
+				return db.RecordSnapshotReviewerNativeIdentity(grant, reservation.ID, session)
+			})
 		}, func(db *store.Store) (store.NativeWorkerReservation, error) {
 			previous, found, err := db.ReplaySnapshotReviewer(grant, request, workspaceID, taskID, version)
 			if err != nil || found {
@@ -104,28 +106,33 @@ func ArchiveDelegatedSnapshotReviewer(binding CoordinatorBinding, grant store.Co
 			return err
 		}
 		result.Provision = worker
-		if route.Archived {
-			result.Enrollment, result.Execution = core.SessionRetired, "OBSERVED_ARCHIVED"
-			return nil
+		if !route.Archived {
+			if err := ValidateSnapshotReviewerRoute(current.Manifest, route.Workspace, route.Profile); err != nil {
+				return err
+			}
+			observed, err := nativecontrol.ArchiveSnapshotReviewer(context.Background(), route.Socket, route.Workspace.Directory, route.Profile,
+				worker.NativeSessionID, func(archived bool) (bool, error) {
+					return db.ReserveSnapshotReviewerArchive(grant, reservation, archived)
+				})
+			if err != nil {
+				return err
+			}
+			result.Observation, result.Execution = &observed, "ARCHIVE_UNCONFIRMED"
+			if observed.State != nativecontrol.Observed {
+				return nil
+			}
+			if err := db.FinishSnapshotReviewerArchive(grant, reservation); err != nil {
+				return err
+			}
+			result.Provision, route, err = db.SnapshotReviewerForArchive(grant, reservation)
+			if err != nil || !route.Archived {
+				return errors.New("could not read back the recorded snapshot reviewer archive")
+			}
 		}
-		if err := ValidateSnapshotReviewerRoute(current.Manifest, route.Workspace, route.Profile); err != nil {
-			return err
+		result.Enrollment, result.Execution = "NOT_ENROLLED", "OBSERVED_ARCHIVED"
+		if result.Provision.State == store.NativeWorkerObserved {
+			result.Enrollment = core.SessionRetired
 		}
-		observed, err := nativecontrol.ArchiveSnapshotReviewer(context.Background(), route.Socket, route.Workspace.Directory, route.Profile,
-			worker.NativeSessionID, func(archived bool) (bool, error) {
-				return db.ReserveSnapshotReviewerArchive(grant, reservation, archived)
-			})
-		if err != nil {
-			return err
-		}
-		result.Observation, result.Execution = &observed, "ARCHIVE_UNCONFIRMED"
-		if observed.State != nativecontrol.Observed {
-			return nil
-		}
-		if err := db.FinishSnapshotReviewerArchive(grant, reservation); err != nil {
-			return err
-		}
-		result.Enrollment, result.Execution = core.SessionRetired, "OBSERVED_ARCHIVED"
 		return nil
 	})
 	return result, err
