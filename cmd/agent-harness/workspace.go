@@ -100,7 +100,7 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 		if err != nil {
 			return err
 		}
-		if (w.Strategy != "GIT_WORKTREE" && w.Strategy != "READ_ONLY_SNAPSHOT" && w.Strategy != "SCRATCH_DIRECTORY") ||
+		if (w.Strategy != "GIT_WORKTREE" && w.Strategy != "READ_ONLY_SNAPSHOT" && !store.IsDirectoryWorkspace(w.Strategy)) ||
 			w.ID != filepath.Base(w.Directory) || !sameArtifactPath(m.ProjectRoot, w.Repository) ||
 			(operation != "preserve-candidate" && !safeWorkspaceParent(m, filepath.Dir(w.Directory))) {
 			return errors.New("workspace is outside its installed project or approved directory boundary")
@@ -127,7 +127,7 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 			w, err = manageRevisionSnapshot(db, g, w, operation, *confirm)
 			return err
 		}
-		if w.Strategy == "SCRATCH_DIRECTORY" {
+		if store.IsDirectoryWorkspace(w.Strategy) {
 			w, err = manageScratchDirectory(db, m, w, operation, *confirm)
 			return err
 		}
@@ -172,8 +172,8 @@ func previewWorkspaceCleanup(db *store.Store, git committedArtifactGit, w store.
 	if w.Strategy == "READ_ONLY_SNAPSHOT" {
 		return previewRevisionSnapshot(git, w)
 	}
-	if w.Strategy == "SCRATCH_DIRECTORY" {
-		return previewScratchDirectory(w)
+	if store.IsDirectoryWorkspace(w.Strategy) {
+		return previewDirectoryWorkspace(db, w)
 	}
 	return inspectWorkspaceCleanup(git, w)
 }
@@ -224,7 +224,7 @@ func checkCoordinatorWorktreePool(m activation.Manifest, pool, profile, socket s
 func prepareCoordinatorWorkspace(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant, request, workstream, strategy string) (store.Workspace, error) {
 	m := binding.Manifest
 	base := grant.WorkspacePrepareBase
-	if strategy == "SCRATCH_DIRECTORY" {
+	if store.IsDirectoryWorkspace(strategy) {
 		base = ""
 	}
 	var w store.Workspace
@@ -273,7 +273,7 @@ func prepareCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 				w.Strategy != strategy || !workspaceIDPattern.MatchString(w.ID) {
 				return errors.New("workspace preparation does not match the durable reservation")
 			}
-			if strategy == "SCRATCH_DIRECTORY" {
+			if store.IsDirectoryWorkspace(strategy) {
 				w, err = manageScratchDirectory(db, m, w, "prepare-scratch", true)
 				return err
 			}

@@ -46,6 +46,7 @@ func runCoordinator() error {
 	cleanupWorkspaces := f.Bool("allow-workspace-cleanup", false, "delegate preserved-worktree removal under exclusive Harness custody")
 	cleanupSnapshots := f.Bool("allow-snapshot-cleanup", false, "also delegate accepted and archived review snapshot removal under exclusive Harness custody")
 	scratch := f.Bool("allow-scratch-workspace", false, "delegate scratch directory preparation in the approved workspace pool")
+	artifacts := f.Bool("allow-artifact-workspace", false, "delegate artifact directory work in the approved workspace pool")
 	cleanupUnusedWorktrees := f.Bool("allow-unused-worktree-cleanup", false, "delegate removal of unused worktrees from the pinned preparation pool under exclusive Harness custody")
 	captureWorkspaces := f.Bool("allow-workspace-capture", false, "delegate capture of approved managed writer handoffs under exclusive private runtime custody")
 	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
@@ -79,8 +80,8 @@ func runCoordinator() error {
 	if *cleanupUnusedWorktrees && (operation != "enable" || !*cleanupWorkspaces || *workspacePool == "") {
 		return errors.New("unused worktree cleanup requires coordinator enable with --allow-workspace-cleanup, --workspace-pool and --workspace-base")
 	}
-	if *scratch && (operation != "enable" || *workspacePool == "") {
-		return errors.New("scratch workspace delegation requires coordinator enable with an approved workspace pool")
+	if (*scratch || *artifacts) && (operation != "enable" || *workspacePool == "") {
+		return errors.New("directory workspace delegation requires coordinator enable with an approved workspace pool")
 	}
 	if *cleanupSnapshots && (operation != "enable" || !*cleanupWorkspaces || *mission == "" ||
 		(*workspaceWriters && (*workspacePool == "" || *snapshotProfile == ""))) {
@@ -223,6 +224,7 @@ func runCoordinator() error {
 				AllowWorkspaceCleanup:  *cleanupWorkspaces,
 				AllowSnapshotCleanup:   *cleanupSnapshots,
 				AllowScratchWorkspace:  *scratch,
+				AllowArtifactWorkspace: *artifacts,
 				AllowWorkspaceCapture:  *captureWorkspaces,
 				IntegrationTarget:      *integrationTarget,
 				AllowIntegrationAccept: *integrationAccept,
@@ -352,6 +354,11 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 				return prepareCoordinatorWorkspaceArtifact(db, binding, grant, workspace, task, version)
 			}
 		}
+		if grant.AllowArtifactWorkspace {
+			server.CaptureDirectoryDeliverable = func(id, digest string, version int) (store.DirectoryDeliverable, error) {
+				return captureDirectoryDeliverable(db, binding, grant, id, digest, version)
+			}
+		}
 		if grant.IntegrationTarget != "" {
 			if grant.AllowIntegrationAccept {
 				server.AcceptIntegration = func(id, revision string, continueAfter bool) (store.IntegrationAcceptance, error) {
@@ -397,7 +404,7 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 				return nil, err
 			}
 			m := binding.Manifest
-			if (w.Strategy != "GIT_WORKTREE" && w.Strategy != "READ_ONLY_SNAPSHOT" && w.Strategy != "SCRATCH_DIRECTORY") ||
+			if (w.Strategy != "GIT_WORKTREE" && w.Strategy != "READ_ONLY_SNAPSHOT" && !store.IsDirectoryWorkspace(w.Strategy)) ||
 				w.ID != filepath.Base(w.Directory) || !sameArtifactPath(m.ProjectRoot, w.Repository) || !safeWorkspaceParent(m, filepath.Dir(w.Directory)) {
 				return nil, errors.New("workspace is outside its installed project or approved directory boundary")
 			}
@@ -405,8 +412,8 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			outcome := obligation
 			if w.Strategy == "READ_ONLY_SNAPSHOT" && outcome == "" {
 				outcome, err = previewRevisionSnapshot(git, w)
-			} else if w.Strategy == "SCRATCH_DIRECTORY" && outcome == "" {
-				outcome, err = previewScratchDirectory(w)
+			} else if store.IsDirectoryWorkspace(w.Strategy) && outcome == "" {
+				outcome, err = previewDirectoryWorkspace(db, w)
 			} else if outcome == "" || capture.Revision != "" {
 				outcome, err = inspectPreservedWorkspaceCleanup(git, w, capture)
 			}
@@ -429,10 +436,13 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 					}
 				}
 			}
-			if w.Strategy == "SCRATCH_DIRECTORY" {
+			if store.IsDirectoryWorkspace(w.Strategy) {
 				result["cleanup_authority"] = "OPERATOR_CONFIRMATION"
 				if db.CoordinatorScratchCleanup(grant, w) == nil {
 					result["cleanup_authority"] = "DELEGATED_EMPTY_SCRATCH_CLEANUP"
+					if w.Strategy == "ARTIFACT_DIRECTORY" {
+						result["cleanup_authority"] = "DELEGATED_ARTIFACT_DIRECTORY_CLEANUP"
+					}
 				}
 			}
 			return result, nil
@@ -536,12 +546,17 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 					var provisionErr error
 					result, provisionErr = activation.ProvisionDelegatedWorkspaceWriter(current, grant, request, workspaceID, taskID, version,
 						func(w store.Workspace) error {
-							if w.Strategy == "SCRATCH_DIRECTORY" {
+							if store.IsDirectoryWorkspace(w.Strategy) {
 								if filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot ||
 									checkCoordinatorWorktreePool(current.Manifest, grant.WorkspacePrepareRoot, grant.WritableCodexProfile, grant.NativeSocket) != nil {
 									return errors.New("scratch writer requires the current approved workspace pool")
 								}
-								if state, err := previewScratchDirectory(w); err != nil || state != "ELIGIBLE" {
+								root, err := os.OpenRoot(filepath.Dir(w.Directory))
+								if err != nil {
+									return err
+								}
+								defer root.Close()
+								if state, err := inspectScratchDirectory(w, root); err != nil || state != "ELIGIBLE" {
 									return errors.New("scratch writer provisioning requires its empty owned directory")
 								}
 								return nil
@@ -712,7 +727,7 @@ func cleanupCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 			result, err = cleanupCoordinatorSnapshot(db, binding, grant, w, version)
 			return err
 		}
-		if w.Strategy == "SCRATCH_DIRECTORY" {
+		if store.IsDirectoryWorkspace(w.Strategy) {
 			result, err = cleanupCoordinatorScratch(db, binding, grant, w, version)
 			return err
 		}

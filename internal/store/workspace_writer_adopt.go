@@ -98,8 +98,8 @@ func readUnassignedWriterRecovery(tx *sql.Tx, grant CoordinatorGrant, id string)
 	if err != nil || !present {
 		return worker, writer, errors.Join(err, errors.New("managed writer binding is unavailable"))
 	}
-	if writer.Workspace.Strategy == "SCRATCH_DIRECTORY" &&
-		(!grant.AllowScratchWorkspace || filepath.Dir(writer.Workspace.Directory) != grant.WorkspacePrepareRoot) {
+	if IsDirectoryWorkspace(writer.Workspace.Strategy) &&
+		(!grant.AllowsDirectoryWorkspace(writer.Workspace.Strategy) || filepath.Dir(writer.Workspace.Directory) != grant.WorkspacePrepareRoot) {
 		return worker, writer, errors.New("scratch worker adoption requires the current workspace pool and explicit delegation")
 	}
 	worker.WorkspaceID = writer.Workspace.ID

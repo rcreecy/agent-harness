@@ -68,7 +68,7 @@ func recordReviewAttestation(tx *sql.Tx, projectID string, a core.Assignment, ev
 	if !attestation.UseSubmittedArtifact {
 		var scratch bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN workspaces w ON w.id=ww.workspace_id
-			WHERE ww.assignment_id=? AND w.strategy='SCRATCH_DIRECTORY')`, a.ID).Scan(&scratch); err != nil {
+			WHERE ww.assignment_id=? AND w.strategy IN ('SCRATCH_DIRECTORY','ARTIFACT_DIRECTORY'))`, a.ID).Scan(&scratch); err != nil {
 			return "", err
 		}
 		if scratch {
@@ -104,6 +104,18 @@ func recordReviewAttestation(tx *sql.Tx, projectID string, a core.Assignment, ev
 		artifact, err := readNativeReviewArtifact(tx, projectID, "", a.TaskID, evidenceID)
 		if err != nil {
 			return "", err
+		}
+		var directory string
+		err = tx.QueryRow(`SELECT w.id FROM workspace_native_writers ww JOIN workspaces w ON w.id=ww.workspace_id
+			WHERE ww.assignment_id=? AND w.strategy='ARTIFACT_DIRECTORY'`, a.ID).Scan(&directory)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return "", err
+		}
+		if directory != "" {
+			deliverable, err := readDirectoryDeliverable(tx, directory)
+			if err != nil || deliverable.EvidenceID != evidenceID || !reportPinsDirectoryDeliverable(artifact.Text, deliverable.SHA256) {
+				return "", errors.New("artifact directory acceptance requires its verified preserved file and matching report")
+			}
 		}
 		digest = sql.NullString{String: artifact.SHA256, Valid: true}
 		size = int64(len(artifact.Text))

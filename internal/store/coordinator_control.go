@@ -43,6 +43,7 @@ type CoordinatorGrant struct {
 	AllowWorkspaceCleanup      bool   `json:"allow_workspace_cleanup,omitempty"`
 	AllowSnapshotCleanup       bool   `json:"allow_snapshot_cleanup,omitempty"`
 	AllowScratchWorkspace      bool   `json:"allow_scratch_workspace,omitempty"`
+	AllowArtifactWorkspace     bool   `json:"allow_artifact_workspace,omitempty"`
 	IntegrationTarget          string `json:"integration_target,omitempty"`
 	IntegrationRecipePath      string `json:"integration_recipe_path,omitempty"`
 	IntegrationRecipeSHA256    string `json:"integration_recipe_sha256,omitempty"`
@@ -234,7 +235,16 @@ func validWorkspacePreparationGrant(grant CoordinatorGrant) bool {
 }
 
 func validScratchWorkspaceGrant(grant CoordinatorGrant) bool {
-	return !grant.AllowScratchWorkspace || (grant.WorkspacePrepareRoot != "" && validWorkspacePreparationGrant(grant))
+	return (!grant.AllowScratchWorkspace && !grant.AllowArtifactWorkspace) || (grant.WorkspacePrepareRoot != "" && validWorkspacePreparationGrant(grant))
+}
+
+func (g CoordinatorGrant) AllowsDirectoryWorkspace(strategy string) bool {
+	return (strategy == "SCRATCH_DIRECTORY" && g.AllowScratchWorkspace) ||
+		(strategy == "ARTIFACT_DIRECTORY" && g.AllowArtifactWorkspace)
+}
+
+func IsDirectoryWorkspace(strategy string) bool {
+	return strategy == "SCRATCH_DIRECTORY" || strategy == "ARTIFACT_DIRECTORY"
 }
 
 func validUnusedWorktreeCleanupGrant(grant CoordinatorGrant) bool {

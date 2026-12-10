@@ -81,11 +81,11 @@ func inspectDelegatedDispatchTarget(ctx context.Context, db *store.Store, m Mani
 	if err != nil || !bound {
 		return nativecontrol.Inspection{}, errors.New("native writer has no current workspace binding")
 	}
-	if writer.Workspace.Strategy == "SCRATCH_DIRECTORY" && (!grant.AllowScratchWorkspace ||
+	if store.IsDirectoryWorkspace(writer.Workspace.Strategy) && (!grant.AllowsDirectoryWorkspace(writer.Workspace.Strategy) ||
 		!samePath(filepath.Dir(writer.Workspace.Directory), grant.WorkspacePrepareRoot)) {
 		return nativecontrol.Inspection{State: nativecontrol.Mismatch, Reason: "scratch_workspace_delegation_unconfirmed"}, nil
 	}
-	if writer.Workspace.Strategy == "SCRATCH_DIRECTORY" {
+	if store.IsDirectoryWorkspace(writer.Workspace.Strategy) {
 		var observed nativecontrol.Inspection
 		err := nativecontrol.WithDirectoryIdentity(writer.Workspace.Directory, writer.Workspace.AdminID, func() error {
 			if err := ValidateManagedWriterWorkspace(m, writer.Workspace, grant.WritableCodexProfile); err != nil {
@@ -123,7 +123,7 @@ func ProvisionDelegatedWorkspaceWriter(binding CoordinatorBinding, grant store.C
 ) (store.NativeWorkerReservation, error) {
 	var workspace store.Workspace
 	return provisionDelegatedWorker(binding, grant, request, core.RoleImplementation, func(store.NativeWorkerReservation) (nativecontrol.ProvisionResult, error) {
-		if workspace.Strategy == "SCRATCH_DIRECTORY" {
+		if store.IsDirectoryWorkspace(workspace.Strategy) {
 			var observed nativecontrol.ProvisionResult
 			err := nativecontrol.WithDirectoryIdentity(workspace.Directory, workspace.AdminID, func() error {
 				if err := ValidateManagedWriterWorkspace(binding.Manifest, workspace, grant.WritableCodexProfile); err != nil {
@@ -147,7 +147,7 @@ func ProvisionDelegatedWorkspaceWriter(binding CoordinatorBinding, grant store.C
 		if err != nil {
 			return store.NativeWorkerReservation{}, err
 		}
-		if workspace.Strategy == "SCRATCH_DIRECTORY" && !grant.AllowScratchWorkspace {
+		if store.IsDirectoryWorkspace(workspace.Strategy) && !grant.AllowsDirectoryWorkspace(workspace.Strategy) {
 			return store.NativeWorkerReservation{}, errors.New("scratch worker requires explicit workspace delegation")
 		}
 		if err := ValidateManagedWriterWorkspace(binding.Manifest, workspace, grant.WritableCodexProfile); err != nil {
@@ -189,7 +189,7 @@ func AdoptUnassignedWorkspaceWriter(binding CoordinatorBinding, grant store.Coor
 			result = worker
 			return nil
 		}
-		if route.Workspace.Strategy == "SCRATCH_DIRECTORY" && (!grant.AllowScratchWorkspace ||
+		if store.IsDirectoryWorkspace(route.Workspace.Strategy) && (!grant.AllowsDirectoryWorkspace(route.Workspace.Strategy) ||
 			!samePath(filepath.Dir(route.Workspace.Directory), grant.WorkspacePrepareRoot)) {
 			return errors.New("scratch worker adoption requires explicit workspace delegation")
 		}
@@ -233,7 +233,7 @@ func ValidateManagedWriterWorkspace(m Manifest, workspace store.Workspace, profi
 		return err
 	}
 	for root := workspace.Directory; !samePath(root, home); root = filepath.Dir(root) {
-		if workspace.Strategy == "SCRATCH_DIRECTORY" {
+		if store.IsDirectoryWorkspace(workspace.Strategy) {
 			if _, err := os.Lstat(filepath.Join(root, ".git")); !errors.Is(err, os.ErrNotExist) {
 				return errors.New("scratch worker workspace overlaps Git metadata")
 			}
@@ -267,7 +267,7 @@ func ValidateManagedWriterRoute(m Manifest, workspace store.Workspace, profile s
 		if workspace.AdminID != workspace.ID {
 			return errors.New("native writer requires its recorded worktree registration")
 		}
-	case "SCRATCH_DIRECTORY":
+	case "SCRATCH_DIRECTORY", "ARTIFACT_DIRECTORY":
 		identity, err := nativecontrol.SnapshotDirectoryIdentity(workspace.Directory)
 		if err != nil || identity != workspace.AdminID || workspace.BaseRevision != "" {
 			return errors.New("native writer requires its recorded scratch directory identity")

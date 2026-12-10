@@ -99,15 +99,18 @@ func (s *Store) CompleteNativeHandoff(h NativeHandoff) (map[string]string, error
 	if state != "SUBMITTED_UNKNOWN" && state != "DELIVERED_UNKNOWN" {
 		return nil, errors.New("native directive is not awaiting a combined receipt and handoff")
 	}
-	if h.Outcome == "PASS" && h.ReviewText == "" {
-		var scratch bool
-		err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN workspaces w ON w.id=ww.workspace_id
-			WHERE ww.assignment_id=? AND w.strategy='SCRATCH_DIRECTORY')`, a.ID).Scan(&scratch)
-		if err != nil {
+	if h.Outcome == "PASS" {
+		var strategy string
+		err := tx.QueryRow(`SELECT w.strategy FROM workspace_native_writers ww JOIN workspaces w ON w.id=ww.workspace_id
+			WHERE ww.assignment_id=?`, a.ID).Scan(&strategy)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
-		if scratch {
-			return nil, errors.New("scratch worker PASS requires submitting its bounded review text for independent verification")
+		if IsDirectoryWorkspace(strategy) && h.ReviewText == "" {
+			return nil, errors.New("directory worker PASS requires submitting its bounded review text for independent verification")
+		}
+		if strategy == "ARTIFACT_DIRECTORY" && directoryDeliverableReportDigest(h.ReviewText) == "" {
+			return nil, errors.New("artifact directory PASS requires one deliverable-sha256 line in the submitted report")
 		}
 	}
 	if h.ReviewText != "" {

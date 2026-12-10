@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -28,8 +29,8 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		t.Fatal(err)
 	}
 	defer db.Close()
-	if os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" {
-		checkScratchWorkspaceThroughMCP(t, ctx, harness, git, binding, db, control, grant)
+	if os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" || os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" {
+		checkDirectoryWorkspaceThroughMCP(t, ctx, harness, git, binding, db, control, grant)
 		return
 	}
 	parent := filepath.Join(filepath.Dir(binding.Manifest.ProjectRoot), "wt")
@@ -325,16 +326,20 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 	}
 }
 
-func checkScratchWorkspaceThroughMCP(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
+func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
 	db *store.Store, control *productiveTaskObserver, grant store.CoordinatorGrant,
 ) {
 	t.Helper()
+	strategy := "SCRATCH_DIRECTORY"
+	if grant.AllowArtifactWorkspace {
+		strategy = "ARTIFACT_DIRECTORY"
+	}
 	prepare := func(request string) store.Workspace {
 		t.Helper()
 		var w store.Workspace
-		args := map[string]string{"request_id": request, "strategy": "SCRATCH_DIRECTORY"}
+		args := map[string]string{"request_id": request, "strategy": strategy}
 		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", args, &w); err != nil ||
-			w.State != "READY" || w.Strategy != "SCRATCH_DIRECTORY" || w.AdminID == "" || filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot {
+			w.State != "READY" || w.Strategy != strategy || w.AdminID == "" || filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot {
 			t.Fatalf("scoped scratch preparation failed: %+v, %v", w, err)
 		}
 		return w
@@ -374,7 +379,7 @@ func checkScratchWorkspaceThroughMCP(t *testing.T, ctx context.Context, harness,
 	if data, err := os.ReadFile(marker); err != nil || string(data) != "unpreserved" {
 		t.Fatalf("scratch quarantine lost bytes: %q, %v", data, err)
 	}
-	t.Logf("scoped MCP provisioned and removed empty scratch %s once, preserving the populated peer %s in quarantine", clean.ID, dirty.ID)
+	t.Logf("scoped MCP prepared and removed empty %s %s once, preserving the populated peer %s in quarantine", strategy, clean.ID, dirty.ID)
 	w := prepare("scratch-review")
 	admit := func(request, gate string) core.Task {
 		t.Helper()
@@ -435,7 +440,8 @@ func checkScratchWorkspaceThroughMCP(t *testing.T, ctx context.Context, harness,
 	assignment.Generation = 1
 	delivery, err := db.DirectiveStatusForWorker(grant.ProjectID, assignment, outbox)
 	capsule, _ := delivery["task_context"].(store.DirectiveTaskContext)
-	if err != nil || capsule.WorkspaceStrategy != "SCRATCH_DIRECTORY" {
+	if err != nil || capsule.WorkspaceStrategy != strategy ||
+		(strategy == "ARTIFACT_DIRECTORY" && capsule.DeliverablePath != store.DirectoryDeliverableName) {
 		t.Fatalf("scratch assignment lost strategy context: %+v, %v", capsule, err)
 	}
 	var active WorkerStatus
@@ -456,7 +462,16 @@ func checkScratchWorkspaceThroughMCP(t *testing.T, ctx context.Context, harness,
 	}, &stop); err != nil || stop.State != "OBSERVED" {
 		t.Fatalf("scratch worker interruption was unconfirmed: %+v, %v", stop, err)
 	}
-	const reportText = "Durable scratch fixture report."
+	reportText := "Durable directory fixture report."
+	fileBytes := []byte{0, 4, 9, 13, 255}
+	fileDigest := fmt.Sprintf("%x", sha256.Sum256(fileBytes))
+	path := filepath.Join(w.Directory, store.DirectoryDeliverableName)
+	if strategy == "ARTIFACT_DIRECTORY" {
+		reportText += "\ndeliverable-sha256: " + fileDigest
+		if err := os.WriteFile(path, fileBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	input := store.NativeHandoff{ProjectID: grant.ProjectID, Assignment: assignment, OutboxID: outbox, QueueID: queue,
 		Receipt: "sha256:fixture", Digest: "sha256:fixture", Kind: store.IndependentReviewGate, Outcome: "PASS", Payload: "Synthetic scratch report handoff"}
 	if _, err := db.CompleteNativeHandoff(input); err == nil {
@@ -482,11 +497,38 @@ func checkScratchWorkspaceThroughMCP(t *testing.T, ctx context.Context, harness,
 		t.Fatal(err)
 	}
 	revision := strings.TrimSpace(string(head))
-	approve := exec.CommandContext(ctx, harness, "task", "approve-review", "--project-root", binding.Manifest.ProjectRoot, "--task", task.ID,
-		"--expected-version", fmt.Sprint(report.Version), "--evidence", id, "--reviewer", attester.NativeSessionID, "--revision", revision,
-		"--git", git, "--review-sha256", report.SHA256, "--submitted-artifact", "--explanation", "Disposable fixture approval", "--confirm")
-	if output, err := approve.CombinedOutput(); err != nil {
-		t.Fatalf("scratch fixture attestation failed: %s, %v", output, err)
+	approve := func() ([]byte, error) {
+		return exec.CommandContext(ctx, harness, "task", "approve-review", "--project-root", binding.Manifest.ProjectRoot, "--task", task.ID,
+			"--expected-version", fmt.Sprint(report.Version), "--evidence", id, "--reviewer", attester.NativeSessionID, "--revision", revision,
+			"--git", git, "--review-sha256", report.SHA256, "--submitted-artifact", "--explanation", "Disposable fixture approval", "--confirm").CombinedOutput()
+	}
+	if strategy == "ARTIFACT_DIRECTORY" {
+		if output, err := approve(); err == nil || !strings.Contains(string(output), "requires its verified preserved file") {
+			t.Fatalf("uncaptured artifact acceptance failure was unconfirmed: %s, %v", output, err)
+		}
+		capture := func(digest string) (store.DirectoryDeliverable, error) {
+			var result store.DirectoryDeliverable
+			err := callProductiveCoordinator(ctx, control, "coordinator_capture_directory_deliverable", map[string]any{
+				"workspace_id": w.ID, "expected_version": w.Version, "sha256": digest,
+			}, &result)
+			return result, err
+		}
+		changed := []byte("new fixture bytes")
+		if err := os.WriteFile(path, changed, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := capture(fmt.Sprintf("%x", sha256.Sum256(changed))); err == nil {
+			t.Fatal("artifact capture accepted content different from the submitted report")
+		}
+		if err := os.WriteFile(path, fileBytes, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := capture(fileDigest); err != nil || got.SHA256 != fileDigest || got.EvidenceID != id || got.Size != len(fileBytes) {
+			t.Fatalf("artifact capture failed: %+v, %v", got, err)
+		}
+	}
+	if output, err := approve(); err != nil {
+		t.Fatalf("directory fixture attestation failed: %s, %v", output, err)
 	}
 	if _, err := callScratchWorkspaceCleanup(ctx, control, w); err == nil {
 		t.Fatal("scratch cleanup bypassed native archive")
@@ -519,8 +561,36 @@ func checkScratchWorkspaceThroughMCP(t *testing.T, ctx context.Context, harness,
 	if stored, err := db.CoordinatorNativeReviewArtifact(grant, task.ID, id); err != nil || stored.Text != reportText || stored.DecisionState != "ACCEPTANCE_RECORDED" {
 		t.Fatalf("scratch cleanup lost the exact report: %+v, %v", stored, err)
 	}
-	t.Logf("scratch workspace %s bound native worker %s to exact turn %s and queue %s. Fixture handoff %s survived independently confirmed archive and physical removal.",
-		w.ID, worker.NativeSessionID, active.Observation.Turn.ID, queue, id)
+	if strategy == "ARTIFACT_DIRECTORY" {
+		var retained struct {
+			Artifact store.DirectoryDeliverable
+			Base64   string
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_read_directory_deliverable", map[string]string{"workspace_id": w.ID}, &retained); err != nil ||
+			retained.Artifact.SHA256 != fileDigest || retained.Base64 != base64.StdEncoding.EncodeToString(fileBytes) {
+			t.Fatalf("artifact directory cleanup lost the preserved file: %+v, %v", retained, err)
+		}
+		backup := filepath.Join(filepath.Dir(binding.Manifest.ProjectRoot), "deliverable-backup.db")
+		restored := filepath.Join(filepath.Dir(binding.Manifest.ProjectRoot), "deliverable-restored.db")
+		if err := db.Backup(backup); err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Restore(backup, restored); err != nil {
+			t.Fatal(err)
+		}
+		reopened, err := store.OpenReadOnly(restored)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer reopened.Close()
+		if recovered, err := reopened.CoordinatorDirectoryDeliverable(grant, w.ID); err != nil || recovered.SHA256 != fileDigest ||
+			base64.StdEncoding.EncodeToString(recovered.Body) != retained.Base64 {
+			t.Fatalf("backup did not retain the exact directory file: %+v, %v", recovered, err)
+		}
+		t.Logf("artifact directory %s preserved and recovered binary digest %s after independently confirmed physical cleanup", w.ID, fileDigest)
+	}
+	t.Logf("%s %s bound native worker %s to exact turn %s and queue %s. Fixture handoff %s survived independently confirmed archive and physical removal.",
+		strategy, w.ID, worker.NativeSessionID, active.Observation.Turn.ID, queue, id)
 }
 
 func callScratchWorkspaceCleanup(ctx context.Context, control *productiveTaskObserver, w store.Workspace) (store.Workspace, error) {

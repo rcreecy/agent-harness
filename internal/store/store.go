@@ -557,6 +557,9 @@ func RestoreWithArtifacts(source, destination, artifactRoot string) error {
 	if err = verifyNativeReviewArtifacts(db); err != nil {
 		return err
 	}
+	if err = verifyDirectoryDeliverables(db); err != nil {
+		return err
+	}
 	if _, err = db.Exec(`VACUUM INTO ?`, destination); err != nil {
 		return err
 	}
@@ -610,7 +613,10 @@ func verifyDatabaseIntegrity(path string) error {
 	if err := validateApplicationSchema(db); err != nil {
 		return err
 	}
-	return verifyNativeReviewArtifacts(db)
+	if err := verifyNativeReviewArtifacts(db); err != nil {
+		return err
+	}
+	return verifyDirectoryDeliverables(db)
 }
 
 func markRestoredPaused(path string) error {
@@ -817,6 +823,11 @@ CREATE TABLE IF NOT EXISTS workspaces (
   UNIQUE(project_id,request_id)
 );
 CREATE INDEX IF NOT EXISTS workspaces_by_project ON workspaces(project_id,created_at,id);
+CREATE TABLE IF NOT EXISTS workspace_directory_deliverables (
+  workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id),
+  evidence_id TEXT NOT NULL REFERENCES evidence(id),
+  sha256 TEXT NOT NULL, body BLOB NOT NULL, recorded_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS coordinator_worktree_requests (
   project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), request_id TEXT NOT NULL,
   workspace_id TEXT NOT NULL UNIQUE REFERENCES workspaces(id), PRIMARY KEY(project_id,mission_id,request_id)

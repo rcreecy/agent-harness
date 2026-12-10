@@ -1,7 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -47,7 +49,7 @@ func inspectScratchDirectory(w store.Workspace, root *os.Root) (string, error) {
 	return "ELIGIBLE", nil
 }
 
-func previewScratchDirectory(w store.Workspace) (string, error) {
+func previewDirectoryWorkspace(db *store.Store, w store.Workspace) (string, error) {
 	if w.State == "PROVISIONING" {
 		return "RECONCILE_PROVISIONING", nil
 	}
@@ -59,7 +61,7 @@ func previewScratchDirectory(w store.Workspace) (string, error) {
 		return "", err
 	}
 	defer root.Close()
-	return inspectScratchDirectory(w, root)
+	return inspectDirectoryForCleanup(db, w, root, false)
 }
 
 func manageScratchDirectory(db *store.Store, m activation.Manifest, w store.Workspace, operation string, authorized bool) (store.Workspace, error) {
@@ -68,7 +70,7 @@ func manageScratchDirectory(db *store.Store, m activation.Manifest, w store.Work
 	}
 	pool := filepath.Dir(w.Directory)
 	err := withReadOnlyFileCustody([]string{pool}, func() error {
-		if !workspaceIDPattern.MatchString(w.ID) || w.Directory != filepath.Join(pool, w.ID) || w.Strategy != "SCRATCH_DIRECTORY" ||
+		if !workspaceIDPattern.MatchString(w.ID) || w.Directory != filepath.Join(pool, w.ID) || !store.IsDirectoryWorkspace(w.Strategy) ||
 			w.BaseRevision != "" || !sameArtifactPath(w.Repository, m.ProjectRoot) || !safeWorkspaceParent(m, pool) {
 			return errors.New("scratch directory is outside its exact project or pool")
 		}
@@ -159,7 +161,7 @@ func retireScratchDirectory(db *store.Store, w store.Workspace, root *os.Root, a
 	if w.Attempts >= 3 {
 		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, "scratch cleanup retry budget exhausted")
 	}
-	disposition, err := inspectScratchDirectory(w, root)
+	disposition, err := inspectDirectoryForCleanup(db, w, root, false)
 	if err != nil {
 		return w, err
 	}
@@ -170,7 +172,7 @@ func retireScratchDirectory(db *store.Store, w store.Workspace, root *os.Root, a
 	if err != nil {
 		return w, err
 	}
-	disposition, err = inspectScratchDirectory(w, root)
+	disposition, err = inspectDirectoryForCleanup(db, w, root, true)
 	if err != nil {
 		return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "scratch directory could not be inspected before removal")
 	}
@@ -198,6 +200,33 @@ func retireScratchDirectory(db *store.Store, w store.Workspace, root *os.Root, a
 		return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "scratch directory absence could not be confirmed")
 	}
 	return db.TransitionWorkspace(w, "REMOVED", w.AdminID, "exact scratch directory is absent")
+}
+
+func inspectDirectoryForCleanup(db *store.Store, w store.Workspace, root *os.Root, removeFile bool) (string, error) {
+	disposition, err := inspectScratchDirectory(w, root)
+	if w.Strategy != "ARTIFACT_DIRECTORY" || disposition != "UNPRESERVED_FILES" || err != nil {
+		return disposition, err
+	}
+	retained, err := db.DirectoryDeliverable(w)
+	if err != nil {
+		return "UNPRESERVED_FILES", nil
+	}
+	err = inspectDirectoryDeliverable(w, func(bytes []byte, remove func() error) error {
+		if fmt.Sprintf("%x", sha256.Sum256(bytes)) != retained.SHA256 {
+			return errors.New("artifact directory file differs from the preserved deliverable")
+		}
+		if removeFile {
+			return remove()
+		}
+		return nil
+	})
+	if err != nil {
+		return "UNPRESERVED_FILES", nil
+	}
+	if removeFile {
+		return inspectScratchDirectory(w, root)
+	}
+	return "ELIGIBLE", nil
 }
 
 // The caller holds the workspace lock. Only the first READY attempt may

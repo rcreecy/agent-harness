@@ -10,6 +10,7 @@ import (
 type DirectiveTaskContext struct {
 	SnapshotCapture   *DirectiveSnapshotCapture `json:"snapshot_capture,omitempty"`
 	WorkspaceStrategy string                    `json:"workspace_strategy,omitempty"`
+	DeliverablePath   string                    `json:"deliverable_path,omitempty"`
 	Objective         string                    `json:"objective"`
 	RequiredGate      string                    `json:"required_gate"`
 	AgentDefinition   *AgentDefinition          `json:"agent_definition,omitempty"`
@@ -64,6 +65,9 @@ func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, 
 		taskID, generation).Scan(&task.WorkspaceStrategy)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return task, err
+	}
+	if task.WorkspaceStrategy == "ARTIFACT_DIRECTORY" {
+		task.DeliverablePath = DirectoryDeliverableName
 	}
 	err = tx.QueryRow(`SELECT w.base_revision FROM workspace_native_reviewers r
 		JOIN workspaces w ON w.id=r.workspace_id JOIN assignments a ON a.id=r.assignment_id

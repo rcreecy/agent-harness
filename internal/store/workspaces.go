@@ -86,7 +86,7 @@ func (s *Store) CoordinatorReserveWorkspace(grant CoordinatorGrant, workstream, 
 	}
 	base := grant.WorkspacePrepareBase
 	if strategy != "GIT_WORKTREE" {
-		if strategy != "SCRATCH_DIRECTORY" || !grant.AllowScratchWorkspace {
+		if !grant.AllowsDirectoryWorkspace(strategy) {
 			return Workspace{}, errors.New("workspace strategy is unavailable under this coordinator grant")
 		}
 		base = ""
@@ -377,8 +377,8 @@ func (s *Store) CoordinatorUnusedWorktreeCleanup(grant CoordinatorGrant, w Works
 }
 
 func (s *Store) CoordinatorScratchCleanup(grant CoordinatorGrant, w Workspace) error {
-	if !grant.AllowWorkspaceCleanup || !grant.AllowScratchWorkspace || !validScratchWorkspaceGrant(grant) ||
-		w.Strategy != "SCRATCH_DIRECTORY" || w.BaseRevision != "" || w.ProjectID != grant.ProjectID || w.MissionID != grant.MissionID ||
+	if !grant.AllowWorkspaceCleanup || !grant.AllowsDirectoryWorkspace(w.Strategy) || !validScratchWorkspaceGrant(grant) ||
+		w.BaseRevision != "" || w.ProjectID != grant.ProjectID || w.MissionID != grant.MissionID ||
 		filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot {
 		return errors.New("scratch cleanup requires explicit cleanup and current pool delegation")
 	}
@@ -393,7 +393,7 @@ func (s *Store) CoordinatorScratchCleanup(grant CoordinatorGrant, w Workspace) e
 	var eligible bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM coordinator_worktree_requests r JOIN workspaces w ON w.id=r.workspace_id
 		WHERE r.project_id=? AND r.mission_id=? AND w.project_id=r.project_id AND w.mission_id=r.mission_id AND w.id=? AND w.version=?
-		AND w.strategy='SCRATCH_DIRECTORY' AND NOT EXISTS(SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=w.id)
+		AND w.strategy IN ('SCRATCH_DIRECTORY','ARTIFACT_DIRECTORY') AND NOT EXISTS(SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=w.id)
 		AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers rr WHERE rr.workspace_id=w.id)
 		AND NOT EXISTS(SELECT 1 FROM workspace_candidates c WHERE c.workspace_id=w.id)
 		AND (NOT EXISTS(SELECT 1 FROM workspace_native_writers ww WHERE ww.workspace_id=w.id) OR `+acceptedScratchRetirement+`))`,
@@ -440,8 +440,15 @@ func verifyRetainedScratchReport(tx *sql.Tx, w Workspace) error {
 	if err != nil {
 		return errors.New("scratch cleanup could not identify its preserved report")
 	}
-	_, err = readNativeReviewArtifact(tx, w.ProjectID, w.MissionID, task, evidence)
-	return err
+	report, err := readNativeReviewArtifact(tx, w.ProjectID, w.MissionID, task, evidence)
+	if err != nil || w.Strategy != "ARTIFACT_DIRECTORY" {
+		return err
+	}
+	retained, err := readDirectoryDeliverable(tx, w.ID)
+	if err != nil || retained.EvidenceID != evidence || !reportPinsDirectoryDeliverable(report.Text, retained.SHA256) {
+		return errors.New("artifact directory cleanup requires the exact accepted report and preserved file")
+	}
+	return nil
 }
 
 func workspaceCleanupObligation(db interface{ QueryRow(string, ...any) *sql.Row }, w Workspace, beforeSnapshotReviewers bool) (string, error) {
@@ -451,7 +458,7 @@ func workspaceCleanupObligation(db interface{ QueryRow(string, ...any) *sql.Row 
 		archiveRequired = snapshotCleanupObligation
 	}
 	preservedScratch := "0"
-	if w.Strategy == "SCRATCH_DIRECTORY" {
+	if IsDirectoryWorkspace(w.Strategy) {
 		preservedScratch = acceptedScratchRetirement
 	}
 	err := db.QueryRow(`SELECT CASE
@@ -502,7 +509,7 @@ func (s *Store) RecordRevisionSnapshotDirectory(w Workspace, identity string) (W
 }
 
 func (s *Store) RecordWorkspaceDirectory(w Workspace, identity string) (Workspace, error) {
-	if (w.Strategy != "READ_ONLY_SNAPSHOT" && w.Strategy != "SCRATCH_DIRECTORY") || w.State != "PROVISIONING" || w.AdminID != "" ||
+	if (w.Strategy != "READ_ONLY_SNAPSHOT" && !IsDirectoryWorkspace(w.Strategy)) || w.State != "PROVISIONING" || w.AdminID != "" ||
 		validateBoundedIdentifier("directory identity", identity) != nil {
 		return Workspace{}, errors.New("directory identity requires an unbound provisioning reservation")
 	}
@@ -535,7 +542,7 @@ func (s *Store) transitionWorkspace(w Workspace, state, admin, reason string, ca
 		"CLEANUP_PENDING": {"REMOVED": true, "QUARANTINED": true, "CLEANUP_RETRY": true, "CLEANUP_PENDING": true},
 		"CLEANUP_RETRY":   {"CLEANUP_PENDING": true, "QUARANTINED": true, "REMOVED": true},
 	}
-	settleAbsentDirectory := (w.Strategy == "READ_ONLY_SNAPSHOT" || w.Strategy == "SCRATCH_DIRECTORY") && state == "REMOVED" &&
+	settleAbsentDirectory := (w.Strategy == "READ_ONLY_SNAPSHOT" || IsDirectoryWorkspace(w.Strategy)) && state == "REMOVED" &&
 		(w.State == "RESERVED" || w.State == "QUARANTINED") && admin == w.AdminID
 	if (!allowed[w.State][state] && !settleAbsentDirectory) || (state == "READY" && admin == "") || (w.AdminID != "" && admin != w.AdminID) {
 		return Workspace{}, errors.New("invalid workspace transition")
@@ -560,7 +567,7 @@ func (s *Store) transitionWorkspace(w Workspace, state, admin, reason string, ca
 			return Workspace{}, errors.New("preserved worktree cleanup proof changed")
 		}
 	}
-	if w.Strategy == "SCRATCH_DIRECTORY" && (state == "CLEANUP_PENDING" || state == "REMOVED") {
+	if IsDirectoryWorkspace(w.Strategy) && (state == "CLEANUP_PENDING" || state == "REMOVED") {
 		if err := verifyRetainedScratchReport(tx, w); err != nil {
 			return Workspace{}, err
 		}
@@ -568,17 +575,17 @@ func (s *Store) transitionWorkspace(w Workspace, state, admin, reason string, ca
 	result, err := tx.Exec(`UPDATE workspaces SET state=?,version=version+1,admin_id=?,reason=?,updated_at=?,cleanup_attempts=?,retry_at=?
 		WHERE id=? AND project_id=? AND version=? AND state=? AND strategy=?
 		AND (?<>'PROVISIONING' OR EXISTS(SELECT 1 FROM missions m WHERE m.id=workspaces.mission_id AND m.status='ACTIVE'))
-		AND (strategy NOT IN ('READ_ONLY_SNAPSHOT','SCRATCH_DIRECTORY') OR ? NOT IN ('CLEANUP_PENDING','REMOVED') OR NOT EXISTS(
+		AND (strategy NOT IN ('READ_ONLY_SNAPSHOT','SCRATCH_DIRECTORY','ARTIFACT_DIRECTORY') OR ? NOT IN ('CLEANUP_PENDING','REMOVED') OR NOT EXISTS(
 			SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=workspaces.id))
 		AND (strategy<>'READ_ONLY_SNAPSHOT' OR ? NOT IN ('CLEANUP_PENDING','REMOVED')
 			OR NOT EXISTS(SELECT 1 FROM workspaces w WHERE w.id=workspaces.id AND `+snapshotCleanupObligation+`))
-		AND (strategy<>'SCRATCH_DIRECTORY' OR ? NOT IN ('CLEANUP_PENDING','REMOVED') OR NOT EXISTS(
+		AND (strategy NOT IN ('SCRATCH_DIRECTORY','ARTIFACT_DIRECTORY') OR ? NOT IN ('CLEANUP_PENDING','REMOVED') OR NOT EXISTS(
 			SELECT 1 FROM workspace_native_reviewers rr WHERE rr.workspace_id=workspaces.id))
 		AND (? OR ? NOT IN ('CLEANUP_PENDING','REMOVED') OR (
 			NOT EXISTS(SELECT 1 FROM workspace_artifact_captures a WHERE a.workspace_id=workspaces.id)
 			AND (NOT EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
 				WHERE ww.workspace_id=workspaces.id AND p.state<>'FAILED_DEFINITE')
-				OR (strategy='SCRATCH_DIRECTORY' AND EXISTS(SELECT 1 FROM workspaces w WHERE w.id=workspaces.id AND `+acceptedScratchRetirement+`)))))`,
+				OR (strategy IN ('SCRATCH_DIRECTORY','ARTIFACT_DIRECTORY') AND EXISTS(SELECT 1 FROM workspaces w WHERE w.id=workspaces.id AND `+acceptedScratchRetirement+`)))))`,
 		state, admin, reason, now, attempts, retry, w.ID, w.ProjectID, w.Version, w.State, w.Strategy, state, state, state, state, capture != nil, state)
 	if err != nil {
 		return Workspace{}, err

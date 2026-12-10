@@ -5,11 +5,48 @@ package nativecontrol
 import (
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"strings"
 
 	"golang.org/x/sys/windows"
 )
+
+// WithDirectoryDeliverable opens only the fixed leaf under already verified
+// directory custody. The handle excludes writers, replacements and aliases.
+func WithDirectoryDeliverable(path string, limit int, operation func([]byte, func() error) error) error {
+	name, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return err
+	}
+	handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.DELETE, windows.FILE_SHARE_READ,
+		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
+		return err
+	}
+	file := os.NewFile(uintptr(handle), path)
+	defer file.Close()
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
+		return err
+	}
+	if info.FileAttributes&(windows.FILE_ATTRIBUTE_REPARSE_POINT|windows.FILE_ATTRIBUTE_DIRECTORY|windows.FILE_ATTRIBUTE_DEVICE) != 0 ||
+		info.NumberOfLinks != 1 || info.FileSizeHigh != 0 || info.FileSizeLow == 0 || uint64(info.FileSizeLow) > uint64(limit) {
+		return errors.New("artifact deliverable requires one bounded direct regular file")
+	}
+	if !directLocalPath(path) {
+		return errors.New("artifact deliverable path is indirect")
+	}
+	body, err := io.ReadAll(io.LimitReader(file, int64(limit)+1))
+	if err != nil || len(body) != int(info.FileSizeLow) {
+		return errors.New("artifact deliverable could not be read exactly")
+	}
+	return operation(body, func() error {
+		remove := byte(1)
+		return windows.SetFileInformationByHandle(handle, windows.FileDispositionInfo, &remove, 1)
+	})
+}
 
 func SnapshotDirectoryIdentity(path string) (string, error) {
 	name, err := windows.UTF16PtrFromString(path)

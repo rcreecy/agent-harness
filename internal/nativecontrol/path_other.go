@@ -19,6 +19,10 @@ func WithDirectoryIdentity(string, string, func() error) error {
 	return errors.New("verified directory custody requires Windows")
 }
 
+func WithDirectoryDeliverable(string, int, func([]byte, func() error) error) error {
+	return errors.New("verified directory deliverable handling requires Windows")
+}
+
 func directLocalPath(path string) bool {
 	resolved, err := filepath.EvalSymlinks(path)
 	return err == nil && resolved == path

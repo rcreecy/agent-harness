@@ -1070,7 +1070,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		}
 		if os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE") == "1" || os.Getenv(productiveTaskWriter) == productiveReviewSuccessor ||
 			os.Getenv(snapshotReviewerPolicyProbe) == "capture" || os.Getenv(productiveTaskWriter) == productiveCaptureReview ||
-			os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" {
+			os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" || os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" {
 			pool := filepath.Join(filepath.Dir(manifest.ProjectRoot), "wt")
 			if err := os.Mkdir(pool, 0700); err != nil {
 				t.Fatal(err)
@@ -1078,6 +1078,9 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 			args = append(args, "--workspace-pool", pool, "--workspace-base", base, "--allow-workspace-cleanup", "--allow-unused-worktree-cleanup")
 			if os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" {
 				args = append(args, "--allow-scratch-workspace")
+			}
+			if os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" {
+				args = append(args, "--allow-artifact-workspace")
 			}
 			if os.Getenv(snapshotReviewerPolicyProbe) == "capture" {
 				args = append(args, "--allow-snapshot-cleanup")
@@ -1160,10 +1163,17 @@ func callProductiveMCP(ctx context.Context, control *productiveTaskObserver, ser
 		IsError bool
 		Content []struct{ Type, Text string }
 	}
-	if err := control.call(ctx, "mcpServer/tool/call", map[string]any{
+	frame, err := control.requestFrame(ctx, "mcpServer/tool/call", map[string]any{
 		"threadId": control.threadID, "server": server, "tool": tool, "arguments": args,
-	}, &result); err != nil {
+	})
+	if err != nil {
 		return fmt.Errorf("native MCP %s: %w", tool, err)
+	}
+	if frame.Error != nil && os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" {
+		return fmt.Errorf("native MCP %s: %.500s", tool, frame.Error)
+	}
+	if frame.Error != nil || json.Unmarshal(frame.Result, &result) != nil {
+		return fmt.Errorf("native MCP %s exact response unconfirmed", tool)
 	}
 	if result.IsError || len(result.Content) != 1 || result.Content[0].Type != "text" || json.Unmarshal([]byte(result.Content[0].Text), target) != nil {
 		return fmt.Errorf("native MCP %s returned no valid result", tool)
