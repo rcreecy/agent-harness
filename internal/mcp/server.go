@@ -47,6 +47,7 @@ type Server struct {
 	CaptureWorkspaceArtifact      func(workspaceID, taskID string, expectedVersion int) (store.WorkspaceArtifactCapture, error)
 	RetireCompletedManagedWriter  func(reservationID string) (any, error)
 	ProjectRuntime                func() (string, activation.SchedulerObservation)
+	ReviewArtifactRoot            func() (string, error)
 	RuntimeID                     string
 	ProcessID                     int
 	ProcessStartedAt              string
@@ -145,7 +146,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			map[string]interface{}{"name": "reconcile_get", "description": "List bounded READY work for the registered session role.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "limit": "string"}, "project_id", "session_id", "limit")},
 			map[string]interface{}{"name": "task_claim", "description": "Claim one READY task for an explicitly registered session with version and role fencing.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "session_id": "string", "expected_version": "string", "request_id": "string"}, "project_id", "task_id", "session_id", "expected_version", "request_id")},
 			map[string]interface{}{"name": "task_writer_heartbeat", "description": "Record a bounded heartbeat for the exact local MCP runtime that claimed an assignment; this never authorizes takeover.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id")},
-			map[string]interface{}{"name": "task_delivery_status", "description": "Read the exact live assignment's delivery state, queued message ID, required evidence gate and bounded task context. Accepted prerequisites include available evidence and artifact references.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id")},
+			map[string]interface{}{"name": "task_delivery_status", "description": "Read exact live delivery, required gate and prerequisite references. Supply an optional prerequisite_artifact_id to read one bounded text artifact explicitly shared with this dependent assignment.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "prerequisite_artifact_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id")},
 			map[string]interface{}{"name": "task_delivery_ack", "description": "Record a bounded observed native receipt for a submitted task directive; this is cooperative same-user evidence, not authentication.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "queued_message_id": "string", "receipt_digest": "string", "request_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id", "queued_message_id", "receipt_digest", "request_id")},
 			map[string]interface{}{"name": "task_complete_native_handoff", "description": "Record the matching cooperative delivery receipt, checkpoint and worker claim atomically after work. Requires a receipt awaiting acknowledgement from task_delivery_status. Repeat the same inputs after a lost response. This operation grants no independent assurance or task acceptance.", "inputSchema": nativeHandoffSchema()},
 			map[string]interface{}{"name": "status_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
@@ -342,7 +343,22 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			}
 			outboxID, _ := p.Arguments["outbox_id"].(string)
 			if p.Name == "task_delivery_status" {
-				result, err := s.Store.DirectiveStatusForWorker(project, core.Assignment{TaskID: taskID, ID: assignmentID, Generation: generation, SessionID: sessionID}, outboxID)
+				assignment := core.Assignment{TaskID: taskID, ID: assignmentID, Generation: generation, SessionID: sessionID}
+				if artifact, supplied := p.Arguments["prerequisite_artifact_id"].(string); supplied {
+					if s.ReviewArtifactRoot == nil || strings.TrimSpace(artifact) == "" {
+						return nil, errors.New("prerequisite artifact read requires an installed project and exact artifact ID")
+					}
+					root, err := s.ReviewArtifactRoot()
+					if err != nil {
+						return nil, err
+					}
+					result, err := s.Store.ReadSharedReviewArtifact(project, assignment, outboxID, artifact, root)
+					if err != nil {
+						return nil, err
+					}
+					return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(result)}}, "isError": false}, nil
+				}
+				result, err := s.Store.DirectiveStatusForWorker(project, assignment, outboxID)
 				if err != nil {
 					return nil, err
 				}
@@ -500,6 +516,8 @@ func validateArguments(tool string, args map[string]interface{}) error {
 		fields := []string{"task_id", "assignment_id", "generation", "session_id", "outbox_id"}
 		if tool == "task_delivery_ack" {
 			fields = append(fields, "queued_message_id", "receipt_digest", "request_id")
+		} else {
+			allowed["prerequisite_artifact_id"] = true
 		}
 		for _, key := range fields {
 			required[key] = true

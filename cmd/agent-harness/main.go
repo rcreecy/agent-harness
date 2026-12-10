@@ -783,7 +783,7 @@ func runMCP(dbPath string) {
 	server := &mcp.Server{Store: s, Project: *project, RuntimeID: writer.RuntimeID, ProcessID: writer.ProcessID, ProcessStartedAt: writer.ProcessStartedAt,
 		ProjectRuntime: func() (string, activation.SchedulerObservation) {
 			return activation.ObservedProjectRuntime(*db, *project)
-		}}
+		}, ReviewArtifactRoot: func() (string, error) { return activation.ObservedReviewArtifactRoot(*db, *project) }}
 	if err := server.Serve(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

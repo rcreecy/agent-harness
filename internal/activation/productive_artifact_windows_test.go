@@ -1300,6 +1300,49 @@ func checkNativeArtifactContinuation(t *testing.T, ctx context.Context, socket, 
 		t.Fatal(err)
 	}
 	defer db.Close()
+	const reviewedText = "Accepted editorial input from a disposable review.\n"
+	reviewRoot, err := binding.ReviewArtifactRoot()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const reviewFile = "native-shared-review.txt"
+	if err := os.WriteFile(filepath.Join(reviewRoot, reviewFile), []byte(reviewedText), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writer := "fixture-review-writer"
+	if err := db.EnrollSessionForProjectRole(writer, grant.ProjectID, core.RoleImplementation); err != nil {
+		t.Fatal(err)
+	}
+	_, reviewTask, err := db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "Independently reviewed input", store.IndependentReviewGate, core.RoleImplementation, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewAssignment, err := db.Claim(reviewTask.ID, writer, reviewTask.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CheckpointForSession(grant.ProjectID, reviewAssignment, "fixture text handoff"); err != nil {
+		t.Fatal(err)
+	}
+	sha := fmt.Sprintf("%x", sha256.Sum256([]byte(reviewedText)))
+	reviewEvidence, _, err := db.SubmitWorkerEvidence(grant.ProjectID, reviewAssignment, store.IndependentReviewGate, "CLAIM", "PASS", "sha256:"+sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewArtifact, err := db.RegisterReviewedArtifact(grant.ProjectID, reviewTask.ID, reviewRoot, reviewFile, sha)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewArtifactID := reviewArtifact["artifact_id"].(string)
+	reviewStatus, err := db.StatusForProject(reviewTask.ID, grant.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attestation := store.ReviewAttestation{Revision: revision, ArtifactID: reviewArtifactID, ReviewerSessionID: reviewer.NativeSessionID,
+		Explanation: "fixture operator approved exact text sharing", ShareWithDependents: true}
+	if err := db.AcceptReviewed(grant.ProjectID, reviewTask.ID, reviewStatus["version"].(int), reviewEvidence, sha, attestation, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
 	admitHandoff := func(dependencies []string) core.Task {
 		t.Helper()
 		_, task, err := db.AdmitCommittedArtifactTask(grant.ProjectID, grant.MissionID, "Verify pinned disposable artifact", core.RoleReviewer,
@@ -1310,7 +1353,7 @@ func checkNativeArtifactContinuation(t *testing.T, ctx context.Context, socket, 
 		return task
 	}
 	first := admitHandoff(nil)
-	next := admitHandoff([]string{first.ID})
+	next := admitHandoff([]string{first.ID, reviewTask.ID})
 	handoff := func(task core.Task, assignment core.Assignment, outbox, queue string) map[string]any {
 		t.Helper()
 		state, err := db.StatusForProject(task.ID, grant.ProjectID)
@@ -1397,12 +1440,27 @@ func checkNativeArtifactContinuation(t *testing.T, ctx context.Context, socket, 
 	}
 	if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", workerArgs, &receipt); err != nil ||
 		receipt.State != "SUBMITTED_UNKNOWN" || receipt.QueueID != queue || receipt.Context.RequiredGate != store.CommittedArtifactGate ||
-		receipt.Context.Artifact == nil || receipt.Context.Artifact.ExpectedSHA256 != digest || len(receipt.Context.Prerequisites) != 1 ||
-		receipt.Context.Prerequisites[0].TaskID != first.ID || receipt.Context.Prerequisites[0].Acceptance == nil ||
-		receipt.Context.Prerequisites[0].Acceptance.EvidenceID != id || receipt.Context.Prerequisites[0].Acceptance.Revision != revision {
+		receipt.Context.Artifact == nil || receipt.Context.Artifact.ExpectedSHA256 != digest || len(receipt.Context.Prerequisites) != 2 {
 		t.Fatalf("exact worker queue was not discoverable: %+v, %v", receipt, err)
 	}
+	matched := false
+	for _, prerequisite := range receipt.Context.Prerequisites {
+		if prerequisite.TaskID == first.ID && prerequisite.Acceptance != nil && prerequisite.Acceptance.EvidenceID == id && prerequisite.Acceptance.Revision == revision {
+			matched = true
+		}
+	}
+	if !matched {
+		t.Fatal("accepted Git prerequisite was missing from the worker's native tool readback")
+	}
 	t.Logf("native worker rediscovered exact %s policy and accepted prerequisite %s at %s", receipt.Context.RequiredGate, first.ID, revision)
+	workerArgs["prerequisite_artifact_id"] = reviewArtifactID
+	var shared store.SharedReviewArtifact
+	if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", workerArgs, &shared); err != nil ||
+		shared.TaskID != reviewTask.ID || shared.Text != reviewedText || shared.SHA256 != sha {
+		t.Fatalf("native worker did not receive exact shared editorial input: %+v, %v", shared, err)
+	}
+	delete(workerArgs, "prerequisite_artifact_id")
+	t.Logf("native worker read approved shared text artifact %s with digest %s", reviewArtifactID, sha)
 	workerArgs["queued_message_id"], workerArgs["receipt_digest"] = queue, "sha256:fixture-receipt"
 	workerArgs["payload"], workerArgs["kind"], workerArgs["outcome"], workerArgs["digest"] = "fixture handoff", "TEST", "PASS", "sha256:fixture-claim"
 	var combined map[string]string

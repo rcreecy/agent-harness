@@ -35,9 +35,9 @@ func (s *Store) CoordinatorPublishReferenceTeam(grant CoordinatorGrant, name str
 			{ID: "draft", Role: core.RoleImplementation, Gate: IndependentReviewGate,
 				Objective: "Gather sources from any accepted prerequisites and draft the document. Use INDEPENDENT_REVIEW as the evidence kind. Hand off the draft and source references for operator-attested technical validation."},
 			{ID: "edit", Role: core.RoleReviewer, Gate: IndependentReviewGate, Prerequisites: []string{"draft"},
-				Objective: "Review the validated draft against its sources and audience needs. Use INDEPENDENT_REVIEW as the evidence kind. Hand off a prioritized editorial report and cite the exact draft revision."},
+				Objective: "Read the shared accepted draft using its prerequisite_artifact_id with task_delivery_status. Review the draft against its sources and audience needs. Use INDEPENDENT_REVIEW as the evidence kind and hand off a prioritized editorial report."},
 			{ID: "revise", Role: core.RoleImplementation, Gate: IndependentReviewGate, Prerequisites: []string{"draft", "edit"},
-				Objective: "Revise the draft using the accepted editorial report. Use INDEPENDENT_REVIEW as the evidence kind. Hand off the revised document and the disposition of each finding for independent final acceptance."},
+				Objective: "Read the shared draft and accepted editorial report through task_delivery_status using each prerequisite_artifact_id. Revise the draft and report each finding disposition. Use INDEPENDENT_REVIEW as the evidence kind."},
 		}
 	default:
 		return TeamDefinition{}, errors.New("unknown team reference; choose software-development or technical-writing")

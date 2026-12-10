@@ -29,6 +29,7 @@ func runReviewApproval() error {
 	explanation := f.String("explanation", "", "operator observation of the review provenance")
 	git := f.String("git", "", "absolute approved Git executable")
 	confirm := f.Bool("confirm", false, "operator confirms the specified review and artifact")
+	share := f.Bool("share-with-dependents", false, "release this exact accepted text artifact to direct dependent assignments in this mission")
 	if err := f.Parse(os.Args[3:]); err != nil {
 		return err
 	}
@@ -42,6 +43,11 @@ func runReviewApproval() error {
 	artifacts, err := binding.ReviewArtifactRoot()
 	if err != nil {
 		return err
+	}
+	if *share {
+		if err := store.VerifyShareableReviewText(artifacts, *file, *digest); err != nil {
+			return err
+		}
 	}
 	db, err := store.Open(binding.Database)
 	if err != nil {
@@ -61,7 +67,7 @@ func runReviewApproval() error {
 		return err
 	}
 	artifactID, _ := artifact["artifact_id"].(string)
-	review := store.ReviewAttestation{Revision: *revision, ArtifactID: artifactID, ReviewerSessionID: *reviewer, Explanation: *explanation}
+	review := store.ReviewAttestation{Revision: *revision, ArtifactID: artifactID, ReviewerSessionID: *reviewer, Explanation: *explanation, ShareWithDependents: *share}
 	confirmRevision := func() error { return confirmReviewRevision(*git, binding.Manifest.ProjectRoot, *revision) }
 	if err := db.AcceptReviewed(project, *task, *version, *evidence, *digest, review, confirmRevision); err != nil {
 		return err

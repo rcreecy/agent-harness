@@ -125,12 +125,15 @@ The development reference takes an independently pinned artifact path and
 digest. The writing reference uses the independent review gate for draft,
 editorial report and revision. Publish a custom workflow with
 `coordinator_team_publish` if the project needs different stages.
+For the writing chain, the operator can share an approved draft or editorial
+report with its direct dependents. The next worker reads the exact approved
+text through its existing delivery tool. [Review and sharing procedure](OPERATIONS.md#approve-an-independent-review)
 `coordinator_team_instantiate` takes an exact definition revision, one bounded
 objective, a stable request ID, an optional workstream and optional prerequisites
 from the same mission. A repeated request returns the same team and its current
 stage states. Use `coordinator_team_definition` to read the pinned definition.
 Stage roles use the current implementation and reviewer routes. A TEST stage
-requires a cooperative acceptance route. Use `INDEPENDENT_REVIEW` for an
+requires a cooperative acceptance route. Use `INDEPENDENT_REVIEW` for a
 stage that requires operator-attested independent review. Each approval needs
 an enrolled reviewer distinct from the stage's assignee.
 Use `coordinator_team_set_state` with the instance's `lifecycle_version`

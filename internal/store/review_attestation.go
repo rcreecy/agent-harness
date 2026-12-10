@@ -21,10 +21,11 @@ const (
 // acceptance path. Enrollment of a different reviewer session does not
 // authenticate independent human review or prove the artifact's revision.
 type ReviewAttestation struct {
-	Revision          string
-	ArtifactID        string
-	ReviewerSessionID string
-	Explanation       string
+	Revision            string
+	ArtifactID          string
+	ReviewerSessionID   string
+	Explanation         string
+	ShareWithDependents bool
 }
 
 var reviewRevisionPattern = regexp.MustCompile("^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -59,12 +60,13 @@ func recordReviewAttestation(tx *sql.Tx, projectID string, a core.Assignment, ev
 	}
 
 	var missionID, digest sql.NullString
+	var size int64
 	err := tx.QueryRow(`
 		SELECT CASE WHEN length(CAST(m.id AS BLOB))<=256 THEN m.id END,
-		  CASE WHEN length(CAST(ar.sha256 AS BLOB))=64 THEN ar.sha256 END
+		  CASE WHEN length(CAST(ar.sha256 AS BLOB))=64 THEN ar.sha256 END,ar.size
 		FROM artifact_manifest ar JOIN tasks t ON t.id=ar.task_id
 		JOIN missions m ON m.id=t.mission_id AND m.project_id=ar.project_id
-		WHERE ar.id=? AND ar.project_id=? AND ar.task_id=?`, attestation.ArtifactID, projectID, a.TaskID).Scan(&missionID, &digest)
+		WHERE ar.id=? AND ar.project_id=? AND ar.task_id=?`, attestation.ArtifactID, projectID, a.TaskID).Scan(&missionID, &digest, &size)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", errors.New("review artifact is not registered for this project and task")
 	}
@@ -74,6 +76,9 @@ func recordReviewAttestation(tx *sql.Tx, projectID string, a core.Assignment, ev
 	if !missionID.Valid || validateCoordinatorIdentifier("mission", missionID.String) != nil ||
 		!digest.Valid || !reviewDigestPattern.MatchString(digest.String) {
 		return "", errors.New("review artifact has invalid registered scope or digest")
+	}
+	if attestation.ShareWithDependents && (size < 0 || size > maxSharedReviewBytes) {
+		return "", errors.New("review sharing requires an artifact within the text transfer size limit")
 	}
 	var enrolled bool
 	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sessions
@@ -91,6 +96,7 @@ func recordReviewAttestation(tx *sql.Tx, projectID string, a core.Assignment, ev
 		"generation": a.Generation, "worker_session_id": a.SessionID, "reviewer_session_id": attestation.ReviewerSessionID,
 		"evidence_id": evidenceID, "artifact_id": attestation.ArtifactID, "artifact_sha256": digest.String,
 		"revision": attestation.Revision, "explanation": explanation, "gate": IndependentReviewGate, "assurance": OperatorAttestedAssurance,
+		"share_with_dependents": attestation.ShareWithDependents,
 	})
 	if _, err := tx.Exec(`INSERT INTO events(id,kind,task_id,assignment_id,generation,payload,created_at)
 		VALUES(?,'REVIEW_ATTESTED',?,?,?,?,?)`, core.NewID(), a.TaskID, a.ID, a.Generation, payload, now); err != nil {

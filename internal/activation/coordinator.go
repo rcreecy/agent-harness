@@ -50,6 +50,16 @@ func ObservedProjectRuntime(database, projectID string) (string, SchedulerObserv
 	return mode, result
 }
 
+// ObservedReviewArtifactRoot derives the protected read root from this worker
+// server's installed database and project binding, never from a tool input.
+func ObservedReviewArtifactRoot(database, projectID string) (string, error) {
+	m, ok := observedProjectManifest(database, projectID)
+	if !ok {
+		return "", errors.New("worker artifact read requires the installed project binding")
+	}
+	return (CoordinatorBinding{Manifest: m, Database: filepath.Join(m.StateRoot, "agent-harness.db")}).ReviewArtifactRoot()
+}
+
 func observedProjectManifest(database, projectID string) (Manifest, bool) {
 	path, err := filepath.Abs(database)
 	if err != nil || filepath.Base(path) != "agent-harness.db" || requireDirectCoordinatorPath(path) != nil {

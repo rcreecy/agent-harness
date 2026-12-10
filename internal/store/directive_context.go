@@ -27,6 +27,7 @@ type directiveReviewArtifact struct {
 	ID     string `json:"artifact_id"`
 	Path   string `json:"relative_path"`
 	SHA256 string `json:"sha256"`
+	Shared bool   `json:"shared_with_dependents,omitempty"`
 }
 
 func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, error) {
@@ -117,7 +118,9 @@ func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, 
 
 func readDirectiveReviewArtifact(tx *sql.Tx, taskID string, acceptance taskAcceptance) (*directiveReviewArtifact, error) {
 	var artifact directiveReviewArtifact
-	err := tx.QueryRow(`SELECT ar.id,ar.relative_path,ar.sha256 FROM events a
+	err := tx.QueryRow(`SELECT ar.id,ar.relative_path,ar.sha256,
+		CASE WHEN length(CAST(review.payload AS BLOB))<=8192 AND json_valid(review.payload)
+		THEN COALESCE(json_type(review.payload,'$.share_with_dependents')='true',0) ELSE 0 END FROM events a
 		JOIN events review ON review.task_id=a.task_id AND review.assignment_id=a.assignment_id AND review.generation=a.generation
 			AND review.created_at=a.created_at AND review.kind='REVIEW_ATTESTED'
 		JOIN tasks t ON t.id=a.task_id JOIN missions m ON m.id=t.mission_id
@@ -128,7 +131,7 @@ func readDirectiveReviewArtifact(tx *sql.Tx, taskID string, acceptance taskAccep
 			AND json_extract(review.payload,'$.artifact_id')=ar.id AND json_extract(review.payload,'$.artifact_sha256')=ar.sha256 END
 		AND length(CAST(ar.id AS BLOB))<=256 AND length(CAST(ar.relative_path AS BLOB))<=1024
 		AND length(CAST(ar.sha256 AS BLOB))=64`, acceptance.EventID, taskID, acceptance.EvidenceID, acceptance.Revision).
-		Scan(&artifact.ID, &artifact.Path, &artifact.SHA256)
+		Scan(&artifact.ID, &artifact.Path, &artifact.SHA256, &artifact.Shared)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

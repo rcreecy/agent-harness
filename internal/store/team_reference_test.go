@@ -63,7 +63,7 @@ func TestReferenceTeamsReleaseWritingAndRequireIndependentEditorialAcceptance(t 
 			t.Fatal(err)
 		}
 	}
-	claim := func(stage TeamStageTask, session string) (core.Assignment, DirectiveTaskContext) {
+	claim := func(stage TeamStageTask, session string) (core.Assignment, DirectiveTaskContext, string) {
 		t.Helper()
 		status, err := s.StatusForProject(stage.TaskID, project)
 		if err != nil || status["state"] != core.Ready {
@@ -92,9 +92,9 @@ func TestReferenceTeamsReleaseWritingAndRequireIndependentEditorialAcceptance(t 
 		if _, err := s.AcknowledgeDirectiveDelivery(project, a.TaskID, a.ID, a.Generation, a.SessionID, outbox, queue, "sha256:fixture", "ack-"+outbox); err != nil {
 			t.Fatal(err)
 		}
-		return a, worker["task_context"].(DirectiveTaskContext)
+		return a, worker["task_context"].(DirectiveTaskContext), outbox
 	}
-	development, directive := claim(engineering.Stages[0], "implementer")
+	development, directive, _ := claim(engineering.Stages[0], "implementer")
 	if directive.RequiredGate != CommittedArtifactGate || directive.Artifact == nil || directive.Artifact.Path != artifact.Path ||
 		directive.Artifact.ExpectedSHA256 != artifact.ExpectedSHA256 {
 		t.Fatalf("implementation did not receive its exact artifact policy: %+v", directive)
@@ -112,14 +112,14 @@ func TestReferenceTeamsReleaseWritingAndRequireIndependentEditorialAcceptance(t 
 		t.Fatal(err)
 	}
 	// The verification stage can run while the writing lane starts the draft.
-	verification, _ := claim(engineering.Stages[1], "auditor")
-	draft, directive := claim(consumer.Stages[0], "implementer")
+	verification, _, _ := claim(engineering.Stages[1], "auditor")
+	draft, directive, _ := claim(consumer.Stages[0], "implementer")
 	if directive.RequiredGate != IndependentReviewGate || len(directive.Prerequisites) != 1 || directive.Prerequisites[0].Artifact == nil ||
 		directive.Prerequisites[0].Artifact.Path != artifact.Path || directive.Prerequisites[0].Acceptance.Revision != revision {
 		t.Fatalf("writing did not receive the accepted implementation: %+v", directive)
 	}
 	proofRoot := t.TempDir()
-	approve := func(assignment core.Assignment, reviewer string) {
+	approve := func(assignment core.Assignment, reviewer string, share bool) {
 		t.Helper()
 		if _, err := s.CheckpointForSession(project, assignment, "fixture reviewed-stage handoff"); err != nil {
 			t.Fatal(err)
@@ -145,7 +145,8 @@ func TestReferenceTeamsReleaseWritingAndRequireIndependentEditorialAcceptance(t 
 		if err != nil {
 			t.Fatal(err)
 		}
-		proof := ReviewAttestation{Revision: revision, ArtifactID: registered["artifact_id"].(string), ReviewerSessionID: assignment.SessionID, Explanation: "fixture independent validation"}
+		proof := ReviewAttestation{Revision: revision, ArtifactID: registered["artifact_id"].(string), ReviewerSessionID: assignment.SessionID,
+			Explanation: "fixture independent validation", ShareWithDependents: share}
 		if err := s.AcceptReviewed(project, assignment.TaskID, status["version"].(int), evidence, digest, proof, func() error { return nil }); err == nil {
 			t.Fatal("self-review can accept a reference stage")
 		}
@@ -154,14 +155,27 @@ func TestReferenceTeamsReleaseWritingAndRequireIndependentEditorialAcceptance(t 
 			t.Fatal(err)
 		}
 	}
-	approve(draft, "editor")
-	edit, directive := claim(consumer.Stages[1], "editor")
+	approve(draft, "editor", true)
+	edit, directive, editOutbox := claim(consumer.Stages[1], "editor")
 	if len(directive.Prerequisites) != 1 || directive.Prerequisites[0].Review == nil ||
 		directive.Prerequisites[0].Review.Path != draft.TaskID+".txt" || directive.Prerequisites[0].Acceptance.Assurance != OperatorAttestedAssurance {
 		t.Fatalf("editor did not receive the independently reviewed draft: %+v", directive)
 	}
-	approve(edit, "auditor")
-	revisionAssignment, directive := claim(consumer.Stages[2], "implementer")
+	draftReference := directive.Prerequisites[0].Review
+	if !draftReference.Shared {
+		t.Fatal("reviewed draft was not marked shared")
+	}
+	if text, err := s.ReadSharedReviewArtifact(project, edit, editOutbox, draftReference.ID, proofRoot); err != nil ||
+		text.TaskID != draft.TaskID || text.SHA256 != draftReference.SHA256 || text.Text != "independent fixture evidence for "+draft.TaskID {
+		t.Fatalf("editor did not receive the exact draft bytes: %+v, %v", text, err)
+	}
+	wrong := edit
+	wrong.Generation++
+	if _, err := s.ReadSharedReviewArtifact(project, wrong, editOutbox, draftReference.ID, proofRoot); err == nil {
+		t.Fatal("stale dependent read a shared review artifact")
+	}
+	approve(edit, "auditor", true)
+	revisionAssignment, directive, revisionOutbox := claim(consumer.Stages[2], "implementer")
 	received := make(map[string]string)
 	for _, prerequisite := range directive.Prerequisites {
 		if prerequisite.Review != nil {
@@ -171,8 +185,37 @@ func TestReferenceTeamsReleaseWritingAndRequireIndependentEditorialAcceptance(t 
 	if len(directive.Prerequisites) != 2 || received[draft.TaskID] != draft.TaskID+".txt" || received[edit.TaskID] != edit.TaskID+".txt" {
 		t.Fatalf("revision did not receive its draft and editorial report references: %+v", directive)
 	}
-	approve(revisionAssignment, "editor")
-	approve(verification, "editor")
+	for _, prerequisite := range directive.Prerequisites {
+		if prerequisite.TaskID == edit.TaskID {
+			if text, err := s.ReadSharedReviewArtifact(project, revisionAssignment, revisionOutbox, prerequisite.Review.ID, proofRoot); err != nil ||
+				text.Text != "independent fixture evidence for "+edit.TaskID {
+				t.Fatalf("revision did not receive the exact editorial report: %+v, %v", text, err)
+			}
+		}
+	}
+	if text, err := s.ReadSharedReviewArtifact(project, revisionAssignment, revisionOutbox, draftReference.ID, proofRoot); err != nil ||
+		text.Text != "independent fixture evidence for "+draft.TaskID {
+		t.Fatalf("revision did not receive the exact draft: %+v, %v", text, err)
+	}
+	if err := os.WriteFile(filepath.Join(proofRoot, draftReference.Path), []byte(strings.Repeat("x", len("independent fixture evidence for "+draft.TaskID))), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReadSharedReviewArtifact(project, revisionAssignment, revisionOutbox, draftReference.ID, proofRoot); err == nil || !strings.Contains(err.Error(), "accepted digest") {
+		t.Fatalf("changed draft was disclosed: %v", err)
+	}
+	approve(revisionAssignment, "editor", false)
+	approve(verification, "editor", false)
+	_, unsharedConsumer, err := s.AdmitTaskForMission(project, grant.MissionID, "Read an unshared report", "TEST", core.RoleImplementation, []string{verification.TaskID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	probeAssignment, probeContext, probeOutbox := claim(TeamStageTask{TaskID: unsharedConsumer.ID}, "implementer")
+	if len(probeContext.Prerequisites) != 1 || probeContext.Prerequisites[0].Review == nil || probeContext.Prerequisites[0].Review.Shared {
+		t.Fatalf("unshared acceptance yielded unexpected disclosure state: %+v", probeContext)
+	}
+	if _, err := s.ReadSharedReviewArtifact(project, probeAssignment, probeOutbox, probeContext.Prerequisites[0].Review.ID, proofRoot); err == nil {
+		t.Fatal("an operator-attested but unshared review was disclosed")
+	}
 	for _, team := range []TeamInstance{engineering, consumer} {
 		if done, err := s.CoordinatorSetTeamState(grant, team.ID, team.Lifecycle.Version, teamRetired); err != nil || done.Lifecycle.State != teamRetired {
 			t.Fatalf("reference team did not reach accepted retirement: %+v, %v", done, err)
