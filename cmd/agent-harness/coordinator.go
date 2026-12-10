@@ -520,8 +520,8 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 	}
 	if grant.NativeSocket != "" {
 		if grant.AllowManagedRetirement || grant.WriterArchiveRecoveryOnly() {
-			server.RetireCompletedManagedWriter = func(reservationID string) (any, error) {
-				return activation.RetireCompletedManagedWriter(binding, grant, reservationID)
+			server.RetireCompletedManagedWriter = func(reservationID string, cleanup bool) (any, error) {
+				return retireCoordinatorManagedWriter(db, binding, grant, reservationID, cleanup)
 			}
 		}
 		if grant.WritableCodexProfile != "" && !grant.WorkspaceWriters {
@@ -709,6 +709,43 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		}
 	}
 	return server, nil
+}
+
+func retireCoordinatorManagedWriter(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant, reservationID string, cleanup bool) (any, error) {
+	if cleanup && !grant.AllowWorkspaceCleanup {
+		return nil, errors.New("managed writer cleanup requires separate workspace cleanup delegation")
+	}
+	status, err := activation.RetireCompletedManagedWriter(binding, grant, reservationID)
+	if err != nil || !cleanup {
+		return status, err
+	}
+	type cleanupResult struct {
+		WorkspaceID string `json:"workspace_id"`
+		State       string `json:"state"`
+		Version     int    `json:"version,omitempty"`
+		Attempts    int    `json:"cleanup_attempts,omitempty"`
+	}
+	result := struct {
+		activation.WorkerStatus
+		Cleanup cleanupResult `json:"workspace_cleanup"`
+	}{WorkerStatus: status, Cleanup: cleanupResult{WorkspaceID: status.Provision.WorkspaceID, State: "AWAITING_ARCHIVE"}}
+	if status.Execution != "OBSERVED_ARCHIVED" && status.Execution != "ARCHIVE_RECORDED" {
+		return result, nil
+	}
+	result.Cleanup.State = "UNCONFIRMED"
+	w, obligation, _, err := db.CoordinatorWorkspaceCleanup(grant, status.Provision.WorkspaceID)
+	if err != nil {
+		return result, nil
+	}
+	if obligation == "RETENTION_PINNED" {
+		result.Cleanup.State = obligation
+		return result, nil
+	}
+	settled, err := cleanupCoordinatorWorkspace(db, binding, grant, w.ID, w.Version, false)
+	if err == nil {
+		result.Cleanup = cleanupResult{WorkspaceID: settled.ID, State: settled.State, Version: settled.Version, Attempts: settled.Attempts}
+	}
+	return result, nil
 }
 
 func confirmPendingCoordinatorCleanup(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant) (string, error) {

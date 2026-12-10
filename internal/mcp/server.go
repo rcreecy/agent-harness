@@ -54,7 +54,7 @@ type Server struct {
 	CleanupWorkspace              func(workspaceID string, expectedVersion int) (store.Workspace, error)
 	CaptureWorkspaceArtifact      func(workspaceID, taskID string, expectedVersion int) (store.WorkspaceArtifactCapture, error)
 	CaptureDirectoryDeliverable   func(workspaceID, digest string, expectedVersion int) (store.DirectoryDeliverable, error)
-	RetireCompletedManagedWriter  func(reservationID string) (any, error)
+	RetireCompletedManagedWriter  func(reservationID string, cleanup bool) (any, error)
 	ProjectRuntime                func() (string, activation.SchedulerObservation)
 	ReviewArtifactRoot            func() (string, error)
 	RuntimeID                     string

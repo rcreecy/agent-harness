@@ -626,42 +626,58 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 	if items := runCleanupPass("before-archive"); len(items) != 0 {
 		t.Fatalf("preserved cleanup selected a directory before native archive: %+v", items)
 	}
-	var archived WorkerStatus
-	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_completed_managed_writer", map[string]string{"reservation_id": worker.ID}, &archived); err != nil ||
-		archived.Execution != "OBSERVED_ARCHIVED" {
-		t.Fatalf("scratch writer archive was unconfirmed: %s, %v", store.Marshal(archived), err)
-	}
-	var archiveReplay WorkerStatus
-	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_completed_managed_writer", map[string]string{"reservation_id": worker.ID}, &archiveReplay); err != nil ||
-		archiveReplay.Execution != "ARCHIVE_RECORDED" {
-		t.Fatalf("directory archive did not replay from durable history: %+v, %v", archiveReplay, err)
-	}
 	inject, err := sql.Open("sqlite", binding.Database)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer inject.Close()
-	if _, err := inject.Exec("UPDATE native_review_artifacts SET body=? WHERE evidence_id=?", "corrupted fixture report", id); err != nil {
-		t.Fatal(err)
+	const retireWriter = "coordinator_retire_completed_managed_writer"
+	retireArgs := map[string]any{"reservation_id": worker.ID, "cleanup_workspace": true}
+	type retirementResult struct {
+		WorkerStatus
+		Cleanup cleanupPassItem `json:"workspace_cleanup"`
 	}
-	if _, err := callScratchWorkspaceCleanup(ctx, control, w); err == nil {
-		t.Fatal("scratch cleanup accepted corrupted retained bytes")
-	}
-	if items := runCleanupPass("corrupt-directory-report"); len(items) != 1 || items[0] != (cleanupPassItem{ID: w.ID, State: "UNCONFIRMED"}) {
-		t.Fatalf("cleanup pass accepted corrupted retained bytes: %+v", items)
-	}
-	if _, err := os.Stat(w.Directory); err != nil {
-		t.Fatalf("corrupted report did not fence the directory: %v", err)
-	}
-	if _, err := inject.Exec("UPDATE native_review_artifacts SET body=? WHERE evidence_id=?", reportText, id); err != nil {
-		t.Fatal(err)
+	wantArchive := "OBSERVED_ARCHIVED"
+	if strategy == "ARTIFACT_DIRECTORY" {
+		pinned, err := db.CoordinatorSetWorkspaceRetention(grant, w.ID, w.Version, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var retained retirementResult
+		if err := callProductiveCoordinator(ctx, control, retireWriter, retireArgs, &retained); err != nil || retained.Execution != wantArchive ||
+			retained.Cleanup != (cleanupPassItem{ID: w.ID, State: "RETENTION_PINNED"}) {
+			t.Fatalf("combined retirement bypassed retention or lost archive: %+v, %v", retained, err)
+		}
+		if _, err := db.CoordinatorSetWorkspaceRetention(grant, w.ID, pinned.Version, false); err != nil {
+			t.Fatal(err)
+		}
+		wantArchive = "ARCHIVE_RECORDED"
+		if _, err := inject.Exec("UPDATE native_review_artifacts SET body=? WHERE evidence_id=?", "corrupted fixture report", id); err != nil {
+			t.Fatal(err)
+		}
+		var corrupt retirementResult
+		if err := callProductiveCoordinator(ctx, control, retireWriter, retireArgs, &corrupt); err != nil || corrupt.Execution != wantArchive ||
+			corrupt.Cleanup != (cleanupPassItem{ID: w.ID, State: "UNCONFIRMED"}) {
+			t.Fatalf("combined retirement accepted corrupted retained bytes: %+v, %v", corrupt, err)
+		}
+		if items := runCleanupPass("corrupt-directory-report"); len(items) != 1 || items[0] != (cleanupPassItem{ID: w.ID, State: "UNCONFIRMED"}) {
+			t.Fatalf("cleanup pass accepted corrupted retained bytes: %+v", items)
+		}
+		if _, err := os.Stat(w.Directory); err != nil {
+			t.Fatalf("corrupted report did not fence the directory: %v", err)
+		}
+		if _, err := inject.Exec("UPDATE native_review_artifacts SET body=? WHERE evidence_id=?", reportText, id); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := inject.Exec(`CREATE TRIGGER interrupt_directory_cleanup BEFORE UPDATE OF state ON workspaces
 		WHEN OLD.id='` + w.ID + `' AND NEW.state='REMOVED' BEGIN SELECT RAISE(ABORT,'interrupt directory cleanup'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if items := runCleanupPass("accepted-directory"); len(items) != 1 || items[0].ID != w.ID || items[0].State != "UNCONFIRMED" {
-		t.Fatalf("cleanup pass did not expose interrupted directory finalization: %+v", items)
+	var retired retirementResult
+	if err := callProductiveCoordinator(ctx, control, retireWriter, retireArgs, &retired); err != nil || retired.Execution != wantArchive ||
+		retired.Cleanup != (cleanupPassItem{ID: w.ID, State: "UNCONFIRMED"}) {
+		t.Fatalf("combined retirement did not preserve archive across interrupted cleanup: %+v, %v", retired, err)
 	}
 	if _, err := os.Lstat(w.Directory); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("physical removal was not confirmed after interrupted bookkeeping: %v", err)
@@ -713,13 +729,16 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &readback); err != nil || len(readback.Passes) != 0 || readback.Status == "UNKNOWN" {
 		t.Fatalf("coordinator still reports settled cleanup: %+v, %v", readback, err)
 	}
-	if items := runCleanupPass("accepted-directory"); len(items) != 1 || items[0] != (cleanupPassItem{ID: w.ID, State: "REMOVED", Attempts: 1}) {
-		t.Fatalf("manual replay did not preserve the startup result: %+v", items)
+	var replay retirementResult
+	if err := callProductiveCoordinator(ctx, control, retireWriter, retireArgs, &replay); err != nil || replay.Execution != "ARCHIVE_RECORDED" ||
+		replay.Cleanup != (cleanupPassItem{ID: w.ID, State: "REMOVED", Attempts: 1}) {
+		t.Fatalf("combined retirement replay did not preserve the startup result: %+v, %v", replay, err)
 	}
 	if items := runCleanupPass("after-directory-removal"); len(items) != 0 {
 		t.Fatalf("cleanup pass selected an already removed directory: %+v", items)
 	}
 	t.Logf("fresh coordinator MCP startup recorded absence for %s %s after interrupted finalization and one removal attempt, preserving pending peer %s", strategy, w.ID, peer.ID)
+	t.Logf("managed writer %s combined operation recorded %s, reported interrupted cleanup separately and replayed one removal", worker.NativeSessionID, retired.Execution)
 	if stored, err := db.CoordinatorNativeReviewArtifact(grant, task.ID, id); err != nil || stored.Text != reportText || stored.DecisionState != "ACCEPTANCE_RECORDED" {
 		t.Fatalf("scratch cleanup lost the exact report: %+v, %v", stored, err)
 	}
@@ -1534,6 +1553,15 @@ func checkRetireAcceptedManagedWriter(t *testing.T, ctx context.Context, harness
 	}
 	if err := callProductiveCoordinator(ctx, fresh, "coordinator_context", map[string]string{}, &view); err != nil || view.Retirement.ID != worker.ID {
 		t.Fatalf("replacement grant did not discover the pending managed archive: %+v, %v", view, err)
+	}
+	var denied WorkerStatus
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_retire_completed_managed_writer", map[string]any{
+		"reservation_id": worker.ID, "cleanup_workspace": true,
+	}, &denied); err == nil {
+		t.Fatal("archive-only recovery grant authorized combined cleanup")
+	}
+	if finished, err := db.CompletedWritableRetirement(grant.ProjectID, worker.ID); err != nil || finished {
+		t.Fatalf("denied combined operation changed archive state: %t, %v", finished, err)
 	}
 	if err := callProductiveCoordinator(ctx, fresh, "coordinator_retire_completed_managed_writer", args, &result); err != nil ||
 		result.Execution != "OBSERVED_ARCHIVED" || result.Enrollment != core.SessionRetired || result.Observation == nil || result.Observation.Turn == nil ||
