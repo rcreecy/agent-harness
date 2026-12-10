@@ -1,0 +1,111 @@
+package store
+
+import (
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"strings"
+	"time"
+
+	"agent-harness/internal/core"
+)
+
+type NativeHandoff struct {
+	ProjectID  string
+	Assignment core.Assignment
+	OutboxID   string
+	QueueID    string
+	Receipt    string
+	Payload    string
+	Kind       string
+	Outcome    string
+	Digest     string
+}
+
+// CompleteNativeHandoff binds the worker's receipt to the exact submitted
+// directive and stores its checkpoint and claim in one transaction.
+func (s *Store) CompleteNativeHandoff(h NativeHandoff) (map[string]string, error) {
+	a := h.Assignment
+	h.Assignment.State = ""
+	for name, value := range map[string]string{"project": h.ProjectID, "task": a.TaskID, "assignment": a.ID, "session": a.SessionID, "outbox": h.OutboxID, "queued message": h.QueueID, "receipt": h.Receipt, "evidence kind": h.Kind, "evidence digest": h.Digest} {
+		if err := validateBoundedIdentifier(name, value); err != nil {
+			return nil, err
+		}
+	}
+	if a.Generation < 1 || strings.TrimSpace(h.Payload) == "" || len(h.Payload) > 8192 {
+		return nil, errors.New("handoff requires a positive generation and bounded checkpoint")
+	}
+	if !strings.HasPrefix(h.Receipt, "sha256:") {
+		return nil, errors.New("receipt digest must be a bounded sha256 reference")
+	}
+	if h.Outcome != "PASS" && h.Outcome != "FAIL" && h.Outcome != "UNKNOWN" {
+		return nil, errors.New("invalid handoff evidence outcome")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	directive, state, err := readDirectiveBinding(tx, h.OutboxID)
+	if err != nil {
+		return nil, err
+	}
+	if !directive.matches(h.ProjectID, a) || directive.QueuedMessageID != h.QueueID {
+		return nil, errors.New("handoff requires the exact native directive with a recorded queue acknowledgement")
+	}
+	sum := sha256.Sum256([]byte(Marshal(h)))
+	hash := hex.EncodeToString(sum[:])
+	// One result can exist for this directive. An identical repeat reads the
+	// original result; a changed repeat cannot replace the receipt or report.
+	var storedHash, replay string
+	if err := tx.QueryRow(`SELECT payload_hash,response FROM native_handoffs WHERE outbox_id=?`, h.OutboxID).Scan(&storedHash, &replay); err == nil {
+		if storedHash != hash {
+			return nil, errors.New("this directive already has a different combined handoff")
+		}
+		var authorized bool
+		err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM assignments a
+			JOIN tasks t ON t.id=a.task_id AND t.generation=a.generation
+			JOIN missions m ON m.id=t.mission_id
+			JOIN sessions s ON s.id=a.session_id AND s.project_id=m.project_id AND s.role=t.required_role
+			WHERE a.id=? AND a.task_id=? AND a.generation=? AND a.session_id=? AND m.project_id=?
+			  AND ((a.state='HANDOFF' AND t.state='VERIFYING') OR (a.state='RELEASED' AND t.state='ACCEPTED'))
+			  AND s.status IN ('ENROLLED','PROVISIONAL'))`, a.ID, a.TaskID, a.Generation, a.SessionID, h.ProjectID).Scan(&authorized)
+		if err != nil || !authorized {
+			return nil, errors.New("combined handoff replay is outside the current assignment binding")
+		}
+		var result map[string]string
+		if json.Unmarshal([]byte(replay), &result) != nil {
+			return nil, errors.New("invalid stored handoff response")
+		}
+		return result, nil
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	if state != "SUBMITTED_UNKNOWN" && state != "DELIVERED_UNKNOWN" {
+		return nil, errors.New("native directive is not awaiting a combined receipt and handoff")
+	}
+	checkpoint, err := checkpointAssignment(tx, &h.ProjectID, a, h.Payload)
+	if err != nil {
+		return nil, err
+	}
+	if err := recordDirectiveDelivery(tx, h.ProjectID, a, h.OutboxID, h.QueueID, state, h.Receipt); err != nil {
+		return nil, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	evidence, err := insertEvidence(tx, a, h.Kind, "CLAIM", h.Outcome, h.Digest, "WORKER", now)
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]string{"task_id": a.TaskID, "assignment_id": a.ID, "outbox_id": h.OutboxID,
+		"queued_message_id": directive.QueuedMessageID, "checkpoint_id": checkpoint, "evidence_id": evidence,
+		"assurance": "CLAIM", "delivery_state": "DELIVERED", "state": "VERIFYING"}
+	if _, err := tx.Exec(`INSERT INTO native_handoffs(outbox_id,payload_hash,response,created_at) VALUES(?,?,?,?)`, h.OutboxID, hash, Marshal(result), now); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return result, nil
+}

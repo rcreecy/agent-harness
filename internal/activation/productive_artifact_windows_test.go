@@ -1088,17 +1088,21 @@ func connectProductiveArtifactCoordinator(t *testing.T, ctx context.Context, soc
 }
 
 func callProductiveCoordinator(ctx context.Context, control *productiveTaskObserver, tool string, args any, target any) error {
+	return callProductiveMCP(ctx, control, "agent_harness_control", tool, args, target)
+}
+
+func callProductiveMCP(ctx context.Context, control *productiveTaskObserver, server, tool string, args any, target any) error {
 	var result struct {
 		IsError bool
 		Content []struct{ Type, Text string }
 	}
 	if err := control.call(ctx, "mcpServer/tool/call", map[string]any{
-		"threadId": control.threadID, "server": "agent_harness_control", "tool": tool, "arguments": args,
+		"threadId": control.threadID, "server": server, "tool": tool, "arguments": args,
 	}, &result); err != nil {
-		return fmt.Errorf("native coordinator %s: %w", tool, err)
+		return fmt.Errorf("native MCP %s: %w", tool, err)
 	}
 	if result.IsError || len(result.Content) != 1 || result.Content[0].Type != "text" || json.Unmarshal([]byte(result.Content[0].Text), target) != nil {
-		return fmt.Errorf("native coordinator %s returned no valid result", tool)
+		return fmt.Errorf("native MCP %s returned no valid result", tool)
 	}
 	return nil
 }
@@ -1241,7 +1245,7 @@ func verifyProductiveArtifactAndDependency(t *testing.T, ctx context.Context, db
 }
 
 func checkNativeArtifactContinuation(t *testing.T, ctx context.Context, socket, profile string, binding CoordinatorBinding, grant store.CoordinatorGrant,
-	control *productiveTaskObserver, reviewer store.NativeWorkerReservation, revision, digest string,
+	control, worker *productiveTaskObserver, reviewer store.NativeWorkerReservation, revision, digest string,
 ) {
 	t.Helper()
 	db, err := store.Open(binding.Database)
@@ -1331,7 +1335,33 @@ func checkNativeArtifactContinuation(t *testing.T, ctx context.Context, socket, 
 		t.Fatalf("recorded native continuation remained pending: %+v, %v", inventory, err)
 	}
 	var terminal map[string]any
-	terminalArgs := handoff(next, b, nextOutbox, queue)
+	status, err := db.StatusForProject(next.ID, grant.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workerArgs := map[string]string{
+		"project_id": grant.ProjectID, "task_id": next.ID, "assignment_id": b.ID, "session_id": reviewer.NativeSessionID,
+		"generation": fmt.Sprint(status["generation"]), "outbox_id": nextOutbox,
+	}
+	var receipt map[string]string
+	if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", workerArgs, &receipt); err != nil ||
+		receipt["state"] != "SUBMITTED_UNKNOWN" || receipt["queued_message_id"] != queue {
+		t.Fatalf("exact worker queue was not discoverable: %+v, %v", receipt, err)
+	}
+	workerArgs["queued_message_id"], workerArgs["receipt_digest"] = queue, "sha256:fixture-receipt"
+	workerArgs["payload"], workerArgs["kind"], workerArgs["outcome"], workerArgs["digest"] = "fixture handoff", "TEST", "PASS", "sha256:fixture-claim"
+	var combined map[string]string
+	if err := callProductiveMCP(ctx, worker, "agent_harness", "task_complete_native_handoff", workerArgs, &combined); err != nil ||
+		combined["delivery_state"] != "DELIVERED" || combined["state"] != "VERIFYING" || combined["assurance"] != "CLAIM" ||
+		combined["checkpoint_id"] == "" || combined["evidence_id"] == "" {
+		t.Fatalf("native worker MCP did not persist the combined handoff: %+v, %v", combined, err)
+	}
+	t.Logf("worker MCP recorded queue %s, checkpoint %s and CLAIM %s together", queue, combined["checkpoint_id"], combined["evidence_id"])
+	status, err = db.StatusForProject(next.ID, grant.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	terminalArgs := map[string]any{"task_id": next.ID, "expected_version": status["version"], "revision": revision}
 	if err := callProductiveCoordinator(ctx, fresh, operation, terminalArgs, &terminal); err != nil ||
 		!strings.Contains(store.Marshal(terminal), `"action":"COMPLETE"`) {
 		t.Fatalf("last accepted task did not reconcile to mission completion: %+v, %v", terminal, err)
@@ -1340,6 +1370,11 @@ func checkNativeArtifactContinuation(t *testing.T, ctx context.Context, socket, 
 	if err := callProductiveCoordinator(ctx, fresh, operation, terminalArgs, &terminalReplay); err != nil ||
 		store.Marshal(terminalReplay) != store.Marshal(terminal) {
 		t.Fatalf("completed mission lost exact continuation readback: %+v, %v", terminalReplay, err)
+	}
+	var combinedReplay map[string]string
+	if err := callProductiveMCP(ctx, worker, "agent_harness", "task_complete_native_handoff", workerArgs, &combinedReplay); err != nil ||
+		store.Marshal(combinedReplay) != store.Marshal(combined) {
+		t.Fatalf("native worker MCP lost receipt replay after independent acceptance: %+v, %v", combinedReplay, err)
 	}
 	t.Logf("fresh native MCP discovered evidence %s for %s after injected interruption, queued successor %s as %s, replayed it, and cleared pending discovery before final Git verification reached COMPLETE",
 		id, first.ID, next.ID, queue)

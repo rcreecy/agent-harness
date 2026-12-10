@@ -80,6 +80,8 @@ Use `task admit-artifact` when the operator can pin the expected SHA-256 and Git
 
 If the writer sandbox allows the file write and blocks Git staging, confirm the writer has stopped before running `task prepare-artifact`. The command takes that confirmation from the operator. Review the handoff and supply its current version and exact local HEAD. Use the returned candidate ID to inspect the parent and the one-file diff. Candidate objects are local and eligible for Git pruning while unreferenced. A late error can leave such objects behind. If the change is approved, integrate it through the project’s existing Git process before asking the coordinator to verify the current commit. Candidate preparation and local integration are separate operator actions. [Commands](CONTRACTS.md#cli-minimum-surface-by-milestone) · [Git commit-tree](https://git-scm.com/docs/git-commit-tree)
 
+Workers can read the correlated queue ID using `task_delivery_status` and submit receipt, checkpoint and claim in one `task_complete_native_handoff` call. After a lost reply, repeat the same inputs. This flow uses two MCP calls. Any native prompts are handled through Codex under the existing approval policy. [Worker contract](CONTRACTS.md#agent-facing-mcp-tools)
+
 ## Metrics (not goals to optimize at expense of correctness)
 
 - Runnable task stranded past approved reconcile deadline, count and age; denominator eligible tasks.

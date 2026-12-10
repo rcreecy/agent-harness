@@ -1,11 +1,77 @@
 package mcp
 
 import (
+	"reflect"
 	"strconv"
 	"testing"
 
 	"agent-harness/internal/core"
 )
+
+func TestNativeHandoffToolKeepsEvidenceAtClaim(t *testing.T) {
+	db := newTestStore(t)
+	defer db.Close()
+	const project, session, queue = "lab", "fixture-native-session", "queue-1"
+	mission, task, err := db.AdmitProjectTask(project, "Verify fixture", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, dependent, err := db.AdmitTaskForMission(project, mission.MissionID, "Use verified input", "TEST", core.RoleImplementation, []string{task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnrollSessionForProject(session, project); err != nil {
+		t.Fatal(err)
+	}
+	a, outbox, _, err := db.ClaimAndQueueTaskDirective(task.ID, session, project, task.Version, "fixture-send")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.SetOutboxSubmittedUnknown(outbox, queue); err != nil {
+		t.Fatal(err)
+	}
+	worker := &Server{Store: db, Project: project}
+	args := map[string]any{"project_id": project, "task_id": task.ID, "assignment_id": a.ID,
+		"generation": strconv.Itoa(a.Generation), "session_id": session, "outbox_id": outbox,
+		"queued_message_id": queue, "receipt_digest": "sha256:receipt", "payload": `{"fixture":"done"}`,
+		"kind": "TEST", "outcome": "PASS", "digest": "sha256:claim"}
+	const tool = "task_complete_native_handoff"
+	for name, invalid := range map[string]string{"queued_message_id": "other-queue", "project_id": "other-project",
+		"session_id": "other-session", "generation": strconv.Itoa(a.Generation + 1)} {
+		original := args[name]
+		args[name] = invalid
+		if _, err := callCoordinatorTaskFixture(t, worker, tool, args); err == nil {
+			t.Fatalf("handoff accepted invalid %s", name)
+		}
+		args[name] = original
+	}
+	args["assurance"] = "OBSERVED"
+	if _, err := callCoordinatorTaskFixture(t, worker, tool, args); err == nil {
+		t.Fatal("handoff accepted caller-provided assurance")
+	}
+	delete(args, "assurance")
+	result, err := callCoordinatorTaskFixture(t, worker, tool, args)
+	if err != nil || result["state"] != "VERIFYING" || result["delivery_state"] != "DELIVERED" || result["assurance"] != "CLAIM" {
+		t.Fatalf("handoff result = %+v, %v", result, err)
+	}
+	if replay, err := callCoordinatorTaskFixture(t, worker, tool, args); err != nil || !reflect.DeepEqual(replay, result) {
+		t.Fatalf("handoff replay = %+v, %v", replay, err)
+	}
+	args["payload"] = "different"
+	if _, err := callCoordinatorTaskFixture(t, worker, tool, args); err == nil {
+		t.Fatal("handoff replay replaced the original checkpoint")
+	}
+	evidenceID, ok := result["evidence_id"].(string)
+	if !ok || evidenceID == "" {
+		t.Fatalf("handoff evidence ID missing: %+v", result)
+	}
+	if err := db.AcceptForSession(project, a, evidenceID); err == nil {
+		t.Fatal("combined handoff allowed worker acceptance")
+	}
+	if state, err := db.StatusForProject(dependent.ID, project); err != nil || state["state"] != core.Pending {
+		t.Fatalf("combined handoff released dependent: %+v, %v", state, err)
+	}
+}
 
 func TestNativeWorkerReportDoesNotAcceptTask(t *testing.T) {
 	db := newTestStore(t)

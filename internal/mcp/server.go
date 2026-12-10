@@ -134,6 +134,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			map[string]interface{}{"name": "task_writer_heartbeat", "description": "Record a bounded heartbeat for the exact local MCP runtime that claimed an assignment; this never authorizes takeover.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id")},
 			map[string]interface{}{"name": "task_delivery_status", "description": "Read delivery state and queued message ID for an exact live assignment and outbox record.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id")},
 			map[string]interface{}{"name": "task_delivery_ack", "description": "Record a bounded observed native receipt for a submitted task directive; this is cooperative same-user evidence, not authentication.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "queued_message_id": "string", "receipt_digest": "string", "request_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id", "queued_message_id", "receipt_digest", "request_id")},
+			map[string]interface{}{"name": "task_complete_native_handoff", "description": "Record the matching cooperative delivery receipt, checkpoint and worker claim atomically after work. Requires a receipt awaiting acknowledgement from task_delivery_status. Repeat the same inputs after a lost response. This operation grants no independent assurance or task acceptance.", "inputSchema": nativeHandoffSchema()},
 			map[string]interface{}{"name": "status_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "task_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "observation_get", "description": "Read the latest metadata-only hook observation for a registered session and project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string"}, "project_id", "session_id")},
@@ -213,7 +214,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			}{snapshot, activationMode, scheduler}
 			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(view)}}, "isError": false}, nil
 		}
-		if p.Name != "mission_continue" && p.Name != "session_register" && p.Name != "reconcile_get" && p.Name != "task_claim" && p.Name != "task_writer_heartbeat" && p.Name != "task_delivery_status" && p.Name != "task_delivery_ack" && p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" && p.Name != "acceptance_evaluate" {
+		if p.Name != "mission_continue" && p.Name != "session_register" && p.Name != "reconcile_get" && p.Name != "task_claim" && p.Name != "task_writer_heartbeat" && p.Name != "task_delivery_status" && p.Name != "task_delivery_ack" && p.Name != "task_complete_native_handoff" && p.Name != "status_get" && p.Name != "task_get" && p.Name != "observation_get" && p.Name != "knowledge_query" && p.Name != "task_checkpoint" && p.Name != "evidence_submit" && p.Name != "acceptance_evaluate" {
 			return nil, errors.New("tool is not available")
 		}
 		if err := validateArguments(p.Name, p.Arguments); err != nil {
@@ -312,7 +313,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			}
 			return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(result)}}, "isError": false}, nil
 		}
-		if p.Name == "task_delivery_ack" || p.Name == "task_delivery_status" {
+		if p.Name == "task_delivery_ack" || p.Name == "task_delivery_status" || p.Name == "task_complete_native_handoff" {
 			if project != s.Project {
 				return nil, errors.New("project_id must match the configured project")
 			}
@@ -332,6 +333,18 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			}
 			queuedMessageID, _ := p.Arguments["queued_message_id"].(string)
 			receiptDigest, _ := p.Arguments["receipt_digest"].(string)
+			if p.Name == "task_complete_native_handoff" {
+				arg := func(key string) string { return p.Arguments[key].(string) }
+				result, err := s.Store.CompleteNativeHandoff(store.NativeHandoff{
+					ProjectID: project, Assignment: core.Assignment{TaskID: taskID, ID: assignmentID, Generation: generation, SessionID: sessionID},
+					OutboxID: outboxID, QueueID: queuedMessageID, Receipt: receiptDigest,
+					Payload: arg("payload"), Kind: arg("kind"), Outcome: arg("outcome"), Digest: arg("digest"),
+				})
+				if err != nil {
+					return nil, err
+				}
+				return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(result)}}, "isError": false}, nil
+			}
 			requestID, _ := p.Arguments["request_id"].(string)
 			result, err := s.Store.AcknowledgeDirectiveDelivery(project, taskID, assignmentID, generation, sessionID, outboxID, queuedMessageID, receiptDigest, requestID)
 			if err != nil {
@@ -461,6 +474,11 @@ func validateArguments(tool string, args map[string]interface{}) error {
 			required[key] = true
 			allowed[key] = true
 		}
+	} else if tool == "task_complete_native_handoff" {
+		for _, key := range nativeHandoffFields {
+			required[key] = true
+			allowed[key] = true
+		}
 	} else if tool == "task_delivery_ack" || tool == "task_delivery_status" {
 		fields := []string{"task_id", "assignment_id", "generation", "session_id", "outbox_id"}
 		if tool == "task_delivery_ack" {
@@ -514,6 +532,17 @@ func validateArguments(tool string, args map[string]interface{}) error {
 
 func objectSchema(properties map[string]string) map[string]interface{} {
 	return objectSchemaRequired(properties, "project_id", "task_id")
+}
+
+var nativeHandoffFields = []string{"project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id",
+	"queued_message_id", "receipt_digest", "payload", "kind", "outcome", "digest"}
+
+func nativeHandoffSchema() map[string]interface{} {
+	fields := make(map[string]string, len(nativeHandoffFields))
+	for _, key := range nativeHandoffFields {
+		fields[key] = "string"
+	}
+	return objectSchemaRequired(fields, nativeHandoffFields...)
 }
 
 func objectSchemaRequired(properties map[string]string, required ...string) map[string]interface{} {

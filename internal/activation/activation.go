@@ -1194,7 +1194,7 @@ func submitTaskDirective(db *store.Store, projectID string, assignment core.Assi
 		}
 		safeObjective = safeObjective[:end]
 	}
-	directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;task=%s;assignment=%s;generation=%d;session=%s;outbox=%s;objective=%s;next=check task_delivery_status and acknowledge matching receipt when available, perform the bounded assigned work, report through Agent Harness MCP, and do not dispatch additional work", projectID, assignment.TaskID, assignment.ID, assignment.Generation, assignment.SessionID, outboxID, safeObjective)
+	directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;task=%s;assignment=%s;generation=%d;session=%s;outbox=%s;objective=%s;next=read the matching queue receipt with task_delivery_status. If awaiting acknowledgement and task_complete_native_handoff is available, perform the bounded work and use that tool to record the receipt, checkpoint and claim together. Otherwise acknowledge with task_delivery_ack if needed and use task_checkpoint and evidence_submit after work. Do not dispatch additional work", projectID, assignment.TaskID, assignment.ID, assignment.Generation, assignment.SessionID, outboxID, safeObjective)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	queued, queueErr := queue(ctx, codexPath, assignment.SessionID, directive)

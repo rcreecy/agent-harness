@@ -226,14 +226,14 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if err != nil || manifest.ProjectID == "" || !samePath(manifest.ProjectRoot, workspace) {
 		t.Fatal("bootstrap did not create the exact disposable project")
 	}
-	tools, _ := json.Marshal(productiveTaskAllowedTools)
+	tools, _ := json.Marshal(productiveTaskCatalogTools())
 	config, err := os.OpenFile(filepath.Join(workspace, ".codex", "config.toml"), os.O_WRONLY|os.O_APPEND, 0600)
 	if err != nil {
 		t.Fatal("generated disposable MCP config unavailable")
 	}
 	_, err = fmt.Fprintf(config, "enabled_tools = %s\n", tools)
 	if errors.Join(err, config.Close()) != nil {
-		t.Fatal("could not restrict the disposable MCP catalog to the four authorized tools")
+		t.Fatal("could not restrict the disposable MCP catalog to the authorized tools")
 	}
 	artifactGit := os.Getenv(productiveTaskArtifactGit)
 	var artifactRevision, artifactDigest string
@@ -415,7 +415,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 				return
 			}
 			if os.Getenv(productiveTaskRecovery) == "artifact-continuation" {
-				checkNativeArtifactContinuation(t, ctx, socket, profile, binding, grant, control, reviewer, artifactRevision, artifactDigest)
+				checkNativeArtifactContinuation(t, ctx, socket, profile, binding, grant, control, observer, reviewer, artifactRevision, artifactDigest)
 				return
 			}
 			checkProductiveReviewerRetirement(t, ctx, control, reviewer)
@@ -424,8 +424,8 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		return
 	}
 	digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte("Agent Harness signed-in reviewer fixture receipt")))
-	objective := "Use only agent_harness MCP. Parse directive IDs as strings. Call task_delivery_status then task_delivery_ack with returned queued_message_id, request_id=lab-ack and receipt_digest=" + digest +
-		". Call task_checkpoint payload=lab-handoff, then evidence_submit kind=TEST assurance=CLAIM outcome=PASS digest=same receipt_digest. Never accept, run shell or edit files. Reply exactly " + productiveTaskSentinel + "."
+	objective := "Use only agent_harness MCP. Call task_delivery_status with directive IDs, then task_complete_native_handoff once with the returned queued_message_id, receipt_digest=" + digest +
+		", payload=lab-handoff, kind=TEST, outcome=PASS and digest=same receipt_digest. Never accept, run shell or edit files. Reply exactly " + productiveTaskSentinel + "."
 	if len(objective) > 500 {
 		t.Fatal("reviewer objective exceeds the product dispatch limit")
 	}
@@ -499,8 +499,8 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if observer.started.ID != observer.completed.ID || observer.started.Status != "inProgress" || observer.completed.Status != "completed" {
 		t.Fatal("native notification sequence did not confirm a single successfully completed reviewer turn")
 	}
-	if approvalTrial && (observer.approval.resolved == 0 || len(observer.approval.pending) != 0) {
-		t.Fatal("reviewer completed without observing a resolved native MCP approval in the trial")
+	if approvalTrial && (observer.approval.resolved != len(productiveTaskCatalogTools()) || len(observer.approval.pending) != 0) {
+		t.Fatalf("reviewer trial observed %d resolved MCP approvals, expected %d", observer.approval.resolved, len(productiveTaskCatalogTools()))
 	}
 	status, err := db.StatusForProject(task.ID, grant.ProjectID)
 	if err != nil || status["state"] != core.Verifying {
@@ -1064,6 +1064,15 @@ type productiveTaskApproval struct {
 }
 
 var productiveTaskAllowedTools = []string{"task_delivery_status", "task_delivery_ack", "task_checkpoint", "evidence_submit"}
+
+func productiveTaskCatalogTools() []string {
+	if os.Getenv(productiveTaskRecovery) == "artifact-continuation" ||
+		(os.Getenv(productiveTaskPreflight) == "" && !productiveTaskWriterEnabled()) {
+		return []string{"task_delivery_status", "task_complete_native_handoff"}
+	}
+	return productiveTaskAllowedTools
+}
+
 var errProductiveNativeApproval = errors.New("native server requested authorization or interaction; no response was sent")
 var errProductiveNativeApprovalWait = errors.New("native worker is waiting on approval or other input")
 
@@ -1179,10 +1188,11 @@ func (o *productiveTaskObserver) discover(ctx context.Context) error {
 	initialized := len(entry.ServerCapabilities) != 0 && string(entry.ServerCapabilities) != "null"
 	o.discovery = fmt.Sprintf("server=agent_harness startup=%s initialized=%t catalogError=%t tools=%d inventory=%d empty built-ins=%d unexpected surfaces=%d",
 		startup, initialized, entry.ToolsError != nil, len(entry.Tools), len(inventory.Data), emptyBuiltins, unexpected)
-	if unexpected != 0 || !initialized || entry.ToolsError != nil || len(entry.Tools) != len(productiveTaskAllowedTools) {
+	allowedTools := productiveTaskCatalogTools()
+	if unexpected != 0 || !initialized || entry.ToolsError != nil || len(entry.Tools) != len(allowedTools) {
 		return fmt.Errorf("authorized Harness catalog unavailable (%s)", o.discovery)
 	}
-	for _, tool := range productiveTaskAllowedTools {
+	for _, tool := range allowedTools {
 		if _, ok := entry.Tools[tool]; !ok {
 			return fmt.Errorf("the generated Harness MCP server did not expose %s (%s)", tool, o.discovery)
 		}
@@ -1365,7 +1375,7 @@ func (o *productiveTaskObserver) observeProductiveApproval(frame productiveTaskR
 	}
 	tool := strings.TrimPrefix(request.Meta.Tool, "mcp__agent_harness__")
 	if !productiveTaskAllowedItem(productiveTaskItem{Type: "mcpToolCall", Server: request.ServerName, Tool: tool}) {
-		return errors.New("native approval was for a tool outside the four authorized Harness operations")
+		return errors.New("native approval was for a tool outside the authorized Harness operations")
 	}
 	if state, err := windows.WaitForSingleObject(o.approval.terminal, 0); err != nil || state != uint32(windows.WAIT_TIMEOUT) {
 		return errors.New("native approval trial had no live official TUI to accept operator input")
@@ -1387,7 +1397,7 @@ func productiveTaskAllowedItem(item productiveTaskItem) bool {
 		return true
 	case "mcpToolCall":
 		if item.Server == "agent_harness" {
-			for _, tool := range productiveTaskAllowedTools {
+			for _, tool := range productiveTaskCatalogTools() {
 				if item.Tool == tool {
 					return true
 				}
@@ -1405,7 +1415,7 @@ func (o *productiveTaskObserver) readback(ctx context.Context, workspace, projec
 		len(thread.Turns) != 1 || thread.Turns[0].ID != o.completed.ID || thread.Turns[0].Status != "completed" {
 		return errors.New("native history did not confirm exactly one completed turn for the persistent reviewer")
 	}
-	for _, tool := range productiveTaskAllowedTools {
+	for _, tool := range productiveTaskCatalogTools() {
 		if o.toolCompletions[tool] != 1 {
 			return fmt.Errorf("native notifications did not confirm exactly one completed %s", tool)
 		}

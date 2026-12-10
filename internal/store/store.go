@@ -835,6 +835,9 @@ CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, kind TEXT NOT NULL, task
 CREATE INDEX IF NOT EXISTS task_acceptance_events ON events(task_id,generation,kind,assignment_id)
   WHERE kind='TASK_ACCEPTED' OR kind='REVIEW_ATTESTED';
 CREATE TABLE IF NOT EXISTS outbox (id TEXT PRIMARY KEY, kind TEXT NOT NULL, payload TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS native_handoffs (
+  outbox_id TEXT PRIMARY KEY REFERENCES outbox(id), payload_hash TEXT NOT NULL, response TEXT NOT NULL, created_at TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS outbox_kind_state ON outbox(kind,state);
 CREATE TABLE IF NOT EXISTS native_task_repairs (
   outbox_id TEXT PRIMARY KEY REFERENCES outbox(id), assignment_id TEXT NOT NULL REFERENCES assignments(id),
@@ -1941,18 +1944,10 @@ func (s *Store) AcknowledgeDirectiveDelivery(projectID, taskID, assignmentID str
 	if !directive.matches(projectID, assignment) || directive.QueuedMessageID != queuedMessageID {
 		return nil, errors.New("task directive binding mismatch")
 	}
+	if err := recordDirectiveDelivery(tx, projectID, assignment, outboxID, queuedMessageID, state, receiptDigest); err != nil {
+		return nil, err
+	}
 	result := map[string]string{"project_id": projectID, "task_id": taskID, "assignment_id": assignmentID, "generation": fmt.Sprint(generation), "session_id": sessionID, "outbox_id": outboxID, "queued_message_id": queuedMessageID, "state": "DELIVERED"}
-	receipt := Marshal(map[string]any{"project_id": projectID, "task_id": taskID, "assignment_id": assignmentID, "generation": generation, "session_id": sessionID, "outbox_id": outboxID, "queued_message_id": queuedMessageID, "receipt_digest": receiptDigest})
-	updated, err := tx.Exec(`UPDATE outbox SET state='DELIVERED' WHERE id=? AND state=?`, outboxID, state)
-	if err != nil {
-		return nil, err
-	}
-	if count, err := updated.RowsAffected(); err != nil || count != 1 {
-		return nil, errors.New("task directive delivery state changed")
-	}
-	if _, err := tx.Exec(`INSERT INTO events(id,kind,task_id,assignment_id,generation,payload,created_at) VALUES(?,?,?,?,?,?,?)`, core.NewID(), "DIRECTIVE_DELIVERY_OBSERVED", taskID, assignmentID, generation, receipt, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
-		return nil, err
-	}
 	response, _ := json.Marshal(result)
 	if _, err := tx.Exec(`INSERT INTO idempotency(scope,request_id,payload_hash,response,created_at) VALUES(?,?,?,?,?)`, scope, requestID, payloadHash, string(response), time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return nil, err
@@ -1961,6 +1956,19 @@ func (s *Store) AcknowledgeDirectiveDelivery(projectID, taskID, assignmentID str
 		return nil, err
 	}
 	return result, nil
+}
+
+func recordDirectiveDelivery(tx *sql.Tx, projectID string, a core.Assignment, outboxID, queuedMessageID, state, receiptDigest string) error {
+	receipt := Marshal(map[string]any{"project_id": projectID, "task_id": a.TaskID, "assignment_id": a.ID, "generation": a.Generation, "session_id": a.SessionID, "outbox_id": outboxID, "queued_message_id": queuedMessageID, "receipt_digest": receiptDigest})
+	updated, err := tx.Exec(`UPDATE outbox SET state='DELIVERED' WHERE id=? AND state=?`, outboxID, state)
+	if err != nil {
+		return err
+	}
+	if count, err := updated.RowsAffected(); err != nil || count != 1 {
+		return errors.New("task directive delivery state changed")
+	}
+	_, err = tx.Exec(`INSERT INTO events(id,kind,task_id,assignment_id,generation,payload,created_at) VALUES(?,?,?,?,?,?,?)`, core.NewID(), "DIRECTIVE_DELIVERY_OBSERVED", a.TaskID, a.ID, a.Generation, receipt, time.Now().UTC().Format(time.RFC3339Nano))
+	return err
 }
 
 func validateBoundedIdentifier(name, value string) error {
@@ -2649,6 +2657,15 @@ func (s *Store) checkpoint(projectID *string, a core.Assignment, payload string)
 		return "", err
 	}
 	defer tx.Rollback()
+	id, err := checkpointAssignment(tx, projectID, a, payload)
+	if err != nil {
+		return "", err
+	}
+	return id, tx.Commit()
+}
+
+func checkpointAssignment(tx *sql.Tx, projectID *string, a core.Assignment, payload string) (string, error) {
+	var err error
 	if err = ensureDispatchEnabled(tx); err != nil {
 		return "", err
 	}
@@ -2688,7 +2705,7 @@ func (s *Store) checkpoint(projectID *string, a core.Assignment, payload string)
 	if err = recordEffect(tx, "CHECKPOINT_HANDOFF", a.TaskID, a.ID, a.Generation, `{"state":"VERIFYING"}`, now); err != nil {
 		return "", err
 	}
-	return id, tx.Commit()
+	return id, nil
 }
 
 func (s *Store) SubmitEvidence(a core.Assignment, kind, assurance, digest string) (string, error) {
