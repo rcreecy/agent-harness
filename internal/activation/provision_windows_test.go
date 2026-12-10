@@ -134,6 +134,30 @@ func TestProvisionDelegatedReviewerThroughIsolatedSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if os.Getenv("AGENT_HARNESS_SCHEDULER_ROUTE_PROBE") == "1" {
+		// The coordinator was provisioned in the project root. A queue
+		// binding to this session alone does not prove the delegated cwd.
+		if err := checkSchedulerCoordinator(ctx, binding, grant, socket); err == nil {
+			t.Fatal("a coordinator in the project root passed the delegated workspace check")
+		}
+		delegated := binding.Workspace(grant.Version)
+		if err := os.Mkdir(delegated, 0700); err != nil {
+			t.Fatal(err)
+		}
+		thread, err := nativecontrol.ProvisionPaused(ctx, socket, delegated)
+		if err != nil || thread.State != nativecontrol.Observed {
+			t.Fatalf("disposable delegated coordinator: %+v, %v", thread, err)
+		}
+		grant.SessionID = thread.ThreadID
+		if err := checkSchedulerCoordinator(ctx, binding, grant, socket); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkSchedulerCoordinator(ctx, binding, grant, filepath.Join(socketDir, "missing.sock")); err == nil {
+			t.Fatal("unavailable runtime passed scheduler route verification")
+		}
+		t.Logf("private native probe rejected root workspace and unavailable socket, and identified delegated coordinator %s at generation %d", thread.ThreadID, grant.Version)
+		return
+	}
 	first, err := ProvisionDelegatedReviewer(binding, grant, "reviewer-request")
 	if err != nil || first.State != "OBSERVED" || first.NativeSessionID == "" || strings.EqualFold(first.NativeSessionID, nativeCoordinator.ThreadID) {
 		t.Fatalf("unexpected reviewer provisioning: %v, %v", first, err)

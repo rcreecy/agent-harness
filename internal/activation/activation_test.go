@@ -981,14 +981,20 @@ func TestMissionLoopRegistersOnlyForCurrentNativeDispatchGrant(t *testing.T) {
 		t.Fatal("unexpected scheduler cancellation")
 		return scheduler.Result{}, nil
 	}
-	if _, _, err := startMissionLoop(db, m, mission.MissionID, 5, 1, ensure, cancel); err == nil {
+	noRoute := func(_ context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant) error {
+		if binding.Manifest.CoordinatorSession != grant.SessionID || grant.MissionID != mission.MissionID {
+			t.Fatalf("route check used wrong coordinator or mission: %+v", grant)
+		}
+		return errors.New("fixture default route unavailable")
+	}
+	if _, _, err := startMissionLoop(db, m, mission.MissionID, 5, 1, noRoute, ensure, cancel); err == nil {
 		t.Fatal("ungranted mission reached the scheduler")
 	}
 	planning, err := db.IssueCoordinatorGrant(m.ProjectID, mission.MissionID, m.CoordinatorSession, 0, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := startMissionLoop(db, m, mission.MissionID, 5, 1, ensure, cancel); err == nil {
+	if _, _, err := startMissionLoop(db, m, mission.MissionID, 5, 1, noRoute, ensure, cancel); err == nil {
 		t.Fatal("planning-only grant reached the scheduler")
 	}
 	executable, err := os.Executable()
@@ -999,25 +1005,35 @@ func TestMissionLoopRegistersOnlyForCurrentNativeDispatchGrant(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := startMissionLoop(db, m, "other-mission", 5, 1, ensure, cancel); err == nil {
+	if _, _, err := startMissionLoop(db, m, "other-mission", 5, 1, noRoute, ensure, cancel); err == nil {
 		t.Fatal("a different mission reached the scheduler")
 	}
 	missingCanary := m
 	missingCanary.TaskCanaryVerified = false
-	if _, _, err := startMissionLoop(db, missingCanary, mission.MissionID, 5, 1, ensure, cancel); err == nil {
+	if _, _, err := startMissionLoop(db, missingCanary, mission.MissionID, 5, 1, noRoute, ensure, cancel); err == nil {
 		t.Fatal("missing task canary allowed a recurring wake")
 	}
 	staleCanary := m
 	staleCanary.CanaryEvidence = strings.ReplaceAll(m.CanaryEvidence, "fixture-coordinator", "old-coordinator")
-	if _, _, err := startMissionLoop(db, staleCanary, mission.MissionID, 5, 1, ensure, cancel); err == nil {
+	if _, _, err := startMissionLoop(db, staleCanary, mission.MissionID, 5, 1, noRoute, ensure, cancel); err == nil {
 		t.Fatal("a different coordinator's canary allowed a recurring wake")
 	}
 	staleCanary = m
 	staleCanary.TaskCanaryQueueID = "wrong-queue"
-	if _, _, err := startMissionLoop(db, staleCanary, mission.MissionID, 5, 1, ensure, cancel); err == nil {
+	if _, _, err := startMissionLoop(db, staleCanary, mission.MissionID, 5, 1, noRoute, ensure, cancel); err == nil {
 		t.Fatal("a different task canary queue receipt allowed a recurring wake")
 	}
-	result, _, err := startMissionLoop(db, m, mission.MissionID, 5, 1, func(_ context.Context, spec scheduler.TriggerSpec) (scheduler.Result, error) {
+	if unchanged, _, err := startMissionLoop(db, m, mission.MissionID, 5, 1, noRoute, ensure, cancel); err == nil ||
+		!strings.Contains(err.Error(), "fixture default route unavailable") || unchanged.Revision != m.Revision || unchanged.LoopScheduleID != "" {
+		t.Fatalf("unconfirmed scheduler route changed state: %+v, %v", unchanged, err)
+	}
+	confirmed := func(_ context.Context, binding CoordinatorBinding, checked store.CoordinatorGrant) error {
+		if checked != grant || binding.Workspace(checked.Version) != filepath.Join(m.StateRoot, "coordinator-2") {
+			t.Fatalf("route checked wrong grant workspace: %+v", checked)
+		}
+		return nil
+	}
+	result, _, err := startMissionLoop(db, m, mission.MissionID, 5, 1, confirmed, func(_ context.Context, spec scheduler.TriggerSpec) (scheduler.Result, error) {
 		if spec.Thread != grant.SessionID || spec.Mission != grant.MissionID || spec.EveryMinutes != 5 {
 			t.Fatalf("unexpected wake scope: %+v", spec)
 		}
@@ -1029,8 +1045,16 @@ func TestMissionLoopRegistersOnlyForCurrentNativeDispatchGrant(t *testing.T) {
 	if _, err := db.RevokeCoordinatorGrant(m.ProjectID, grant.Version); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := startMissionLoop(db, m, mission.MissionID, 5, 1, ensure, cancel); err == nil {
+	if _, _, err := startMissionLoop(db, m, mission.MissionID, 5, 1, noRoute, ensure, cancel); err == nil {
 		t.Fatal("revoked grant reached the scheduler")
+	}
+}
+
+func TestDefaultSchedulerRouteRejectsProfileOverride(t *testing.T) {
+	t.Setenv("CODEX_HOME", t.TempDir())
+	err := checkDefaultSchedulerRoute(t.Context(), CoordinatorBinding{}, store.CoordinatorGrant{})
+	if err == nil || !strings.Contains(err.Error(), "profile override") {
+		t.Fatalf("an unverified profile override entered scheduler route verification: %v", err)
 	}
 }
 

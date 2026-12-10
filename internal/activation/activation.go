@@ -670,13 +670,14 @@ func StartMissionLoop(m Manifest, missionID string, everyMinutes, durationHours 
 			return errors.New("mission wake registration requires enabled runtime dispatch")
 		}
 		adapter := scheduler.NewVerifiedAdapter(current.CoordinatorSession)
-		updated, result, err = startMissionLoop(db, current, missionID, everyMinutes, durationHours, adapter.EnsureWake, adapter.Cancel)
+		updated, result, err = startMissionLoop(db, current, missionID, everyMinutes, durationHours, checkDefaultSchedulerRoute, adapter.EnsureWake, adapter.Cancel)
 		return err
 	})
 	return updated, result, err
 }
 
 func startMissionLoop(db *store.Store, m Manifest, missionID string, everyMinutes, durationHours int,
+	checkRoute func(context.Context, CoordinatorBinding, store.CoordinatorGrant) error,
 	ensureWake func(context.Context, scheduler.TriggerSpec) (scheduler.Result, error),
 	cancelWake func(context.Context, string, int) (scheduler.Result, error),
 ) (Manifest, scheduler.Result, error) {
@@ -721,6 +722,12 @@ func startMissionLoop(db *store.Store, m Manifest, missionID string, everyMinute
 	if !mission.MutationsAvailable || mission.State == core.MissionPaused {
 		return m, scheduler.Result{}, errors.New("mission loop requires an initialized open mission")
 	}
+	checkCtx, cancelCheck := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelCheck()
+	binding := CoordinatorBinding{Manifest: m, Database: filepath.Join(m.StateRoot, "agent-harness.db")}
+	if err := checkRoute(checkCtx, binding, grant); err != nil {
+		return m, scheduler.Result{}, err
+	}
 	nowUTC := time.Now().UTC()
 	spec := scheduler.TriggerSpec{Instance: filepath.Base(m.ProjectRoot), Project: m.ProjectID, Mission: missionID, TriggerID: "mission-loop-" + missionID, Generation: m.Revision + 1, Thread: coordinatorSession, Earliest: nowUTC.Add(10 * time.Second), Expires: nowUTC.Add(time.Duration(durationHours) * time.Hour), EveryMinutes: everyMinutes}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
@@ -753,6 +760,31 @@ func startMissionLoop(db *store.Store, m Manifest, missionID string, everyMinute
 		return m, result, fmt.Errorf("manifest persistence failed; recurring loop was canceled: %w", err)
 	}
 	return m, result, nil
+}
+
+// The reviewed scheduler invokes bare codex queue. Its coordinator route must
+// be observed on the default profile independently of any private worker socket.
+func checkDefaultSchedulerRoute(ctx context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant) error {
+	home, err := os.UserHomeDir()
+	if err != nil || !filepath.IsAbs(home) {
+		return errors.New("scheduler default Codex profile could not be established; use manual reconciliation")
+	}
+	defaultProfile := filepath.Join(home, ".codex")
+	if configured := os.Getenv("CODEX_HOME"); configured != "" &&
+		(!filepath.IsAbs(configured) || !samePath(configured, defaultProfile)) {
+		return errors.New("the scheduler route is unverified for this Codex profile override; use manual reconciliation")
+	}
+	socket := filepath.Join(defaultProfile, "app-server-control", "app-server-control.sock")
+	return checkSchedulerCoordinator(ctx, binding, grant, socket)
+}
+
+func checkSchedulerCoordinator(ctx context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant, socket string) error {
+	view, err := nativecontrol.Inspect(ctx, socket, binding.Workspace(grant.Version), grant.SessionID)
+	if err != nil || view.State != nativecontrol.Observed || view.Thread == nil || view.Thread.Ephemeral ||
+		(view.Thread.Status != "idle" && view.Thread.Status != "active") {
+		return errors.New("scheduler default Codex route could not verify the loaded coordinator in its delegated workspace; use manual reconciliation")
+	}
+	return nil
 }
 
 func StopMissionLoop(m Manifest, confirm bool) (Manifest, scheduler.Result, error) {

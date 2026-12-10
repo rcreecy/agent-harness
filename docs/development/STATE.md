@@ -588,3 +588,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - A fresh chat on the same grant can find up to eight verified artifact continuations whose response is unfinished. Discovery supplies the original handoff version, revision and evidence ID for safe replay. Existing continuation markers gain the same deterministic request identity during migration. Standalone acceptances and prior grants cannot supply these actions.
 - NC-50 simulated interruption between acceptance and reconciliation. A fresh installed native MCP connection discovered the handoff and queued exactly one successor. Replay returned the same receipt and the completed operation left the pending list. Final fixture handoff went through real Git verification. [NC-50](COORDINATOR-MCP-PROBE.md#nc-50--discover-pending-artifact-continuation-after-reconnect)
+
+## 2026-12-09 checkpoint — scheduler route guard
+
+- Recurring registration now checks the exact loaded coordinator and delegated workspace on the default local Codex control socket before calling the scheduler. The scheduler source still invokes bare `codex queue`, and the read-only default daemon version check returned Windows socket error `10050`.
+- A private installed Codex probe rejected a coordinator in the project root and an unavailable socket. It confirmed an exact loaded thread in the delegated workspace. The registration fixture verified an unavailable route never reached the scheduler callback. No scheduler registration or productive wake ran. [NC-51](COORDINATOR-MCP-PROBE.md#nc-51--recurring-scheduler-route-guard)
