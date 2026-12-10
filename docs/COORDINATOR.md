@@ -110,6 +110,9 @@ any eligible work. Treat active turns and the instance dispatch fence separately
 For delegated committed-artifact verification, read artifact_handoffs from
 coordinator_context. Use the listed task version and any required exact revision
 to verify work. Read back acceptance and successor eligibility before reporting.
+If workspace_capture_delegated is available, find the managed workspace and
+current artifact handoff version before preserving the pinned file. Report
+the preserved candidate separately from verification and acceptance.
 For combined integration preparation, use coordinator_integration_inputs to
 read the current delegated target revision and matching preserved workspace IDs.
 Retain the request ID and inputs for replay. Report textual conflict or the

@@ -44,6 +44,7 @@ type CoordinatorGrant struct {
 	IntegrationTarget       string `json:"integration_target,omitempty"`
 	IntegrationRecipePath   string `json:"integration_recipe_path,omitempty"`
 	IntegrationRecipeSHA256 string `json:"integration_recipe_sha256,omitempty"`
+	AllowWorkspaceCapture   bool   `json:"allow_workspace_capture,omitempty"`
 }
 
 // CoordinatorGrant returns the persisted grant. A project without a grant has
@@ -75,7 +76,7 @@ func readCoordinatorGrant(db interface {
 		(grant.AllowReviewerInterrupt && grant.NativeSocket == "") ||
 		(grant.WritableCodexProfile != "" && !validWritableRuntimeGrant(grant)) ||
 		(grant.WorkspaceWriters && !validWorkspaceWriterGrant(grant)) ||
-		((grant.AllowManagedGoalPause || grant.AllowManagedRetirement) && !validWorkspaceWriterGrant(grant)) ||
+		((grant.AllowManagedGoalPause || grant.AllowManagedRetirement || grant.AllowWorkspaceCapture) && !validWorkspaceWriterGrant(grant)) ||
 		(grant.AllowWorkspaceCleanup && !validWorkspaceCleanupGrant(grant)) ||
 		!validIntegrationPreparationGrant(grant) || !validIntegrationCheckGrant(grant) ||
 		(grant.AllowWriterInterrupt && (grant.WritableCodexProfile == "" || grant.CodexExecutable == "")) ||
@@ -193,7 +194,7 @@ func (g CoordinatorGrant) WriterArchiveRecoveryOnly() bool {
 }
 
 func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
-	if !validIntegrationPreparationGrant(grant) || !validIntegrationCheckGrant(grant) {
+	if !validIntegrationPreparationGrant(grant) || !validIntegrationCheckGrant(grant) || (grant.AllowWorkspaceCapture && !validWorkspaceWriterGrant(grant)) {
 		return CoordinatorGrant{}, errors.New("invalid integration preparation target or authority")
 	}
 	for _, field := range []struct{ name, value string }{{"project", grant.ProjectID}, {"session", grant.SessionID}} {
@@ -340,6 +341,7 @@ func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason stri
 		"objective_amendment_delegated":    grant.Active && grant.AllowObjectiveAmendment,
 		"artifact_verification_delegated":  grant.Active && grant.ArtifactGitExecutable != "" && !grant.WorkspaceCleanupOnly(),
 		"workspace_cleanup_delegated":      grant.Active && grant.AllowWorkspaceCleanup,
+		"workspace_capture_delegated":      grant.Active && grant.AllowWorkspaceCapture,
 		"integration_preparation_target":   grant.IntegrationTarget,
 		"integration_recipe_sha256":        grant.IntegrationRecipeSHA256,
 		"reviewer_interruption_delegated":  grant.Active && grant.AllowReviewerInterrupt,

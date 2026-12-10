@@ -66,6 +66,12 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"workspace_id": "string", "expected_version": "integer"}, "workspace_id", "expected_version"),
 		})
 	}
+	if mission.MutationsAvailable && s.Coordinator.AllowWorkspaceCapture && s.CaptureWorkspaceArtifact != nil {
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_workspace_capture_artifact", "description": "Preserve the one pinned file from an exact managed writer handoff after native custody readback. Returns a durable local candidate. Independent acceptance is separate.",
+			"inputSchema": objectSchemaRequired(map[string]string{"workspace_id": "string", "task_id": "string", "expected_version": "integer"}, "workspace_id", "task_id", "expected_version"),
+		})
+	}
 	if s.Coordinator.NativeSocket != "" && s.InspectWorker != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_worker_status",
@@ -351,6 +357,23 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		result = map[string]any{"workspace_id": workspace.ID, "state": workspace.State, "version": workspace.Version,
 			"cleanup_attempts": workspace.Attempts, "retry_at": workspace.RetryAt, "reason": workspace.Reason,
 			"destructive_retry_requires_custody_confirmation": workspace.State == "CLEANUP_PENDING" || workspace.State == "CLEANUP_RETRY"}
+	case "coordinator_workspace_capture_artifact":
+		if !grant.AllowWorkspaceCapture || s.CaptureWorkspaceArtifact == nil {
+			return nil, errors.New("workspace artifact capture is unavailable on this coordinator connection")
+		}
+		var args struct {
+			Workspace string `json:"workspace_id"`
+			Task      string `json:"task_id"`
+			Version   int    `json:"expected_version"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.Workspace == "" || args.Task == "" || args.Version < 1 {
+			return nil, errors.New("workspace capture requires the workspace ID, task ID and handoff version")
+		}
+		capture, err := s.CaptureWorkspaceArtifact(args.Workspace, args.Task, args.Version)
+		if err != nil {
+			return nil, err
+		}
+		result = capture
 	case "coordinator_workspace_cleanup_preview":
 		if grant.ArtifactGitExecutable == "" || s.PreviewWorkspaceCleanup == nil {
 			return nil, errors.New("workspace cleanup preview is unavailable on this connection")
@@ -394,6 +417,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"writer_interruption_delegated":        available && mission.MutationsAvailable && grant.AllowWriterInterrupt && s.InterruptWriter != nil,
 			"managed_writer_goal_pause_delegated":  available && mission.MutationsAvailable && grant.AllowManagedGoalPause && s.PauseManagedWriterGoal != nil,
 			"workspace_cleanup_delegated":          available && grant.AllowWorkspaceCleanup && s.CleanupWorkspace != nil,
+			"workspace_capture_delegated":          available && mission.MutationsAvailable && grant.AllowWorkspaceCapture && s.CaptureWorkspaceArtifact != nil,
 			"worker_dispatch_hold_delegated":       available && mission.MutationsAvailable && grant.NativeSocket != "" && grant.CodexExecutable != "",
 			"objective_amendment_delegated":        available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
 			"artifact_verification_delegated":      artifactVerificationDelegated,

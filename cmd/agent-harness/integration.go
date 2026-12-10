@@ -198,7 +198,7 @@ func prepareCoordinatorIntegration(db *store.Store, binding activation.Coordinat
 	requested := store.IntegrationCandidate{ProjectID: grant.ProjectID, MissionID: grant.MissionID, RequestID: request,
 		TargetRef: grant.IntegrationTarget, TargetRevision: base, LeftWorkspace: left, RightWorkspace: right}
 	check := func() error {
-		if err := checkCoordinatorIntegrationBinding(binding, grant); err != nil {
+		if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
 			return err
 		}
 		return db.ValidateIntegrationPreparation(grant, requested)
@@ -223,7 +223,7 @@ func prepareCoordinatorIntegration(db *store.Store, binding activation.Coordinat
 		})
 }
 
-func checkCoordinatorIntegrationBinding(binding activation.CoordinatorBinding, grant store.CoordinatorGrant) error {
+func checkCoordinatorEffectBinding(binding activation.CoordinatorBinding, grant store.CoordinatorGrant) error {
 	current, err := activation.BindCoordinator(binding.Manifest.ProjectRoot)
 	if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID {
 		return errors.New("coordinator database binding changed")
@@ -238,7 +238,7 @@ func checkCoordinatorIntegrationBinding(binding activation.CoordinatorBinding, g
 }
 
 func observeCoordinatorIntegrationInputs(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant) (map[string]any, error) {
-	if err := checkCoordinatorIntegrationBinding(binding, grant); err != nil {
+	if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
 		return nil, err
 	}
 	target := store.IntegrationCandidate{ProjectID: grant.ProjectID, MissionID: grant.MissionID, TargetRef: grant.IntegrationTarget}
@@ -258,7 +258,7 @@ func observeCoordinatorIntegrationInputs(db *store.Store, binding activation.Coo
 	if err := confirmIntegrationTarget(g, target); err != nil {
 		return nil, err
 	}
-	if err := checkCoordinatorIntegrationBinding(binding, grant); err != nil {
+	if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
 		return nil, err
 	}
 	if err := db.ValidateIntegrationPreparation(grant, target); err != nil {

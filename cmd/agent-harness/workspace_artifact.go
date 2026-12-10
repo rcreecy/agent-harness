@@ -1,7 +1,9 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 
@@ -11,6 +13,146 @@ import (
 )
 
 func prepareWorkspaceArtifact(db *store.Store, m activation.Manifest, git, id, task string, version int, base string) (store.WorkspaceArtifactCapture, error) {
+	return captureWorkspaceArtifact(db, m, git, id, task, version, base, workspaceCaptureAuthority{
+		effect:  func(action func() error) error { return action() },
+		reserve: db.ReserveWorkspaceArtifactCapture,
+		confirm: db.ConfirmWorkspaceArtifactCapture,
+	})
+}
+
+type workspaceCaptureAuthority struct {
+	effect  func(func() error) error
+	reserve func(store.Workspace, store.CommittedArtifactVerificationTarget, string) (store.WorkspaceArtifactCapture, error)
+	confirm func(store.Workspace, store.WorkspaceArtifactCapture) error
+	fresh   func() error
+}
+
+func prepareCoordinatorWorkspaceArtifact(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant,
+	id, task string, version int) (store.WorkspaceArtifactCapture, error) {
+	if !workspaceIDPattern.MatchString(id) || !workspaceIDPattern.MatchString(task) || version < 1 {
+		return store.WorkspaceArtifactCapture{}, errors.New("workspace capture requires exact workspace and task UUIDs and a current handoff version")
+	}
+	if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+		return store.WorkspaceArtifactCapture{}, err
+	}
+	var result store.WorkspaceArtifactCapture
+	err := db.WithWorkspaceArtifactLock(task, func() error {
+		return db.WithWorkspaceLock(id, func() error {
+			w, recorded, exists, err := db.CoordinatorWorkspaceCaptureReplay(grant, id, task, version)
+			if err != nil {
+				return err
+			}
+			if exists {
+				observed, err := replayCoordinatorWorkspaceCapture(db, binding, grant, w, recorded)
+				if err != nil {
+					return err
+				}
+				if observed {
+					result = recorded
+					result.State = "PRESERVED"
+					return nil
+				}
+			}
+			source, err := db.CoordinatorWorkspaceCaptureSource(grant, id, task, version)
+			if err != nil {
+				return err
+			}
+			if err := activation.ValidateWritableWorktreeRoute(binding.Manifest, source.Workspace, grant.WritableCodexProfile); err != nil {
+				return err
+			}
+			observe := func() (*nativecontrol.TurnState, error) {
+				inspection, err := nativecontrol.InspectQuiescentManagedWriter(context.Background(), grant.NativeSocket, source.Workspace.Directory,
+					grant.WritableCodexProfile, source.Worker.NativeSessionID)
+				if err != nil {
+					return nil, fmt.Errorf("managed writer quiescence is unconfirmed: %w", err)
+				}
+				if inspection.State != nativecontrol.Observed || inspection.Turn == nil {
+					return nil, fmt.Errorf("managed writer quiescence is unconfirmed: %s", inspection.Reason)
+				}
+				return inspection.Turn, nil
+			}
+			var baseline *nativecontrol.TurnState
+			checkQuiet := func() error {
+				observed, err := observe()
+				if err != nil {
+					return err
+				}
+				if baseline != nil && *baseline != *observed {
+					return errors.New("managed writer turn history changed during artifact capture")
+				}
+				baseline = observed
+				return nil
+			}
+			authority := workspaceCaptureAuthority{
+				fresh: checkQuiet,
+				effect: func(action func() error) error {
+					return db.WithDispatchLock(func() error {
+						if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+							return err
+						}
+						if current, err := db.CoordinatorWorkspaceCaptureSource(grant, id, task, version); err != nil || current != source {
+							return errors.New("delegated workspace capture source or grant changed")
+						}
+						return action()
+					})
+				},
+				reserve: func(_ store.Workspace, _ store.CommittedArtifactVerificationTarget, revision string) (store.WorkspaceArtifactCapture, error) {
+					return db.ReserveCoordinatorWorkspaceArtifactCapture(grant, source, revision)
+				},
+				confirm: func(_ store.Workspace, capture store.WorkspaceArtifactCapture) error {
+					if baseline == nil {
+						return errors.New("new delegated capture requires a native terminal turn observation")
+					}
+					observation := &store.WorkspaceCaptureObservation{Worker: source.Worker, TurnID: baseline.ID}
+					return db.ConfirmCoordinatorWorkspaceArtifactCapture(grant, source.Workspace, capture, observation)
+				},
+			}
+			result, err = captureWorkspaceArtifact(db, binding.Manifest, grant.ArtifactGitExecutable, id, task, version, source.Workspace.BaseRevision, authority)
+			return err
+		})
+	})
+	return result, err
+}
+
+func replayCoordinatorWorkspaceCapture(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant,
+	w store.Workspace, capture store.WorkspaceArtifactCapture) (bool, error) {
+	g := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: binding.Manifest.ProjectRoot}
+	if !sameArtifactPath(w.Repository, g.root) || capture.Ref != "refs/agent-harness/candidates/"+w.ID {
+		return false, errors.New("recorded capture does not match its approved repository and workspace ref")
+	}
+	ref, err := workspaceCandidateRef(g, capture.Ref)
+	if err != nil || (ref == "" && capture.State == "PENDING") {
+		return false, err
+	}
+	if ref != capture.Revision {
+		return false, errors.New("recorded workspace capture reference is missing or changed")
+	}
+	if (capture.State != "PENDING" && capture.State != "PRESERVED") || !artifactGitOID.MatchString(capture.Revision) {
+		return false, errors.New("recorded workspace capture state or revision is invalid")
+	}
+	if _, err := g.verifyArtifactCandidate(store.CommittedArtifactVerificationTarget{Path: capture.Path, ExpectedSHA256: capture.SHA256}, w.BaseRevision, capture.Revision); err != nil {
+		return false, err
+	}
+	err = db.WithDispatchLock(func() error {
+		if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+			return err
+		}
+		if ref, err := workspaceCandidateRef(g, capture.Ref); err != nil || ref != capture.Revision {
+			return errors.New("recorded capture reference changed during replay")
+		}
+		if capture.State == "PENDING" {
+			return db.ConfirmCoordinatorWorkspaceArtifactCapture(grant, w, capture, nil)
+		}
+		if current, recorded, found, err := db.CoordinatorWorkspaceCaptureReplay(grant, w.ID, capture.TaskID, capture.TaskVersion); err != nil || !found || current != w || recorded != capture {
+			return errors.New("recorded workspace capture changed during replay")
+		}
+		return nil
+	})
+	return err == nil, err
+}
+
+func captureWorkspaceArtifact(db *store.Store, m activation.Manifest, git, id, task string, version int, base string,
+	authority workspaceCaptureAuthority) (store.WorkspaceArtifactCapture, error) {
 	w, err := db.Workspace(m.ProjectID, id)
 	if err != nil {
 		return store.WorkspaceArtifactCapture{}, err
@@ -49,6 +191,11 @@ func prepareWorkspaceArtifact(db *store.Store, m activation.Manifest, git, id, t
 		return store.WorkspaceArtifactCapture{}, err
 	}
 	if observed == "" {
+		if authority.fresh != nil {
+			if err := authority.fresh(); err != nil {
+				return store.WorkspaceArtifactCapture{}, err
+			}
+		}
 		if targetErr != nil {
 			return store.WorkspaceArtifactCapture{}, errors.New("accepted handoff has no observed preserved artifact ref")
 		}
@@ -69,7 +216,7 @@ func prepareWorkspaceArtifact(db *store.Store, m activation.Manifest, git, id, t
 			return store.WorkspaceArtifactCapture{}, err
 		}
 		if capture.State == "PRESERVED" && observed == capture.Revision {
-			return capture, nil
+			return capture, authority.effect(func() error { return nil })
 		}
 	} else {
 		if err := db.CheckNewWorkspaceArtifactCapture(w, target); err != nil {
@@ -93,20 +240,33 @@ func prepareWorkspaceArtifact(db *store.Store, m activation.Manifest, git, id, t
 		if err != nil || owner != workspaceLock(w) {
 			return store.WorkspaceArtifactCapture{}, errors.New("workspace ownership marker could not be confirmed")
 		}
-		artifact, err := g.buildArtifactCandidate(target, w.Directory, base, m.StateRoot)
-		if err != nil {
-			return store.WorkspaceArtifactCapture{}, err
-		}
-		capture, err = db.ReserveWorkspaceArtifactCapture(w, target, artifact.Revision)
+		err = authority.effect(func() error {
+			artifact, err := g.buildArtifactCandidate(target, w.Directory, base, m.StateRoot)
+			if err != nil {
+				return err
+			}
+			capture, err = authority.reserve(w, target, artifact.Revision)
+			return err
+		})
 		if err != nil {
 			return store.WorkspaceArtifactCapture{}, err
 		}
 	}
 	if observed == "" {
-		if current, err := db.CommittedArtifactTarget(m.ProjectID, task); err != nil || current != target {
-			return store.WorkspaceArtifactCapture{}, errors.New("artifact handoff changed before publishing its reserved local ref")
+		if authority.fresh != nil {
+			if err := authority.fresh(); err != nil {
+				return store.WorkspaceArtifactCapture{}, err
+			}
 		}
-		_, _ = g.workspaceGit(4096, "update-ref", "--no-deref", ref, capture.Revision, strings.Repeat("0", len(base)))
+		if err := authority.effect(func() error {
+			if current, err := db.CommittedArtifactTarget(m.ProjectID, task); err != nil || current != target {
+				return errors.New("artifact handoff changed before publishing its reserved local ref")
+			}
+			_, _ = g.workspaceGit(4096, "update-ref", "--no-deref", ref, capture.Revision, strings.Repeat("0", len(base)))
+			return nil
+		}); err != nil {
+			return store.WorkspaceArtifactCapture{}, err
+		}
 		observed, err = workspaceCandidateRef(g, ref)
 		if err != nil {
 			return store.WorkspaceArtifactCapture{}, err
@@ -115,7 +275,7 @@ func prepareWorkspaceArtifact(db *store.Store, m activation.Manifest, git, id, t
 	if observed != capture.Revision {
 		return store.WorkspaceArtifactCapture{}, errors.New("artifact capture reference could not be confirmed")
 	}
-	if err := db.ConfirmWorkspaceArtifactCapture(w, capture); err != nil {
+	if err := authority.effect(func() error { return authority.confirm(w, capture) }); err != nil {
 		return store.WorkspaceArtifactCapture{}, err
 	}
 	capture.State = "PRESERVED"

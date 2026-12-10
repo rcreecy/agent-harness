@@ -173,7 +173,7 @@ func checkCoordinatorIntegration(db *store.Store, binding activation.Coordinator
 	if !workspaceIDPattern.MatchString(id) || !artifactGitOID.MatchString(revision) {
 		return nil, errors.New("integration check requires an exact candidate UUID and full revision")
 	}
-	if err := checkCoordinatorIntegrationBinding(binding, grant); err != nil {
+	if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
 		return nil, err
 	}
 	scope := store.IntegrationCandidate{ProjectID: grant.ProjectID, MissionID: grant.MissionID, TargetRef: grant.IntegrationTarget}
@@ -191,7 +191,7 @@ func checkCoordinatorIntegration(db *store.Store, binding activation.Coordinator
 		return nil, errors.New("candidate and revision are outside the current integration check grant")
 	}
 	checkAuthority := func() error {
-		if err := checkCoordinatorIntegrationBinding(binding, grant); err != nil {
+		if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
 			return err
 		}
 		return db.ValidateIntegrationPreparation(grant, c)

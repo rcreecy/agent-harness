@@ -40,6 +40,7 @@ func runCoordinator() error {
 	pauseManagedGoal := f.Bool("allow-managed-goal-pause", false, "delegate status-only Goal pause for assigned managed worktree writers")
 	retireManaged := f.Bool("allow-managed-writer-retirement", false, "delegate archive of accepted managed writers with settled delivery in a private runtime under exclusive Harness control")
 	cleanupWorkspaces := f.Bool("allow-workspace-cleanup", false, "delegate preserved-worktree removal under exclusive Harness custody")
+	captureWorkspaces := f.Bool("allow-workspace-capture", false, "delegate capture of approved managed writer handoffs under exclusive private runtime custody")
 	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
 	integrationTarget := f.String("integration-target", "", "delegate candidate preparation for this exact dedicated Harness local branch using --artifact-git")
 	integrationRecipePath := f.String("integration-recipe", "", "delegate the exact locally approved JSON verification recipe")
@@ -131,6 +132,9 @@ func runCoordinator() error {
 		if *retireManaged && !*workspaceWriters {
 			return errors.New("managed writer retirement requires --workspace-writers")
 		}
+		if *captureWorkspaces && !*workspaceWriters {
+			return errors.New("workspace artifact capture requires --workspace-writers")
+		}
 		if *cleanupWorkspaces && (*mission == "" || *artifactGit == "" || (!*workspaceWriters &&
 			(*ceiling != 1 || *dispatchCodex != "" || *workerSocket != "" || *writableProfile != "" || *recoverWriterProfile != "" || *amendObjective || *interruptReviewer || *interruptWriter))) {
 			return errors.New("workspace cleanup requires an existing mission and approved Git, with either managed writers or cleanup-only authority and a ceiling of one")
@@ -169,6 +173,7 @@ func runCoordinator() error {
 				AllowManagedGoalPause:  *pauseManagedGoal,
 				AllowManagedRetirement: *retireManaged,
 				AllowWorkspaceCleanup:  *cleanupWorkspaces,
+				AllowWorkspaceCapture:  *captureWorkspaces,
 				IntegrationTarget:      *integrationTarget,
 				IntegrationRecipePath:  *integrationRecipePath, IntegrationRecipeSHA256: recipeDigest,
 			}, *expected)
@@ -255,6 +260,11 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			return activation.ObservedProjectRuntime(binding.Database, grant.ProjectID)
 		}}
 	if grant.ArtifactGitExecutable != "" {
+		if grant.AllowWorkspaceCapture {
+			server.CaptureWorkspaceArtifact = func(workspace, task string, version int) (store.WorkspaceArtifactCapture, error) {
+				return prepareCoordinatorWorkspaceArtifact(db, binding, grant, workspace, task, version)
+			}
+		}
 		if grant.IntegrationTarget != "" {
 			server.ObserveIntegrationInputs = func() (map[string]any, error) {
 				return observeCoordinatorIntegrationInputs(db, binding, grant)

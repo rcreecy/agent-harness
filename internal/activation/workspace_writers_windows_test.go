@@ -580,6 +580,14 @@ func checkRetireAcceptedManagedWriter(t *testing.T, ctx context.Context, harness
 	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_completed_managed_writer", args, &result); err == nil {
 		t.Fatalf("retirement accepted an outstanding assignment and unsettled receipt: %+v", result)
 	}
+	if cleanup {
+		var early store.WorkspaceArtifactCapture
+		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_capture_artifact", map[string]any{
+			"workspace_id": workspace.ID, "task_id": assignment.TaskID, "expected_version": 1,
+		}, &early); err == nil {
+			t.Fatal("workspace capture accepted an outstanding assignment without a settled handoff")
+		}
+	}
 	if _, err := db.CompleteNativeHandoff(store.NativeHandoff{ProjectID: grant.ProjectID, Assignment: assignment,
 		OutboxID: outbox, QueueID: queue, Receipt: "sha256:fixture-only", Payload: `{"fixture":"archive authorization"}`,
 		Kind: "TEST", Outcome: "PASS", Digest: "sha256:fixture-only"}); err != nil {
@@ -599,14 +607,52 @@ func checkRetireAcceptedManagedWriter(t *testing.T, ctx context.Context, harness
 		if err != nil {
 			t.Fatal(err)
 		}
-		cmd := exec.CommandContext(ctx, harness, "task", "prepare-artifact", "--project-root", binding.Manifest.ProjectRoot,
-			"--task", assignment.TaskID, "--expected-version", fmt.Sprint(target.Version), "--workspace", workspace.ID,
-			"--base", workspace.BaseRevision, "--git", git, "--confirm")
-		output, err := cmd.CombinedOutput()
-		if err != nil || json.Unmarshal(output, &capture) != nil || capture.State != "PRESERVED" {
-			t.Fatalf("could not capture the managed artifact: %q, %v", output, err)
+		var status struct {
+			Handoffs []store.CommittedArtifactHandoff `json:"artifact_handoffs"`
 		}
-		cmd = exec.CommandContext(ctx, git, "-C", binding.Manifest.ProjectRoot, "update-ref", "HEAD", capture.Revision, workspace.BaseRevision)
+		if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &status); err != nil ||
+			len(status.Handoffs) != 1 || status.Handoffs[0] != (store.CommittedArtifactHandoff{TaskID: assignment.TaskID, Version: target.Version, WorkspaceID: workspace.ID}) {
+			t.Fatalf("coordinator could not discover the exact worktree and handoff: %+v, %v", status.Handoffs, err)
+		}
+		captureArgs := map[string]any{"workspace_id": workspace.ID, "task_id": assignment.TaskID, "expected_version": target.Version}
+		captureArgs["expected_version"] = target.Version + 1
+		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_capture_artifact", captureArgs, &capture); err == nil {
+			t.Fatal("workspace capture accepted a stale handoff version")
+		}
+		captureArgs["expected_version"] = target.Version
+		inject, err := sql.Open("sqlite", binding.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer inject.Close()
+		if _, err := inject.Exec(`CREATE TRIGGER fixture_interrupt_capture BEFORE UPDATE OF state ON workspace_candidates
+			WHEN NEW.state='PRESERVED' BEGIN SELECT RAISE(ABORT,'fixture interrupts capture bookkeeping'); END`); err != nil {
+			t.Fatal(err)
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_capture_artifact", captureArgs, &capture); err == nil {
+			t.Fatal("workspace capture ignored interrupted finalization")
+		}
+		pending, found, err := db.WorkspaceArtifactCapture(workspace)
+		if err != nil || !found || pending.State != "PENDING" {
+			t.Fatalf("capture left no durable pending reservation: %+v, %v", pending, err)
+		}
+		if _, err := inject.Exec("DROP TRIGGER fixture_interrupt_capture"); err != nil {
+			t.Fatal(err)
+		}
+		if os.Getenv("AGENT_HARNESS_MXC_CAPTURE_REPLACEMENT_PROBE") == "1" {
+			checkReplacementWorkspaceCapture(t, ctx, harness, git, binding, grant, control, workspace, pending, captureArgs)
+			return
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_capture_artifact", captureArgs, &capture); err != nil ||
+			capture.State != "PRESERVED" || capture.Revision != pending.Revision || capture.AssignmentID != assignment.ID {
+			t.Fatalf("could not recover the exact managed artifact through MCP: %+v, %v", capture, err)
+		}
+		var replay store.WorkspaceArtifactCapture
+		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_capture_artifact", captureArgs, &replay); err != nil || replay != capture {
+			t.Fatalf("workspace capture replay changed the preserved candidate: %+v, %v", replay, err)
+		}
+		t.Logf("coordinator captured worktree %s assignment %s and recovered candidate %s after interrupted finalization", workspace.ID, assignment.ID, capture.Revision)
+		cmd := exec.CommandContext(ctx, git, "-C", binding.Manifest.ProjectRoot, "update-ref", "HEAD", capture.Revision, workspace.BaseRevision)
 		if output, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("could not set the fixture integration target: %q, %v", output, err)
 		}
@@ -615,6 +661,9 @@ func checkRetireAcceptedManagedWriter(t *testing.T, ctx context.Context, harness
 			"task_id": assignment.TaskID, "expected_version": target.Version, "revision": capture.Revision,
 		}, &accepted); err != nil {
 			t.Fatalf("independent artifact verification failed: %v", err)
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_capture_artifact", captureArgs, &replay); err != nil || replay != capture {
+			t.Fatalf("accepted assignment lost exact workspace capture readback: %+v, %v", replay, err)
 		}
 	} else {
 		evidence, err := db.SubmitEvidence(assignment, "TEST", "OBSERVED", "sha256:archive-fixture-only")
@@ -686,6 +735,44 @@ func checkRetireAcceptedManagedWriter(t *testing.T, ctx context.Context, harness
 	if cleanup {
 		checkPreservedWorkspaceCleanup(t, ctx, harness, git, binding, db, workspace, capture, contents, injector, issued.Grant, fresh, peer.WorkspaceID)
 	}
+}
+
+func checkReplacementWorkspaceCapture(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, workspace store.Workspace, pending store.WorkspaceArtifactCapture, args map[string]any) {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, harness, "coordinator", "enable", "--project-root", binding.Manifest.ProjectRoot,
+		"--mission", grant.MissionID, "--expected-version", fmt.Sprint(grant.Version), "--max-concurrency", "2", "--dispatch-codex", grant.CodexExecutable,
+		"--worker-socket", grant.NativeSocket, "--writable-worker-profile", grant.WritableCodexProfile, "--workspace-writers", "--artifact-git", git,
+		"--allow-workspace-capture", "--confirm")
+	var issued struct {
+		Grant     store.CoordinatorGrant
+		Workspace string `json:"coordinator_workspace"`
+	}
+	if output, err := cmd.CombinedOutput(); err != nil || json.Unmarshal(output, &issued) != nil || !issued.Grant.AllowWorkspaceCapture {
+		t.Fatalf("could not issue replacement capture grant: %q, %v", output, err)
+	}
+	var replay store.WorkspaceArtifactCapture
+	const tool = "coordinator_workspace_capture_artifact"
+	if err := callProductiveCoordinator(ctx, control, tool, args, &replay); err == nil {
+		t.Fatal("displaced grant recovered a published workspace ref")
+	}
+	replacement := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, issued.Workspace, true)
+	cmd = exec.CommandContext(ctx, git, "-C", workspace.Repository, "update-ref", "-d", pending.Ref, pending.Revision)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("could not exercise unpublished-ref fencing: %q, %v", output, err)
+	}
+	if err := callProductiveCoordinator(ctx, replacement, tool, args, &replay); err == nil {
+		t.Fatal("replacement grant could publish a missing ref for the original writer")
+	}
+	cmd = exec.CommandContext(ctx, git, "-C", workspace.Repository, "update-ref", pending.Ref, pending.Revision)
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("could not restore the exact observed fixture ref: %q, %v", output, err)
+	}
+	if err := callProductiveCoordinator(ctx, replacement, tool, args, &replay); err != nil || replay.State != "PRESERVED" ||
+		replay.Revision != pending.Revision || replay.AssignmentID != pending.AssignmentID {
+		t.Fatalf("replacement did not recover the exact prior ref: %+v, %v", replay, err)
+	}
+	t.Logf("replacement grant %d recovered candidate %s for assignment %s only after its existing ref was restored", issued.Grant.Version, replay.Revision, replay.AssignmentID)
 }
 
 func probeManagedWriterRetirementReadback(t *testing.T, ctx context.Context, grant store.CoordinatorGrant, interrupted, peer string, queues []string) {

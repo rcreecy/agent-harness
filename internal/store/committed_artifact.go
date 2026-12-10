@@ -50,8 +50,9 @@ type CommittedArtifactObservation struct {
 }
 
 type CommittedArtifactHandoff struct {
-	TaskID  string `json:"task_id"`
-	Version int    `json:"expected_version"`
+	TaskID      string `json:"task_id"`
+	Version     int    `json:"expected_version"`
+	WorkspaceID string `json:"workspace_id,omitempty"`
 }
 
 type PendingArtifactContinuation struct {
@@ -305,7 +306,8 @@ func (s *Store) CoordinatorCommittedArtifactHandoffs(grant CoordinatorGrant) ([]
 	if err := requireCoordinatorArtifactVerification(tx, grant); err != nil {
 		return nil, false, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT t.id,t.version,`+committedArtifactPolicyColumns+committedArtifactHandoffBinding+`
+	rows, err := tx.QueryContext(ctx, `SELECT t.id,t.version,COALESCE((SELECT w.id FROM workspace_native_writers ww JOIN workspaces w ON w.id=ww.workspace_id
+		WHERE ww.assignment_id=a.id AND w.project_id=m.project_id AND w.mission_id=m.id AND w.state='READY'),''),`+committedArtifactPolicyColumns+committedArtifactHandoffBinding+`
 		AND m.id=?4 AND p.task_id IS NOT NULL AND length(CAST(t.id AS BLOB)) BETWEEN 1 AND 256
 		ORDER BY t.priority DESC,t.created_at,t.id`, committedArtifactPathMaxBytes, grant.ProjectID, CommittedArtifactGate, grant.MissionID)
 	if err != nil {
@@ -316,7 +318,7 @@ func (s *Store) CoordinatorCommittedArtifactHandoffs(grant CoordinatorGrant) ([]
 	for rows.Next() {
 		var handoff CommittedArtifactHandoff
 		var path, digest sql.NullString
-		if err := rows.Scan(&handoff.TaskID, &handoff.Version, &path, &digest); err != nil {
+		if err := rows.Scan(&handoff.TaskID, &handoff.Version, &handoff.WorkspaceID, &path, &digest); err != nil {
 			return nil, false, err
 		}
 		if err := validateCoordinatorIdentifier("task", handoff.TaskID); err != nil || handoff.Version < 1 {

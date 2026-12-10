@@ -28,6 +28,36 @@ func ArchiveCompletedManagedWriter(ctx context.Context, socket, workspace, profi
 	return archiveWritableWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, true)
 }
 
+// InspectQuiescentManagedWriter observes native writer custody without loading
+// or changing the thread. The caller must separately fence new work.
+func InspectQuiescentManagedWriter(ctx context.Context, socket, workspace, profile, threadID string) (Inspection, error) {
+	if err := validateWritablePaths(socket, workspace, profile); err != nil {
+		return Inspection{}, err
+	}
+	if !validTurnIdentifier(threadID) {
+		return Inspection{}, errors.New("managed writer inspection requires an exact native thread UUID")
+	}
+	if err := ValidateControlSocket(socket); err != nil {
+		return Inspection{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, inspectLimit)
+	defer cancel()
+	conn, err := dialControlSocket(ctx, socket)
+	if err != nil {
+		return Inspection{State: Unknown, Reason: "control_socket_upgrade_unavailable"}, nil
+	}
+	defer conn.CloseNow()
+	client := newSocketRPC(ctx, conn)
+	home, err := client.initializeWithExperimental(true)
+	if err != nil || !cleanLocalPath(home) || !sameLocalPath(filepath.Clean(home), profile) {
+		return Inspection{State: Unknown, Reason: "workspace_write_profile_unconfirmed"}, nil
+	}
+	if reason := checkMXCWorkspace(client, workspace); reason != "" {
+		return Inspection{State: Unknown, Reason: reason}, nil
+	}
+	return inspectQuietManagedWriter(client, workspace, threadID), nil
+}
+
 func archiveWritableWorkerAtSocket(ctx context.Context, socket, workspace, profile, threadID string,
 	reserve func(bool) (bool, error), completed bool,
 ) (Inspection, error) {
@@ -70,34 +100,14 @@ func archiveWritableWorker(client *rpcClient, workspace, profile, threadID strin
 		return Inspection{State: Unknown, Reason: "archived_worker_listing_unconfirmed"}, nil
 	}
 	if !archived {
-		before := inspectThread(client, workspace, threadID)
+		var before Inspection
+		if completed {
+			before = inspectQuietManagedWriter(client, workspace, threadID)
+		} else {
+			before = inspectIdleWriterWithHistory(client, workspace, threadID, false)
+		}
 		if before.State != Observed {
 			return before, nil
-		}
-		if before.Thread.Ephemeral || (before.Thread.Status != "idle" && before.Thread.Status != "notLoaded") ||
-			(before.Goal != nil && before.Goal.Status != "paused") {
-			before.State, before.Reason = Mismatch, "archive_requires_idle_persistent_worker_with_paused_or_absent_goal"
-			return before, nil
-		}
-		if checked := confirmArchiveTurnHistory(client, before, threadID, completed); checked.State != Observed {
-			return checked, nil
-		}
-	}
-	if completed && !archived {
-		if reason := outstandingArchiveActivity(client, threadID); reason != "" {
-			return Inspection{State: Unknown, Reason: reason}, nil
-		}
-		for _, key := range []string{"ancestorThreadId", "attachedToThreadId"} {
-			var related struct {
-				Data       []json.RawMessage
-				NextCursor *string
-			}
-			if err := client.call("thread/list", map[string]any{key: threadID, "archived": false, "limit": 1}, &related); err != nil || related.Data == nil {
-				return Inspection{State: Unknown, Reason: "native_archive_related_threads_unconfirmed"}, nil
-			}
-			if len(related.Data) != 0 || related.NextCursor != nil {
-				return Inspection{State: Mismatch, Reason: "native_archive_related_threads_outstanding"}, nil
-			}
 		}
 	}
 	fresh, err := reserve(archived)
@@ -122,6 +132,45 @@ func archiveWritableWorker(client *rpcClient, workspace, profile, threadID strin
 		return Inspection{State: Unknown, Reason: "archive_readback_unconfirmed", Thread: after.Thread}, nil
 	}
 	return confirmArchiveTurnHistory(client, after, threadID, completed), nil
+}
+
+func inspectIdleWriterWithHistory(client *rpcClient, workspace, threadID string, completed bool) Inspection {
+	before := inspectThread(client, workspace, threadID)
+	if before.State != Observed {
+		return before
+	}
+	if before.Thread.Ephemeral || (before.Thread.Status != "idle" && before.Thread.Status != "notLoaded") ||
+		(before.Goal != nil && before.Goal.Status != "paused") {
+		before.State, before.Reason = Mismatch, "archive_requires_idle_persistent_worker_with_paused_or_absent_goal"
+		return before
+	}
+	return confirmArchiveTurnHistory(client, before, threadID, completed)
+}
+
+func inspectQuietManagedWriter(client *rpcClient, workspace, threadID string) Inspection {
+	before := inspectIdleWriterWithHistory(client, workspace, threadID, true)
+	if before.State != Observed {
+		return before
+	}
+	if reason := outstandingArchiveActivity(client, threadID); reason != "" {
+		return Inspection{State: Unknown, Reason: reason}
+	}
+	for _, key := range []string{"ancestorThreadId", "attachedToThreadId"} {
+		var related struct {
+			Data       []json.RawMessage
+			NextCursor *string
+		}
+		if err := client.call("thread/list", map[string]any{key: threadID, "archived": false, "limit": 1}, &related); err != nil || related.Data == nil {
+			return Inspection{State: Unknown, Reason: "native_archive_related_threads_unconfirmed"}
+		}
+		if len(related.Data) != 0 || related.NextCursor != nil {
+			return Inspection{State: Mismatch, Reason: "native_archive_related_threads_outstanding"}
+		}
+	}
+	if after := inspectIdleWriterWithHistory(client, workspace, threadID, true); after.State != Observed || *after.Turn != *before.Turn {
+		return Inspection{State: Unknown, Reason: "managed_writer_changed_during_quiescence_readback"}
+	}
+	return before
 }
 
 func confirmArchiveTurnHistory(client *rpcClient, result Inspection, threadID string, completed bool) Inspection {
