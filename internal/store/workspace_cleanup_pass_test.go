@@ -47,6 +47,22 @@ func TestPreservedCleanupPassPinsTargetsAndPagesPastFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.reopen(t)
+	for i := range 9 {
+		if _, err := f.db.db.Exec(`INSERT INTO workspace_cleanup_passes SELECT project_id,mission_id,coordinator_session_id,grant_version,
+			?,item_limit,after_workspace_id,json_object('bad',json_extract(items,'$[0]')),truncated
+			FROM workspace_cleanup_passes WHERE request_id='second'`, fmt.Sprintf("corrupt-%d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := f.db.db.Exec(`INSERT INTO workspace_cleanup_passes SELECT project_id,mission_id,coordinator_session_id,grant_version,
+		'oversized',item_limit,after_workspace_id,items||char(0)||hex(zeroblob(4096)),truncated
+		FROM workspace_cleanup_passes WHERE request_id='second'`); err != nil {
+		t.Fatal(err)
+	}
+	if requests, more, err := f.db.CoordinatorUnsettledWorkspaceCleanupPasses(grant); err != nil || more || len(requests) != 1 ||
+		requests[0] != (UnsettledWorkspaceCleanupPass{RequestID: "second", Limit: 1, After: first[0].ID}) {
+		t.Fatalf("reopen did not recover exact unsettled cleanup arguments: %+v, %t, %v", requests, more, err)
+	}
 	if replay, more, err := f.db.ReservePreservedCleanupPass(grant, "first", 1, ""); err != nil || !more || len(replay) != 1 || replay[0] != first[0] {
 		t.Fatalf("replayed pass selected another workspace: %+v, %t, %v", replay, more, err)
 	}
@@ -60,6 +76,12 @@ func TestPreservedCleanupPassPinsTargetsAndPagesPastFailures(t *testing.T) {
 		t.Fatal("cleanup pass accepted malformed persisted cursor data")
 	}
 	replacement := issueNativeWorkerFixture(t, f.db, grant)
+	if _, _, err := f.db.CoordinatorUnsettledWorkspaceCleanupPasses(grant); err == nil {
+		t.Fatal("displaced grant read unsettled cleanup requests")
+	}
+	if requests, more, err := f.db.CoordinatorUnsettledWorkspaceCleanupPasses(replacement); err != nil || more || len(requests) != 0 {
+		t.Fatalf("replacement read prior grant's replay arguments: %+v, %t, %v", requests, more, err)
+	}
 	if _, _, err := f.db.ReservePreservedCleanupPass(grant, "first", 1, ""); err == nil {
 		t.Fatal("displaced grant replayed a cleanup pass")
 	}

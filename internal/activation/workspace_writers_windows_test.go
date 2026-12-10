@@ -387,13 +387,16 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 		State    string `json:"state"`
 		Attempts int    `json:"cleanup_attempts"`
 	}
-	runCleanupPass := func(request string) []cleanupPassItem {
+	readCleanupPass := func(args store.UnsettledWorkspaceCleanupPass) []cleanupPassItem {
 		t.Helper()
 		var result struct{ Workspaces []cleanupPassItem }
-		if err := callProductiveCoordinator(ctx, control, cleanupPass, map[string]any{"request_id": request, "limit": 4}, &result); err != nil {
+		if err := callProductiveCoordinator(ctx, control, cleanupPass, args, &result); err != nil {
 			t.Fatal(err)
 		}
 		return result.Workspaces
+	}
+	runCleanupPass := func(request string) []cleanupPassItem {
+		return readCleanupPass(store.UnsettledWorkspaceCleanupPass{RequestID: request, Limit: 4})
 	}
 	if items := runCleanupPass("before-handoff"); len(items) != 0 {
 		t.Fatalf("preserved cleanup selected a directory without a handoff: %+v", items)
@@ -666,13 +669,29 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 	if _, err := inject.Exec(`DROP TRIGGER interrupt_directory_cleanup`); err != nil {
 		t.Fatal(err)
 	}
-	if items := runCleanupPass("accepted-directory"); len(items) != 1 || items[0] != (cleanupPassItem{ID: w.ID, State: "REMOVED", Attempts: 1}) {
+	if err := control.conn.CloseNow(); err != nil {
+		t.Fatal(err)
+	}
+	control = connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
+	var readback struct {
+		Passes []store.UnsettledWorkspaceCleanupPass `json:"unsettled_workspace_cleanup_passes"`
+		Status string                                `json:"unsettled_workspace_cleanup_passes_status"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &readback); err != nil ||
+		len(readback.Passes) != 2 || readback.Passes[0] != (store.UnsettledWorkspaceCleanupPass{RequestID: "accepted-directory", Limit: 4}) {
+		t.Fatalf("reconnected coordinator did not discover unsettled cleanup: %+v, %v", readback, err)
+	}
+	if items := readCleanupPass(readback.Passes[0]); len(items) != 1 || items[0] != (cleanupPassItem{ID: w.ID, State: "REMOVED", Attempts: 1}) {
 		t.Fatalf("cleanup replay did not confirm exact directory absence: %+v", items)
+	}
+	readback.Passes = nil
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &readback); err != nil || len(readback.Passes) != 0 || readback.Status == "UNKNOWN" {
+		t.Fatalf("coordinator still reports settled cleanup: %+v, %v", readback, err)
 	}
 	if items := runCleanupPass("after-directory-removal"); len(items) != 0 {
 		t.Fatalf("cleanup pass selected an already removed directory: %+v", items)
 	}
-	t.Logf("cleanup pass recovered %s directory %s from interrupted finalization after one removal attempt", strategy, w.ID)
+	t.Logf("fresh coordinator MCP discovered and replayed cleanup for %s directory %s after interrupted finalization and one removal attempt", strategy, w.ID)
 	if stored, err := db.CoordinatorNativeReviewArtifact(grant, task.ID, id); err != nil || stored.Text != reportText || stored.DecisionState != "ACCEPTANCE_RECORDED" {
 		t.Fatalf("scratch cleanup lost the exact report: %+v, %v", stored, err)
 	}

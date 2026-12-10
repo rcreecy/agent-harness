@@ -12,6 +12,80 @@ type WorkspaceCleanupCandidate struct {
 	Version int    `json:"expected_version"`
 }
 
+type UnsettledWorkspaceCleanupPass struct {
+	RequestID string `json:"request_id"`
+	Limit     int    `json:"limit"`
+	After     string `json:"after_workspace_id,omitempty"`
+}
+
+// CoordinatorUnsettledWorkspaceCleanupPasses exposes replay inputs for the
+// current grant. Each effect still goes through the exact cleanup operation.
+func (s *Store) CoordinatorUnsettledWorkspaceCleanupPasses(grant CoordinatorGrant) ([]UnsettledWorkspaceCleanupPass, bool, error) {
+	const maximum = 8
+	if !grant.AllowWorkspaceCleanup || grant.ArtifactGitExecutable == "" {
+		return nil, false, errors.New("cleanup pass inventory requires cleanup delegation")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, false, err
+	}
+	defer tx.Rollback()
+	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+		return nil, false, err
+	}
+	rows, err := tx.Query(`SELECT p.request_id,p.item_limit,p.after_workspace_id,p.items,p.truncated FROM workspace_cleanup_passes p
+		WHERE p.project_id=? AND p.mission_id=? AND p.coordinator_session_id=? AND p.grant_version=?
+		AND length(CAST(p.request_id AS BLOB))<=256 AND length(CAST(p.after_workspace_id AS BLOB))<=256
+		AND EXISTS(SELECT 1 FROM json_each(CASE WHEN length(CAST(p.items AS BLOB))<=4096 AND json_valid(p.items) THEN p.items ELSE '[]' END) item
+			JOIN workspaces w ON w.id=json_extract(CASE WHEN item.type='object' THEN item.value ELSE '{}' END,'$.workspace_id')
+				AND w.project_id=p.project_id AND w.mission_id=p.mission_id
+			WHERE NOT EXISTS(SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=w.id)
+			AND w.state IN ('READY','CLEANUP_PENDING','CLEANUP_RETRY')
+			AND json_type(CASE WHEN item.type='object' THEN item.value ELSE '{}' END,'$.expected_version')='integer'
+			AND CASE WHEN w.state='READY' THEN w.version=CAST(item.value->>'expected_version' AS INTEGER)
+				ELSE w.version>=CAST(item.value->>'expected_version' AS INTEGER) END)
+		ORDER BY p.request_id`, grant.ProjectID, grant.MissionID, grant.SessionID, grant.Version)
+	if err != nil {
+		return nil, false, err
+	}
+	defer rows.Close()
+	var requests []UnsettledWorkspaceCleanupPass
+	for rows.Next() {
+		var request UnsettledWorkspaceCleanupPass
+		var raw string
+		var more bool
+		if err := rows.Scan(&request.RequestID, &request.Limit, &request.After, &raw, &more); err != nil {
+			return nil, false, err
+		}
+		if _, err := readWorkspaceCleanupPass(request.RequestID, request.After, request.Limit, raw, more); err != nil {
+			continue
+		}
+		if len(requests) == maximum {
+			return requests, true, nil
+		}
+		requests = append(requests, request)
+	}
+	return requests, false, rows.Err()
+}
+
+func readWorkspaceCleanupPass(request, after string, limit int, raw string, more bool) ([]WorkspaceCleanupCandidate, error) {
+	var items []WorkspaceCleanupCandidate
+	if limit < 1 || limit > 4 || validateBoundedIdentifier("cleanup request", request) != nil ||
+		(after != "" && validateBoundedIdentifier("workspace cursor", after) != nil) ||
+		len(raw) > 4096 || json.Unmarshal([]byte(raw), &items) != nil || items == nil ||
+		len(items) > limit || (more && len(items) != limit) {
+		return nil, errors.New("recorded cleanup request has invalid inputs")
+	}
+	last := after
+	for _, item := range items {
+		if validateBoundedIdentifier("workspace", item.ID) != nil || item.ID <= last || item.Version < 1 {
+			return nil, errors.New("recorded cleanup request has invalid targets")
+		}
+		last = item.ID
+	}
+	return items, nil
+}
+
 // ReservePreservedCleanupPass pins a bounded shortlist before any removal.
 // Replaying the request can only revisit its original workspaces and versions.
 func (s *Store) ReservePreservedCleanupPass(grant CoordinatorGrant, request string, limit int, after string) ([]WorkspaceCleanupCandidate, bool, error) {
@@ -37,19 +111,19 @@ func (s *Store) ReservePreservedCleanupPass(grant CoordinatorGrant, request stri
 	var priorLimit, ownerVersion int
 	var priorAfter, raw, ownerSession string
 	var more bool
-	err = tx.QueryRow(`SELECT item_limit,after_workspace_id,items,truncated,coordinator_session_id,grant_version FROM workspace_cleanup_passes
+	err = tx.QueryRow(`SELECT item_limit,after_workspace_id,CASE WHEN length(CAST(items AS BLOB))<=4096 THEN items ELSE '' END,
+		truncated,coordinator_session_id,grant_version FROM workspace_cleanup_passes
 		WHERE project_id=? AND mission_id=? AND request_id=?`, grant.ProjectID, grant.MissionID, request).
 		Scan(&priorLimit, &priorAfter, &raw, &more, &ownerSession, &ownerVersion)
 	if err == nil {
 		if ownerSession != grant.SessionID || ownerVersion != grant.Version {
 			return nil, false, errors.New("cleanup request belongs to a prior grant")
 		}
-		var items []WorkspaceCleanupCandidate
-		if priorLimit != limit || priorAfter != after || len(raw) > 4096 || json.Unmarshal([]byte(raw), &items) != nil ||
-			items == nil || len(items) > limit || (more && len(items) != limit) {
-			return nil, false, errors.New("recorded cleanup request has different or invalid inputs")
+		if priorLimit != limit || priorAfter != after {
+			return nil, false, errors.New("recorded cleanup request has different inputs")
 		}
-		return items, more, nil
+		items, err := readWorkspaceCleanupPass(request, after, limit, raw, more)
+		return items, more && err == nil, err
 	}
 	if !errors.Is(err, sql.ErrNoRows) {
 		return nil, false, err

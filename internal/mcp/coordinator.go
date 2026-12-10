@@ -908,6 +908,15 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			} else {
 				context["workspace_status"] = "NONE"
 			}
+			if grant.AllowWorkspaceCleanup && s.CleanupWorkspace != nil {
+				requests, more, err := s.Store.CoordinatorUnsettledWorkspaceCleanupPasses(grant)
+				if err != nil {
+					context["unsettled_workspace_cleanup_passes_status"] = "UNKNOWN"
+				} else if len(requests) > 0 {
+					context["unsettled_workspace_cleanup_passes"] = requests
+					context["unsettled_workspace_cleanup_passes_truncated"] = more
+				}
+			}
 			if dispatchDelegated {
 				requests, more, err := s.Store.CoordinatorUnfinishedDispatchRequests(grant)
 				if err != nil {
