@@ -1024,3 +1024,7 @@ On 2026-12-10, Codex Desktop listed `Validate agent-harness MCP connection` (`01
 Source checkpoint `9b8639a`. Installed Codex CLI reported `0.174.0-alpha.17`. Two scoped MCP reads, one matched Desktop chat lookup and read-only local checks created no trial resources or cleanup obligations. Confirm native worker approval visibility before productive dispatch. [R-153](RESEARCH.md)
 
 The delegated chat received the bounded setup request in turn `01a26091-9f17-7000-8e19-5c13cdc83318`. It completed without invoking MCP and asked for the human operator to confirm the scope directly in that chat. This is a chat-level authorization boundary. No team definitions, tasks, worktrees, native workers, or dispatches were created by that turn. Reuse the existing prompt after direct operator confirmation; it permits setup only and preserves the separate worker approval visibility check before dispatch.
+
+### Grant 2 exact verifier smoke check
+
+While the connected setup request awaits direct operator confirmation, validated the exact grant 2 recipe executable and literal inline argument against disposable files. Missing A and corrupted B failed with exit 7. Correct A and correct A+B passed. The fixture was removed. The installed client also accepted the private Unix endpoint and exact-session resume syntax in help mode. It has not yet attached to a writer because the grant 2 chat has not created one. The trial still has one registered repository checkout.
