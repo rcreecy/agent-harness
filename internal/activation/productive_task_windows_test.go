@@ -405,6 +405,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		return
 	}
 	if productiveTaskWriterEnabled() {
+		if os.Getenv(productiveTaskWriter) == productiveCaptureReview {
+			checkProductiveCaptureReview(t, ctx, binding, grant, control)
+			return
+		}
 		if os.Getenv(productiveTaskWriter) == productiveReviewSuccessor {
 			checkNativeReviewContinuation(t, ctx, harness, artifactGit, binding, grant, control, artifactRevision, true)
 			return
@@ -1069,9 +1073,12 @@ func productiveTaskStoreEvidence(t *testing.T, ctx context.Context, database, pr
 }
 
 type productiveTaskItem struct {
-	Type, Server, Tool, Status, Text, Phase string
-	Content                                 []struct{ Type, Text string }
-	Changes                                 []struct{ Path string }
+	ID, Type, Server, Tool, Status, Text, Phase string
+	Command, Cwd                                string
+	AggregatedOutput                            string
+	ExitCode                                    *int
+	Content                                     []struct{ Type, Text string }
+	Changes                                     []struct{ Path string }
 }
 
 type productiveTaskTurn struct {
@@ -1111,6 +1118,11 @@ type productiveTaskObserver struct {
 	discovery          string
 	approval           *productiveTaskApproval
 	writerArtifact     string
+	reviewArtifact     string
+	reviewBytes        string
+	reviewReads        int
+	reviewReadID       string
+	reviewReadOutput   string
 	budgetOnly         bool
 	fileChanges        int
 }
@@ -1325,9 +1337,9 @@ func (o *productiveTaskObserver) receive(ctx context.Context) (productiveTaskRPC
 		return frame, o.observeProductiveApproval(frame)
 	}
 	switch frame.Method {
-	case "thread/status/changed", "turn/started", "turn/completed", "item/started", "item/completed", "thread/tokenUsage/updated", "serverRequest/resolved":
+	case "thread/status/changed", "turn/started", "turn/completed", "item/started", "item/completed", "item/commandExecution/outputDelta", "thread/tokenUsage/updated", "serverRequest/resolved":
 	case "item/autoApprovalReview/started", "item/autoApprovalReview/completed":
-		if o.approval != nil || o.writerArtifact != "" || o.budgetOnly {
+		if o.approval != nil || o.writerArtifact != "" || o.reviewArtifact != "" || o.budgetOnly {
 			return frame, errors.New("native trial observed unexpected automatic approval activity")
 		}
 		return frame, nil
@@ -1336,6 +1348,7 @@ func (o *productiveTaskObserver) receive(ctx context.Context) (productiveTaskRPC
 	}
 	var event struct {
 		ThreadID, TurnID string
+		ItemID, Delta    string
 		RequestID        json.RawMessage
 		Turn             productiveTaskTurn
 		Item             productiveTaskItem
@@ -1380,7 +1393,37 @@ func (o *productiveTaskObserver) receive(ctx context.Context) (productiveTaskRPC
 			return frame, errors.New("native observer saw an additional turn completion")
 		}
 		o.completed = event.Turn
+	case "item/commandExecution/outputDelta":
+		if o.reviewArtifact != "" {
+			if o.reviewReadID == "" || o.reviewReadID != event.ItemID || len(o.reviewReadOutput)+len(event.Delta) > 4096 {
+				return frame, errors.New("native reviewer read output scope or size was unconfirmed")
+			}
+			o.reviewReadOutput += event.Delta
+		}
 	case "item/started", "item/completed":
+		if o.reviewArtifact != "" && event.Item.Type == "commandExecution" {
+			if !samePath(event.Item.Cwd, filepath.Dir(o.reviewArtifact)) || !exactFixtureReadCommand(event.Item.Command, filepath.Base(o.reviewArtifact)) || o.reviewReads != 0 {
+				return frame, errors.New("native reviewer did not use the exact fixture read")
+			}
+			if frame.Method == "item/started" {
+				if event.Item.ID == "" || o.reviewReadID != "" {
+					return frame, errors.New("native reviewer started an additional or unbound read")
+				}
+				o.reviewReadID = event.Item.ID
+				return frame, nil
+			}
+			output := event.Item.AggregatedOutput
+			if output == "" {
+				output = o.reviewReadOutput
+			}
+			if o.reviewReadID == "" || o.reviewReadID != event.Item.ID || event.Item.Status != "completed" || event.Item.ExitCode == nil || *event.Item.ExitCode != 0 ||
+				!matchesFixtureReadOutput(output, o.reviewBytes) {
+				return frame, fmt.Errorf("native review read did not confirm the fixture line: status=%q exit-zero=%t output-bytes=%d", event.Item.Status,
+					event.Item.ExitCode != nil && *event.Item.ExitCode == 0, len(output))
+			}
+			o.reviewReads++
+			return frame, nil
+		}
 		if o.budgetOnly && event.Item.Type != "userMessage" && event.Item.Type != "agentMessage" && event.Item.Type != "reasoning" {
 			return frame, errors.New("native budget trial observed an unexpected execution item")
 		}
