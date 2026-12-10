@@ -85,6 +85,12 @@ func TestWorkspaceGitPreservedEndurance(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(w.Directory, path), []byte(text), 0600); err != nil {
 			t.Fatal(err)
 		}
+		var workerRevision string
+		if n%2 == 0 {
+			fixtureGitRun(t, f.git, w.Directory, "add", "--", path)
+			fixtureGitRun(t, f.git, w.Directory, "-c", "user.name=Worker", "-c", "user.email=worker@example.invalid", "commit", "-m", request)
+			workerRevision = fixtureGitRun(t, f.git, w.Directory, "rev-parse", "HEAD")
+		}
 		var output bytes.Buffer
 		if err := runArtifactCandidate([]string{"--project-root", f.repo, "--git", f.git, "--task", task.ID,
 			"--workspace", w.ID, "--base", f.base, "--expected-version", fmt.Sprint(target.Version), "--confirm"}, &output); err != nil {
@@ -94,6 +100,9 @@ func TestWorkspaceGitPreservedEndurance(t *testing.T) {
 		if err := json.Unmarshal(output.Bytes(), &capture); err != nil || capture.State != "PRESERVED" ||
 			capture.WorkspaceID != w.ID || capture.AssignmentID != assignment.ID || capture.SHA256 != digest {
 			t.Fatalf("cycle %d capture: %s, %v", n, output.Bytes(), err)
+		}
+		if workerRevision != "" && capture.Revision != workerRevision {
+			t.Fatalf("cycle %d replaced the detached commit: %+v", n, capture)
 		}
 		git := committedArtifactGit{executable: f.git, root: f.repo}
 		observation, err := git.verifyArtifactCandidate(target, f.base, capture.Revision)
