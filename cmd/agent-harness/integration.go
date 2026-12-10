@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"regexp"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -33,7 +34,16 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 	pass := f.Bool("pass", false, "record a passing combined check")
 	fail := f.Bool("fail", false, "record a failing combined check")
 	confirm := f.Bool("confirm", false, "authorize candidate creation or attest independent verification")
+	verifyCodex := f.String("codex", "", "approved direct Codex executable for isolated MXC verification")
+	recipeExe := f.String("recipe-exe", "", "approved absolute local verification executable")
+	recipeSHA := f.String("recipe-exe-sha256", "", "expected exact SHA-256 of the approved executable")
+	var recipeArgs repeatedStrings
+	f.Var(&recipeArgs, "recipe-arg", "one literal operator-approved argument, repeat in order")
+	checkTimeout := f.Duration("timeout", 15*time.Second, "bounded native verification time limit")
+	checkFailure := f.Int("failure-exit-code", 1, "recipe exit code meaning a completed failing check")
+	snapshotParent := f.String("snapshot-root", "", "approved direct disposable verification parent outside the project")
 	custody := f.Bool("confirm-exclusive-git-custody", false, "confirm exclusive control of the repository and its linked worktrees during promotion")
+	checkCustody := f.Bool("confirm-snapshot-custody", false, "confirm exclusive Harness custody of this disposable verification parent during the check")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -64,7 +74,7 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 		}
 		record, err = prepareIntegration(db, g, store.IntegrationCandidate{ProjectID: project, MissionID: *mission, RequestID: *request,
 			TargetRef: *target, TargetRevision: *base, LeftWorkspace: *left, RightWorkspace: *right})
-	case "status", "verify", "promote", "abandon-promotion":
+	case "status", "verify", "check", "promote", "abandon-promotion":
 		if !workspaceIDPattern.MatchString(*id) {
 			return errors.New("integration requires its exact candidate UUID")
 		}
@@ -82,6 +92,15 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 				return errors.New("verification requires independent operator attestation, one outcome, evidence and the exact combined revision")
 			}
 			record, err = verifyIntegration(db, g, record, *pass, *evidence)
+		}
+		if operation == "check" {
+			if !*confirm || !*checkCustody || *pass || *fail || *evidence != "" || !artifactGitOID.MatchString(*revision) || record.Revision != *revision ||
+				!safeWorkspaceParent(binding.Manifest, *snapshotParent) {
+				return errors.New("integration check requires operator confirmation, an approved disposable parent and the exact combined revision")
+			}
+			record, err = runIntegrationCheck(db, g, record, integrationRecipe{
+				Codex: *verifyCodex, Executable: *recipeExe, ExecutableSHA256: *recipeSHA, Args: recipeArgs, Timeout: *checkTimeout, FailureExitCode: *checkFailure,
+			}, *snapshotParent)
 		}
 		if operation == "promote" {
 			if !*confirm || !*custody || *target != record.TargetRef || *base != record.TargetRevision || *revision != record.Revision ||
@@ -103,7 +122,7 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 	if err != nil {
 		return err
 	}
-	if operation == "status" {
+	if operation == "status" || operation == "check" {
 		freshness := "UNOBSERVED"
 		if *git != "" {
 			freshness = "UNKNOWN"
@@ -123,10 +142,19 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 				}
 			}
 		}
+		check, found, err := db.IntegrationCheckEvidence(record)
+		if err != nil {
+			return err
+		}
+		var observed *store.IntegrationCheckEvidence
+		if found {
+			observed = &check
+		}
 		_, err = fmt.Fprintln(output, store.Marshal(struct {
 			store.IntegrationCandidate
-			TargetFreshness string `json:"target_freshness"`
-		}{record, freshness}))
+			TargetFreshness string                          `json:"target_freshness"`
+			ObservedCheck   *store.IntegrationCheckEvidence `json:"observed_check,omitempty"`
+		}{record, freshness, observed}))
 		return err
 	}
 	_, err = fmt.Fprintln(output, store.Marshal(record))

@@ -38,6 +38,17 @@ type IntegrationCandidate struct {
 	Evidence       string `json:"evidence,omitempty"`
 }
 
+type IntegrationCheckEvidence struct {
+	ID               string `json:"id"`
+	CandidateID      string `json:"candidate_id"`
+	Revision         string `json:"candidate_revision"`
+	RecipeSHA256     string `json:"recipe_sha256"`
+	ExecutableSHA256 string `json:"executable_sha256"`
+	ExitCode         int    `json:"exit_code"`
+	DurationMs       int64  `json:"duration_ms"`
+	RecordedAt       string `json:"recorded_at"`
+}
+
 func (c IntegrationCandidate) Ref() string { return "refs/agent-harness/integration/" + c.ID }
 
 const integrationColumns = `id,project_id,mission_id,request_id,target_ref,target_revision,left_workspace,right_workspace,
@@ -130,21 +141,55 @@ func (s *Store) reserveIntegrationCandidate(c IntegrationCandidate, grant *Coord
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return IntegrationCandidate{}, errors.New("integration requires two exact preserved candidates in its mission")
 	}
-	if err := recordIntegrationEvent(tx, c, grant); err != nil {
+	if err := recordIntegrationEvent(tx, c, grant, nil); err != nil {
 		return IntegrationCandidate{}, err
 	}
 	return c, tx.Commit()
 }
 
 func (s *Store) TransitionIntegrationCandidate(c IntegrationCandidate, state, evidence string) (IntegrationCandidate, error) {
-	return s.transitionIntegrationCandidate(c, state, evidence, nil)
+	return s.transitionIntegrationCandidate(c, state, evidence, nil, nil)
 }
 
 func (s *Store) ConfirmCoordinatorIntegrationCandidate(grant CoordinatorGrant, c IntegrationCandidate) (IntegrationCandidate, error) {
-	return s.transitionIntegrationCandidate(c, "READY", "", &grant)
+	return s.transitionIntegrationCandidate(c, "READY", "", &grant, nil)
 }
 
-func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, evidence string, grant *CoordinatorGrant) (IntegrationCandidate, error) {
+func (s *Store) RecordIntegrationCheck(c IntegrationCandidate, state string, check IntegrationCheckEvidence) (IntegrationCandidate, error) {
+	if c.State != "READY" || (state != "VERIFIED" && state != "REJECTED" && state != "STALE") ||
+		(state == "REJECTED") != (check.ExitCode != 0) || !validObservationDigest(check.RecipeSHA256) ||
+		!validObservationDigest(check.ExecutableSHA256) || check.DurationMs < 0 || check.DurationMs > 75000 {
+		return IntegrationCandidate{}, errors.New("invalid observed integration check")
+	}
+	check.ID, check.CandidateID, check.Revision = core.NewID(), c.ID, c.Revision
+	check.RecordedAt = time.Now().UTC().Format(time.RFC3339Nano)
+	return s.transitionIntegrationCandidate(c, state, check.ID, nil, &check)
+}
+
+func validObservationDigest(value string) bool {
+	return len(value) == 64 && strings.IndexFunc(value, func(r rune) bool {
+		return !strings.ContainsRune("0123456789abcdef", r)
+	}) < 0
+}
+
+func (s *Store) IntegrationCheckEvidence(c IntegrationCandidate) (IntegrationCheckEvidence, bool, error) {
+	var check IntegrationCheckEvidence
+	var exists bool
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='integration_check_evidence')`).Scan(&exists)
+	if err != nil || !exists {
+		return check, false, err
+	}
+	err = s.db.QueryRow(`SELECT e.id,e.candidate_id,e.candidate_revision,e.recipe_sha256,e.executable_sha256,e.exit_code,e.duration_ms,e.recorded_at
+		FROM integration_check_evidence e JOIN integration_candidates c ON c.id=e.candidate_id
+		WHERE c.project_id=? AND c.mission_id=? AND c.id=? AND e.candidate_revision=?`, c.ProjectID, c.MissionID, c.ID, c.Revision).
+		Scan(&check.ID, &check.CandidateID, &check.Revision, &check.RecipeSHA256, &check.ExecutableSHA256, &check.ExitCode, &check.DurationMs, &check.RecordedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return check, false, nil
+	}
+	return check, err == nil, err
+}
+
+func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, evidence string, grant *CoordinatorGrant, check *IntegrationCheckEvidence) (IntegrationCandidate, error) {
 	switch {
 	case c.State == "PENDING" && state == "READY" && evidence == "":
 	case c.State == "READY" && (state == "VERIFIED" || state == "REJECTED" || state == "STALE"):
@@ -179,8 +224,15 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 	if count, err := result.RowsAffected(); err != nil || count != 1 {
 		return IntegrationCandidate{}, errors.New("integration candidate changed before disposition")
 	}
+	if check != nil {
+		if _, err := tx.Exec(`INSERT INTO integration_check_evidence(candidate_id,id,candidate_revision,recipe_sha256,executable_sha256,exit_code,duration_ms,recorded_at)
+			VALUES(?,?,?,?,?,?,?,?)`, check.CandidateID, check.ID, check.Revision, check.RecipeSHA256, check.ExecutableSHA256,
+			check.ExitCode, check.DurationMs, check.RecordedAt); err != nil {
+			return IntegrationCandidate{}, err
+		}
+	}
 	c.State, c.Evidence = state, evidence
-	if err := recordIntegrationEvent(tx, c, grant); err != nil {
+	if err := recordIntegrationEvent(tx, c, grant, check); err != nil {
 		return IntegrationCandidate{}, err
 	}
 	return c, tx.Commit()
@@ -257,7 +309,7 @@ func (s *Store) CoordinatorIntegrationInputs(grant CoordinatorGrant, repository,
 	return inputs, false, rows.Err()
 }
 
-func recordIntegrationEvent(tx *sql.Tx, c IntegrationCandidate, grant *CoordinatorGrant) error {
+func recordIntegrationEvent(tx *sql.Tx, c IntegrationCandidate, grant *CoordinatorGrant, check *IntegrationCheckEvidence) error {
 	payload := map[string]any{
 		"project_id": c.ProjectID, "candidate_id": c.ID, "target_revision": c.TargetRevision,
 		"candidate_revision": c.Revision, "state": c.State, "evidence": c.Evidence, "authority_source": "operator_cli",
@@ -266,6 +318,10 @@ func recordIntegrationEvent(tx *sql.Tx, c IntegrationCandidate, grant *Coordinat
 		payload["authority_source"] = "operator_delegated_workspace"
 		payload["grant_version"] = grant.Version
 		payload["coordinator_session_id"] = grant.SessionID
+	}
+	if check != nil {
+		payload["assurance"] = "OBSERVED"
+		payload["recipe_sha256"] = check.RecipeSHA256
 	}
 	return insertMissionEvent(tx, c.MissionID, "INTEGRATION_"+c.State, payload)
 }
