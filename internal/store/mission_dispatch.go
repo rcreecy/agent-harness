@@ -31,6 +31,8 @@ func (s *Store) CoordinatorUnfinishedDispatchRequests(grant CoordinatorGrant) ([
 		SELECT l.request_id,i.created_at,CASE WHEN length(CAST(i.response AS BLOB))<=16384 AND json_valid(i.response) THEN i.response END AS response
 		FROM mission_dispatch_links l JOIN idempotency i ON i.scope='mission_continue/'||l.mission_id AND i.request_id=l.request_id
 		WHERE l.mission_id=?1 AND i.payload_hash=?2 AND length(CAST(l.request_id AS BLOB)) BETWEEN 1 AND 256
+		AND NOT EXISTS(SELECT 1 FROM mission_dispatch_batches b WHERE b.mission_id=l.mission_id
+			AND l.request_id GLOB ('capacity-slot/'||b.nonce||'/[1-4]'))
 	)
 	SELECT request_id FROM decisions WHERE json_extract(response,'$.coordinator_session')=?3
 	AND json_extract(response,'$.project_id')=?4 AND json_extract(response,'$.mission_id')=?1

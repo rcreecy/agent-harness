@@ -2,6 +2,7 @@ package activation
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -90,14 +91,43 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 	if err != nil || fence {
 		t.Fatal("worktree writers entered the primary checkout fence")
 	}
+	args := map[string]any{"request_id": "fill-worktree-capacity", "limit": 2}
+	injector, err := sql.Open("sqlite", binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer injector.Close()
+	if _, err := injector.Exec(`CREATE TRIGGER fixture_lose_capacity_response BEFORE UPDATE OF results ON mission_dispatch_batches
+		WHEN OLD.request_id='fill-worktree-capacity' AND OLD.results='[]'
+		BEGIN SELECT RAISE(ABORT,'fixture interrupts batch bookkeeping'); END`); err != nil {
+		t.Fatal(err)
+	}
+	var batch store.MissionDispatchBatch
+	if err := callProductiveCoordinator(ctx, control, "coordinator_fill_capacity", args, &batch); err == nil {
+		t.Fatal("capacity call ignored interrupted batch bookkeeping")
+	}
+	capacity, err := db.ProjectSnapshot(grant.ProjectID)
+	if err != nil || capacity.AssignmentCapacity["live_assignments"] != 1 || capacity.NativeDelivery.States["SUBMITTED_UNKNOWN"] != 1 {
+		t.Fatalf("interrupted batch did not retain exactly one native queue: %+v, %v", capacity.NativeDelivery, err)
+	}
+	if _, err := injector.Exec(`DROP TRIGGER fixture_lose_capacity_response`); err != nil {
+		t.Fatal(err)
+	}
+	var inventory struct {
+		Requests []store.UnfinishedCapacityRequest `json:"unfinished_capacity_requests"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &inventory); err != nil ||
+		len(inventory.Requests) != 1 || inventory.Requests[0].RequestID != "fill-worktree-capacity" || inventory.Requests[0].Limit != 2 {
+		t.Fatalf("interrupted capacity batch is not discoverable: %+v, %v", inventory, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_fill_capacity", args, &batch); err != nil ||
+		len(batch.Results) != len(lanes) || batch.StopReason != "LIMIT_REACHED" {
+		t.Fatalf("bounded fill did not submit both lanes: %+v, %v", batch, err)
+	}
 	var queues []string
 	seen := map[string]bool{}
 	for i, current := range lanes {
-		var result map[string]any
-		if err := callProductiveCoordinator(ctx, control, "coordinator_reconcile", map[string]string{"request_id": fmt.Sprintf("worktree-dispatch-%d", i)}, &result); err != nil {
-			t.Fatal(err)
-		}
-		_, _, queue := productiveTaskDispatch(t, result, current.task.ID, current.writer.NativeSessionID)
+		_, _, queue := productiveTaskDispatch(t, batch.Results[i], current.task.ID, current.writer.NativeSessionID)
 		if seen[current.task.ID] {
 			t.Fatal("workspace task was dispatched twice")
 		}
@@ -109,4 +139,19 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 	if queues[0] == queues[1] {
 		t.Fatal("independent writers shared a queue acknowledgement")
 	}
+	capacity, err = db.ProjectSnapshot(grant.ProjectID)
+	if err != nil || capacity.AssignmentCapacity["live_assignments"] != 2 || capacity.NativeDelivery.States["SUBMITTED_UNKNOWN"] != 2 {
+		t.Fatalf("capacity recovery duplicated or lost a dispatch: %+v, %v", capacity.NativeDelivery, err)
+	}
+	var replay store.MissionDispatchBatch
+	if err := callProductiveCoordinator(ctx, control, "coordinator_fill_capacity", args, &replay); err != nil ||
+		store.Marshal(replay) != store.Marshal(batch) {
+		t.Fatalf("capacity replay changed its slot outcomes: %+v, %v", replay, err)
+	}
+	var wait store.MissionDispatchBatch
+	if err := callProductiveCoordinator(ctx, control, "coordinator_fill_capacity", map[string]any{"request_id": "capacity-full", "limit": 2}, &wait); err != nil ||
+		len(wait.Results) != 1 || wait.StopReason != "MISSION_DECISION" {
+		t.Fatalf("fresh request did not stop at occupied capacity: %+v, %v", wait, err)
+	}
+	t.Log("capacity recovery retained the first native receipt after a batch bookkeeping failure, filled one remaining slot and stopped a fresh request at capacity")
 }

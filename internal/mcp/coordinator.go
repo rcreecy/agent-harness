@@ -84,6 +84,13 @@ func (s *Server) coordinatorTools() []interface{} {
 	// Native clients can keep the startup tool catalog for a whole chat.
 	// Advertise its delegated planning vocabulary before initialization. Each
 	// operation still checks the current mission in its write transaction.
+	if s.Coordinator.WorkspaceWriters && s.FillCapacity != nil {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_fill_capacity",
+			"description": "Fill available capacity with a bounded number of independent native dispatches. Repeat the original request ID and limit after interruption. Linked attempts are never resent.",
+			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "limit": "integer"}, "request_id", "limit"),
+		})
+	}
 	if !mission.InitializationPending && !mission.MutationsAvailable {
 		return available
 	}
@@ -284,6 +291,15 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 				} else if len(requests) > 0 {
 					context["unfinished_dispatch_requests"] = requests
 					context["unfinished_dispatch_truncated"] = more
+				}
+			}
+			if grant.WorkspaceWriters && s.FillCapacity != nil {
+				requests, more, err := s.Store.CoordinatorUnfinishedCapacityRequests(grant)
+				if err != nil {
+					context["unfinished_capacity_status"] = "UNKNOWN"
+				} else if len(requests) > 0 {
+					context["unfinished_capacity_requests"] = requests
+					context["unfinished_capacity_truncated"] = more
 				}
 			}
 			if artifactVerificationDelegated {
@@ -577,6 +593,22 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			break
 		}
 		outcome, err := s.VerifyArtifact(args.TaskID, args.ExpectedVersion, args.Revision)
+		if err != nil {
+			return nil, err
+		}
+		result = outcome
+	case "coordinator_fill_capacity":
+		if !grant.WorkspaceWriters || s.FillCapacity == nil {
+			return nil, errors.New("capacity fill is unavailable on this coordinator connection")
+		}
+		var args struct {
+			RequestID string `json:"request_id"`
+			Limit     int    `json:"limit"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.RequestID == "" || args.Limit < 1 || args.Limit > grant.MaxConcurrency {
+			return nil, errors.New("capacity fill requires a request ID and limit within delegation")
+		}
+		outcome, err := s.FillCapacity(args.RequestID, args.Limit)
 		if err != nil {
 			return nil, err
 		}

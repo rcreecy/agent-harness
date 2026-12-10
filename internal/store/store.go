@@ -829,6 +829,12 @@ CREATE TABLE IF NOT EXISTS workspace_native_writers (
   task_id TEXT NOT NULL REFERENCES tasks(id), requested_version INTEGER NOT NULL, task_version INTEGER NOT NULL,
   assignment_id TEXT UNIQUE REFERENCES assignments(id)
 );
+CREATE TABLE IF NOT EXISTS mission_dispatch_batches (
+  project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), request_id TEXT NOT NULL,
+  coordinator_session_id TEXT NOT NULL, grant_version INTEGER NOT NULL, nonce TEXT NOT NULL UNIQUE,
+  slot_limit INTEGER NOT NULL, results TEXT NOT NULL, stop_reason TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL, PRIMARY KEY(project_id,mission_id,request_id)
+);
 CREATE TABLE IF NOT EXISTS writable_worker_fences (project_id TEXT PRIMARY KEY, reservation_id TEXT NOT NULL UNIQUE REFERENCES native_worker_provisions(id));
 CREATE TABLE IF NOT EXISTS writable_worker_retirements (reservation_id TEXT PRIMARY KEY REFERENCES native_worker_provisions(id), requested_at TEXT NOT NULL, finished_at TEXT);
 CREATE TABLE IF NOT EXISTS worker_dispatch_holds (reservation_id TEXT PRIMARY KEY NOT NULL REFERENCES native_worker_provisions(id), held INTEGER NOT NULL CHECK(held IN (0,1)), version INTEGER NOT NULL CHECK(version>0), updated_at TEXT NOT NULL);

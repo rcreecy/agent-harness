@@ -23,6 +23,7 @@ type Server struct {
 	Project                       string
 	Coordinator                   *store.CoordinatorGrant
 	DispatchMission               func(requestID string) (map[string]any, error)
+	FillCapacity                  func(requestID string, limit int) (store.MissionDispatchBatch, error)
 	RetryDirective                func(outboxID, requestID string) (map[string]any, error)
 	VerifyArtifact                func(taskID string, version int, revision string) (map[string]any, error)
 	VerifyArtifactForContinuation func(taskID string, version int, revision string) (map[string]any, error)
@@ -185,7 +186,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		}{Name: name, Arguments: arguments}
 		switch p.Name {
 		case "coordinator_context", "coordinator_initialize", "coordinator_amend_objective", "coordinator_task_admit", "coordinator_set_concurrency",
-			"coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock", "coordinator_reconcile", "coordinator_provision_reviewer", "coordinator_provision_implementation",
+			"coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock", "coordinator_reconcile", "coordinator_fill_capacity", "coordinator_provision_reviewer", "coordinator_provision_implementation",
 			"coordinator_workstreams", "coordinator_workstream_create", "coordinator_worker_status", "coordinator_retry_prelaunch", "coordinator_provision_workspace_writer",
 			"coordinator_worker_dispatch_hold", "coordinator_set_worker_dispatch_hold", "coordinator_verify_artifact", "coordinator_verify_and_continue", "coordinator_set_mission_paused",
 			"coordinator_retire_reviewer", "coordinator_interrupt_reviewer", "coordinator_interrupt_writer", "coordinator_retire_unused_writer":
@@ -225,11 +226,14 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		taskID, _ := p.Arguments["task_id"].(string)
 		sessionID, _ := p.Arguments["session_id"].(string)
 		if p.Name == "mission_continue" {
+			requestID, _ := p.Arguments["request_id"].(string)
+			missionID, _ := p.Arguments["mission_id"].(string)
+			if owned, err := s.Store.OwnsDispatchBatchSlot(project, missionID, requestID); err != nil || owned {
+				return nil, errors.New("capacity slot IDs are reserved to the owning batch")
+			}
 			if project != s.Project {
 				return nil, errors.New("project_id must match the configured project")
 			}
-			missionID, _ := p.Arguments["mission_id"].(string)
-			requestID, _ := p.Arguments["request_id"].(string)
 			if err := s.Store.RequireEnrolledRole(project, sessionID, core.RoleCoordinator); err != nil {
 				return nil, err
 			}

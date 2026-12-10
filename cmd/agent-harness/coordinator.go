@@ -245,6 +245,11 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			return activation.ContinueDelegatedMission(current.Manifest, grant, requestID)
 		}
 	}
+	if grant.CodexExecutable != "" && grant.WorkspaceWriters {
+		server.FillCapacity = func(requestID string, limit int) (store.MissionDispatchBatch, error) {
+			return activation.FillDelegatedCapacity(binding, grant, requestID, limit)
+		}
+	}
 	if grant.NativeSocket != "" {
 		if grant.WritableCodexProfile != "" && !grant.WorkspaceWriters {
 			server.RetireUnusedWriter = func(reservationID string) (any, error) {

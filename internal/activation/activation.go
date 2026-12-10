@@ -1232,7 +1232,7 @@ func dispatchCoordinator(db *store.Store, m Manifest) (string, error) {
 // decision selects a READY successor, performs one bounded native dispatch.
 // Unknown delivery is returned to the operator; it is never retried here.
 func ContinueMission(m Manifest, missionID, requestID, codexPath string, confirm bool) (map[string]any, error) {
-	return continueMission(m, missionID, requestID, codexPath, confirm, nil, nativequeue.Queue)
+	return continueMission(m, missionID, requestID, codexPath, confirm, nil, nativequeue.Queue, false)
 }
 
 func ContinueDelegatedMission(m Manifest, grant store.CoordinatorGrant, requestID string) (map[string]any, error) {
@@ -1242,18 +1242,22 @@ func ContinueDelegatedMission(m Manifest, grant store.CoordinatorGrant, requestI
 			return nativequeue.QueueAtSocket(ctx, codexPath, thread, message, grant.NativeSocket)
 		}
 	}
-	return continueDelegatedMission(m, grant, requestID, queue)
+	return continueDelegatedMissionWithSlot(m, grant, requestID, queue, false)
 }
 
 func continueDelegatedMission(m Manifest, grant store.CoordinatorGrant, requestID string, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
+	return continueDelegatedMissionWithSlot(m, grant, requestID, queue, false)
+}
+
+func continueDelegatedMissionWithSlot(m Manifest, grant store.CoordinatorGrant, requestID string, queue func(context.Context, string, string, string) (nativequeue.Result, error), batchSlot bool) (map[string]any, error) {
 	if m.ProjectID != grant.ProjectID || m.CoordinatorSession != grant.SessionID ||
 		!m.CanaryVerified || !m.TaskCanaryVerified || m.NativeDelivery != "PASS" || m.Scheduler != "PASS" {
 		return nil, errors.New("delegated dispatch requires the bound coordinator and verified native activation")
 	}
-	return continueMission(m, grant.MissionID, requestID, grant.CodexExecutable, true, &grant, queue)
+	return continueMission(m, grant.MissionID, requestID, grant.CodexExecutable, true, &grant, queue, batchSlot)
 }
 
-func continueMission(m Manifest, missionID, requestID, codexPath string, confirm bool, grant *store.CoordinatorGrant, queue func(context.Context, string, string, string) (nativequeue.Result, error)) (map[string]any, error) {
+func continueMission(m Manifest, missionID, requestID, codexPath string, confirm bool, grant *store.CoordinatorGrant, queue func(context.Context, string, string, string) (nativequeue.Result, error), batchSlot bool) (map[string]any, error) {
 	if !confirm {
 		return nil, errors.New("explicit confirmation is required")
 	}
@@ -1276,7 +1280,13 @@ func continueMission(m Manifest, missionID, requestID, codexPath string, confirm
 	defer db.Close()
 	var result map[string]any
 	err = db.WithDispatchLock(func() error {
-		var err error
+		owned, err := db.OwnsDispatchBatchSlot(m.ProjectID, missionID, requestID)
+		if err != nil {
+			return err
+		}
+		if owned != batchSlot {
+			return errors.New("capacity slot IDs are reserved to the owning batch")
+		}
 		result, err = continueMissionLocked(db, m, missionID, requestID, codexPath, grant, queue)
 		return err
 	})

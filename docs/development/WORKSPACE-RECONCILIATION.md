@@ -42,3 +42,9 @@ Windows Codex 0.174.0-alpha.17 ran `go test ./internal/activation -run '^TestPro
 | `01a25daf-d0d9-7f41-8740-f75d0277e52e` | `842770bc-5a7c-4f40-a695-cd8cc5e1ff43` | `01a25daf-d6dd-79c3-a15e-9efe036c40b8` |
 
 The wrong writer could not claim the peer task, and retirement was denied while the writer obligation remained. The probe exited 0 in 7.22 seconds and removed the owned lab. It used no signed-in inference or native approvals. Queues remain unconfirmed deliveries. A separate SQLite test confirmed an unknown provision blocks just its task/worktree, while an independent peer remains eligible. It also refused primary checkout allocation and stale dispatch after grant rotation. [Trace](../../lab/codex-native-validation-20261209/workspace-writers-native-final.log)
+
+### NC-55 — Bounded native capacity recovery
+
+Windows Codex 0.174.0-alpha.17 ran the anonymous workspace-writers probe from base `9ca1e05` with the capacity changes. Harness SHA-256 `6aa85fd801f5ad60235642e11fb5526f048dcfe88b9fe60706611f00e4162827`. One capacity request of two slots received queue `01a25db7-18bd-7b61-862f-cb0aeea81809` before an injected SQLite trigger prevented recording the outer slot. The batch returned an error. A separate read confirmed one live assignment and one acknowledged queue. Coordinator context listed the unfinished batch. Repeating the same request recovered the first receipt and added just queue `01a25db7-1a41-78a1-9634-c9acec074e75` for the independent writer. Exact replay was stable and a new request stopped at the occupied capacity.
+
+The probe exited 0 in 7.14 seconds and cleaned up its disposable instance. Native dispatch and catalog checks were installed runtime operations, while activation was a fixture. It consumed no model turns or native approvals. Queue acknowledgement establishes submission, with worker delivery and productive work outstanding. [Trace](../../lab/codex-native-validation-20261209/capacity-fill-native-recovery.log)
