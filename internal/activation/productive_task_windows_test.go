@@ -40,6 +40,7 @@ const productiveTaskPreflight = "AGENT_HARNESS_PRODUCTIVE_MCP_PREFLIGHT"
 const productiveTaskApprovalTrial = "AGENT_HARNESS_PRODUCTIVE_MCP_APPROVAL_TRIAL"
 const productiveTaskConsoleHelper = "AGENT_HARNESS_PRODUCTIVE_MCP_CONSOLE_HELPER"
 const productiveTaskReadyFile = "AGENT_HARNESS_PRODUCTIVE_MCP_READY_FILE"
+const productiveTaskApprovalBoundary = "AGENT_HARNESS_PRODUCTIVE_MCP_APPROVAL_BOUNDARY"
 const productiveTaskArtifactGit = "AGENT_HARNESS_PRODUCTIVE_MCP_ARTIFACT_GIT"
 const productiveTaskRecovery = "AGENT_HARNESS_PRODUCTIVE_MCP_RECOVERY"
 const productiveTaskWriter = "AGENT_HARNESS_PRODUCTIVE_MCP_WRITER"
@@ -66,6 +67,10 @@ func TestProductiveHarnessTask(t *testing.T) {
 	approvalTrial := trialSetting != ""
 	directTrial := trialSetting == "direct"
 	writerTrial := productiveTaskWriterEnabled()
+	if mode := os.Getenv(productiveTaskApprovalBoundary); mode != "" &&
+		(mode != "1" || preflight != "" || approvalTrial || writerTrial || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) != "") {
+		t.Fatal("approval-boundary observation requires a single signed-in reviewer with no approval client")
+	}
 	if os.Getenv(snapshotReviewerPolicyProbe) != "" && (preflight != "anonymous" || os.Getenv(productiveTaskRecovery) != "workspace-writers") {
 		t.Fatal("snapshot reviewer policy probe requires the isolated anonymous managed workspace fixture")
 	}
@@ -115,6 +120,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			"TEMP="+os.TempDir(), "TMP="+os.TempDir(),
 			productiveTaskPreflight+"="+preflight,
 			productiveTaskApprovalTrial+"="+trialSetting,
+			productiveTaskApprovalBoundary+"="+os.Getenv(productiveTaskApprovalBoundary),
 			productiveTaskReadyFile+"="+os.Getenv(productiveTaskReadyFile),
 			productiveTaskArtifactGit+"="+os.Getenv(productiveTaskArtifactGit),
 			productiveTaskRecovery+"="+os.Getenv(productiveTaskRecovery),
@@ -552,6 +558,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	}
 	assignment, outbox, queuedID := productiveTaskDispatch(t, delivery, task.ID, reviewer.NativeSessionID)
 	t.Logf("observed native queue acknowledgement %s for outbox %s, awaiting actual reviewer execution", queuedID, outbox)
+	if os.Getenv(productiveTaskApprovalBoundary) == "1" {
+		observeProductiveTaskApprovalBoundary(t, ctx, db, grant, observer, assignment, outbox, queuedID)
+		return
+	}
 	approvalReadback := false
 	for observer.completed.ID == "" {
 		if _, err := observer.receive(ctx); err != nil {
@@ -565,8 +575,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if observer.started.ID != observer.completed.ID || observer.started.Status != "inProgress" || observer.completed.Status != "completed" {
 		t.Fatal("native notification sequence did not confirm a single successfully completed reviewer turn")
 	}
-	if approvalTrial && (observer.approval.resolved != len(productiveTaskCatalogTools()) || len(observer.approval.pending) != 0) {
-		t.Fatalf("reviewer trial observed %d resolved MCP approvals, expected %d", observer.approval.resolved, len(productiveTaskCatalogTools()))
+	if approvalTrial && (!observer.approval.observed["task_complete_native_handoff"] ||
+		observer.approval.resolved != len(observer.approval.observed) || len(observer.approval.pending) != 0) {
+		t.Fatalf("reviewer trial did not observe resolved handoff approval and every requested approval: observed=%v resolved=%d",
+			observer.approval.observed, observer.approval.resolved)
 	}
 	status, err := db.StatusForProject(task.ID, grant.ProjectID)
 	if err != nil || status["state"] != core.Verifying {
@@ -593,6 +605,44 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	}
 	if control != nil {
 		verifyProductiveArtifactAndDependency(t, ctx, db, binding.Database, control, grant, task.ID, dependent.ID, status, artifactRevision, artifactDigest, evidenceID)
+	}
+}
+
+func observeProductiveTaskApprovalBoundary(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
+	o *productiveTaskObserver, assignment core.Assignment, outbox, queuedID string,
+) {
+	t.Helper()
+	// Status notifications can precede the request. Wait for the actual
+	// protocol frame and never respond to a server request in this mode.
+	o.classifyApprovalBoundary = true
+	for {
+		frame, err := o.receive(ctx)
+		if !errors.Is(err, errProductiveNativeApproval) {
+			if err != nil || o.completed.ID != "" {
+				t.Fatalf("native approval boundary was not observed: %v", err)
+			}
+			continue
+		}
+		turn, tool, err := o.productiveApprovalRequest(frame)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tool != "task_complete_native_handoff" || o.toolCompletions["task_delivery_status"] != 1 ||
+			o.toolCompletions["task_complete_native_handoff"] != 0 {
+			t.Fatalf("native approval boundary did not follow one completed delivery read: requested=%s completed=%v", tool, o.toolCompletions)
+		}
+		status, err := db.StatusForProject(assignment.TaskID, grant.ProjectID)
+		assignment.Generation, _ = status["generation"].(int)
+		if err != nil || status["state"] != core.Assigned || assignment.Generation < 1 {
+			t.Fatal("native approval boundary changed assignment state")
+		}
+		receipt, err := db.HistoricalDirectiveStatus(grant.ProjectID, assignment, outbox)
+		if err != nil || receipt["state"] != "SUBMITTED_UNKNOWN" || receipt["queued_message_id"] != queuedID {
+			t.Fatal("native approval boundary changed the delivery receipt")
+		}
+		t.Logf("native user approval requested for %s on exact reviewer %s turn %s after %d delivery-status completions; no response sent and delivery remained SUBMITTED_UNKNOWN",
+			tool, o.threadID, turn, o.toolCompletions["task_delivery_status"])
+		return
 	}
 }
 
@@ -1112,22 +1162,23 @@ type productiveTaskRPCFrame struct {
 }
 
 type productiveTaskObserver struct {
-	conn               *websocket.Conn
-	request, frames    int
-	threadID, turnID   string
-	started, completed productiveTaskTurn
-	toolCompletions    map[string]int
-	usage              *productiveTaskUsage
-	discovery          string
-	approval           *productiveTaskApproval
-	writerArtifact     string
-	reviewArtifact     string
-	reviewBytes        string
-	reviewReads        int
-	reviewReadID       string
-	reviewReadOutput   string
-	budgetOnly         bool
-	fileChanges        int
+	conn                     *websocket.Conn
+	request, frames          int
+	threadID, turnID         string
+	started, completed       productiveTaskTurn
+	toolCompletions          map[string]int
+	usage                    *productiveTaskUsage
+	discovery                string
+	approval                 *productiveTaskApproval
+	writerArtifact           string
+	reviewArtifact           string
+	reviewBytes              string
+	reviewReads              int
+	reviewReadID             string
+	reviewReadOutput         string
+	budgetOnly               bool
+	fileChanges              int
+	classifyApprovalBoundary bool
 }
 
 type productiveTaskApproval struct {
@@ -1342,7 +1393,7 @@ func (o *productiveTaskObserver) receive(ctx context.Context) (productiveTaskRPC
 	switch frame.Method {
 	case "thread/status/changed", "turn/started", "turn/completed", "item/started", "item/completed", "item/commandExecution/outputDelta", "thread/tokenUsage/updated", "serverRequest/resolved":
 	case "item/autoApprovalReview/started", "item/autoApprovalReview/completed":
-		if o.approval != nil || o.writerArtifact != "" || o.reviewArtifact != "" || o.budgetOnly {
+		if o.approval != nil || o.classifyApprovalBoundary || o.writerArtifact != "" || o.reviewArtifact != "" || o.budgetOnly {
 			return frame, errors.New("native trial observed unexpected automatic approval activity")
 		}
 		return frame, nil
@@ -1362,7 +1413,7 @@ func (o *productiveTaskObserver) receive(ctx context.Context) (productiveTaskRPC
 		return frame, errors.New("native notification metadata invalid")
 	}
 	if frame.Method == "thread/status/changed" {
-		if event.ThreadID == o.threadID && len(event.Status.ActiveFlags) != 0 {
+		if !o.classifyApprovalBoundary && event.ThreadID == o.threadID && len(event.Status.ActiveFlags) != 0 {
 			return frame, o.observeProductiveApprovalWait(event.Status.ActiveFlags)
 		}
 		return frame, nil
@@ -1479,8 +1530,27 @@ func (o *productiveTaskObserver) observeProductiveApprovalWait(flags []string) e
 }
 
 func (o *productiveTaskObserver) observeProductiveApproval(frame productiveTaskRPCFrame) error {
+	turn, tool, err := o.productiveApprovalRequest(frame)
+	if err != nil {
+		return err
+	}
+	if state, err := windows.WaitForSingleObject(o.approval.terminal, 0); err != nil || state != uint32(windows.WAIT_TIMEOUT) {
+		return errors.New("native approval trial had no live official TUI to accept operator input")
+	}
+	if o.approval.observed[tool] || len(o.approval.pending) != 0 {
+		return errors.New("native approval trial observed repeated or overlapping tool approval requests")
+	}
+	o.turnID = turn
+	o.approval.observed[tool] = true
+	o.approval.pending[string(frame.ID)] = tool
+	o.approval.classificationDeadline = time.Time{}
+	fmt.Printf("HARNESS_MCP_APPROVAL_REQUIRED tool=%s reviewer=%s turn=%s action=operator-allow-once-in-native-TUI\n", tool, o.threadID, o.turnID)
+	return nil
+}
+
+func (o *productiveTaskObserver) productiveApprovalRequest(frame productiveTaskRPCFrame) (string, string, error) {
 	if frame.Method != "mcpServer/elicitation/request" {
-		return errors.New("native trial received a request outside scoped Harness MCP approval; no response was sent")
+		return "", "", errors.New("native trial received a request outside scoped Harness MCP approval; no response was sent")
 	}
 	var request struct {
 		ThreadID, TurnID, ServerName, Mode string
@@ -1492,24 +1562,13 @@ func (o *productiveTaskObserver) observeProductiveApproval(frame productiveTaskR
 	if json.Unmarshal(frame.Params, &request) != nil || request.ThreadID != o.threadID ||
 		!nativequeue.ValidThreadID(request.TurnID) || (o.turnID != "" && o.turnID != request.TurnID) ||
 		request.ServerName != "agent_harness" || request.Mode != "form" || request.Meta.Kind != "mcp_tool_call" {
-		return errors.New("native elicitation did not identify an authorized Harness tool approval; no response was sent")
+		return "", "", errors.New("native elicitation did not identify an authorized Harness tool approval; no response was sent")
 	}
 	tool := strings.TrimPrefix(request.Meta.Tool, "mcp__agent_harness__")
 	if !productiveTaskAllowedItem(productiveTaskItem{Type: "mcpToolCall", Server: request.ServerName, Tool: tool}) {
-		return errors.New("native approval was for a tool outside the authorized Harness operations")
+		return "", "", errors.New("native approval was for a tool outside the authorized Harness operations")
 	}
-	if state, err := windows.WaitForSingleObject(o.approval.terminal, 0); err != nil || state != uint32(windows.WAIT_TIMEOUT) {
-		return errors.New("native approval trial had no live official TUI to accept operator input")
-	}
-	if o.approval.observed[tool] || len(o.approval.pending) != 0 {
-		return errors.New("native approval trial observed repeated or overlapping tool approval requests")
-	}
-	o.turnID = request.TurnID
-	o.approval.observed[tool] = true
-	o.approval.pending[string(frame.ID)] = tool
-	o.approval.classificationDeadline = time.Time{}
-	fmt.Printf("HARNESS_MCP_APPROVAL_REQUIRED tool=%s reviewer=%s turn=%s action=operator-allow-once-in-native-TUI\n", tool, o.threadID, o.turnID)
-	return nil
+	return request.TurnID, tool, nil
 }
 
 func productiveTaskAllowedItem(item productiveTaskItem) bool {

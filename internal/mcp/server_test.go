@@ -33,6 +33,27 @@ func TestServeReadOnlyScopedTools(t *testing.T) {
 	if !strings.Contains(out.String(), `"isError":false`) || !strings.Contains(out.String(), `"code":-32602`) {
 		t.Fatalf("expected success and scoped denial: %s", out.String())
 	}
+	var catalog struct {
+		Result struct {
+			Tools []struct {
+				Name        string
+				Annotations map[string]bool
+			}
+		}
+	}
+	if err := json.Unmarshal([]byte(strings.Split(out.String(), "\n")[1]), &catalog); err != nil {
+		t.Fatal(err)
+	}
+	annotations := map[string]map[string]bool{}
+	for _, tool := range catalog.Result.Tools {
+		annotations[tool.Name] = tool.Annotations
+	}
+	if !annotations["task_delivery_status"]["readOnlyHint"] {
+		t.Fatal("delivery read did not advertise its read-only behavior")
+	}
+	if flags := annotations["task_complete_native_handoff"]; flags["readOnlyHint"] || !flags["idempotentHint"] {
+		t.Fatal("handoff did not advertise idempotent mutation")
+	}
 }
 
 func TestMissionContinueIsExposedAndScoped(t *testing.T) {

@@ -157,7 +157,7 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 
 ## Next gates
 
-1. Complete the two-tool signed-in handoff through Codex's native approval surface. NC-52 confirmed the catalog and queue acknowledgement and stopped at a native approval or input wait. NC-26 verified the legacy four-call sequence and NC-23 closed connected planning. Exercise the new handoff through a connected Desktop coordinator before marking it operational.
+1. Complete the two-tool signed-in handoff through Codex's native approval surface. NC-117 verified a successful delivery read and the exact native approval request for the handoff write. NC-26 verified the legacy four-call sequence and NC-23 closed connected planning. Exercise approval, acceptance and successor execution through the connected Desktop workflow before marking it operational. [NC-117](COORDINATOR-MCP-PROBE.md#nc-117--identify-the-signed-in-handoff-approval)
 2. Establish authorized worker execution with exact runtime identity and workspace ownership. Verify receipt, review, interruption and recovery on those same assignments.
 3. Exercise concurrent workstreams and sustained continuation through real turns. Verify bounded reconciliation and complete the operational scenarios before claiming readiness.
 4. Demonstrate the explicitly delegated native recipe on actual worker-produced combined results in connected Desktop. [NC-65](WORKSPACE-RECONCILIATION.md#nc-65--delegated-native-integration-check)
