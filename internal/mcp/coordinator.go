@@ -223,6 +223,8 @@ func (s *Server) coordinatorTools() []interface{} {
 	teamStageSchema["properties"].(map[string]interface{})["prerequisites"] = map[string]interface{}{
 		"type": "array", "items": map[string]string{"type": "string"}, "maxItems": 11,
 	}
+	teamStageSchema["properties"].(map[string]interface{})["artifact"] = objectSchemaRequired(
+		map[string]string{"path": "string", "expected_sha256": "string"}, "path", "expected_sha256")
 	publishTeamSchema["properties"].(map[string]interface{})["stages"] = map[string]interface{}{
 		"type": "array", "minItems": 1, "maxItems": 12, "items": teamStageSchema,
 	}
@@ -233,11 +235,11 @@ func (s *Server) coordinatorTools() []interface{} {
 	}
 	available = append(available,
 		map[string]interface{}{
-			"name": "coordinator_team_publish", "description": "Publish a versioned team workflow. Stages use existing implementation or reviewer routes and TEST or protected independent review gates. Expected version zero creates a definition.",
+			"name": "coordinator_team_publish", "description": "Publish a versioned team workflow. Stages use implementation or reviewer routes with TEST, INDEPENDENT_REVIEW, or COMMITTED_ARTIFACT. COMMITTED_ARTIFACT requires a Git path and exact SHA-256. Expected version zero creates a definition.",
 			"inputSchema": publishTeamSchema,
 		},
 		map[string]interface{}{
-			"name": "coordinator_team_instantiate", "description": "Admit a pinned team workflow atomically into the delegated mission. TEST stages require a cooperative route. External prerequisites in the same mission gate root stages. Equivalent replay returns the existing team.",
+			"name": "coordinator_team_instantiate", "description": "Admit a pinned team workflow atomically into the delegated mission. TEST requires a cooperative route. COMMITTED_ARTIFACT requires explicit team artifact delegation. Same-mission prerequisites gate root stages. Equivalent replay returns the existing team.",
 			"inputSchema": instantiateTeamSchema,
 		},
 		map[string]interface{}{
@@ -621,6 +623,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"workstream_dispatch_hold_delegated":   available && mission.MutationsAvailable,
 			"objective_amendment_delegated":        available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
 			"artifact_verification_delegated":      artifactVerificationDelegated,
+			"team_artifact_admission_delegated":    available && mission.MutationsAvailable && grant.AllowTeamArtifactAdmission,
 			"integration_preparation_delegated":    available && mission.MutationsAvailable && grant.IntegrationTarget != "" && s.PrepareIntegration != nil,
 			"integration_inputs_available":         available && mission.MutationsAvailable && grant.IntegrationTarget != "" && s.ObserveIntegrationInputs != nil,
 			"integration_check_delegated":          available && mission.MutationsAvailable && grant.IntegrationRecipeSHA256 != "" && s.CheckIntegration != nil,

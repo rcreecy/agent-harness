@@ -366,6 +366,12 @@ func (p committedArtifactPolicy) validate() error {
 	return nil
 }
 
+func insertCommittedArtifactPolicy(tx *sql.Tx, taskID string, policy committedArtifactPolicy) error {
+	_, err := tx.Exec(`INSERT INTO committed_artifact_policies(task_id,repo_path,expected_sha256) VALUES(?,?,?)`,
+		taskID, policy.Path, policy.ExpectedSHA256)
+	return err
+}
+
 func readCommittedArtifactPolicy(tx *sql.Tx, taskID string) (committedArtifactPolicy, error) {
 	var path, digest sql.NullString
 	err := tx.QueryRow(`SELECT `+committedArtifactPolicyColumns+` FROM committed_artifact_policies p WHERE p.task_id=?2`, committedArtifactPathMaxBytes, taskID).Scan(&path, &digest)

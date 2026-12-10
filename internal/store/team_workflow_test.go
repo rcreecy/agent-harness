@@ -3,11 +3,59 @@ package store
 import (
 	"errors"
 	"fmt"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"agent-harness/internal/core"
 )
+
+func TestTeamArtifactManagedWriterRequiresCaptureAfterGrantRotation(t *testing.T) {
+	s, grant, _ := sessionAuthorityFixture(t)
+	git := artifactExecutableFixture(t)
+	planning, err := s.IssueCoordinatorTeamArtifactGrant(grant.ProjectID, grant.MissionID, grant.SessionID, grant.Version, 2, "", "", git, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CoordinatorPublishTeamDefinition(planning, "artifact", 0, []TeamStage{{
+		ID: "build", Objective: "Produce the pinned file", Role: core.RoleImplementation, Gate: CommittedArtifactGate,
+		Artifact: &TeamStageArtifact{Path: "fixture.txt", ExpectedSHA256: strings.Repeat("a", 64)},
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	team, err := s.CoordinatorInstantiateTeam(planning, "build", TeamInstanceInput{Name: "build", DefinitionName: "artifact",
+		DefinitionVersion: 1, Objective: "Exercise grant rotation"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := s.ReserveWorktree(grant.ProjectID, grant.MissionID, "", "repo", "pool", strings.Repeat("a", 40), "worktree")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = s.TransitionWorkspace(w, "PROVISIONING", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = s.TransitionWorkspace(w, "READY", w.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	managed := planning
+	managed.WorkspaceWriters = true
+	managed.CodexExecutable = coordinatorExecutableFixture(t)
+	managed.WritableCodexProfile = filepath.Join(t.TempDir(), "private")
+	managed = issueNativeWorkerFixture(t, s, managed)
+	stage := team.Stages[0]
+	if _, err := s.ReserveWorkspaceWriter(managed, "unavailable", w.ID, stage.TaskID, stage.Version); err == nil ||
+		!strings.Contains(err.Error(), "delegated workspace capture") {
+		t.Fatalf("missing capture delegation produced a writer reservation: %v", err)
+	}
+	managed.AllowWorkspaceCapture = true
+	managed = issueNativeWorkerFixture(t, s, managed)
+	if r, err := s.ReserveWorkspaceWriter(managed, "available", w.ID, stage.TaskID, stage.Version); err != nil || !r.Fresh {
+		t.Fatalf("authorized capture route was not available: %+v, %v", r, err)
+	}
+}
 
 func TestTeamWorkflowPinsVersionAndReleasesCrossTeamDependency(t *testing.T) {
 	s, grant, _ := sessionAuthorityFixture(t)

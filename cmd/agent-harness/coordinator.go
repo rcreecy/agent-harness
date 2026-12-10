@@ -45,6 +45,7 @@ func runCoordinator() error {
 	cleanupUnusedWorktrees := f.Bool("allow-unused-worktree-cleanup", false, "delegate removal of unused worktrees from the pinned preparation pool under exclusive Harness custody")
 	captureWorkspaces := f.Bool("allow-workspace-capture", false, "delegate capture of approved managed writer handoffs under exclusive private runtime custody")
 	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
+	teamArtifacts := f.Bool("allow-team-artifact-admission", false, "delegate admission of pinned committed-artifact policies for team workflow stages")
 	integrationTarget := f.String("integration-target", "", "delegate candidate preparation for this exact dedicated Harness local branch using --artifact-git")
 	integrationAccept := f.Bool("allow-integration-acceptance", false, "delegate task acceptance from an exact operator-promoted integration revision")
 	integrationRecipePath := f.String("integration-recipe", "", "delegate the exact locally approved JSON verification recipe")
@@ -58,6 +59,10 @@ func runCoordinator() error {
 	}
 	if (*integrationRecipePath != "" || *integrationRecipeCustody) && operation != "enable" {
 		return errors.New("integration recipe delegation requires coordinator enable")
+	}
+	if *teamArtifacts && (operation != "enable" || *mission == "" || *artifactGit == "" || *recoverWriterProfile != "" ||
+		(*cleanupWorkspaces && !*workspaceWriters)) {
+		return errors.New("team artifact admission requires coordinator enable with an initialized mission and --artifact-git")
 	}
 	if (*workspacePool != "" || *workspaceBase != "") && (operation != "enable" || !*workspaceWriters || *workspacePool == "" || *workspaceBase == "") {
 		return errors.New("workspace preparation requires coordinator enable with --workspace-writers, --workspace-pool, and --workspace-base")
@@ -201,12 +206,14 @@ func runCoordinator() error {
 				IntegrationRecipePath:  *integrationRecipePath, IntegrationRecipeSHA256: recipeDigest,
 				WorkspacePrepareRoot: *workspacePool, WorkspacePrepareBase: *workspaceBase,
 				AllowUnusedWorktreeCleanup: *cleanupUnusedWorktrees,
+				AllowTeamArtifactAdmission: *teamArtifacts,
 			}, *expected)
 		} else if *cleanupWorkspaces {
 			grant, err = db.IssueCoordinatorWorkspaceCleanupGrant(project, *mission, session, *expected, *artifactGit)
 		} else if *interruptReviewer {
 			grant, err = db.IssueCoordinatorReviewerInterruptGrant(store.CoordinatorGrant{
-				ProjectID: project, MissionID: *mission, SessionID: session, MaxConcurrency: *ceiling,
+				AllowTeamArtifactAdmission: *teamArtifacts,
+				ProjectID:                  project, MissionID: *mission, SessionID: session, MaxConcurrency: *ceiling,
 				CodexExecutable: *dispatchCodex, NativeSocket: *workerSocket, ArtifactGitExecutable: *artifactGit,
 				AllowObjectiveAmendment: *amendObjective,
 				IntegrationTarget:       *integrationTarget,
@@ -215,12 +222,15 @@ func runCoordinator() error {
 			}, *expected)
 		} else if *integrationTarget != "" {
 			grant, err = db.IssueCoordinatorIntegrationGrant(store.CoordinatorGrant{
-				ProjectID: project, MissionID: *mission, SessionID: session, MaxConcurrency: *ceiling,
+				AllowTeamArtifactAdmission: *teamArtifacts,
+				ProjectID:                  project, MissionID: *mission, SessionID: session, MaxConcurrency: *ceiling,
 				CodexExecutable: *dispatchCodex, NativeSocket: *workerSocket, ArtifactGitExecutable: *artifactGit,
 				AllowObjectiveAmendment: *amendObjective, IntegrationTarget: *integrationTarget,
 				AllowIntegrationAccept: *integrationAccept,
 				IntegrationRecipePath:  *integrationRecipePath, IntegrationRecipeSHA256: recipeDigest,
 			}, *expected)
+		} else if *teamArtifacts {
+			grant, err = db.IssueCoordinatorTeamArtifactGrant(project, *mission, session, *expected, *ceiling, *dispatchCodex, *workerSocket, *artifactGit, *amendObjective)
 		} else if *artifactGit != "" {
 			grant, err = db.IssueCoordinatorArtifactGrant(project, *mission, session, *expected, *ceiling, *dispatchCodex, *workerSocket, *artifactGit, *amendObjective)
 		} else if *amendObjective {

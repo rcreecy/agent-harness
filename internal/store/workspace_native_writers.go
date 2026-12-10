@@ -52,6 +52,16 @@ func reserveWorkspaceWriter(tx *sql.Tx, grant CoordinatorGrant, reservation, wor
 	if err := requireTaskDispatchAvailable(tx, task); err != nil {
 		return err
 	}
+	if !grant.AllowWorkspaceCapture {
+		var teamArtifact bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM team_stage_tasks st JOIN tasks t ON t.id=st.task_id
+			WHERE t.id=? AND t.required_gate=?)`, task, CommittedArtifactGate).Scan(&teamArtifact); err != nil {
+			return err
+		}
+		if teamArtifact {
+			return errors.New("managed team artifact stage requires delegated workspace capture")
+		}
+	}
 	var eligible bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspaces w JOIN tasks t ON t.mission_id=w.mission_id
 		LEFT JOIN task_workstreams tw ON tw.task_id=t.id

@@ -33,11 +33,39 @@ func requireTeamNativeDispatch(tx *sql.Tx, taskID string) error {
 var workflowKey = regexp.MustCompile(`^[a-z][a-z0-9-]{0,47}$`)
 
 type TeamStage struct {
-	ID            string   `json:"id"`
-	Objective     string   `json:"objective"`
-	Role          string   `json:"role"`
-	Gate          string   `json:"gate"`
-	Prerequisites []string `json:"prerequisites,omitempty"`
+	ID            string             `json:"id"`
+	Objective     string             `json:"objective"`
+	Role          string             `json:"role"`
+	Gate          string             `json:"gate"`
+	Prerequisites []string           `json:"prerequisites,omitempty"`
+	Artifact      *TeamStageArtifact `json:"artifact,omitempty"`
+}
+
+type TeamStageArtifact struct {
+	Path           string `json:"path"`
+	ExpectedSHA256 string `json:"expected_sha256"`
+}
+
+func validTeamArtifactAdmissionGrant(grant CoordinatorGrant) bool {
+	return !grant.AllowTeamArtifactAdmission || (!grant.InitializeMission && grant.ArtifactGitExecutable != "" &&
+		!grant.WorkspaceCleanupOnly() && !grant.WriterArchiveRecoveryOnly())
+}
+
+func (stage TeamStage) validateGate() error {
+	switch stage.Gate {
+	case CommittedArtifactGate:
+		if stage.Artifact == nil {
+			return errCommittedArtifactPolicyRequired
+		}
+		return committedArtifactPolicy(*stage.Artifact).validate()
+	case "TEST", IndependentReviewGate:
+		if stage.Artifact != nil || (stage.Gate == IndependentReviewGate && stage.Role != core.RoleImplementation) {
+			return errors.New("artifact policy requires COMMITTED_ARTIFACT; INDEPENDENT_REVIEW requires an implementation stage")
+		}
+		return nil
+	default:
+		return errors.New("unsupported team workflow gate")
+	}
 }
 
 type TeamDefinition struct {
@@ -83,9 +111,8 @@ func orderTeamStages(stages []TeamStage) ([]TeamStage, error) {
 		default:
 			return nil, errors.New("workflow role must be implementation or reviewer")
 		}
-		if (stage.Gate != "TEST" && stage.Gate != IndependentReviewGate) ||
-			(stage.Gate == IndependentReviewGate && stage.Role != core.RoleImplementation) {
-			return nil, errors.New("workflow gate must be TEST or INDEPENDENT_REVIEW on an implementation stage")
+		if err := stage.validateGate(); err != nil {
+			return nil, fmt.Errorf("workflow stage %s: %w", stage.ID, err)
 		}
 	}
 	for _, stage := range stages {
@@ -258,6 +285,17 @@ func (s *Store) CoordinatorInstantiateTeam(grant CoordinatorGrant, requestID str
 		if stage.Gate == "TEST" && requiresDelegatedNativeTask(grant, stage.Role) {
 			return TeamInstance{}, fmt.Errorf("workflow stage %s uses TEST without an independent acceptance route for native worker evidence", stage.ID)
 		}
+		if stage.Gate == CommittedArtifactGate {
+			if !grant.AllowTeamArtifactAdmission {
+				return TeamInstance{}, errors.New("coordinator grant does not delegate team artifact admission")
+			}
+			if err := validateArtifactGitExecutable(grant.ArtifactGitExecutable); err != nil {
+				return TeamInstance{}, err
+			}
+			if grant.WorkspaceWriters && stage.Role == core.RoleImplementation && !grant.AllowWorkspaceCapture {
+				return TeamInstance{}, errors.New("managed implementation artifact stages require delegated workspace capture")
+			}
+		}
 	}
 	id = core.NewID()
 	if _, err := tx.Exec(`INSERT INTO team_instances(id,project_id,mission_id,name,definition_name,definition_version,workstream_id,request_id,input)
@@ -278,6 +316,11 @@ func (s *Store) CoordinatorInstantiateTeam(grant CoordinatorGrant, requestID str
 			Version: 1, RequiredGate: stage.Gate, RequiredRole: stage.Role, Dependencies: deps}
 		if err := admitCoordinatorTask(tx, mission, grant, &task, input.WorkstreamID); err != nil {
 			return TeamInstance{}, fmt.Errorf("admit workflow stage %s: %w", stage.ID, err)
+		}
+		if stage.Artifact != nil {
+			if err := insertCommittedArtifactPolicy(tx, task.ID, committedArtifactPolicy(*stage.Artifact)); err != nil {
+				return TeamInstance{}, err
+			}
 		}
 		if _, err := tx.Exec(`INSERT INTO team_stage_tasks(team_id,stage_id,task_id) VALUES(?,?,?)`, id, stage.ID, task.ID); err != nil {
 			return TeamInstance{}, err

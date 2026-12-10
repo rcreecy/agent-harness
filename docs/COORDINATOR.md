@@ -128,6 +128,15 @@ launches for that team. Current assignments can finish and hand off. A team
 sharing its workstream stays eligible. Use `RETIRED` after all stages have
 been accepted and assignment ownership has settled. Retirement keeps the
 team and its task history available.
+For a stage with gate `COMMITTED_ARTIFACT`, specify the repository-relative
+`artifact.path` and exact lowercase `artifact.expected_sha256` when publishing
+the definition. To admit its tasks, the operator grant must include
+`--artifact-git <absolute-exe> --allow-team-artifact-admission`. A managed
+implementation writer also requires `--allow-workspace-capture`. A downstream
+team can list the producing stage task as a prerequisite and becomes eligible
+after acceptance. For an artifact already committed to project HEAD, use
+`coordinator_verify_artifact`. For new managed-worktree output, preserve the
+handoff and follow the approved integration path before acceptance.
 Use the current task version for priority, hold and release commands. Limit
 those changes to the granted mission. Check coordinator_context's availability
 and recent provisioning attempts before asking for another native reviewer.

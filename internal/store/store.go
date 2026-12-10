@@ -1007,8 +1007,7 @@ func (s *Store) admit(m core.Mission, t *core.Task, policy *committedArtifactPol
 		return err
 	}
 	if policy != nil {
-		if _, err := tx.Exec(`INSERT INTO committed_artifact_policies(task_id,repo_path,expected_sha256) VALUES(?,?,?)`,
-			t.ID, policy.Path, policy.ExpectedSHA256); err != nil {
+		if err := insertCommittedArtifactPolicy(tx, t.ID, *policy); err != nil {
 			return err
 		}
 	}

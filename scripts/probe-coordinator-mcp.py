@@ -85,7 +85,7 @@ def write_fixture(exe, worker, workspace, env, tool, arguments):
         raise RuntimeError(f"isolated stdio fixture did not complete {tool}")
 
 
-def run_probe(root, source, report, pending, amend, verify_artifact):
+def run_probe(root, source, report, pending, amend, verify_artifact, team_artifact=False):
     codex = shutil.which("codex")
     if not codex:
         raise RuntimeError("codex must be on PATH")
@@ -137,6 +137,8 @@ def run_probe(root, source, report, pending, amend, verify_artifact):
         artifact = lab("task", "admit-artifact", "--project-root", str(worker), "--objective", "Verify a committed fixture",
                        "--path", artifact_path, "--sha256", hashlib.sha256(content).hexdigest(), "--confirm")
         mission_args = ["--mission", artifact["mission_id"], "--artifact-git", git]
+        if team_artifact:
+            mission_args.append("--allow-team-artifact-admission")
     elif not pending:
         mission = lab(
             "task", "admit", "--project", manifest["project_id"], "--objective",
@@ -311,6 +313,29 @@ def run_probe(root, source, report, pending, amend, verify_artifact):
                     and plan["task_states"].get("READY") == 1
                 )
             if verify_artifact:
+                if team_artifact:
+                    definition = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_publish", {
+                        "name": "development", "expected_version": 0, "stages": [{
+                            "id": "build", "objective": "Prepare the pinned fixture", "role": "implementation",
+                            "gate": "COMMITTED_ARTIFACT", "artifact": {"path": artifact_path, "expected_sha256": artifact["sha256"]},
+                        }],
+                    })
+                    team = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_instantiate", {
+                        "name": "build", "request_id": "build", "definition_name": definition["name"], "definition_version": definition["version"],
+                        "objective": "Verify the expected feature bytes",
+                    })
+                    artifact["task_id"] = team["stages"][0]["task_id"]
+                    writing = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_publish", {
+                        "name": "writing", "expected_version": 0, "stages": [{
+                            "id": "draft", "objective": "Document the accepted feature", "role": "implementation", "gate": "TEST",
+                        }],
+                    })
+                    consumer = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_instantiate", {
+                        "name": "write", "request_id": "write", "definition_name": writing["name"], "definition_version": writing["version"],
+                        "objective": "Document the result", "prerequisites": [artifact["task_id"]],
+                    })
+                    if consumer["stages"][0]["state"] != "PENDING":
+                        raise RuntimeError("consumer ran before its artifact gate")
                 visible_hold = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_task_block", {
                     "task_id": artifact["task_id"], "expected_version": 1, "cause": "DEPENDENCY",
                     "detail": "Disposable review prerequisite is unavailable", "unblock_condition": "Fixture prerequisite confirmed",
@@ -366,6 +391,14 @@ def run_probe(root, source, report, pending, amend, verify_artifact):
                     and result["acceptance"]["evidence_source"] == "LOCAL" and result["acceptance"]["revision"] == revision
                     and result["acceptance"]["evidence_id"] == evidence["evidence_id"]
                 )
+                if team_artifact:
+                    inventory = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_teams")
+                    writer = next(item for item in inventory["teams"] if item["team_id"] == consumer["team_id"])
+                    report["team_artifact"] = {
+                        "producer_task_id": artifact["task_id"], "consumer_task_id": writer["stages"][0]["task_id"],
+                        "consumer_state": writer["stages"][0]["state"],
+                        "confirmed": context["team_artifact_admission_delegated"] and writer["stages"][0]["state"] == "READY",
+                    }
             report["turn_started"] = any(event["method"] == "turn/started" for event in client.events)
         finally:
             process.stdin.close()
@@ -383,21 +416,22 @@ def main():
     modes.add_argument("--pending-initialization", action="store_true")
     modes.add_argument("--objective-amendment", action="store_true")
     modes.add_argument("--artifact-verification", action="store_true")
+    modes.add_argument("--team-artifact", action="store_true")
     args = parser.parse_args()
     pending, amend = args.pending_initialization, args.objective_amendment
     source = Path(__file__).resolve().parent.parent
     report = {}
     with tempfile.TemporaryDirectory(prefix="agent-harness-mcp-discovery-") as disposable:
         root = Path(disposable)
-        run_probe(root, source, report, pending, amend, args.artifact_verification)
+        run_probe(root, source, report, pending, amend, args.artifact_verification or args.team_artifact, args.team_artifact)
     report["temporary_root_removed"] = not root.exists()
     print(json.dumps(report, indent=2, sort_keys=True))
     worker, coordinator = report["worker"], report["coordinator"]
     expected = DELEGATED | READ_TOOLS | ({"coordinator_initialize"} if pending else set())
     if amend:
         expected.add("coordinator_amend_objective")
-    if args.artifact_verification:
-        expected.add("coordinator_verify_artifact")
+    if args.artifact_verification or args.team_artifact:
+        expected.update({"coordinator_verify_artifact", "coordinator_workspace_cleanup_preview"})
     if (
         report["server_exit"] != 0 or report["turn_started"] or not report["temporary_root_removed"]
         or not worker.get("initialized") or not coordinator.get("initialized")
@@ -414,7 +448,8 @@ def main():
         or (pending and any(report["native_planning_readback"][key] != expected for key, expected in
                             {"state": "READY", "priority": 4, "effective_limit": 1, "live_assignments": 0}.items()))
         or (amend and not report["native_objective_readback"])
-        or (args.artifact_verification and ("coordinator_verify_artifact" in worker["tools"] or not report["artifact_readback_confirmed"]))
+        or ((args.artifact_verification or args.team_artifact) and ("coordinator_verify_artifact" in worker["tools"] or not report["artifact_readback_confirmed"]))
+        or (args.team_artifact and not report["team_artifact"]["confirmed"])
     ):
         raise SystemExit("native discovery did not match the expected coordinator/worker separation")
 
