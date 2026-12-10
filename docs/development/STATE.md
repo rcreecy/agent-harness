@@ -763,3 +763,7 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - NC-78 observed two signed-in native workers produce distinct exact files in separate Harness worktrees through one coordinator capacity request. Both files were independently read and written after both native turns had started. Each file was absent from the peer and primary checkouts. Both exact turns were still active, awaiting native approval, with their original assignment and queue receipt. No approval response was sent. [NC-78](WORKSPACE-RECONCILIATION.md#nc-78--concurrent-productive-worktree-edits-and-native-approval-waits)
 - This satisfies the bounded V-CONCURRENT-01 two-native-writer edit scenario. Handoff, independent review and acceptance of productive concurrent work, additional workstream capacity, worker recovery, and the connected Desktop workflow are outstanding.
+
+### Productive workstream blocker isolation
+
+- NC-79 recorded the first signed-in workstream in `WAITING_ON_APPROVAL` before the coordinator filled a second slot. The unrelated workstream produced and independently verified its own file, and the first writer retained its exact wait, receipt and assignment. Both capacity requests replayed without duplicate submission. This passes V-CONCURRENT-03 for productive peer progress during a blocked assignment. Connected Desktop intervention and recovery, scheduler initiation and handoff remain open. [NC-79](WORKSPACE-RECONCILIATION.md#nc-79--productive-peer-work-during-a-native-approval-wait)

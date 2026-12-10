@@ -29,6 +29,7 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 	}
 	defer db.Close()
 	root := binding.Manifest.ProjectRoot
+	blockerTrial := os.Getenv(productiveTaskWriter) == "worktree-blocker"
 	pool := filepath.Join(filepath.Dir(root), "wt")
 	if err := os.Mkdir(pool, 0700); err != nil {
 		t.Fatal(err)
@@ -39,6 +40,7 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 		workspace              store.Workspace
 		writer                 store.NativeWorkerReservation
 		observer               *productiveTaskObserver
+		workstream             string
 	}
 	lanes := []lane{
 		{file: "lane-one.txt", contents: "Isolated native lane one\n"},
@@ -48,13 +50,37 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 		l := &lanes[i]
 		l.digest = fmt.Sprintf("%x", sha256.Sum256([]byte(l.contents)))
 		objective := fmt.Sprintf("Use apply_patch first to create %s in your cwd with the exact contents %q. Then call agent_harness.task_delivery_status and task_complete_native_handoff using the returned queued_message_id. Use request_id lab-handoff, payload lab-handoff, kind TEST, outcome PASS, and sha256:%s as both receipt_digest and digest. Only edit the assigned file. No shell or networking.", l.file, l.contents, l.digest)
-		_, l.task, err = db.AdmitCommittedArtifactTask(grant.ProjectID, grant.MissionID, objective, core.RoleImplementation, l.file, l.digest, nil)
-		if err != nil {
-			t.Fatal(err)
-		}
 		request := "native-" + l.file
-		cmd := exec.CommandContext(ctx, harness, "workspace", "prepare", "--project-root", root, "--workspace-root", pool, "--mission", grant.MissionID,
-			"--base", base, "--git", git, "--request-id", request, "--confirm")
+		if blockerTrial {
+			var workstream store.Workstream
+			if err := callProductiveCoordinator(ctx, control, "coordinator_workstream_create", map[string]string{
+				"request_id": request, "name": l.file, "objective": "Verify independent native work while a peer awaits approval",
+			}, &workstream); err != nil || workstream.ID == "" {
+				t.Fatalf("could not create independent workstream: %+v, %v", workstream, err)
+			}
+			l.workstream = workstream.ID
+			var admitted struct {
+				ID      string `json:"task_id"`
+				Version int    `json:"admitted_version"`
+			}
+			if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]string{
+				"request_id": request, "objective": objective, "required_gate": "TEST", "role": core.RoleImplementation, "workstream_id": workstream.ID,
+			}, &admitted); err != nil || admitted.ID == "" || admitted.Version < 1 {
+				t.Fatalf("could not admit independent workstream task: %+v, %v", admitted, err)
+			}
+			l.task = core.Task{ID: admitted.ID, Version: admitted.Version}
+		} else {
+			_, l.task, err = db.AdmitCommittedArtifactTask(grant.ProjectID, grant.MissionID, objective, core.RoleImplementation, l.file, l.digest, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		prepare := []string{"workspace", "prepare", "--project-root", root, "--workspace-root", pool, "--mission", grant.MissionID,
+			"--base", base, "--git", git, "--request-id", request, "--confirm"}
+		if l.workstream != "" {
+			prepare = append(prepare, "--workstream", l.workstream)
+		}
+		cmd := exec.CommandContext(ctx, harness, prepare...)
 		out, err := cmd.CombinedOutput()
 		if err != nil || json.Unmarshal(out, &l.workspace) != nil || l.workspace.State != "READY" {
 			t.Fatalf("worktree preparation failed: %s, %v", out, err)
@@ -85,18 +111,42 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 	if lanes[0].writer.NativeSessionID == lanes[1].writer.NativeSessionID || samePath(lanes[0].workspace.Directory, lanes[1].workspace.Directory) {
 		t.Fatal("both lanes acquired the same native session or workspace")
 	}
-	args := map[string]any{"request_id": "productive-worktree-capacity", "limit": len(lanes)}
-	var batch store.MissionDispatchBatch
-	if err := callProductiveCoordinator(ctx, control, "coordinator_fill_capacity", args, &batch); err != nil || len(batch.Results) != len(lanes) {
-		t.Fatalf("did not submit two worktree assignments: %+v, %v", batch, err)
+	fill := func(request string, limit int) []map[string]any {
+		t.Helper()
+		args := map[string]any{"request_id": request, "limit": limit}
+		var batch, replay store.MissionDispatchBatch
+		if err := callProductiveCoordinator(ctx, control, "coordinator_fill_capacity", args, &batch); err != nil || len(batch.Results) != limit {
+			t.Fatalf("capacity fill did not submit %d assignments: %+v, %v", limit, batch, err)
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_fill_capacity", args, &replay); err != nil || store.Marshal(replay) != store.Marshal(batch) {
+			t.Fatalf("capacity replay changed queue acknowledgement: %+v, %v", replay, err)
+		}
+		return batch.Results
 	}
-	var replay store.MissionDispatchBatch
-	if err := callProductiveCoordinator(ctx, control, "coordinator_fill_capacity", args, &replay); err != nil || store.Marshal(replay) != store.Marshal(batch) {
-		t.Fatalf("capacity replay changed queue acknowledgement: %+v, %v", replay, err)
+	confirmWait := func(l lane) {
+		t.Helper()
+		var worker WorkerStatus
+		if err := callProductiveCoordinator(ctx, control, "coordinator_worker_status", map[string]string{"reservation_id": l.writer.ID}, &worker); err != nil ||
+			worker.Execution != "WAITING_ON_APPROVAL" || worker.Observation == nil || worker.Observation.Turn == nil ||
+			worker.Observation.Turn.ID != l.observer.started.ID || worker.Observation.Turn.Status != "inProgress" {
+			t.Fatalf("did not independently observe exact turn waiting for approval: %+v, %v", worker, err)
+		}
+		t.Logf("coordinator independently observed %s for turn %s", worker.Execution, worker.Observation.Turn.ID)
+	}
+	var results []map[string]any
+	if !blockerTrial {
+		results = fill("productive-worktree-capacity", len(lanes))
 	}
 	seen := make(map[string]bool)
 	for i, l := range lanes {
-		a, outbox, queue := productiveTaskDispatch(t, batch.Results[i], l.task.ID, l.writer.NativeSessionID)
+		if blockerTrial {
+			if i == 1 {
+				confirmWait(lanes[0])
+				t.Logf("dispatching workstream %s only after workstream %s reached native approval", l.workstream, lanes[0].workstream)
+			}
+			results = append(results, fill("productive-worktree-"+l.file, 1)...)
+		}
+		a, outbox, queue := productiveTaskDispatch(t, results[i], l.task.ID, l.writer.NativeSessionID)
 		if seen[queue] {
 			t.Fatal("both distinct assignments received the same queue ID")
 		}
@@ -114,10 +164,10 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 		}
 		checkProductiveWriterFile(t, l.observer.writerArtifact, l.contents)
 		a.Generation = 1
-		if state, err := db.AssignmentTaskState(grant.ProjectID, a); err != nil || (state != core.Assigned && state != core.Verifying) {
+		if state, err := db.AssignmentTaskState(grant.ProjectID, a); err != nil || state != core.Assigned {
 			t.Fatalf("writer did not retain its exact assignment: %s, %v", state, err)
 		}
-		if receipt, err := db.HistoricalDirectiveStatus(grant.ProjectID, a, outbox); err != nil || receipt["queued_message_id"] != queue {
+		if receipt, err := db.HistoricalDirectiveStatus(grant.ProjectID, a, outbox); err != nil || receipt["queued_message_id"] != queue || receipt["state"] != "SUBMITTED_UNKNOWN" {
 			t.Fatalf("queue receipt did not match the recorded writer assignment: %+v, %v", receipt, err)
 		}
 		t.Logf("worktree %s writer %s turn %s assignment %s queue %s", l.workspace.ID, l.writer.NativeSessionID, l.observer.started.ID, a.ID, queue)
@@ -128,15 +178,12 @@ func checkProductiveWorktreeWriters(t *testing.T, ctx context.Context, harness, 
 				t.Fatalf("worker artifact crossed a checkout boundary: %s", forbidden)
 			}
 		}
-		var worker WorkerStatus
-		if err := callProductiveCoordinator(ctx, control, "coordinator_worker_status", map[string]string{"reservation_id": l.writer.ID}, &worker); err != nil ||
-			worker.Execution != "WAITING_ON_APPROVAL" || worker.Observation == nil || worker.Observation.Turn == nil ||
-			worker.Observation.Turn.ID != l.observer.started.ID || worker.Observation.Turn.Status != "inProgress" {
-			t.Fatalf("did not independently observe both exact turns waiting for approval: %+v, %v", worker, err)
-		}
-		t.Logf("coordinator independently observed %s for turn %s", worker.Execution, worker.Observation.Turn.ID)
+		confirmWait(l)
 	}
 	t.Log("two live native writer turns each produced their separately assigned file. Both then waited for native approval. The trial sent no approval response.")
+	if blockerTrial {
+		return
+	}
 	// Use the end of the reported start second to avoid overstating overlap
 	// when the filesystem clock has finer resolution than the turn clock.
 	latestStart := time.Time{}

@@ -31,7 +31,12 @@ func productiveTaskWritableRecovery() bool {
 
 func productiveTaskWriterEnabled() bool {
 	mode := os.Getenv(productiveTaskWriter)
-	return mode == "1" || mode == "interrupt" || mode == "worktrees"
+	return mode == "1" || mode == "interrupt" || productiveWorktreeWriters()
+}
+
+func productiveWorktreeWriters() bool {
+	mode := os.Getenv(productiveTaskWriter)
+	return mode == "worktrees" || mode == "worktree-blocker"
 }
 
 func checkProductiveWriterHandoff(t *testing.T, ctx context.Context, socket, profile string, binding CoordinatorBinding,
@@ -1030,7 +1035,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		t.Fatal(err)
 	}
 	ceiling := "1"
-	productiveWorktrees := os.Getenv(productiveTaskWriter) == "worktrees"
+	productiveWorktrees := productiveWorktreeWriters()
 	workspaceWriters := os.Getenv(productiveTaskRecovery) == "workspace-writers" || productiveWorktrees
 	if os.Getenv(productiveTaskRecovery) == "runtime-outage" || workspaceWriters {
 		ceiling = "2"

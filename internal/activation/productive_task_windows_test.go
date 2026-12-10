@@ -279,7 +279,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if productiveTaskAnonymous(preflight) {
 		args = append(args, "-c", `openai_base_url="http://127.0.0.1:0/v1"`, "-c", `chatgpt_base_url="http://127.0.0.1:0/backend-api/"`)
 	}
-	if os.Getenv(productiveTaskWriter) == "worktrees" {
+	if productiveWorktreeWriters() {
 		args = append(args, "-c", fmt.Sprintf(`mcp_servers={agent_harness={command=%q,args=["mcp","--project",%q,"--db",%q],cwd=%q,enabled_tools=["task_delivery_status","task_complete_native_handoff"]}}`,
 			harness, manifest.ProjectID, filepath.Join(manifest.StateRoot, "agent-harness.db"), filepath.Dir(harness)))
 	}
@@ -387,7 +387,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		return
 	}
 	if productiveTaskWriterEnabled() {
-		if os.Getenv(productiveTaskWriter) == "worktrees" {
+		if productiveWorktreeWriters() {
 			checkProductiveWorktreeWriters(t, ctx, harness, artifactGit, binding, grant, control, artifactRevision)
 			return
 		}
@@ -1104,7 +1104,7 @@ type productiveTaskApproval struct {
 var productiveTaskAllowedTools = []string{"task_delivery_status", "task_delivery_ack", "task_checkpoint", "evidence_submit"}
 
 func productiveTaskCatalogTools() []string {
-	if os.Getenv(productiveTaskRecovery) == "artifact-continuation" || os.Getenv(productiveTaskWriter) == "worktrees" ||
+	if os.Getenv(productiveTaskRecovery) == "artifact-continuation" || productiveWorktreeWriters() ||
 		(os.Getenv(productiveTaskPreflight) == "" && !productiveTaskWriterEnabled()) {
 		return []string{"task_delivery_status", "task_complete_native_handoff"}
 	}
