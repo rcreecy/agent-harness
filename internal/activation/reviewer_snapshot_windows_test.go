@@ -132,6 +132,8 @@ func checkNativeSnapshotReviewerPolicy(t *testing.T, ctx context.Context, harnes
 	}
 	t.Logf("injected finalization failure preserved un-enrolled native thread %s. Replay sent no new thread start. Exact archive released snapshot custody.", checkpoint.NativeSessionID)
 
+	checkNativeSnapshotBeforeGoal(t, ctx, binding, grant, control, operation, pool, revision)
+
 	w = operation("prepare-snapshot", "--workspace-root", pool, "--mission", grant.MissionID, "--base", revision, "--request-id", "snapshot-dispatch-probe", "--confirm")
 	if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]any{
 		"request_id": "snapshot-dispatch-task", "objective": "Read exact disposable snapshot contents", "role": core.RoleReviewer, "required_gate": store.IndependentReviewGate,
@@ -190,4 +192,71 @@ func checkNativeSnapshotReviewerPolicy(t *testing.T, ctx context.Context, harnes
 		t.Fatal("snapshot dispatch replay changed the assignment or queue receipt")
 	}
 	t.Logf("changed snapshot bytes prevented assignment. Restored exact files queued %s once on snapshot %s and preserved revision %s in worker context. Queue receipt only. The disposable runtime was not asked to execute a model turn.", queued, w.ID, revision)
+}
+
+func checkNativeSnapshotBeforeGoal(t *testing.T, ctx context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, operation func(string, ...string) store.Workspace, pool, revision string,
+) {
+	t.Helper()
+	ws := operation("prepare-snapshot", "--workspace-root", pool, "--mission", grant.MissionID, "--base", revision, "--request-id", "snapshot-before-goal", "--confirm")
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	task, err := db.CoordinatorAdmitTask(grant, "snapshot-before-goal", "Exercise checkpoint before native Goal", store.IndependentReviewGate, core.RoleReviewer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reservation, err := db.ReserveSnapshotReviewer(grant, "snapshot-before-goal", ws.ID, task.ID, task.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var response struct {
+		Thread struct{ ID, CWD string }
+	}
+	if err := control.call(ctx, "thread/start", map[string]any{
+		"cwd": ws.Directory, "sandbox": "read-only", "approvalPolicy": "on-request", "approvalsReviewer": "user", "ephemeral": false,
+	}, &response); err != nil || response.Thread.ID == "" || !samePath(response.Thread.CWD, ws.Directory) {
+		t.Fatalf("native thread/start before Goal not observed: %+v, %v", response, err)
+	}
+	if err := db.RecordSnapshotReviewerNativeIdentity(grant, reservation.ID, response.Thread.ID); err != nil {
+		t.Fatal(err)
+	}
+	var initial struct {
+		Thread struct {
+			ID    string
+			Turns []json.RawMessage
+		}
+	}
+	if err := control.call(ctx, "thread/read", map[string]any{"threadId": response.Thread.ID, "includeTurns": true}, &initial); err != nil {
+		t.Logf("native thread/read with history before Goal was unavailable: %v", err)
+	} else {
+		t.Logf("native thread/read with history before Goal returned %d turns for the checkpointed ID: %t", len(initial.Thread.Turns), initial.Thread.ID == response.Thread.ID)
+	}
+	var archived WorkerStatus
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", map[string]string{"reservation_id": reservation.ID}, &archived); err != nil {
+		t.Fatal(err)
+	}
+	if archived.Execution != "ARCHIVE_UNCONFIRMED" || archived.Observation == nil || archived.Observation.Reason != "snapshot_reviewer_turn_unconfirmed" {
+		t.Fatalf("before-Goal runtime observation changed: %s", store.Marshal(archived))
+	}
+	if obligation, err := db.WorkspaceCleanupObligation(ws); err != nil || obligation != "NATIVE_REVIEWER_ARCHIVE_REQUIRED" {
+		t.Fatalf("unconfirmed archive for empty thread lost custody: %q, %v", obligation, err)
+	}
+	t.Logf("runtime could not prove turn history for checkpointed thread %s before Goal or turn. Workspace retained.", response.Thread.ID)
+	var set struct{ Goal *nativecontrol.GoalState }
+	if err := control.call(ctx, "thread/goal/set", map[string]any{
+		"threadId": response.Thread.ID, "objective": "Agent Harness disposable archive recovery probe", "status": "paused", "tokenBudget": 100,
+	}, &set); err != nil || set.Goal == nil || set.Goal.Status != "paused" || set.Goal.TokensUsed != 0 {
+		t.Fatalf("paused Goal materialization was unconfirmed: %+v, %v", set, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", map[string]string{"reservation_id": reservation.ID}, &archived); err != nil ||
+		archived.Execution != "OBSERVED_ARCHIVED" || archived.Enrollment != "NOT_ENROLLED" {
+		t.Fatalf("exact retirement after fixture paused Goal materialization was unconfirmed: %s, %v", store.Marshal(archived), err)
+	}
+	if retired := operation("retire", "--id", ws.ID, "--confirm"); retired.State != "REMOVED" {
+		t.Fatalf("recovered snapshot was not removed: %+v", retired)
+	}
+	t.Log("the fixture explicitly set one paused Goal and the normal Harness archive and cleanup then completed. No model turn started.")
 }
