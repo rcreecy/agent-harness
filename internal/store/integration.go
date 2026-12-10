@@ -22,6 +22,14 @@ func validIntegrationPreparationGrant(grant CoordinatorGrant) bool {
 		!grant.WriterArchiveRecoveryOnly() && !grant.WorkspaceCleanupOnly() && filepath.IsAbs(grant.ArtifactGitExecutable))
 }
 
+func validIntegrationCheckGrant(grant CoordinatorGrant) bool {
+	if grant.IntegrationRecipePath == "" && grant.IntegrationRecipeSHA256 == "" {
+		return true
+	}
+	return grant.IntegrationTarget != "" && len(grant.IntegrationRecipePath) <= 4096 &&
+		filepath.IsAbs(grant.IntegrationRecipePath) && validObservationDigest(grant.IntegrationRecipeSHA256)
+}
+
 type IntegrationCandidate struct {
 	ID             string `json:"id"`
 	ProjectID      string `json:"project_id"`
@@ -156,6 +164,94 @@ func (s *Store) ConfirmCoordinatorIntegrationCandidate(grant CoordinatorGrant, c
 }
 
 func (s *Store) RecordIntegrationCheck(c IntegrationCandidate, state string, check IntegrationCheckEvidence) (IntegrationCandidate, error) {
+	return s.recordIntegrationCheck(c, state, check, nil)
+}
+
+func (s *Store) RecordCoordinatorIntegrationCheck(grant CoordinatorGrant, c IntegrationCandidate, state string, check IntegrationCheckEvidence) (IntegrationCandidate, error) {
+	return s.recordIntegrationCheck(c, state, check, &grant)
+}
+
+func (s *Store) IntegrationCheckObligation(c IntegrationCandidate) (string, error) {
+	var path string
+	var exists bool
+	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='integration_check_leases')`).Scan(&exists)
+	if err != nil || !exists {
+		return "", err
+	}
+	err = s.db.QueryRow(`SELECT l.snapshot_path FROM integration_check_leases l JOIN integration_candidates c ON c.id=l.candidate_id
+		WHERE c.project_id=? AND c.mission_id=? AND c.id=? AND c.candidate_revision=?`, c.ProjectID, c.MissionID, c.ID, c.Revision).Scan(&path)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	return path, err
+}
+
+func (s *Store) ReserveIntegrationCheckExecution(c IntegrationCandidate, recipe, path string, grant *CoordinatorGrant) (string, error) {
+	if !validObservationDigest(recipe) || !filepath.IsAbs(path) || len(path) > 4096 {
+		return "", errors.New("invalid integration check execution identity")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return "", err
+	}
+	defer tx.Rollback()
+	if grant != nil {
+		if err := requireIntegrationPreparation(tx, *grant, c); err != nil {
+			return "", err
+		}
+		if grant.IntegrationRecipeSHA256 != recipe {
+			return "", errors.New("requested recipe is outside the current integration grant")
+		}
+	}
+	id := core.NewID()
+	result, err := tx.Exec(`INSERT INTO integration_check_leases(candidate_id,operation_id,recipe_sha256,snapshot_path,created_at)
+		SELECT id,?,?,?,? FROM integration_candidates WHERE id=? AND project_id=? AND mission_id=? AND candidate_revision=? AND state='READY'`,
+		id, recipe, path, time.Now().UTC().Format(time.RFC3339Nano), c.ID, c.ProjectID, c.MissionID, c.Revision)
+	if err != nil {
+		return "", err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return "", errors.New("integration check candidate is no longer ready")
+	}
+	return id, tx.Commit()
+}
+
+func (s *Store) ReleaseIntegrationCheckExecution(c IntegrationCandidate, operation string) error {
+	result, err := s.db.Exec(`DELETE FROM integration_check_leases WHERE candidate_id=? AND operation_id=?`, c.ID, operation)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return errors.New("integration check execution reservation changed")
+	}
+	return nil
+}
+
+func (s *Store) ReconcileIntegrationCheckExecution(c IntegrationCandidate, snapshot string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`DELETE FROM integration_check_leases WHERE candidate_id=? AND snapshot_path=?
+		AND EXISTS(SELECT 1 FROM integration_candidates WHERE id=? AND project_id=? AND mission_id=? AND candidate_revision=?)`,
+		c.ID, snapshot, c.ID, c.ProjectID, c.MissionID, c.Revision)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return errors.New("integration check execution reservation changed before reconciliation")
+	}
+	if err := insertMissionEvent(tx, c.MissionID, "INTEGRATION_CHECK_RECONCILED", map[string]any{
+		"project_id": c.ProjectID, "candidate_id": c.ID, "candidate_revision": c.Revision,
+		"authority_source": "operator_cli", "disposition": "operator_attested_quiescence_and_observed_absence",
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) recordIntegrationCheck(c IntegrationCandidate, state string, check IntegrationCheckEvidence, grant *CoordinatorGrant) (IntegrationCandidate, error) {
 	if c.State != "READY" || (state != "VERIFIED" && state != "REJECTED" && state != "STALE") ||
 		(state == "REJECTED") != (check.ExitCode != 0) || !validObservationDigest(check.RecipeSHA256) ||
 		!validObservationDigest(check.ExecutableSHA256) || check.DurationMs < 0 || check.DurationMs > 75000 {
@@ -163,7 +259,7 @@ func (s *Store) RecordIntegrationCheck(c IntegrationCandidate, state string, che
 	}
 	check.ID, check.CandidateID, check.Revision = core.NewID(), c.ID, c.Revision
 	check.RecordedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	return s.transitionIntegrationCandidate(c, state, check.ID, nil, &check)
+	return s.transitionIntegrationCandidate(c, state, check.ID, grant, &check)
 }
 
 func validObservationDigest(value string) bool {
@@ -213,6 +309,18 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 	if grant != nil {
 		if err := requireIntegrationPreparation(tx, *grant, c); err != nil {
 			return IntegrationCandidate{}, err
+		}
+		if check != nil && (grant.IntegrationRecipeSHA256 == "" || grant.IntegrationRecipeSHA256 != check.RecipeSHA256) {
+			return IntegrationCandidate{}, errors.New("observed check is outside the current integration recipe grant")
+		}
+	}
+	if c.State == "READY" {
+		var pending bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM integration_check_leases WHERE candidate_id=?)`, c.ID).Scan(&pending); err != nil {
+			return IntegrationCandidate{}, err
+		}
+		if pending {
+			return IntegrationCandidate{}, errors.New("integration check execution still requires reconciliation")
 		}
 	}
 	result, err := tx.Exec(`UPDATE integration_candidates SET state=?,evidence=?,updated_at=?

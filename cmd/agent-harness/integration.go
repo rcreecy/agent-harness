@@ -44,6 +44,7 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 	snapshotParent := f.String("snapshot-root", "", "approved direct disposable verification parent outside the project")
 	custody := f.Bool("confirm-exclusive-git-custody", false, "confirm exclusive control of the repository and its linked worktrees during promotion")
 	checkCustody := f.Bool("confirm-snapshot-custody", false, "confirm exclusive Harness custody of this disposable verification parent during the check")
+	checkQuiesced := f.Bool("confirm-check-quiescence", false, "attest that the exact previous verification runtime has fully stopped")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -74,7 +75,7 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 		}
 		record, err = prepareIntegration(db, g, store.IntegrationCandidate{ProjectID: project, MissionID: *mission, RequestID: *request,
 			TargetRef: *target, TargetRevision: *base, LeftWorkspace: *left, RightWorkspace: *right})
-	case "status", "verify", "check", "promote", "abandon-promotion":
+	case "status", "verify", "check", "reconcile-check", "promote", "abandon-promotion":
 		if !workspaceIDPattern.MatchString(*id) {
 			return errors.New("integration requires its exact candidate UUID")
 		}
@@ -101,6 +102,12 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 			record, err = runIntegrationCheck(db, g, record, integrationRecipe{
 				Codex: *verifyCodex, Executable: *recipeExe, ExecutableSHA256: *recipeSHA, Args: recipeArgs, Timeout: *checkTimeout, FailureExitCode: *checkFailure,
 			}, *snapshotParent)
+		}
+		if operation == "reconcile-check" {
+			if !*confirm || !*checkQuiesced || record.Revision == "" || record.Revision != *revision {
+				return errors.New("verification reconciliation requires exact candidate revision and confirmed runtime quiescence")
+			}
+			err = reconcileIntegrationCheck(db, record)
 		}
 		if operation == "promote" {
 			if !*confirm || !*custody || *target != record.TargetRef || *base != record.TargetRevision || *revision != record.Revision ||
@@ -150,11 +157,19 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 		if found {
 			observed = &check
 		}
+		var obligation string
+		if record.State == "READY" {
+			obligation, err = db.IntegrationCheckObligation(record)
+			if err != nil {
+				return err
+			}
+		}
 		_, err = fmt.Fprintln(output, store.Marshal(struct {
 			store.IntegrationCandidate
 			TargetFreshness string                          `json:"target_freshness"`
 			ObservedCheck   *store.IntegrationCheckEvidence `json:"observed_check,omitempty"`
-		}{record, freshness, observed}))
+			PendingSnapshot string                          `json:"pending_check_snapshot,omitempty"`
+		}{record, freshness, observed, obligation}))
 		return err
 	}
 	_, err = fmt.Fprintln(output, store.Marshal(record))

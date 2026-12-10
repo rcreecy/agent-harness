@@ -114,6 +114,9 @@ For combined integration preparation, use coordinator_integration_inputs to
 read the current delegated target revision and matching preserved workspace IDs.
 Retain the request ID and inputs for replay. Report textual conflict or the
 combined revision awaiting independent verification.
+When integration_check_delegated is available, use coordinator_integration_check
+with the exact candidate ID and revision. Report the observed evidence and
+any remaining approval or reconciliation before promotion.
 Begin with a concise status and continue only through supported, authorized
 operations. If a necessary operation is unavailable, report which action
 requires intervention and what evidence would resolve the gap.

@@ -42,12 +42,17 @@ func runCoordinator() error {
 	cleanupWorkspaces := f.Bool("allow-workspace-cleanup", false, "delegate preserved-worktree removal under exclusive Harness custody")
 	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
 	integrationTarget := f.String("integration-target", "", "delegate candidate preparation for this exact dedicated Harness local branch using --artifact-git")
+	integrationRecipePath := f.String("integration-recipe", "", "delegate the exact locally approved JSON verification recipe")
+	integrationRecipeCustody := f.Bool("confirm-integration-snapshot-custody", false, "confirm exclusive Harness custody of the recipe snapshot parent while the grant is active")
 	confirm := f.Bool("confirm", false, "explicitly authorize this delegation change")
 	if err := f.Parse(os.Args[3:]); err != nil {
 		return err
 	}
 	if operation != "status" && (!*confirm || *expected < 0 || *expected == math.MaxInt) {
 		return errors.New("grant changes require --confirm and a current --expected-version")
+	}
+	if (*integrationRecipePath != "" || *integrationRecipeCustody) && operation != "enable" {
+		return errors.New("integration recipe delegation requires coordinator enable")
 	}
 	binding, err := activation.BindCoordinator(*root)
 	if err != nil {
@@ -96,6 +101,20 @@ func runCoordinator() error {
 		if *integrationTarget != "" && (!store.IsIntegrationPreparationRef(*integrationTarget) || *mission == "" || *artifactGit == "" ||
 			*recoverWriterProfile != "" || (*cleanupWorkspaces && !*workspaceWriters)) {
 			return errors.New("integration preparation requires an open mission, approved artifact Git and an exact dedicated Harness local branch")
+		}
+		var recipeDigest string
+		if *integrationRecipePath != "" || *integrationRecipeCustody {
+			if *integrationRecipePath == "" || *integrationTarget == "" || !*integrationRecipeCustody {
+				return errors.New("integration recipe delegation requires a target, an approved recipe file and snapshot custody confirmation")
+			}
+			var recipe integrationRecipe
+			recipe, _, recipeDigest, err = loadDelegatedIntegrationRecipe(binding.Manifest, *integrationRecipePath)
+			if err != nil {
+				return err
+			}
+			if err := withIntegrationRecipeCustody(recipe, func() error { return nil }); err != nil {
+				return err
+			}
 		}
 		if *interruptReviewer && (*mission == "" || *workerSocket == "") {
 			return errors.New("reviewer interruption requires an initialized mission and --worker-socket")
@@ -151,6 +170,7 @@ func runCoordinator() error {
 				AllowManagedRetirement: *retireManaged,
 				AllowWorkspaceCleanup:  *cleanupWorkspaces,
 				IntegrationTarget:      *integrationTarget,
+				IntegrationRecipePath:  *integrationRecipePath, IntegrationRecipeSHA256: recipeDigest,
 			}, *expected)
 		} else if *cleanupWorkspaces {
 			grant, err = db.IssueCoordinatorWorkspaceCleanupGrant(project, *mission, session, *expected, *artifactGit)
@@ -160,12 +180,14 @@ func runCoordinator() error {
 				CodexExecutable: *dispatchCodex, NativeSocket: *workerSocket, ArtifactGitExecutable: *artifactGit,
 				AllowObjectiveAmendment: *amendObjective,
 				IntegrationTarget:       *integrationTarget,
+				IntegrationRecipePath:   *integrationRecipePath, IntegrationRecipeSHA256: recipeDigest,
 			}, *expected)
 		} else if *integrationTarget != "" {
 			grant, err = db.IssueCoordinatorIntegrationGrant(store.CoordinatorGrant{
 				ProjectID: project, MissionID: *mission, SessionID: session, MaxConcurrency: *ceiling,
 				CodexExecutable: *dispatchCodex, NativeSocket: *workerSocket, ArtifactGitExecutable: *artifactGit,
 				AllowObjectiveAmendment: *amendObjective, IntegrationTarget: *integrationTarget,
+				IntegrationRecipePath: *integrationRecipePath, IntegrationRecipeSHA256: recipeDigest,
 			}, *expected)
 		} else if *artifactGit != "" {
 			grant, err = db.IssueCoordinatorArtifactGrant(project, *mission, session, *expected, *ceiling, *dispatchCodex, *workerSocket, *artifactGit, *amendObjective)
@@ -239,6 +261,11 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			}
 			server.PrepareIntegration = func(request, left, right, base string) (store.IntegrationCandidate, error) {
 				return prepareCoordinatorIntegration(db, binding, grant, request, left, right, base)
+			}
+			if grant.IntegrationRecipeSHA256 != "" {
+				server.CheckIntegration = func(id, revision string) (map[string]any, error) {
+					return checkCoordinatorIntegration(db, binding, grant, id, revision)
+				}
 			}
 		}
 		if grant.AllowWorkspaceCleanup {

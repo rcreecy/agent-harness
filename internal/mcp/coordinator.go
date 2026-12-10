@@ -48,6 +48,12 @@ func (s *Server) coordinatorTools() []interface{} {
 			}, "request_id", "left_workspace_id", "right_workspace_id", "target_revision"),
 		})
 	}
+	if mission.MutationsAvailable && s.Coordinator.IntegrationRecipeSHA256 != "" && s.CheckIntegration != nil {
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_integration_check", "description": "Run the operator-approved read-only verification recipe on this mission's exact prepared candidate. Report observed evidence or an inconclusive error. A passing check does not promote the revision.",
+			"inputSchema": objectSchemaRequired(map[string]string{"candidate_id": "string", "candidate_revision": "string"}, "candidate_id", "candidate_revision"),
+		})
+	}
 	if s.Coordinator.ArtifactGitExecutable != "" && s.PreviewWorkspaceCleanup != nil {
 		available = append(available, map[string]interface{}{
 			"name": "coordinator_workspace_cleanup_preview", "description": "Inspect the current cleanup disposition for one workspace in this mission. Read-only observation. Does not establish writer custody or authorize cleanup.",
@@ -311,6 +317,22 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = map[string]any{"candidate": candidate}
+	case "coordinator_integration_check":
+		if grant.IntegrationRecipeSHA256 == "" || s.CheckIntegration == nil {
+			return nil, errors.New("integration check is unavailable on this coordinator connection")
+		}
+		var args struct {
+			ID       string `json:"candidate_id"`
+			Revision string `json:"candidate_revision"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.ID == "" || args.Revision == "" {
+			return nil, errors.New("integration check requires the candidate ID and revision")
+		}
+		check, err := s.CheckIntegration(args.ID, args.Revision)
+		if err != nil {
+			return nil, err
+		}
+		result = check
 	case "coordinator_workspace_cleanup":
 		if !grant.AllowWorkspaceCleanup || s.CleanupWorkspace == nil {
 			return nil, errors.New("workspace cleanup is unavailable on this coordinator connection")
@@ -377,11 +399,15 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"artifact_verification_delegated":      artifactVerificationDelegated,
 			"integration_preparation_delegated":    available && mission.MutationsAvailable && grant.IntegrationTarget != "" && s.PrepareIntegration != nil,
 			"integration_inputs_available":         available && mission.MutationsAvailable && grant.IntegrationTarget != "" && s.ObserveIntegrationInputs != nil,
+			"integration_check_delegated":          available && mission.MutationsAvailable && grant.IntegrationRecipeSHA256 != "" && s.CheckIntegration != nil,
 			"verify_and_continue_delegated":        artifactVerificationDelegated && dispatchDelegated && s.VerifyArtifactForContinuation != nil,
 		}
 		if available {
 			if grant.IntegrationTarget != "" {
 				context["integration_target"] = grant.IntegrationTarget
+			}
+			if grant.IntegrationRecipeSHA256 != "" {
+				context["integration_recipe_sha256"] = grant.IntegrationRecipeSHA256
 			}
 			context["mission_state"] = mission.State
 			context["mission_objective"] = mission.Objective

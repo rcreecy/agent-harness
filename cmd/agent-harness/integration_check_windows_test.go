@@ -12,6 +12,9 @@ import (
 	"strings"
 	"testing"
 
+	"agent-harness/internal/activation"
+	"agent-harness/internal/core"
+	"agent-harness/internal/mcp"
 	"agent-harness/internal/store"
 )
 
@@ -120,4 +123,181 @@ func prepareIntegrationCheckFixture(t *testing.T, f workspaceFixture, target, re
 		t.Fatalf("could not prepare check candidate: %s, %v", out.String(), err)
 	}
 	return candidate
+}
+
+func TestCoordinatorRunsPinnedIntegrationCheckThroughMCP(t *testing.T) {
+	codex := os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX")
+	if codex == "" {
+		t.Skip("set AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX to use installed Codex")
+	}
+	f := newWorkspaceFixture(t)
+	const session = "fixture-integration-check-coordinator"
+	enrollment, err := activation.SelfEnroll(f.binding.Manifest, session, core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := activation.Approve(f.binding.Manifest, enrollment.Code); err != nil {
+		t.Fatal(err)
+	}
+	const target = "refs/heads/agent-harness/delegated-verification"
+	const otherTarget = "refs/heads/agent-harness/other-verification"
+	for _, ref := range []string{target, otherTarget} {
+		fixtureGitRun(t, f.git, f.repo, "update-ref", ref, f.base)
+	}
+	left := preserveIntegrationFixture(t, f, "left", "left.txt", "left")
+	right := preserveIntegrationFixture(t, f, "right", "right.txt", "right")
+	candidate := prepareIntegrationCheckFixture(t, f, target, "delegated-check", left, right)
+	other := prepareIntegrationCheckFixture(t, f, otherTarget, "another-target", left, right)
+	exe := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	binary, err := os.ReadFile(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const script = `$ErrorActionPreference='Stop'; $root=$env:AGENT_HARNESS_CHECK_SNAPSHOT; if (([IO.File]::ReadAllText([IO.Path]::Combine($root,'left.txt')).Trim() -eq 'left') -and ([IO.File]::ReadAllText([IO.Path]::Combine($root,'right.txt')).Trim() -eq 'right')) { exit 0 }; exit 7`
+	file, err := os.Open(codex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sha := sha256.New()
+	if _, err := io.Copy(sha, file); err != nil {
+		_ = file.Close()
+		t.Fatal(err)
+	}
+	if err := file.Close(); err != nil {
+		t.Fatal(err)
+	}
+	codexDigest := fmt.Sprintf("%x", sha.Sum(nil))
+	config, err := json.Marshal(delegatedIntegrationRecipe{Codex: codex, CodexSHA256: codexDigest, Executable: exe, ExecutableSHA256: fmt.Sprintf("%x", sha256.Sum256(binary)),
+		Args: []string{"-NoProfile", "-NonInteractive", "-Command", script}, TimeoutMs: 15000, FailureExitCode: 7, SnapshotRoot: f.parent})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(t.TempDir(), "verification.json")
+	writeRecipe := func(data []byte) {
+		t.Helper()
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeRecipe(config)
+	originalArgs := os.Args
+	t.Cleanup(func() { os.Args = originalArgs })
+	enable := func(version int, options ...string) error {
+		os.Args = append([]string{"agent-harness", "coordinator", "enable", "--project-root", f.repo, "--mission", f.mission,
+			"--expected-version", fmt.Sprint(version), "--max-concurrency", "2", "--artifact-git", f.git, "--integration-target", target, "--confirm"}, options...)
+		return runCoordinator()
+	}
+	open := func(version int) *mcp.Server {
+		t.Helper()
+		t.Chdir(f.binding.Workspace(version))
+		s, err := openCoordinatorMCP(f.repo, version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = s.Store.Close() })
+		return s
+	}
+	if err := enable(0, "--integration-recipe", path); err == nil {
+		t.Fatal("recipe authority was issued without snapshot custody")
+	}
+	if err := enable(0); err != nil {
+		t.Fatal(err)
+	}
+	unscoped := open(1)
+	const tool = "coordinator_integration_check"
+	call := func(s *mcp.Server, name string, args map[string]any) string {
+		t.Helper()
+		return coordinatorArtifactMCP(t, s, "tools/call", map[string]any{"name": name, "arguments": args})
+	}
+	args := map[string]any{"candidate_id": candidate.ID, "candidate_revision": candidate.Revision}
+	requireError := func(s *mcp.Server, detail string) {
+		t.Helper()
+		if reply := call(s, tool, args); !strings.Contains(reply, `"error":`) || !strings.Contains(reply, detail) {
+			t.Fatalf("expected %q: %s", detail, reply)
+		}
+	}
+	if out := coordinatorArtifactMCP(t, unscoped, "tools/list", nil); strings.Contains(out, tool) {
+		t.Fatal("preparation grant advertised verification execution")
+	}
+	requireError(unscoped, "unavailable")
+	options := []string{"--integration-recipe", path, "--confirm-integration-snapshot-custody"}
+	writeRecipe(bytes.Replace(config, []byte(codexDigest), []byte(strings.Repeat("0", 64)), 1))
+	if err := enable(1, options...); err == nil || !strings.Contains(err.Error(), "approved Codex runtime check") {
+		t.Fatalf("a different Codex binary digest could be delegated: %v", err)
+	}
+	writeRecipe(append([]byte(`{"Codex":"ignored",`), config[1:]...))
+	if err := enable(1, options...); err == nil || !strings.Contains(err.Error(), "invalid or duplicate field names") {
+		t.Fatalf("an aliased JSON key could be delegated: %v", err)
+	}
+	writeRecipe(config)
+	if err := enable(1, options...); err != nil {
+		t.Fatal(err)
+	}
+	s := open(2)
+	pin := fmt.Sprintf("%x", sha256.Sum256(config))
+	if out := coordinatorArtifactMCP(t, s, "tools/list", nil); !strings.Contains(out, tool) {
+		t.Fatalf("explicit recipe grant did not advertise verification: %s", out)
+	}
+	if out := call(s, "coordinator_context", map[string]any{}); !strings.Contains(out, pin) || strings.Contains(out, "verification.json") {
+		t.Fatalf("recipe discovery omitted its digest or disclosed its path: %s", out)
+	}
+	args["args"] = []string{"exit 0"}
+	requireError(s, "requires the candidate ID and revision")
+	delete(args, "args")
+	args["candidate_id"], args["candidate_revision"] = other.ID, other.Revision
+	requireError(s, "outside the current integration check grant")
+	args["candidate_id"], args["candidate_revision"] = candidate.ID, candidate.LeftRevision
+	requireError(s, "outside the current integration check grant")
+	args["candidate_revision"] = candidate.Revision
+	writeRecipe(append(append([]byte(nil), config...), '\n'))
+	requireError(s, "approved integration recipe is unavailable or has changed")
+	writeRecipe(config)
+	blockedAt, err := os.MkdirTemp(f.parent, "ah-check-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ReserveIntegrationCheckExecution(candidate, pin, blockedAt, s.Coordinator); err != nil {
+		t.Fatal(err)
+	}
+	requireError(s, "prior integration check requires runtime and snapshot reconciliation")
+	manualCheck := []string{"--project-root", f.repo, "--git", f.git, "--id", candidate.ID, "--revision", candidate.Revision,
+		"--pass", "--evidence", "fixture-attestation", "--confirm"}
+	if err := runIntegration("verify", manualCheck, io.Discard); err == nil || !strings.Contains(err.Error(), "still requires reconciliation") {
+		t.Fatalf("manual verification overtook the unresolved execution: %v", err)
+	}
+	reconcile := []string{"--project-root", f.repo, "--id", candidate.ID, "--revision", candidate.Revision, "--confirm", "--confirm-check-quiescence"}
+	if err := runIntegration("reconcile-check", reconcile, io.Discard); err == nil || !strings.Contains(err.Error(), "snapshot still exists") {
+		t.Fatalf("reconciliation accepted an existing snapshot: %v", err)
+	}
+	if err := os.Remove(blockedAt); err != nil {
+		t.Fatal(err)
+	}
+	if err := runIntegration("reconcile-check", reconcile, io.Discard); err != nil {
+		t.Fatal(err)
+	}
+	if out := call(s, tool, args); strings.Contains(out, `"error":`) || !strings.Contains(out, "VERIFIED") || !strings.Contains(out, pin) {
+		t.Fatalf("approved recipe did not verify the exact candidate: %s", out)
+	}
+	check, found, err := f.db.IntegrationCheckEvidence(candidate)
+	if err != nil || !found || check.ExitCode != 0 || check.Revision != candidate.Revision || check.RecipeSHA256 != pin {
+		t.Fatalf("missing independent evidence: %+v, %v", check, err)
+	}
+	if err := enable(2, options...); err != nil {
+		t.Fatal(err)
+	}
+	requireError(s, "stale")
+	replacement := open(3)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if out := call(replacement, tool, args); strings.Contains(out, `"error":`) || !strings.Contains(out, check.ID) {
+		t.Fatalf("replacement could not recover the exact recorded check: %s", out)
+	}
+	if got := fixtureGitRun(t, f.git, f.repo, "rev-parse", target); got != f.base {
+		t.Fatal("delegated verification advanced the target")
+	}
+	if matches, err := filepath.Glob(filepath.Join(f.parent, "ah-check-*")); err != nil || len(matches) != 0 {
+		t.Fatalf("delegated verification left disposable resources behind: %v, %v", matches, err)
+	}
+	t.Logf("coordinator grant 2 verified %s with receipt %s under pinned recipe %s; grant 3 recovered the same receipt", candidate.Revision, check.ID, pin)
 }

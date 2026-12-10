@@ -60,7 +60,7 @@ func main() {
 	}
 	if os.Args[1] == "integration" {
 		if len(os.Args) < 3 {
-			fmt.Fprintln(os.Stderr, "usage: agent-harness integration prepare|status|check|verify|promote|abandon-promotion")
+			fmt.Fprintln(os.Stderr, "usage: agent-harness integration prepare|status|check|reconcile-check|verify|promote|abandon-promotion")
 			os.Exit(2)
 		}
 		if err := runIntegration(os.Args[2], os.Args[3:], os.Stdout); err != nil {

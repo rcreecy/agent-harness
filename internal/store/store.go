@@ -818,6 +818,11 @@ CREATE TABLE IF NOT EXISTS integration_check_evidence (
   candidate_revision TEXT NOT NULL, recipe_sha256 TEXT NOT NULL, executable_sha256 TEXT NOT NULL,
   exit_code INTEGER NOT NULL, duration_ms INTEGER NOT NULL, recorded_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS integration_check_leases (
+  candidate_id TEXT PRIMARY KEY REFERENCES integration_candidates(id),
+  operation_id TEXT NOT NULL UNIQUE, recipe_sha256 TEXT NOT NULL, snapshot_path TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS workspace_candidates (
   workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id), revision TEXT NOT NULL, git_ref TEXT NOT NULL UNIQUE,
   state TEXT NOT NULL CHECK(state IN ('PENDING','PRESERVED')), created_at TEXT NOT NULL, verified_at TEXT

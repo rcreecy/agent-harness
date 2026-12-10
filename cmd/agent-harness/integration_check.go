@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -15,6 +16,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"agent-harness/internal/activation"
 	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/store"
 )
@@ -29,6 +31,7 @@ func (values *repeatedStrings) Set(value string) error {
 
 type integrationRecipe struct {
 	Codex, Executable, ExecutableSHA256 string
+	CodexSHA256                         string `json:",omitempty"`
 	Args                                repeatedStrings
 	Timeout                             time.Duration
 	FailureExitCode                     int
@@ -56,18 +59,198 @@ func (recipe integrationRecipe) digest() (string, error) {
 	return fmt.Sprintf("%x", sha256.Sum256(payload)), nil
 }
 
+type delegatedIntegrationRecipe struct {
+	Codex            string   `json:"codex"`
+	CodexSHA256      string   `json:"codex_sha256"`
+	Executable       string   `json:"executable"`
+	ExecutableSHA256 string   `json:"executable_sha256"`
+	Args             []string `json:"args"`
+	TimeoutMs        int      `json:"timeout_ms"`
+	FailureExitCode  int      `json:"failure_exit_code"`
+	SnapshotRoot     string   `json:"snapshot_root"`
+}
+
+func loadDelegatedIntegrationRecipe(m activation.Manifest, path string) (integrationRecipe, string, string, error) {
+	if filepath.Clean(path) != path || !filepath.IsAbs(path) || !nativecontrol.IsDirectLocalDirectory(filepath.Dir(path)) ||
+		pathContains(m.ProjectRoot, path) || pathContains(m.StateRoot, path) || pathContains(m.ArtifactRoot, path) || !pathIsDirect(path) {
+		return integrationRecipe{}, "", "", errors.New("delegated recipe requires a direct local file outside the project and Harness state")
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > 48<<10 {
+		return integrationRecipe{}, "", "", errors.New("delegation requires a bounded regular recipe file")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return integrationRecipe{}, "", "", err
+	}
+	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !os.SameFile(info, opened) {
+		return integrationRecipe{}, "", "", errors.New("delegated recipe file identity changed")
+	}
+	data, err := io.ReadAll(io.LimitReader(f, 48<<10+1))
+	if err != nil || int64(len(data)) != info.Size() || len(data) > 48<<10 || !utf8.Valid(data) {
+		return integrationRecipe{}, "", "", errors.New("delegated recipe file could not be read within its bounds")
+	}
+	var config delegatedIntegrationRecipe
+	if err := uniqueIntegrationRecipeKeys(data); err != nil {
+		return integrationRecipe{}, "", "", err
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if decoder.Decode(&config) != nil || decoder.Decode(new(any)) != io.EOF || config.TimeoutMs < 1000 || config.TimeoutMs > 60000 ||
+		len(config.CodexSHA256) != 64 || !artifactGitOID.MatchString(config.CodexSHA256) ||
+		!safeWorkspaceParent(m, config.SnapshotRoot) {
+		return integrationRecipe{}, "", "", errors.New("delegation requires one valid recipe with a direct disposable snapshot parent")
+	}
+	if pathContains(config.SnapshotRoot, path) {
+		return integrationRecipe{}, "", "", errors.New("delegated recipe file must be separate from the disposable snapshot parent")
+	}
+	recipe := integrationRecipe{Codex: config.Codex, CodexSHA256: config.CodexSHA256, Executable: config.Executable, ExecutableSHA256: config.ExecutableSHA256,
+		Args: config.Args, Timeout: time.Duration(config.TimeoutMs) * time.Millisecond, FailureExitCode: config.FailureExitCode}
+	if _, err := recipe.digest(); err != nil {
+		return integrationRecipe{}, "", "", err
+	}
+	if err := validateIntegrationRecipeLocations(m.ProjectRoot, config.SnapshotRoot, recipe); err != nil {
+		return integrationRecipe{}, "", "", err
+	}
+	return recipe, config.SnapshotRoot, fmt.Sprintf("%x", sha256.Sum256(data)), nil
+}
+
+func uniqueIntegrationRecipeKeys(data []byte) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if opening, err := decoder.Token(); err != nil || opening != json.Delim('{') {
+		return errors.New("integration recipe must be one JSON object")
+	}
+	seen := map[string]bool{}
+	for decoder.More() {
+		token, err := decoder.Token()
+		key, ok := token.(string)
+		if err != nil || !ok || key != strings.ToLower(key) || seen[key] || decoder.Decode(new(json.RawMessage)) != nil {
+			return errors.New("integration recipe has invalid or duplicate field names")
+		}
+		seen[key] = true
+	}
+	return nil
+}
+
+func validateIntegrationRecipeLocations(project, snapshot string, recipe integrationRecipe) error {
+	for _, path := range []string{recipe.Executable, recipe.Codex} {
+		if pathContains(project, path) || pathContains(snapshot, path) {
+			return errors.New("approved verifier and Codex executables must be outside the project and snapshot parent")
+		}
+	}
+	return nil
+}
+
+func withIntegrationRecipeCustody(recipe integrationRecipe, run func() error) error {
+	paths := []string{recipe.Executable}
+	if recipe.CodexSHA256 != "" {
+		paths = append(paths, recipe.Codex)
+	}
+	return withReadOnlyFileCustody(paths, func() error {
+		if err := verifyRecipeExecutable(recipe.Executable, recipe.ExecutableSHA256, 256<<20); err != nil {
+			return err
+		}
+		if recipe.CodexSHA256 != "" {
+			if err := verifyRecipeExecutable(recipe.Codex, recipe.CodexSHA256, 1<<30); err != nil {
+				return fmt.Errorf("approved Codex runtime check: %w", err)
+			}
+		}
+		return run()
+	})
+}
+
 func runIntegrationCheck(db *store.Store, g committedArtifactGit, c store.IntegrationCandidate, recipe integrationRecipe, parent string) (store.IntegrationCandidate, error) {
 	digest, err := recipe.digest()
 	if err != nil {
 		return c, err
 	}
-	for _, path := range []string{recipe.Executable, recipe.Codex} {
-		if pathContains(g.root, path) || pathContains(parent, path) {
-			return c, errors.New("approved verifier and Codex executables must be outside the project and snapshot parent")
+	return verifyIntegrationCandidate(db, g, c, recipe, digest, parent, nil, nil)
+}
+
+func checkCoordinatorIntegration(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant, id, revision string) (map[string]any, error) {
+	if !workspaceIDPattern.MatchString(id) || !artifactGitOID.MatchString(revision) {
+		return nil, errors.New("integration check requires an exact candidate UUID and full revision")
+	}
+	if err := checkCoordinatorIntegrationBinding(binding, grant); err != nil {
+		return nil, err
+	}
+	scope := store.IntegrationCandidate{ProjectID: grant.ProjectID, MissionID: grant.MissionID, TargetRef: grant.IntegrationTarget}
+	if err := db.ValidateIntegrationPreparation(grant, scope); err != nil {
+		return nil, err
+	}
+	if grant.IntegrationRecipePath == "" || grant.IntegrationRecipeSHA256 == "" {
+		return nil, errors.New("integration check requires an approved recipe grant")
+	}
+	c, found, err := db.IntegrationCandidate(grant.ProjectID, id)
+	if err != nil {
+		return nil, err
+	}
+	if !found || c.MissionID != grant.MissionID || c.TargetRef != grant.IntegrationTarget || c.Revision != revision {
+		return nil, errors.New("candidate and revision are outside the current integration check grant")
+	}
+	checkAuthority := func() error {
+		if err := checkCoordinatorIntegrationBinding(binding, grant); err != nil {
+			return err
+		}
+		return db.ValidateIntegrationPreparation(grant, c)
+	}
+	evidence, found, err := db.IntegrationCheckEvidence(c)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		if evidence.RecipeSHA256 != grant.IntegrationRecipeSHA256 || evidence.ID != c.Evidence {
+			return nil, errors.New("integration candidate already has a different observed verification disposition")
+		}
+		if err := checkAuthority(); err != nil {
+			return nil, err
+		}
+		return map[string]any{"candidate": c, "observed_check": evidence}, nil
+	}
+	recipe, parent, digest, err := loadDelegatedIntegrationRecipe(binding.Manifest, grant.IntegrationRecipePath)
+	if err != nil || digest != grant.IntegrationRecipeSHA256 {
+		return nil, errors.New("approved integration recipe is unavailable or has changed")
+	}
+	g := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: binding.Manifest.ProjectRoot}
+	observed, err := verifyIntegrationCandidate(db, g, c, recipe, digest, parent, &grant, checkAuthority)
+	if err != nil {
+		return nil, err
+	}
+	evidence, found, err = db.IntegrationCheckEvidence(observed)
+	if err != nil || !found {
+		return nil, errors.New("integration check evidence could not be read back")
+	}
+	if err := checkAuthority(); err != nil {
+		return nil, err
+	}
+	return map[string]any{"candidate": observed, "observed_check": evidence}, nil
+}
+
+func verifyIntegrationCandidate(db *store.Store, g committedArtifactGit, c store.IntegrationCandidate, recipe integrationRecipe,
+	digest, parent string, grant *store.CoordinatorGrant, checkAuthority func() error) (store.IntegrationCandidate, error) {
+	if err := validateIntegrationRecipeLocations(g.root, parent, recipe); err != nil {
+		return c, err
+	}
+	submit := func(run func() error) error { return run() }
+	if grant != nil {
+		submit = func(run func() error) error {
+			return db.WithDispatchLock(func() error {
+				if err := checkAuthority(); err != nil {
+					return err
+				}
+				return run()
+			})
 		}
 	}
 	var result store.IntegrationCandidate
-	err = db.WithIntegrationRequestLock(c.ProjectID, c.RequestID, func() error {
+	err := db.WithIntegrationRequestLock(c.ProjectID, c.RequestID, func() error {
+		if checkAuthority != nil {
+			if err := checkAuthority(); err != nil {
+				return err
+			}
+		}
 		current, found, err := db.IntegrationCandidate(c.ProjectID, c.ID)
 		if err != nil || !found || current.Revision != c.Revision {
 			return errors.New("integration candidate changed before execution")
@@ -86,13 +269,19 @@ func runIntegrationCheck(db *store.Store, g committedArtifactGit, c store.Integr
 		if current.State != "READY" {
 			return errors.New("verification execution requires a ready integration candidate")
 		}
+		if pending, err := db.IntegrationCheckObligation(current); err != nil || pending != "" {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("prior integration check requires runtime and snapshot reconciliation at %s", pending)
+		}
 		if _, err := preserveIntegration(g, current, localIntegrationPreparation(db)); err != nil {
 			return err
 		}
 		if err := confirmIntegrationTarget(g, current); err != nil {
 			return err
 		}
-		check, err = executeIntegrationRecipe(g, current, recipe, digest, parent)
+		check, err = executeIntegrationRecipe(db, g, current, recipe, digest, parent, grant, submit)
 		if err != nil {
 			return err
 		}
@@ -106,13 +295,20 @@ func runIntegrationCheck(db *store.Store, g committedArtifactGit, c store.Integr
 				next = "STALE"
 			}
 		}
-		result, err = db.RecordIntegrationCheck(current, next, check)
-		return err
+		return submit(func() error {
+			if grant != nil {
+				result, err = db.RecordCoordinatorIntegrationCheck(*grant, current, next, check)
+			} else {
+				result, err = db.RecordIntegrationCheck(current, next, check)
+			}
+			return err
+		})
 	})
 	return result, err
 }
 
-func executeIntegrationRecipe(g committedArtifactGit, c store.IntegrationCandidate, recipe integrationRecipe, digest, parent string) (check store.IntegrationCheckEvidence, runErr error) {
+func executeIntegrationRecipe(db *store.Store, g committedArtifactGit, c store.IntegrationCandidate, recipe integrationRecipe, digest, parent string,
+	grant *store.CoordinatorGrant, submit func(func() error) error) (check store.IntegrationCheckEvidence, runErr error) {
 	root, err := os.OpenRoot(parent)
 	if err != nil {
 		return check, err
@@ -127,6 +323,7 @@ func executeIntegrationRecipe(g committedArtifactGit, c store.IntegrationCandida
 	if err != nil || !created.IsDir() || !nativecontrol.IsDirectLocalDirectory(owned) {
 		return check, fmt.Errorf("disposable verification root ownership could not be confirmed at %s", owned)
 	}
+	var lease string
 	defer func() {
 		if errors.Is(runErr, nativecontrol.ErrVerificationStillUncertain) {
 			runErr = errors.Join(runErr, fmt.Errorf("retained verification directory at %s pending runtime disposition", owned))
@@ -143,8 +340,19 @@ func executeIntegrationRecipe(g committedArtifactGit, c store.IntegrationCandida
 		}
 		if _, err := root.Lstat(name); !errors.Is(err, os.ErrNotExist) {
 			runErr = errors.Join(runErr, fmt.Errorf("verification directory removal could not be confirmed at %s", owned))
+			return
+		}
+		if lease != "" {
+			runErr = errors.Join(runErr, db.ReleaseIntegrationCheckExecution(c, lease))
 		}
 	}()
+	if err := submit(func() error {
+		var err error
+		lease, err = db.ReserveIntegrationCheckExecution(c, digest, owned, grant)
+		return err
+	}); err != nil {
+		return check, err
+	}
 	snapshot := filepath.Join(owned, "snapshot")
 	if err := os.Mkdir(snapshot, 0700); err != nil {
 		return check, err
@@ -154,12 +362,9 @@ func executeIntegrationRecipe(g committedArtifactGit, c store.IntegrationCandida
 	}
 	check.RecipeSHA256, check.ExecutableSHA256 = digest, recipe.ExecutableSHA256
 	argv := append([]string{recipe.Executable}, recipe.Args...)
-	runErr = withReadOnlyFileCustody([]string{recipe.Executable}, func() error {
-		if err := verifyRecipeExecutable(recipe.Executable, recipe.ExecutableSHA256); err != nil {
-			return err
-		}
+	runErr = withIntegrationRecipeCustody(recipe, func() error {
 		start := time.Now()
-		code, err := nativecontrol.VerifyReadOnly(context.Background(), recipe.Codex, owned, snapshot, argv, recipe.Timeout)
+		code, err := nativecontrol.VerifyReadOnlyAuthorized(context.Background(), recipe.Codex, owned, snapshot, argv, recipe.Timeout, submit)
 		check.ExitCode, check.DurationMs = code, time.Since(start).Milliseconds()
 		return err
 	})
@@ -179,8 +384,23 @@ func executeIntegrationRecipe(g committedArtifactGit, c store.IntegrationCandida
 	return check, nil
 }
 
-func verifyRecipeExecutable(path, expected string) error {
-	const binaryLimit = 256 << 20
+func reconcileIntegrationCheck(db *store.Store, c store.IntegrationCandidate) error {
+	return db.WithIntegrationRequestLock(c.ProjectID, c.RequestID, func() error {
+		path, err := db.IntegrationCheckObligation(c)
+		if err != nil || path == "" {
+			return err
+		}
+		if !nativecontrol.IsDirectLocalDirectory(filepath.Dir(path)) {
+			return errors.New("verification snapshot parent identity could not be confirmed")
+		}
+		if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("verification snapshot still exists or absence could not be confirmed at %s", path)
+		}
+		return db.ReconcileIntegrationCheckExecution(c, path)
+	})
+}
+
+func verifyRecipeExecutable(path, expected string, binaryLimit int64) error {
 	file, err := os.Open(path)
 	if err != nil {
 		return err

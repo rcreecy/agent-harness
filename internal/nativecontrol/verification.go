@@ -22,6 +22,18 @@ var ErrVerificationStillUncertain = errors.New("isolated verification runtime di
 // Command output is omitted from evidence. Only an exact bounded exit code is
 // returned. The recipe receives the snapshot path as data from a neutral cwd.
 func VerifyReadOnly(ctx context.Context, codex, parent, snapshot string, argv []string, timeout time.Duration) (int, error) {
+	return verifyReadOnly(ctx, codex, parent, snapshot, argv, timeout, func(run func() error) error { return run() })
+}
+
+// VerifyReadOnlyAuthorized lets the owner serialize helper start and native
+// submission with revocation, independently of RPC readback.
+func VerifyReadOnlyAuthorized(ctx context.Context, codex, parent, snapshot string, argv []string, timeout time.Duration,
+	submit func(func() error) error) (int, error) {
+	return verifyReadOnly(ctx, codex, parent, snapshot, argv, timeout, submit)
+}
+
+func verifyReadOnly(ctx context.Context, codex, parent, snapshot string, argv []string, timeout time.Duration,
+	submit func(func() error) error) (int, error) {
 	if runtime.GOOS != "windows" || timeout < time.Second || timeout > time.Minute || len(argv) == 0 ||
 		ValidateExecutable(codex) != nil || ValidateExecutable(argv[0]) != nil ||
 		!IsDirectLocalDirectory(parent) || !IsDirectLocalDirectory(snapshot) || !sameLocalPath(filepath.Dir(snapshot), parent) {
@@ -61,8 +73,16 @@ func VerifyReadOnly(ctx context.Context, codex, parent, snapshot string, argv []
 		return 0, err
 	}
 	defer out.Close()
-	if err := cmd.Start(); err != nil {
-		return 0, err
+	startErr := submit(cmd.Start)
+	if startErr != nil {
+		if cmd.Process != nil {
+			_ = in.Close()
+			_ = out.Close()
+			_ = cmd.Process.Kill()
+			_ = cmd.Wait()
+			return 0, errors.Join(startErr, ErrVerificationStillUncertain)
+		}
+		return 0, startErr
 	}
 	stopClose := context.AfterFunc(ctx, func() { _ = in.Close(); _ = out.Close() })
 	defer stopClose()
@@ -77,7 +97,7 @@ func VerifyReadOnly(ctx context.Context, codex, parent, snapshot string, argv []
 		}
 		return nil, io.EOF
 	}}
-	code, observeErr := verifyReadOnlyCommand(&client, home, local, snapshot, argv, timeout)
+	code, observeErr := verifyReadOnlyCommand(&client, home, local, snapshot, argv, timeout, submit)
 	_ = in.Close()
 	// Drain the pipe so shutdown cannot block on out-of-band output.
 	_, _ = io.Copy(io.Discard, io.LimitReader(out, maxFrameBytes))
@@ -88,7 +108,8 @@ func VerifyReadOnly(ctx context.Context, codex, parent, snapshot string, argv []
 	return code, observeErr
 }
 
-func verifyReadOnlyCommand(client *rpcClient, home, cwd, snapshot string, argv []string, timeout time.Duration) (int, error) {
+func verifyReadOnlyCommand(client *rpcClient, home, cwd, snapshot string, argv []string, timeout time.Duration,
+	submit func(func() error) error) (int, error) {
 	if observed, err := client.initialize(); err != nil || !sameLocalPath(home, observed) {
 		return 0, errors.New("verification runtime did not confirm its disposable home")
 	}
@@ -102,11 +123,28 @@ func verifyReadOnlyCommand(client *rpcClient, home, cwd, snapshot string, argv [
 	if checkMXCWorkspace(client, cwd) != "" {
 		return 0, errors.New("verification runtime did not confirm effective Windows MXC readiness")
 	}
+	send := client.send
+	var submissionErr error
+	attempted := false
+	client.send = func(request any) error {
+		submissionErr = submit(func() error {
+			attempted = true
+			return send(request)
+		})
+		return submissionErr
+	}
+	defer func() { client.send = send }()
 	started := time.Now()
 	var reply struct{ ExitCode *int }
 	if err := client.call("command/exec", map[string]any{"command": argv, "cwd": cwd, "timeoutMs": timeout.Milliseconds(), "outputBytesCap": 4096,
 		"env":           map[string]string{"AGENT_HARNESS_CHECK_SNAPSHOT": snapshot},
 		"sandboxPolicy": map[string]any{"type": "readOnly", "networkAccess": false}}, &reply); err != nil || reply.ExitCode == nil {
+		if attempted {
+			return 0, errors.Join(ErrVerificationStillUncertain, submissionErr)
+		}
+		if submissionErr != nil {
+			return 0, submissionErr
+		}
 		return 0, errors.New("verification runtime did not confirm command exit")
 	}
 	if time.Since(started) >= timeout || *reply.ExitCode < 0 || *reply.ExitCode > 125 {

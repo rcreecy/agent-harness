@@ -42,6 +42,8 @@ type CoordinatorGrant struct {
 	AllowManagedRetirement  bool   `json:"allow_managed_retirement,omitempty"`
 	AllowWorkspaceCleanup   bool   `json:"allow_workspace_cleanup,omitempty"`
 	IntegrationTarget       string `json:"integration_target,omitempty"`
+	IntegrationRecipePath   string `json:"integration_recipe_path,omitempty"`
+	IntegrationRecipeSHA256 string `json:"integration_recipe_sha256,omitempty"`
 }
 
 // CoordinatorGrant returns the persisted grant. A project without a grant has
@@ -75,7 +77,7 @@ func readCoordinatorGrant(db interface {
 		(grant.WorkspaceWriters && !validWorkspaceWriterGrant(grant)) ||
 		((grant.AllowManagedGoalPause || grant.AllowManagedRetirement) && !validWorkspaceWriterGrant(grant)) ||
 		(grant.AllowWorkspaceCleanup && !validWorkspaceCleanupGrant(grant)) ||
-		!validIntegrationPreparationGrant(grant) ||
+		!validIntegrationPreparationGrant(grant) || !validIntegrationCheckGrant(grant) ||
 		(grant.AllowWriterInterrupt && (grant.WritableCodexProfile == "" || grant.CodexExecutable == "")) ||
 		(grant.CodexExecutable != "" && (grant.InitializeMission || len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) ||
 		(grant.NativeSocket != "" && (grant.InitializeMission || len(grant.NativeSocket) > 4096 || !filepath.IsAbs(grant.NativeSocket))) ||
@@ -191,7 +193,7 @@ func (g CoordinatorGrant) WriterArchiveRecoveryOnly() bool {
 }
 
 func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
-	if !validIntegrationPreparationGrant(grant) {
+	if !validIntegrationPreparationGrant(grant) || !validIntegrationCheckGrant(grant) {
 		return CoordinatorGrant{}, errors.New("invalid integration preparation target or authority")
 	}
 	for _, field := range []struct{ name, value string }{{"project", grant.ProjectID}, {"session", grant.SessionID}} {
@@ -339,6 +341,7 @@ func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason stri
 		"artifact_verification_delegated":  grant.Active && grant.ArtifactGitExecutable != "" && !grant.WorkspaceCleanupOnly(),
 		"workspace_cleanup_delegated":      grant.Active && grant.AllowWorkspaceCleanup,
 		"integration_preparation_target":   grant.IntegrationTarget,
+		"integration_recipe_sha256":        grant.IntegrationRecipeSHA256,
 		"reviewer_interruption_delegated":  grant.Active && grant.AllowReviewerInterrupt,
 		"writable_worker_delegated":        grant.Active && grant.WritableCodexProfile != "" && grant.CodexExecutable != "",
 		"writer_interruption_delegated":    grant.Active && grant.AllowWriterInterrupt,
