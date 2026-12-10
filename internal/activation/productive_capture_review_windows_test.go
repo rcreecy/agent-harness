@@ -170,6 +170,43 @@ func checkProductiveCaptureReview(t *testing.T, ctx context.Context, binding Coo
 	if reviewObserver.reviewReads != 1 {
 		t.Fatalf("native reviewer reached the approval boundary with %d confirmed file reads", reviewObserver.reviewReads)
 	}
+	approvalInspect, err := connectProductiveTaskObserverWithCapabilities(ctx, grant.NativeSocket, grant.SnapshotReviewerProfile, false, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer approvalInspect.conn.CloseNow()
+	var itemPage struct {
+		Data []struct {
+			TurnID string
+			Item   productiveTaskItem
+		}
+		NextCursor *string
+	}
+	itemReadErr := approvalInspect.call(ctx, "thread/items/list", map[string]any{
+		"threadId": reviewer.NativeSessionID, "turnId": reviewObserver.started.ID, "limit": 1, "sortDirection": "desc",
+		"deferOutput": map[string]bool{"commandExecution": true, "mcpToolCall": true},
+	}, &itemPage)
+	if itemReadErr == nil && len(itemPage.Data) == 1 && itemPage.Data[0].TurnID == reviewObserver.started.ID {
+		item := itemPage.Data[0].Item
+		t.Logf("fresh exact-turn latest item diagnostic: type=%s server=%s tool=%s status=%s", item.Type, item.Server, item.Tool, item.Status)
+	} else {
+		t.Logf("fresh exact-turn latest item diagnostic unavailable: count=%d error=%v", len(itemPage.Data), itemReadErr)
+	}
+	var inventory NativeAssignmentInventory
+	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]string{}, &inventory); err != nil {
+		t.Fatal(err)
+	}
+	var correlated bool
+	for _, item := range inventory.Assignments {
+		if item.AssignmentID == reviewAssignment.ID {
+			correlated = item.TaskID == review.ID && item.NativeSessionID == reviewer.NativeSessionID && item.TurnID == reviewObserver.started.ID &&
+				item.Execution == "WAITING_ON_APPROVAL" && item.NativeInteraction == "NATIVE_CLIENT_REQUIRED" && item.DeliveryState == "SUBMITTED_UNKNOWN"
+		}
+	}
+	if inventory.Truncated || !correlated {
+		t.Fatalf("a fresh scoped MCP inventory did not confirm the reviewer's native wait: %s", store.Marshal(inventory))
+	}
+	t.Logf("scoped coordinator inventory correlated exact current assignment %s to the native worker and turn and reported NATIVE_CLIENT_REQUIRED without a prompt payload", reviewAssignment.ID)
 	if got, err := db.AssignmentTaskState(grant.ProjectID, reviewAssignment); err != nil || got != core.Assigned {
 		t.Fatalf("native reviewer did not retain its live unaccepted assignment: %q, %v", got, err)
 	}

@@ -5,27 +5,36 @@ import (
 	"testing"
 	"time"
 
+	"agent-harness/internal/core"
 	"agent-harness/internal/nativecontrol"
+	"agent-harness/internal/store"
 )
 
 func TestNativeAssignmentApprovalNeedsInProgressTurn(t *testing.T) {
+	const turn = "1a111111-1111-4111-8111-111111111111"
+	const workerID = "2b222222-2222-4222-8222-222222222222"
 	for _, tc := range []struct {
 		name        string
 		observation *nativecontrol.Inspection
+		priorGrant  bool
 		action      bool
 	}{
-		{"missing turn", &nativecontrol.Inspection{State: nativecontrol.Observed, TurnUnavailable: true}, false},
-		{"terminal turn", &nativecontrol.Inspection{State: nativecontrol.Observed, Turn: &nativecontrol.TurnState{ID: "fixture", Status: "completed"}}, false},
-		{"observed active turn", &nativecontrol.Inspection{State: nativecontrol.Observed, Turn: &nativecontrol.TurnState{ID: "fixture", Status: "inProgress"}}, true},
+		{"missing turn", &nativecontrol.Inspection{State: nativecontrol.Observed, TurnUnavailable: true}, false, false},
+		{"terminal turn", &nativecontrol.Inspection{State: nativecontrol.Observed, Turn: &nativecontrol.TurnState{ID: turn, Status: "completed"}}, false, false},
+		{"unconfirmed active turn", &nativecontrol.Inspection{State: nativecontrol.Observed, Turn: &nativecontrol.TurnState{ID: turn, Status: "inProgress"}}, false, false},
+		{"confirmed active turn", &nativecontrol.Inspection{State: nativecontrol.Observed, WaitConfirmed: true, Turn: &nativecontrol.TurnState{ID: turn, Status: "inProgress"}}, false, true},
+		{"prior grant", &nativecontrol.Inspection{State: nativecontrol.Observed, WaitConfirmed: true, Turn: &nativecontrol.TurnState{ID: turn, Status: "inProgress"}}, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var status NativeAssignmentStatus
-			status.applyObservation(WorkerStatus{Execution: "WAITING_ON_APPROVAL", Observation: tc.observation})
+			status := NativeAssignmentStatus{NativeAssignmentInventoryItem: store.NativeAssignmentInventoryItem{ReservationID: "fixture", CurrentGrant: !tc.priorGrant}}
+			status.applyObservation(WorkerStatus{Provision: store.NativeWorkerReservation{ID: "fixture", NativeSessionID: workerID},
+				Enrollment: core.SessionEnrolled, Execution: "WAITING_ON_APPROVAL", Observation: tc.observation})
 			if tc.action {
-				if status.OperatorAction == "" || status.Execution != "WAITING_ON_APPROVAL" || status.TurnID != "fixture" {
+				if status.OperatorAction == "" || status.Execution != "WAITING_ON_APPROVAL" || status.TurnID != turn ||
+					status.NativeSessionID != workerID || status.NativeInteraction != "NATIVE_CLIENT_REQUIRED" {
 					t.Fatalf("actionable wait missing: %+v", status)
 				}
-			} else if status.OperatorAction != "" || status.Execution != "NATIVE_WAIT_UNCORRELATED" || status.TurnID != "" {
+			} else if status.OperatorAction != "" || status.Execution != "NATIVE_WAIT_UNCORRELATED" || status.TurnID != "" || status.NativeSessionID != "" || status.NativeInteraction != "" {
 				t.Fatalf("unconfirmed wait exposed an operator action: %+v", status)
 			}
 		})

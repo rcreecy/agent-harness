@@ -148,7 +148,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	}
 	if s.InspectNativeAssignments != nil {
 		available = append(available, map[string]interface{}{
-			"name": "coordinator_native_assignments", "description": "List active assignments on workers provisioned by Harness in this mission, their recorded delivery state, and fresh bounded observations of approval or input waits. Prior-grant assignments are shown without live observation. This read cannot answer native prompts.",
+			"name": "coordinator_native_assignments", "description": "List active assignments, recorded delivery and fresh native wait observations. For an exact confirmed wait, report the native worker and turn so the operator can find the request in the native client. Prompt contents and decisions stay in Codex.",
 			"inputSchema": objectSchemaRequired(map[string]string{}),
 		})
 	}

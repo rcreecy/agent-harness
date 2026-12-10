@@ -8,16 +8,19 @@ import (
 
 	"agent-harness/internal/core"
 	"agent-harness/internal/nativecontrol"
+	"agent-harness/internal/nativequeue"
 	"agent-harness/internal/store"
 )
 
 type NativeAssignmentStatus struct {
 	store.NativeAssignmentInventoryItem
-	Execution      string `json:"execution"`
-	CheckedAt      string `json:"checked_at,omitempty"`
-	TurnID         string `json:"turn_id,omitempty"`
-	TurnStatus     string `json:"turn_status,omitempty"`
-	OperatorAction string `json:"operator_action,omitempty"`
+	Execution         string `json:"execution"`
+	CheckedAt         string `json:"checked_at,omitempty"`
+	TurnID            string `json:"turn_id,omitempty"`
+	TurnStatus        string `json:"turn_status,omitempty"`
+	NativeSessionID   string `json:"native_session_id,omitempty"`
+	NativeInteraction string `json:"native_interaction,omitempty"`
+	OperatorAction    string `json:"operator_action,omitempty"`
 }
 
 type NativeAssignmentInventory struct {
@@ -117,10 +120,14 @@ func (status *NativeAssignmentStatus) applyObservation(worker WorkerStatus) {
 		return
 	}
 	if worker.Observation == nil || worker.Observation.State != nativecontrol.Observed || worker.Observation.TurnUnavailable ||
-		status.TurnID == "" || status.TurnStatus != "inProgress" {
+		!worker.Observation.WaitConfirmed || !nativequeue.ValidThreadID(status.TurnID) || status.TurnStatus != "inProgress" ||
+		!status.CurrentGrant || status.ReservationID != worker.Provision.ID || worker.Enrollment != core.SessionEnrolled ||
+		!nativequeue.ValidThreadID(worker.Provision.NativeSessionID) {
 		status.Execution = "NATIVE_WAIT_UNCORRELATED"
 		status.TurnID, status.TurnStatus = "", ""
 		return
 	}
+	status.NativeSessionID = worker.Provision.NativeSessionID
+	status.NativeInteraction = "NATIVE_CLIENT_REQUIRED"
 	status.OperatorAction = "Review the waiting worker's prompt using the native Codex client connected to its runtime."
 }

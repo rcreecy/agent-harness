@@ -80,6 +80,38 @@ func TestNativeInspectorReadsOnlyVerifiedThreadAndGoal(t *testing.T) {
 	}
 }
 
+func TestNativeWaitRequiresMatchingFreshThreadAndTurn(t *testing.T) {
+	workspace := t.TempDir()
+	const wait = `"active","activeFlags":["waitingOnApproval"]`
+	for _, tc := range []struct {
+		name, status, id string
+		confirmed        bool
+	}{
+		{"same wait and turn", wait, anotherThread, true},
+		{"different turn", wait, testThread, false},
+		{"approval flag cleared", `"active"`, anotherThread, false},
+		{"worker now idle", `"idle"`, anotherThread, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			responses := []string{
+				fmt.Sprintf(`{"id":1,"result":{"data":[{"id":%q,"status":"inProgress"}]}}`, anotherThread),
+				threadReply(testThread, workspace, tc.status, "[]"),
+				fmt.Sprintf(`{"id":3,"result":{"data":[{"id":%q,"status":"inProgress"}]}}`, tc.id),
+			}
+			var sent bytes.Buffer
+			client := newRPCClient(strings.NewReader(strings.Join(responses, "\n")+"\n"), &sent)
+			initial := Inspection{State: Observed, Thread: &ThreadState{Status: "active", ActiveFlags: []string{"waitingOnApproval"}}}
+			readLatestExecution(client, workspace, testThread, &initial)
+			if initial.WaitConfirmed != tc.confirmed || initial.Turn == nil || initial.Turn.ID != anotherThread {
+				t.Fatalf("unexpected observation: %+v", initial)
+			}
+			if !strings.Contains(sent.String(), `"includeTurns":false`) || strings.Contains(sent.String(), "thread/resume") || strings.Contains(sent.String(), "thread/items/list") {
+				t.Fatalf("wait inspection exceeded its metadata scope: %s", sent.String())
+			}
+		})
+	}
+}
+
 func TestNativeInspectorFencesThreadBeforeGoalRead(t *testing.T) {
 	workspace := t.TempDir()
 	cases := []struct {

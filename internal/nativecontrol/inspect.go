@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -46,6 +47,7 @@ type Inspection struct {
 	Goal            *GoalState   `json:"goal,omitempty"`
 	Turn            *TurnState   `json:"latest_turn,omitempty"`
 	TurnUnavailable bool         `json:"latest_turn_unavailable,omitempty"`
+	WaitConfirmed   bool         `json:"native_wait_confirmed,omitempty"`
 }
 
 type ThreadState struct {
@@ -198,10 +200,26 @@ func inspectSocket(ctx context.Context, socketPath, workspace, threadID string, 
 	}
 	result := inspectThread(client, workspace, threadID)
 	if includeTurn && result.State == Observed && !result.Thread.Ephemeral {
-		turn, err := readLatestTurn(client, threadID)
-		result.Turn, result.TurnUnavailable = turn, err != nil
+		readLatestExecution(client, workspace, threadID, &result)
 	}
 	return result
+}
+
+func readLatestExecution(client *rpcClient, workspace, threadID string, result *Inspection) {
+	turn, err := readLatestTurn(client, threadID)
+	result.Turn, result.TurnUnavailable = turn, err != nil
+	if result.Thread.Status != "active" || len(result.Thread.ActiveFlags) == 0 || err != nil || turn == nil || turn.Status != "inProgress" {
+		return
+	}
+	metadata := inspectThreadMetadata(client, workspace, threadID)
+	if metadata.State != Observed || metadata.Thread.Ephemeral || metadata.Thread.Status != "active" ||
+		!slices.Equal(slices.Sorted(slices.Values(metadata.Thread.ActiveFlags)), slices.Sorted(slices.Values(result.Thread.ActiveFlags))) {
+		return
+	}
+	latest, err := readLatestTurn(client, threadID)
+	if err == nil && latest != nil && *latest == *turn {
+		result.WaitConfirmed = true
+	}
 }
 
 func dialControlSocket(ctx context.Context, socketPath string) (*websocket.Conn, error) {
