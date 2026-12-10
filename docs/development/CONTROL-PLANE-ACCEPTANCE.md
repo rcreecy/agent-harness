@@ -176,3 +176,14 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 3. Exercise concurrent workstreams and sustained continuation through real turns. Verify bounded reconciliation and complete the operational scenarios before claiming readiness.
 4. Demonstrate the explicitly delegated native recipe on actual worker-produced combined results in connected Desktop. [NC-65](WORKSPACE-RECONCILIATION.md#nc-65--delegated-native-integration-check)
 | NC-132 / AH-022, AH-026 | Directory-strategy storage reporting | Verified installed MCP plus Windows filesystem regressions | Scratch/artifact zero and retained-byte observations; exact directory identity required | Snapshot native flow and reclaimability remain unverified | [Evidence](WORKSPACE-RECONCILIATION.md#nc-132--observe-storage-across-managed-directory-strategies) |
+
+### Connected Desktop productive writer-to-retirement trial
+
+| Stage | Status | Evidence |
+|---|---|---|
+| Source, runtime and resume state | Observed | `67230e7` matched remote main, Codex `0.174.0-alpha.17`, no socket at the documented disposable endpoints, baseline one registered repository worktree. |
+| Exact writer approval route in the connected trial | Blocked before dispatch | Goal service reports `usageLimited` without reset metadata. NC-26 supplies historical official Terminal evidence. NC-117 identifies the exact modern MCP operation. No live prompt from this trial exists. |
+| Overlap, A handoff and independent acceptance, A retirement while B stays active | Untested in this trial | NC-102 used a synthetic handoff between a real writer edit and real reviewer read. No new assignment, turn, artifact, acceptance or workspace was created. |
+| B handoff and retirement, successor action and complete cleanup | Untested in this trial | NC-122 used a fixture predecessor and confirmed a productive successor edit. The connected trial recorded zero interventions and wakes because dispatch never began. |
+
+No acceptance scenario changed status. The exact resume sequence and no-duplicate rules are in [STATE](STATE.md#2026-12-10-connected-desktop-productive-trial-checkpoint).
