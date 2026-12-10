@@ -1042,7 +1042,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if workspaceWriters {
 		args = append(args, "--workspace-writers")
 	}
-	writerInterrupt := os.Getenv(productiveTaskWriter) == "interrupt"
+	writerInterrupt := os.Getenv(productiveTaskWriter) == "interrupt" || workspaceWriters
 	if writerInterrupt {
 		args = append(args, "--allow-writer-interruption")
 	}

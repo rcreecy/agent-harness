@@ -146,7 +146,7 @@ func validWritableRuntimeGrant(grant CoordinatorGrant) bool {
 
 func validWorkspaceWriterGrant(grant CoordinatorGrant) bool {
 	return grant.WorkspaceWriters && grant.WritableCodexProfile != "" && grant.CodexExecutable != "" &&
-		filepath.IsAbs(grant.ArtifactGitExecutable) && !grant.AllowWriterInterrupt
+		filepath.IsAbs(grant.ArtifactGitExecutable)
 }
 
 func (g CoordinatorGrant) WriterArchiveRecoveryOnly() bool {

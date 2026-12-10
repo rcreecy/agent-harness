@@ -111,12 +111,23 @@ func ProvisionDelegatedWorkspaceWriter(binding CoordinatorBinding, grant store.C
 }
 
 func ValidateWritableWorktree(m Manifest, workspace store.Workspace, profile string) error {
-	if workspace.ProjectID != m.ProjectID || !samePath(workspace.Repository, m.ProjectRoot) ||
-		workspace.Strategy != "GIT_WORKTREE" || workspace.State != "READY" || workspace.AdminID != workspace.ID ||
-		!nativecontrol.IsDirectLocalDirectory(workspace.Directory) ||
-		containsPath(m.ProjectRoot, workspace.Directory) || containsPath(workspace.Directory, m.ProjectRoot) {
-		return errors.New("native writer requires a direct isolated managed worktree")
+	if err := ValidateWritableWorktreeRoute(m, workspace, profile); err != nil {
+		return err
 	}
+	admin := filepath.Join(m.ProjectRoot, ".git", "worktrees", workspace.ID)
+	dotGit := filepath.Join(workspace.Directory, ".git")
+	for path, expected := range map[string]string{
+		dotGit: "gitdir: " + filepath.ToSlash(admin), filepath.Join(admin, "gitdir"): filepath.ToSlash(dotGit),
+		filepath.Join(admin, "commondir"): "../..", filepath.Join(admin, "HEAD"): workspace.BaseRevision,
+		filepath.Join(admin, "locked"):              "AgentHarness workspace " + workspace.ID,
+		filepath.Join(admin, "agent-harness-owner"): "AgentHarness workspace " + workspace.ID,
+	} {
+		if !workspaceWriterMetadataMatches(path, expected) {
+			return errors.New("native writer worktree registration differs from its pinned identity")
+		}
+	}
+	// Dispatch may resume the session and load its local configuration.
+	// Interrupt only reads the already active thread and does not resume it.
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return err
@@ -131,20 +142,20 @@ func ValidateWritableWorktree(m Manifest, workspace store.Workspace, profile str
 			break
 		}
 	}
+	return nil
+}
+
+// ValidateWritableWorktreeRoute checks the recorded directory for observing or
+// stopping an existing turn. Starting work also requires valid Git metadata.
+func ValidateWritableWorktreeRoute(m Manifest, workspace store.Workspace, profile string) error {
+	if workspace.ProjectID != m.ProjectID || !samePath(workspace.Repository, m.ProjectRoot) ||
+		workspace.Strategy != "GIT_WORKTREE" || workspace.State != "READY" || workspace.AdminID != workspace.ID ||
+		!nativecontrol.IsDirectLocalDirectory(workspace.Directory) ||
+		containsPath(m.ProjectRoot, workspace.Directory) || containsPath(workspace.Directory, m.ProjectRoot) {
+		return errors.New("native writer requires a direct isolated managed worktree")
+	}
 	if workspace.ID != filepath.Base(workspace.Directory) {
 		return errors.New("native writer workspace directory does not match its identity")
-	}
-	admin := filepath.Join(m.ProjectRoot, ".git", "worktrees", workspace.ID)
-	dotGit := filepath.Join(workspace.Directory, ".git")
-	for path, expected := range map[string]string{
-		dotGit: "gitdir: " + filepath.ToSlash(admin), filepath.Join(admin, "gitdir"): filepath.ToSlash(dotGit),
-		filepath.Join(admin, "commondir"): "../..", filepath.Join(admin, "HEAD"): workspace.BaseRevision,
-		filepath.Join(admin, "locked"):              "AgentHarness workspace " + workspace.ID,
-		filepath.Join(admin, "agent-harness-owner"): "AgentHarness workspace " + workspace.ID,
-	} {
-		if !workspaceWriterMetadataMatches(path, expected) {
-			return errors.New("native writer worktree registration differs from its pinned identity")
-		}
 	}
 	m.ProjectRoot = workspace.Directory
 	return ValidateWritableWorkspace(m, profile)

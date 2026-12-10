@@ -6,12 +6,14 @@ import (
 	"testing"
 
 	"agent-harness/internal/core"
+	"agent-harness/internal/nativecontrol"
 )
 
 func TestWorkspaceWriterUncertaintyAndGrantRotationFence(t *testing.T) {
 	f := newWorkerHoldFixture(t)
 	grant := f.grant
 	grant.WorkspaceWriters = true
+	grant.AllowWriterInterrupt = true
 	grant.WritableCodexProfile = filepath.Join(t.TempDir(), "private-profile")
 	grant.ArtifactGitExecutable = grant.CodexExecutable
 	grant = issueNativeWorkerFixture(t, f.db, grant)
@@ -61,6 +63,84 @@ func TestWorkspaceWriterUncertaintyAndGrantRotationFence(t *testing.T) {
 	}
 	if _, err := f.db.TransitionWorkspace(first, "CLEANUP_PENDING", first.AdminID, ""); err == nil {
 		t.Fatal("uncertain writer exposed workspace to cleanup")
+	}
+	calls := 0
+	var acceptDuringInterrupt func()
+	interrupt := func(_, thread, turn string) (nativecontrol.InterruptResult, error) {
+		calls++
+		if thread != nativePeer || turn != fixtureInterruptTurn {
+			t.Fatalf("native interrupt received a different target: %s, %s", thread, turn)
+		}
+		acceptDuringInterrupt()
+		return observedInterrupt(thread, turn), nil
+	}
+	approved := func() error { return nil }
+	if _, err := f.db.CoordinatorInterruptWriter(grant, reservation.ID, fixtureInterruptTurn, "unassigned", approved, interrupt); err == nil || calls != 0 {
+		t.Fatalf("unassigned managed writer reached the native runtime: %v", err)
+	}
+	assignment, outbox, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(grant, peerTask.ID, nativePeer, peerTask.Version, "bound-route")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.db.Exec(`UPDATE workspace_native_writers SET assignment_id=NULL WHERE reservation_id=?`, reservation.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.CoordinatorInterruptWriter(grant, reservation.ID, fixtureInterruptTurn, "unbound", approved, interrupt); err == nil || calls != 0 {
+		t.Fatalf("managed writer without the exact assignment binding reached the native runtime: %v", err)
+	}
+	if _, err := f.db.db.Exec(`UPDATE workspace_native_writers SET assignment_id=? WHERE reservation_id=?`, assignment.ID, reservation.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetOutboxSubmittedUnknown(outbox, "fixture-message"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.AcknowledgeDirectiveDelivery(grant.ProjectID, assignment.TaskID, assignment.ID, assignment.Generation,
+		assignment.SessionID, outbox, "fixture-message", "sha256:fixture-receipt", "receipt"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.CheckpointForSession(grant.ProjectID, assignment, `{"fixture":"handoff"}`); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := f.db.SubmitEvidence(assignment, "TEST", "OBSERVED", "sha256:fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, other, err := f.db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "unrelated", "TEST", core.RoleCoordinator, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherAssignment, err := f.db.Claim(other.ID, grant.SessionID, other.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Checkpoint(otherAssignment, `{"fixture":"unrelated"}`); err != nil {
+		t.Fatal(err)
+	}
+	otherEvidence, err := f.db.SubmitEvidence(otherAssignment, "TEST", "OBSERVED", "sha256:unrelated")
+	if err != nil {
+		t.Fatal(err)
+	}
+	acceptDuringInterrupt = func() {
+		if err := f.db.Accept(assignment, evidence); err == nil || !strings.Contains(err.Error(), "unresolved interruption") {
+			t.Fatalf("acceptance raced the interrupt reservation: %v", err)
+		}
+		if err := f.db.Accept(otherAssignment, otherEvidence); err != nil {
+			t.Fatalf("interruption fenced unrelated acceptance: %v", err)
+		}
+	}
+	result, err := f.db.CoordinatorInterruptWriter(grant, reservation.ID, fixtureInterruptTurn, "interrupt", approved, interrupt)
+	if err != nil || result.State != NativeWorkerObserved || result.ProvisionID != reservation.ID || calls != 1 {
+		t.Fatalf("exact managed writer interruption was not recorded: %+v, %v", result, err)
+	}
+	f.reopen(t)
+	if replay, err := f.db.CoordinatorInterruptWriter(grant, reservation.ID, fixtureInterruptTurn, "interrupt", approved, interrupt); err != nil || !replay.Replayed || calls != 1 {
+		t.Fatalf("managed writer interruption did not replay durably: %+v, %v", replay, err)
+	}
+	if state, err := f.db.AssignmentTaskState(grant.ProjectID, assignment); err != nil || state != core.Verifying {
+		t.Fatalf("managed writer interruption changed ownership: %s, %v", state, err)
+	}
+	if err := f.db.Accept(assignment, evidence); err != nil {
+		t.Fatalf("confirmed interruption still fenced acceptance: %v", err)
 	}
 	legacy := grant
 	legacy.WorkspaceWriters = false

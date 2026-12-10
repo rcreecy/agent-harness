@@ -9,8 +9,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"agent-harness/internal/core"
+	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/store"
 )
 
@@ -125,9 +127,14 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		t.Fatalf("bounded fill did not submit both lanes: %+v, %v", batch, err)
 	}
 	var queues []string
+	var assignments []core.Assignment
+	var outboxes []string
 	seen := map[string]bool{}
 	for i, current := range lanes {
-		_, _, queue := productiveTaskDispatch(t, batch.Results[i], current.task.ID, current.writer.NativeSessionID)
+		assignment, outbox, queue := productiveTaskDispatch(t, batch.Results[i], current.task.ID, current.writer.NativeSessionID)
+		assignment.Generation = 1
+		assignments = append(assignments, assignment)
+		outboxes = append(outboxes, outbox)
 		if seen[current.task.ID] {
 			t.Fatal("workspace task was dispatched twice")
 		}
@@ -154,4 +161,75 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		t.Fatalf("fresh request did not stop at occupied capacity: %+v, %v", wait, err)
 	}
 	t.Log("capacity recovery retained the first native receipt after a batch bookkeeping failure, filled one remaining slot and stopped a fresh request at capacity")
+	// The private anonymous endpoint cannot run inference. Activating one
+	// fixture Goal establishes a real native turn for interruption only.
+	var goal struct{ Goal struct{ Status string } }
+	target := lanes[0]
+	request := map[string]string{"threadId": target.writer.NativeSessionID, "status": "active"}
+	if err := control.call(ctx, "thread/goal/set", request, &goal); err != nil || goal.Goal.Status != "active" {
+		t.Fatalf("could not start an inert workspace writer turn: %+v, %v", goal, err)
+	}
+	var active WorkerStatus
+	for range 6 {
+		if err := callProductiveCoordinator(ctx, control, "coordinator_worker_status", map[string]string{"reservation_id": target.writer.ID}, &active); err != nil {
+			t.Fatal(err)
+		}
+		if active.Observation != nil && active.Observation.Turn != nil && active.Observation.Turn.Status == "inProgress" {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	if active.Observation == nil || active.Observation.Turn == nil || active.Observation.Turn.Status != "inProgress" {
+		t.Fatal("exact active workspace writer turn was not observed")
+	}
+	turn := active.Observation.Turn.ID
+	if paused, err := nativecontrol.SetPausedGoal(ctx, grant.NativeSocket, target.workspace.Directory, target.writer.NativeSessionID, "", 0); err != nil || paused.State != nativecontrol.Observed {
+		t.Fatalf("inert managed worker Goal did not pause: %+v, %v", paused, err)
+	}
+	peer := lanes[1]
+	peerBefore, err := nativecontrol.InspectWithTurn(ctx, grant.NativeSocket, peer.workspace.Directory, peer.writer.NativeSessionID)
+	if err != nil || peerBefore.State != nativecontrol.Observed {
+		t.Fatalf("peer runtime state unavailable: %+v, %v", peerBefore, err)
+	}
+	head := filepath.Join(binding.Manifest.ProjectRoot, ".git", "worktrees", target.workspace.ID, "HEAD")
+	originalHead, err := os.ReadFile(head)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(head, []byte("ref: refs/heads/fixture-drift\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := os.WriteFile(head, originalHead, 0600); err != nil {
+			t.Error(err)
+		}
+	})
+	if err := ValidateWritableWorktree(binding.Manifest, target.workspace, grant.WritableCodexProfile); err == nil {
+		t.Fatal("drifted Git metadata still permits dispatch")
+	}
+	interruptArgs := map[string]string{"reservation_id": target.writer.ID, "turn_id": turn, "request_id": "workspace-turn-interrupt"}
+	var result, repeat store.NativeInterruptAttempt
+	if err := callProductiveCoordinator(ctx, control, "coordinator_interrupt_writer", interruptArgs, &result); err != nil ||
+		result.State != "OBSERVED" || result.Observation == nil || result.Observation.TurnStatus != "interrupted" || result.Replayed {
+		t.Fatalf("unexpected workspace writer interruption: %+v, %v", result, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_interrupt_writer", interruptArgs, &repeat); err != nil ||
+		!repeat.Replayed || repeat.State != result.State || repeat.TurnID != result.TurnID {
+		t.Fatalf("workspace writer interruption did not replay: %+v, %v", repeat, err)
+	}
+	peerAfter, err := nativecontrol.InspectWithTurn(ctx, grant.NativeSocket, peer.workspace.Directory, peer.writer.NativeSessionID)
+	if err != nil || store.Marshal(peerBefore) != store.Marshal(peerAfter) {
+		t.Fatalf("interruption changed peer runtime observation: before=%+v after=%+v, %v", peerBefore, peerAfter, err)
+	}
+	for i, assignment := range assignments {
+		receipt, err := db.HistoricalDirectiveStatus(grant.ProjectID, assignment, outboxes[i])
+		if err != nil || receipt["state"] != "SUBMITTED_UNKNOWN" || receipt["queued_message_id"] != queues[i] {
+			t.Fatalf("interruption changed independently owned delivery: %+v, %v", receipt, err)
+		}
+		state, err := db.AssignmentTaskState(grant.ProjectID, assignment)
+		if err != nil || state != core.Assigned {
+			t.Fatalf("interruption changed independently owned assignment: %s, %v", state, err)
+		}
+	}
+	t.Logf("interrupted managed writer %s turn %s in worktree %s despite Git HEAD drift, preserved both receipts and peer native state", target.writer.NativeSessionID, turn, target.workspace.ID)
 }

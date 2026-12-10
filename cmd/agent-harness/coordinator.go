@@ -93,8 +93,8 @@ func runCoordinator() error {
 		if *interruptWriter && *writableProfile == "" {
 			return errors.New("writer interruption requires --writable-worker-profile")
 		}
-		if *workspaceWriters && (*writableProfile == "" || *artifactGit == "" || *interruptWriter) {
-			return errors.New("managed workspace writers require a writable profile and approved artifact Git, without legacy writer interruption")
+		if *workspaceWriters && (*writableProfile == "" || *artifactGit == "") {
+			return errors.New("managed workspace writers require a writable profile and approved artifact Git")
 		}
 		if *recoverWriterProfile != "" {
 			if *mission == "" || *workerSocket == "" || *ceiling != 1 || *dispatchCodex != "" || *writableProfile != "" ||
@@ -312,7 +312,15 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 				server.InterruptWriter = func(reservationID, turnID, requestID string) (store.NativeInterruptAttempt, error) {
 					return db.CoordinatorInterruptWriter(grant, reservationID, turnID, requestID, checkEnrollment,
 						func(socket, thread, turn string) (nativecontrol.InterruptResult, error) {
-							return nativecontrol.InterruptWritableTurn(context.Background(), socket, binding.Manifest.ProjectRoot, grant.WritableCodexProfile, thread, turn)
+							workspace := binding.Manifest.ProjectRoot
+							if grant.WorkspaceWriters {
+								writer, found, err := db.NativeWriterWorkspace(grant, thread)
+								if err != nil || !found || activation.ValidateWritableWorktreeRoute(binding.Manifest, writer.Workspace, grant.WritableCodexProfile) != nil {
+									return nativecontrol.InterruptResult{State: nativecontrol.Mismatch, Reason: "workspace_write_paths_unavailable", ThreadID: thread, TurnID: turn}, nil
+								}
+								workspace = writer.Workspace.Directory
+							}
+							return nativecontrol.InterruptWritableTurn(context.Background(), socket, workspace, grant.WritableCodexProfile, thread, turn)
 						})
 				}
 			}
