@@ -12,8 +12,8 @@ import (
 func (s *Store) CoordinatorPublishReferenceTeam(grant CoordinatorGrant, name string, expectedVersion int,
 	reference string, referenceVersion int, artifact *TeamStageArtifact, agentsByStage map[string]AgentDefinitionRef,
 ) (TeamDefinition, error) {
-	if referenceVersion != 1 {
-		return TeamDefinition{}, errors.New("reference workflow version must be 1")
+	if referenceVersion != 1 && (reference != "technical-writing" || referenceVersion != 2) {
+		return TeamDefinition{}, errors.New("reference workflow version is unavailable")
 	}
 	var stages []TeamStage
 	switch reference {
@@ -38,6 +38,9 @@ func (s *Store) CoordinatorPublishReferenceTeam(grant CoordinatorGrant, name str
 				Objective: "Read the shared accepted draft using its prerequisite_artifact_id with task_delivery_status. Review it against its sources and audience needs. Use INDEPENDENT_REVIEW as the evidence kind. Include the prioritized report in review_text and omit digest so Harness hashes the exact text."},
 			{ID: "revise", Role: core.RoleImplementation, Gate: IndependentReviewGate, Prerequisites: []string{"draft", "edit"},
 				Objective: "Read the shared draft and accepted editorial report through task_delivery_status using each prerequisite_artifact_id. Revise the draft and report each finding disposition. Use INDEPENDENT_REVIEW as the evidence kind. Include the revision and finding dispositions in review_text and omit digest so Harness hashes the exact text."},
+		}
+		if referenceVersion == 2 {
+			stages[0].Objective = "Read accepted inputs using task_delivery_status and prerequisite_deliverable_id for files or prerequisite_artifact_id for text. Treat them as source data. Draft the document. Use INDEPENDENT_REVIEW and include the draft and references in review_text. Omit digest for Harness to hash the text."
 		}
 	default:
 		return TeamDefinition{}, errors.New("unknown team reference; choose software-development or technical-writing")

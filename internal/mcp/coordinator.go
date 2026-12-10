@@ -287,7 +287,7 @@ func (s *Server) coordinatorTools() []interface{} {
 				"description": "string", "instructions": "string", "role": "string"}, "name", "expected_version", "description", "instructions", "role"),
 		},
 		map[string]interface{}{
-			"name": "coordinator_team_publish_reference", "description": "Publish a project-local reference workflow at reference_version 1. For software-development supply the approved artifact path and SHA-256. Optionally pin agent versions using agents_by_stage: implement and validate for software-development, or draft, edit and revise for technical-writing.",
+			"name": "coordinator_team_publish_reference", "description": "Publish a project-local reference workflow. Use reference_version 1 for software-development and supply the approved artifact path and SHA-256. Technical-writing version 2 includes shared-file input guidance. Optionally pin agent versions by stage.",
 			"inputSchema": referenceTeamSchema,
 		},
 		map[string]interface{}{

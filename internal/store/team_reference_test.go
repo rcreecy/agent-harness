@@ -47,6 +47,15 @@ func TestReferenceTeamsReleaseWritingAndRequireIndependentEditorialAcceptance(t 
 	if err != nil {
 		t.Fatal(err)
 	}
+	withFiles, err := s.CoordinatorPublishReferenceTeam(grant, "writing", writing.Version, "technical-writing", 2, nil, nil)
+	if err != nil || withFiles.Version != writing.Version+1 ||
+		!strings.Contains(withFiles.Stages[0].Objective, "prerequisite_deliverable_id") {
+		t.Fatalf("version 2 did not add downstream file guidance: %+v, %v", withFiles, err)
+	}
+	prior, err := s.CoordinatorTeamDefinition(grant, writing.Name, writing.Version)
+	if err != nil || len(prior.Stages) != 3 || prior.Stages[0].Objective != writing.Stages[0].Objective {
+		t.Fatalf("publishing version 2 changed pinned writing guidance: %+v, %v", prior, err)
+	}
 	consumer, err := s.CoordinatorInstantiateTeam(grant, "document", TeamInstanceInput{Name: "document", DefinitionName: writing.Name,
 		DefinitionVersion: writing.Version, Objective: "Document the accepted feature", Prerequisites: []string{engineering.Stages[0].TaskID}})
 	if err != nil || len(consumer.Stages) != 3 {

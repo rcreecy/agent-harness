@@ -422,7 +422,28 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 		t.Fatal("scratch worker was offered a gate without durable submitted text")
 	}
 	control = connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
-	task := admit("scratch-review", store.IndependentReviewGate)
+	var task core.Task
+	if strategy == "ARTIFACT_DIRECTORY" {
+		var definition store.TeamDefinition
+		if err := callProductiveCoordinator(ctx, control, "coordinator_team_publish", map[string]any{
+			"name": "directory-producer", "expected_version": 0, "stages": []store.TeamStage{{
+				ID: "produce", Objective: "Preserve a bounded fixture file for independent review", Role: core.RoleImplementation, Gate: store.IndependentReviewGate,
+			}},
+		}, &definition); err != nil || definition.Version != 1 {
+			t.Fatalf("producer team definition was not published: %+v, %v", definition, err)
+		}
+		var team store.TeamInstance
+		if err := callProductiveCoordinator(ctx, control, "coordinator_team_instantiate", map[string]any{
+			"request_id": "directory-produce", "name": "directory-producer", "definition_name": definition.Name, "definition_version": definition.Version,
+			"objective": "Produce an accepted fixture file",
+		}, &team); err != nil || len(team.Stages) != 1 || team.Stages[0].State != core.Ready {
+			t.Fatalf("producer team could not be instantiated: %+v, %v", team, err)
+		}
+		task = core.Task{ID: team.Stages[0].TaskID, Version: team.Stages[0].Version}
+		t.Logf("producer team %s owns artifact task %s", team.ID, task.ID)
+	} else {
+		task = admit("scratch-review", store.IndependentReviewGate)
+	}
 	if err := provision(task, "scratch-review", &worker); err != nil || worker.State != store.NativeWorkerObserved || worker.WorkspaceID != w.ID {
 		t.Fatalf("scratch native provisioning failed: %+v, %v", worker, err)
 	}
@@ -528,6 +549,14 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_reviewer", map[string]string{"request_id": "scratch-fixture-attester"}, &attester); err != nil ||
 		attester.NativeSessionID == "" {
 		t.Fatalf("distinct fixture attester unavailable: %+v, %v", attester, err)
+	}
+	if strategy == "ARTIFACT_DIRECTORY" {
+		var held store.WorkerDispatchHold
+		if err := callProductiveCoordinator(ctx, control, "coordinator_set_worker_dispatch_hold", map[string]any{
+			"reservation_id": attester.ID, "expected_version": 0, "held": true,
+		}, &held); err != nil || !held.Held {
+			t.Fatalf("could not reserve the attester outside dispatch: %+v, %v", held, err)
+		}
 	}
 	head, err := exec.CommandContext(ctx, git, "-C", binding.Manifest.ProjectRoot, "rev-parse", "HEAD").Output()
 	if err != nil {
@@ -657,25 +686,17 @@ func checkDependentDirectoryRead(t *testing.T, ctx context.Context, binding Coor
 	t.Helper()
 	try := func(request string, deps []string, expected bool) {
 		t.Helper()
-		_, task, err := db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "Read one accepted fixture dependency", store.IndependentReviewGate, core.RoleReviewer, deps)
-		if err != nil {
-			t.Fatal(err)
+		var team store.TeamInstance
+		if err := callProductiveCoordinator(ctx, control, "coordinator_team_instantiate", map[string]any{
+			"request_id": request, "name": request, "definition_name": "directory-reader", "definition_version": 1,
+			"objective": "Read one accepted fixture dependency", "prerequisites": deps,
+		}, &team); err != nil || len(team.Stages) != 1 || team.Stages[0].State != core.Ready {
+			t.Fatalf("downstream team did not become eligible: %+v, %v", team, err)
 		}
+		taskID := team.Stages[0].TaskID
 		var worker store.NativeWorkerReservation
 		if err := callProductiveCoordinator(ctx, control, "coordinator_provision_reviewer", map[string]string{"request_id": request}, &worker); err != nil || worker.NativeSessionID == "" {
 			t.Fatalf("consumer native session unavailable: %+v, %v", worker, err)
-		}
-		assignment, outbox, _, err := db.ClaimAndQueueDelegatedTaskDirective(grant, task.ID, worker.NativeSessionID, task.Version, request)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if expected {
-			if _, err := db.ReadSharedDirectoryDeliverable(grant.ProjectID, assignment, outbox, workspace); err == nil {
-				t.Fatal("unsubmitted assignment read shared deliverable")
-			}
-		}
-		if err := db.SetOutboxSubmittedUnknown(outbox, "directory-consumer-fixture"); err != nil {
-			t.Fatal(err)
 		}
 		client, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, grant.WritableCodexProfile, true)
 		if err != nil {
@@ -686,17 +707,32 @@ func checkDependentDirectoryRead(t *testing.T, ctx context.Context, binding Coor
 		if err := client.attach(ctx, binding.Manifest.ProjectRoot); err != nil {
 			t.Fatal(err)
 		}
-		args := map[string]string{"project_id": grant.ProjectID, "task_id": task.ID, "assignment_id": assignment.ID,
+		var dispatch, replay map[string]any
+		arguments := map[string]string{"request_id": "dispatch-" + request}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_reconcile", arguments, &dispatch); err != nil {
+			t.Fatal(err)
+		}
+		assignment, outbox, queue := productiveTaskDispatch(t, dispatch, taskID, worker.NativeSessionID)
+		assignment.Generation = 1
+		if err := callProductiveCoordinator(ctx, control, "coordinator_reconcile", arguments, &replay); err != nil {
+			t.Fatal(err)
+		}
+		recovered, priorOutbox, priorQueue := productiveTaskDispatch(t, replay, taskID, worker.NativeSessionID)
+		if recovered.ID != assignment.ID || priorOutbox != outbox || priorQueue != queue {
+			t.Fatal("replayed dispatch did not retain the exact native queue receipt")
+		}
+		args := map[string]string{"project_id": grant.ProjectID, "task_id": taskID, "assignment_id": assignment.ID,
 			"session_id": worker.NativeSessionID, "generation": fmt.Sprint(assignment.Generation), "outbox_id": outbox}
-		if expected {
-			var response struct {
-				TaskContext store.DirectiveTaskContext `json:"task_context"`
-			}
-			if err := callProductiveMCP(ctx, client, "agent_harness", "task_delivery_status", args, &response); err != nil ||
-				len(response.TaskContext.Prerequisites) != 1 || response.TaskContext.Prerequisites[0].Deliverable == nil ||
-				response.TaskContext.Prerequisites[0].Deliverable.ID != workspace {
-				t.Fatalf("dependent context missed its approved deliverable: %+v, %v", response, err)
-			}
+		var response struct {
+			TaskContext store.DirectiveTaskContext `json:"task_context"`
+			Queue       string                     `json:"queued_message_id"`
+		}
+		if err := callProductiveMCP(ctx, client, "agent_harness", "task_delivery_status", args, &response); err != nil || response.Queue != queue {
+			t.Fatalf("consumer native queue acknowledgement missing from worker readback: %+v, %v", response, err)
+		}
+		if expected && (len(response.TaskContext.Prerequisites) != 1 || response.TaskContext.Prerequisites[0].Deliverable == nil ||
+			response.TaskContext.Prerequisites[0].Deliverable.ID != workspace) {
+			t.Fatalf("dependent context missed its approved deliverable: %+v", response)
 		}
 		args["prerequisite_deliverable_id"] = workspace
 		if expected {
@@ -714,8 +750,8 @@ func checkDependentDirectoryRead(t *testing.T, ctx context.Context, binding Coor
 		if expected && (err != nil || result.TaskID != source || result.SHA256 != digest || result.Base64 != encoded) {
 			t.Fatalf("dependent lost exact approved bytes: %+v, %v", result, err)
 		}
-		if !expected && err == nil {
-			t.Fatal("unrelated assignment retrieved shared file")
+		if !expected && (err == nil || !strings.Contains(err.Error(), "deliverable is not shared with this exact dependent assignment")) {
+			t.Fatalf("unrelated assignment denial was unconfirmed: %v", err)
 		}
 		if expected {
 			inject, err := sql.Open("sqlite", binding.Database)
@@ -748,6 +784,15 @@ func checkDependentDirectoryRead(t *testing.T, ctx context.Context, binding Coor
 				t.Fatal(err)
 			}
 		}
+		t.Logf("Codex acknowledged queue %s for consumer team %s task %s session %s, and dispatch replay retained its receipt", queue, team.ID, taskID, worker.NativeSessionID)
+	}
+	var definition store.TeamDefinition
+	if err := callProductiveCoordinator(ctx, control, "coordinator_team_publish", map[string]any{
+		"name": "directory-reader", "expected_version": 0, "stages": []store.TeamStage{{
+			ID: "read", Objective: "Use the shared file as an input to independent review", Role: core.RoleReviewer, Gate: store.IndependentReviewGate,
+		}},
+	}, &definition); err != nil || definition.Version != 1 {
+		t.Fatalf("downstream team definition was not published: %+v, %v", definition, err)
 	}
 	try("directory-direct-dependent", []string{source}, true)
 	try("directory-unrelated", nil, false)
