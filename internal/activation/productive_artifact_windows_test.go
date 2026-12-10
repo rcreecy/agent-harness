@@ -1041,6 +1041,9 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	}
 	if workspaceWriters {
 		args = append(args, "--workspace-writers", "--allow-managed-goal-pause")
+		if os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE") == "1" {
+			args = append(args, "--allow-managed-writer-retirement")
+		}
 	}
 	writerInterrupt := os.Getenv(productiveTaskWriter) == "interrupt" || workspaceWriters
 	if writerInterrupt {

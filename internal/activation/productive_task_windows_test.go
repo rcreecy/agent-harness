@@ -254,6 +254,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 			replacementWorkspace := filepath.Join(manifest.StateRoot, "coordinator-4")
 			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, replacementWorkspace)
 		}
+		if os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE") == "1" && os.Getenv(productiveTaskRecovery) == "workspace-writers" {
+			recoveryWorkspace := filepath.Join(manifest.StateRoot, "coordinator-3")
+			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, recoveryWorkspace)
+		}
 	}
 	socket := filepath.Join(socketDir, "a.sock")
 	args := []string{"app-server", "--listen", "unix://" + socket,

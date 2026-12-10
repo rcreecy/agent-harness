@@ -251,13 +251,17 @@ type rpcClient struct {
 }
 
 func (c *rpcClient) initialize() (string, error) {
+	return c.initializeWithExperimental(false)
+}
+
+func (c *rpcClient) initializeWithExperimental(experimental bool) (string, error) {
 	var initialized struct {
 		UserAgent string `json:"userAgent"`
 		CodexHome string `json:"codexHome"`
 	}
 	err := c.call("initialize", map[string]any{
 		"clientInfo":   map[string]string{"name": "agent_harness_native_inspect", "version": "0.1.0"},
-		"capabilities": map[string]bool{"experimentalApi": false},
+		"capabilities": map[string]bool{"experimentalApi": experimental},
 	}, &initialized)
 	if err != nil {
 		return "", err

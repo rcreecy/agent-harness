@@ -172,7 +172,22 @@ func readRecoverableWriterRetirement(tx *sql.Tx, grant CoordinatorGrant, reserva
 		return NativeWorkerReservation{}, false, err
 	}
 	worker, err := readNativeWorker(tx.QueryRow(`SELECT `+nativeWorkerColumns+` FROM native_worker_provisions WHERE id=?`, id))
-	return worker, finished, err
+	if err != nil {
+		return worker, finished, err
+	}
+	writer, found, err := readWorkspaceWriter(tx, worker.ID)
+	if err != nil {
+		return worker, finished, err
+	}
+	if found {
+		worker.WorkspaceID = writer.Workspace.ID
+		if !finished {
+			if err := requireAcceptedManagedWriter(tx, worker); err != nil {
+				return NativeWorkerReservation{}, false, err
+			}
+		}
+	}
+	return worker, finished, nil
 }
 
 func findRecoverableWriterRetirement(tx *sql.Tx, grant CoordinatorGrant, reservationID string) (id string, finished bool, err error) {
@@ -182,12 +197,15 @@ func findRecoverableWriterRetirement(tx *sql.Tx, grant CoordinatorGrant, reserva
 		WHERE p.project_id=?1 AND p.mission_id=?2 AND p.grant_version<?3 AND p.role='implementation' AND p.state='OBSERVED'
 		AND r.runtime_socket=?4 AND r.runtime_profile=?5
 		AND (p.id=?6 OR (?6='' AND r.finished_at IS NULL))
+		AND (?7 OR NOT EXISTS(SELECT 1 FROM workspace_native_writers ww WHERE ww.reservation_id=p.id))
 		AND ((r.finished_at IS NOT NULL AND s.status='RETIRED') OR (
 			r.finished_at IS NULL AND s.status='ENROLLED'
-			AND EXISTS(SELECT 1 FROM writable_worker_fences f WHERE f.project_id=p.project_id AND f.reservation_id=p.id)
-			AND NOT EXISTS(SELECT 1 FROM assignments a WHERE a.session_id=s.id)
-			AND `+noUnresolvedNativeInterruptForRoute+` AND `+noUnresolvedNativeGoalForRoute+`))`,
-		grant.ProjectID, grant.MissionID, grant.Version, grant.NativeSocket, grant.WritableCodexProfile, reservationID).Scan(&id, &finished)
+			AND ((EXISTS(SELECT 1 FROM writable_worker_fences f WHERE f.project_id=p.project_id AND f.reservation_id=p.id)
+				AND NOT EXISTS(SELECT 1 FROM assignments a WHERE a.session_id=s.id))
+				OR EXISTS(SELECT 1 FROM workspace_native_writers ww WHERE ww.reservation_id=p.id))
+			AND `+noUnresolvedNativeInterruptForRoute+` AND `+noUnresolvedNativeGoalForRoute+`)) ORDER BY r.requested_at,p.id LIMIT 1`,
+		grant.ProjectID, grant.MissionID, grant.Version, grant.NativeSocket, grant.WritableCodexProfile, reservationID,
+		grant.WriterArchiveRecoveryOnly() || grant.AllowManagedRetirement).Scan(&id, &finished)
 	return id, finished, err
 }
 

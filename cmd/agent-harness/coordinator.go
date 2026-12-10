@@ -37,6 +37,7 @@ func runCoordinator() error {
 	interruptReviewer := f.Bool("allow-reviewer-interruption", false, "explicitly delegate interruption of exact in-progress turns for reviewers provisioned under this private runtime grant")
 	interruptWriter := f.Bool("allow-writer-interruption", false, "delegate exact-turn interruption of the bound writable worker")
 	pauseManagedGoal := f.Bool("allow-managed-goal-pause", false, "delegate status-only Goal pause for assigned managed worktree writers")
+	retireManaged := f.Bool("allow-managed-writer-retirement", false, "delegate archive of accepted managed writers with settled delivery in a private runtime under exclusive Harness control")
 	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
 	confirm := f.Bool("confirm", false, "explicitly authorize this delegation change")
 	if err := f.Parse(os.Args[3:]); err != nil {
@@ -101,6 +102,9 @@ func runCoordinator() error {
 		if *pauseManagedGoal && !*workspaceWriters {
 			return errors.New("managed Goal pause requires --workspace-writers")
 		}
+		if *retireManaged && !*workspaceWriters {
+			return errors.New("managed writer retirement requires --workspace-writers")
+		}
 		if *recoverWriterProfile != "" {
 			if *mission == "" || *workerSocket == "" || *ceiling != 1 || *dispatchCodex != "" || *writableProfile != "" ||
 				*interruptReviewer || *amendObjective || *artifactGit != "" {
@@ -130,9 +134,10 @@ func runCoordinator() error {
 				ProjectID: project, MissionID: *mission, SessionID: session, MaxConcurrency: *ceiling,
 				CodexExecutable: *dispatchCodex, NativeSocket: *workerSocket, ArtifactGitExecutable: *artifactGit,
 				AllowObjectiveAmendment: *amendObjective, AllowReviewerInterrupt: *interruptReviewer, WritableCodexProfile: *writableProfile,
-				AllowWriterInterrupt:  *interruptWriter,
-				WorkspaceWriters:      *workspaceWriters,
-				AllowManagedGoalPause: *pauseManagedGoal,
+				AllowWriterInterrupt:   *interruptWriter,
+				WorkspaceWriters:       *workspaceWriters,
+				AllowManagedGoalPause:  *pauseManagedGoal,
+				AllowManagedRetirement: *retireManaged,
 			}, *expected)
 		} else if *interruptReviewer {
 			grant, err = db.IssueCoordinatorReviewerInterruptGrant(store.CoordinatorGrant{
@@ -298,6 +303,11 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		}
 	}
 	if grant.NativeSocket != "" {
+		if grant.AllowManagedRetirement || grant.WriterArchiveRecoveryOnly() {
+			server.RetireCompletedManagedWriter = func(reservationID string) (any, error) {
+				return activation.RetireCompletedManagedWriter(binding, grant, reservationID)
+			}
+		}
 		if grant.WritableCodexProfile != "" && !grant.WorkspaceWriters {
 			server.RetireUnusedWriter = func(reservationID string) (any, error) {
 				return activation.RetireUnusedWritableWorker(binding, grant, reservationID)

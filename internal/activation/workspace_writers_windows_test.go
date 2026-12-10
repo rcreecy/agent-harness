@@ -256,7 +256,94 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 	t.Logf("interrupted managed writer %s turn %s in worktree %s despite Git HEAD drift, preserved both receipts and peer native state", target.writer.NativeSessionID, turn, target.workspace.ID)
 	if os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE") == "1" {
 		probeManagedWriterRetirementReadback(t, ctx, grant, target.writer.NativeSessionID, peer.writer.NativeSessionID, queues)
+		checkRetireAcceptedManagedWriter(t, ctx, harness, binding, db, grant, control, target.writer, target.workspace, assignments[0], outboxes[0], queues[0], peer.writer)
 	}
+}
+
+func checkRetireAcceptedManagedWriter(t *testing.T, ctx context.Context, harness string, binding CoordinatorBinding, db *store.Store, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, worker store.NativeWorkerReservation, workspace store.Workspace, assignment core.Assignment,
+	outbox, queue string, peer store.NativeWorkerReservation,
+) {
+	t.Helper()
+	args := map[string]string{"reservation_id": worker.ID}
+	var result WorkerStatus
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_completed_managed_writer", args, &result); err == nil {
+		t.Fatalf("retirement accepted an outstanding assignment and unsettled receipt: %+v", result)
+	}
+	if _, err := db.CompleteNativeHandoff(store.NativeHandoff{ProjectID: grant.ProjectID, Assignment: assignment,
+		OutboxID: outbox, QueueID: queue, Receipt: "sha256:fixture-only", Payload: `{"fixture":"archive authorization"}`,
+		Kind: "TEST", Outcome: "PASS", Digest: "sha256:fixture-only"}); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := db.SubmitEvidence(assignment, "TEST", "OBSERVED", "sha256:archive-fixture-only")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Accept(assignment, evidence); err != nil {
+		t.Fatal(err)
+	}
+	retained := filepath.Join(workspace.Directory, "retained-fixture.txt")
+	if err := os.WriteFile(retained, []byte("preserve this working file\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	injector, err := sql.Open("sqlite", binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer injector.Close()
+	if _, err := injector.Exec(`CREATE TRIGGER fixture_interrupt_archive_finish BEFORE UPDATE OF finished_at ON writable_worker_retirements
+		BEGIN SELECT RAISE(ABORT,'fixture interrupts archive bookkeeping'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_completed_managed_writer", args, &result); err == nil {
+		t.Fatalf("archive ignored interrupted finalization: %+v", result)
+	}
+	if _, err := injector.Exec(`DROP TRIGGER fixture_interrupt_archive_finish`); err != nil {
+		t.Fatal(err)
+	}
+	if _, enrollment, err := db.CoordinatorNativeWorker(grant, worker.ID); err != nil || enrollment != core.SessionEnrolled {
+		t.Fatalf("failed finalization changed writer enrollment: %s, %v", enrollment, err)
+	}
+	peerStatus, enrollment, err := db.CoordinatorNativeWorker(grant, peer.ID)
+	if err != nil || peerStatus.NativeSessionID != peer.NativeSessionID || enrollment != core.SessionEnrolled {
+		t.Fatalf("archive changed independent peer enrollment: %+v, %s, %v", peerStatus, enrollment, err)
+	}
+	cmd := exec.CommandContext(ctx, harness, "coordinator", "enable", "--project-root", binding.Manifest.ProjectRoot, "--mission", grant.MissionID,
+		"--expected-version", fmt.Sprint(grant.Version), "--max-concurrency", "1", "--worker-socket", grant.NativeSocket,
+		"--recover-writer-profile", grant.WritableCodexProfile, "--confirm")
+	var issued struct {
+		Grant     store.CoordinatorGrant
+		Workspace string `json:"coordinator_workspace"`
+	}
+	if output, err := cmd.Output(); err != nil || json.Unmarshal(output, &issued) != nil || !issued.Grant.WriterArchiveRecoveryOnly() {
+		t.Fatalf("could not obtain a scoped archive recovery grant: %v", err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_completed_managed_writer", args, &result); err == nil {
+		t.Fatal("displaced grant could still settle the archive")
+	}
+	fresh := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, issued.Workspace, true)
+	var view struct {
+		Retirement store.NativeWorkerReservation `json:"recoverable_writer_retirement"`
+	}
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_context", map[string]string{}, &view); err != nil || view.Retirement.ID != worker.ID {
+		t.Fatalf("replacement grant did not discover the pending managed archive: %+v, %v", view, err)
+	}
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_retire_completed_managed_writer", args, &result); err != nil ||
+		result.Execution != "OBSERVED_ARCHIVED" || result.Enrollment != core.SessionRetired || result.Observation == nil || result.Observation.Turn == nil ||
+		result.Observation.Turn.Status != "interrupted" {
+		t.Fatalf("accepted writer was not observed archived: %s, %v", store.Marshal(result), err)
+	}
+	var replay WorkerStatus
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_retire_completed_managed_writer", args, &replay); err != nil || replay.Execution != "ARCHIVE_RECORDED" {
+		t.Fatalf("native archive replay did not retain outcome: %+v, %v", replay, err)
+	}
+	if obligation, err := db.WorkspaceCleanupObligation(workspace); err != nil || obligation != "RETAINED_USED_WRITER_WORKSPACE" {
+		t.Fatalf("archived writer released a filesystem obligation: %s, %v", obligation, err)
+	}
+	if contents, err := os.ReadFile(retained); err != nil || string(contents) != "preserve this working file\n" {
+		t.Fatalf("archive changed workspace bytes: %q, %v", contents, err)
+	}
+	t.Logf("recovery-only grant confirmed the native archive of managed writer %s after interrupted bookkeeping, retained workspace %s and peer enrollment", worker.NativeSessionID, workspace.ID)
 }
 
 func probeManagedWriterRetirementReadback(t *testing.T, ctx context.Context, grant store.CoordinatorGrant, interrupted, peer string, queues []string) {

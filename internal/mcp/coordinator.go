@@ -56,6 +56,12 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
 		})
 	}
+	if (s.Coordinator.AllowManagedRetirement || s.Coordinator.WriterArchiveRecoveryOnly()) && s.RetireCompletedManagedWriter != nil {
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_retire_completed_managed_writer", "description": "Archive an exact managed writer with independently accepted work, a matching native handoff, and idle runtime readback. Requires operator-delegated private runtime custody. Retains the workspace and history. Repeat the same reservation to read back an uncertain archive.",
+			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
+		})
+	}
 	if mission.MutationsAvailable && s.Coordinator.AllowReviewerInterrupt && s.InterruptReviewer != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_interrupt_reviewer",
@@ -358,7 +364,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			} else if len(requests) > 0 {
 				context["recent_worker_requests"] = requests
 			}
-			if grant.WritableCodexProfile != "" && s.RetireUnusedWriter != nil {
+			if grant.WritableCodexProfile != "" && (s.RetireUnusedWriter != nil || s.RetireCompletedManagedWriter != nil) {
 				worker, _, err := s.Store.CoordinatorRecoverableWriterRetirement(grant, "")
 				if err != nil {
 					context["writer_retirement_recovery_status"] = "UNKNOWN"
@@ -386,7 +392,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			}
 		}
 		result = context
-	case "coordinator_worker_status", "coordinator_retire_reviewer", "coordinator_retire_unused_writer":
+	case "coordinator_worker_status", "coordinator_retire_reviewer", "coordinator_retire_unused_writer", "coordinator_retire_completed_managed_writer":
 		operation := s.InspectWorker
 		if name == "coordinator_retire_reviewer" {
 			operation = s.RetireReviewer
@@ -396,6 +402,12 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 				return nil, errors.New("unused writer retirement is unavailable on this connection")
 			}
 			operation = s.RetireUnusedWriter
+		}
+		if name == "coordinator_retire_completed_managed_writer" {
+			if !grant.AllowManagedRetirement && !grant.WriterArchiveRecoveryOnly() {
+				return nil, errors.New("managed writer retirement is unavailable on this connection")
+			}
+			operation = s.RetireCompletedManagedWriter
 		}
 		if grant.NativeSocket == "" || operation == nil {
 			return nil, errors.New("native worker operation is unavailable on this coordinator connection")

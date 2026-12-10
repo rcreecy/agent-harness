@@ -49,6 +49,9 @@ func RetireUnusedWritableWorker(binding CoordinatorBinding, grant store.Coordina
 				return errors.New("no archive recovery matches this reservation and runtime")
 			}
 			worker, enrollment = prior, core.SessionEnrolled
+			if worker.WorkspaceID != "" {
+				return errors.New("this reservation requires the managed writer archive operation")
+			}
 			if finished {
 				result = WorkerStatus{Provision: worker, Enrollment: core.SessionRetired, Execution: "ARCHIVE_RECORDED"}
 				return nil
@@ -86,6 +89,84 @@ func RetireUnusedWritableWorker(binding CoordinatorBinding, grant store.Coordina
 			err = db.FinishUnusedWriterRetirementWithLockHeld(grant, worker)
 		}
 		if err != nil {
+			return err
+		}
+		result.Enrollment, result.Execution = core.SessionRetired, "OBSERVED_ARCHIVED"
+		return nil
+	})
+	return result, err
+}
+
+// RetireCompletedManagedWriter archives a terminal writer while retaining its
+// worktree for independent deliverable and cleanup disposition.
+func RetireCompletedManagedWriter(binding CoordinatorBinding, grant store.CoordinatorGrant, reservationID string) (WorkerStatus, error) {
+	if (!grant.AllowManagedRetirement || !grant.WorkspaceWriters) && !grant.WriterArchiveRecoveryOnly() {
+		return WorkerStatus{}, errors.New("completed writer retirement requires a managed workspace grant")
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		return WorkerStatus{}, err
+	}
+	defer db.Close()
+	var result WorkerStatus
+	err = db.WithDispatchLock(func() error {
+		current, err := BindCoordinator(binding.Manifest.ProjectRoot)
+		if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID {
+			return errors.New("managed writer retirement requires the current installed project binding")
+		}
+		if session, err := current.ApprovedSession(); err != nil || session != grant.SessionID {
+			return errors.New("managed writer retirement requires the approved coordinator")
+		}
+		worker, enrollment, currentErr := db.CoordinatorNativeWorker(grant, reservationID)
+		recovery := currentErr != nil || grant.WriterArchiveRecoveryOnly()
+		if recovery {
+			prior, finished, err := db.CoordinatorRecoverableWriterRetirement(grant, reservationID)
+			if err != nil {
+				return err
+			}
+			if prior.ID == "" || prior.WorkspaceID == "" {
+				return errors.New("no managed archive matches the exact retained reservation and runtime")
+			}
+			worker, enrollment = prior, core.SessionEnrolled
+			if finished {
+				result = WorkerStatus{Provision: worker, Enrollment: core.SessionRetired, Execution: "ARCHIVE_RECORDED"}
+				return nil
+			}
+		}
+		if worker.WorkspaceID == "" || worker.Role != core.RoleImplementation || worker.State != store.NativeWorkerObserved {
+			return errors.New("retirement requires an observed managed writer")
+		}
+		result = WorkerStatus{Provision: worker, Enrollment: enrollment, Execution: "UNCONFIRMED"}
+		if enrollment == core.SessionRetired {
+			archived, err := db.CompletedWritableRetirement(grant.ProjectID, worker.ID)
+			if err != nil || !archived {
+				return errors.New("retired writer has no recorded native archive")
+			}
+			result.Execution = "ARCHIVE_RECORDED"
+			return nil
+		}
+		if enrollment != core.SessionEnrolled {
+			return errors.New("retirement requires the current enrolled managed writer")
+		}
+		workspace, err := db.CoordinatorWorkspaceForWriterArchive(grant, worker)
+		if err != nil || ValidateWritableWorktreeRoute(current.Manifest, workspace, grant.WritableCodexProfile) != nil {
+			return errors.New("retirement requires the exact managed worktree route")
+		}
+		observed, err := nativecontrol.ArchiveCompletedManagedWriter(context.Background(), grant.NativeSocket,
+			workspace.Directory, grant.WritableCodexProfile, worker.NativeSessionID, func(alreadyArchived bool) (bool, error) {
+				if recovery {
+					return false, nil
+				}
+				return db.ReserveManagedWriterRetirementWithLockHeld(grant, worker, alreadyArchived)
+			})
+		if err != nil {
+			return err
+		}
+		result.Observation = &observed
+		if observed.State != nativecontrol.Observed {
+			return nil
+		}
+		if err := db.FinishManagedWriterRetirementWithLockHeld(grant, worker, recovery); err != nil {
 			return err
 		}
 		result.Enrollment, result.Execution = core.SessionRetired, "OBSERVED_ARCHIVED"

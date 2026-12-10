@@ -134,6 +134,8 @@ func (s *Store) WorkspaceCleanupObligation(w Workspace) (string, error) {
 func workspaceCleanupObligation(db interface{ QueryRow(string, ...any) *sql.Row }, w Workspace) (string, error) {
 	var disposition string
 	err := db.QueryRow(`SELECT CASE
+		WHEN EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN writable_worker_retirements r ON r.reservation_id=ww.reservation_id
+			WHERE ww.workspace_id=w.id AND r.finished_at IS NOT NULL) THEN 'RETAINED_USED_WRITER_WORKSPACE'
 		WHEN EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
 			WHERE ww.workspace_id=w.id AND p.state<>'FAILED_DEFINITE') THEN 'NATIVE_WRITER_RETIREMENT_REQUIRED'
 		WHEN w.state<>'QUARANTINED' AND EXISTS(SELECT 1 FROM workspace_artifact_captures a WHERE a.workspace_id=w.id)

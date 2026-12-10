@@ -39,6 +39,7 @@ type CoordinatorGrant struct {
 	AllowWriterInterrupt    bool   `json:"allow_writer_interrupt,omitempty"`
 	WorkspaceWriters        bool   `json:"workspace_writers,omitempty"`
 	AllowManagedGoalPause   bool   `json:"allow_managed_goal_pause,omitempty"`
+	AllowManagedRetirement  bool   `json:"allow_managed_retirement,omitempty"`
 }
 
 // CoordinatorGrant returns the persisted grant. A project without a grant has
@@ -70,7 +71,7 @@ func readCoordinatorGrant(db interface {
 		(grant.AllowReviewerInterrupt && grant.NativeSocket == "") ||
 		(grant.WritableCodexProfile != "" && !validWritableRuntimeGrant(grant)) ||
 		(grant.WorkspaceWriters && !validWorkspaceWriterGrant(grant)) ||
-		(grant.AllowManagedGoalPause && !validWorkspaceWriterGrant(grant)) ||
+		((grant.AllowManagedGoalPause || grant.AllowManagedRetirement) && !validWorkspaceWriterGrant(grant)) ||
 		(grant.AllowWriterInterrupt && (grant.WritableCodexProfile == "" || grant.CodexExecutable == "")) ||
 		(grant.CodexExecutable != "" && (grant.InitializeMission || len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) ||
 		(grant.NativeSocket != "" && (grant.InitializeMission || len(grant.NativeSocket) > 4096 || !filepath.IsAbs(grant.NativeSocket))) ||
@@ -127,7 +128,7 @@ func (s *Store) IssueCoordinatorReviewerInterruptGrant(grant CoordinatorGrant, e
 }
 
 func (s *Store) IssueCoordinatorWritableWorkerGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
-	if !validWritableRuntimeGrant(grant) || grant.CodexExecutable == "" || ((grant.WorkspaceWriters || grant.AllowManagedGoalPause) && !validWorkspaceWriterGrant(grant)) {
+	if !validWritableRuntimeGrant(grant) || grant.CodexExecutable == "" || ((grant.WorkspaceWriters || grant.AllowManagedGoalPause || grant.AllowManagedRetirement) && !validWorkspaceWriterGrant(grant)) {
 		return CoordinatorGrant{}, errors.New("writable worker delegation requires an initialized mission, a private socket and profile, and either a single-writer ceiling or a managed workspace policy")
 	}
 	return s.issueCoordinatorGrant(grant, expectedVersion)

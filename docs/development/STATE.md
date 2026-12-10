@@ -660,3 +660,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 ### Coordinator workspace cleanup preview
 
 - The coordinator can preview one workspace in its delegated mission using the operator-approved Git executable. The read rechecks grant, workspace version and writer or artifact obligations before returning. NC-59 observed two clean worktrees before provisioning and the corresponding native retirement obligations afterward, with their workspace versions intact. The first run identified an MCP result-envelope defect, fixed before the successful repetition. Used-work retirement and automatic cleanup remain open. [NC-59](WORKSPACE-RECONCILIATION.md#nc-59--scoped-workspace-cleanup-preview)
+
+### Managed writer archive and grant recovery
+
+- A new explicit custody and archive grant supports a completed worker with exact combined handoff and independent acceptance. It verifies terminal native state and checks the bound runtime for pending queue items, background terminals, spawned threads and attached chats before sending archive. The workspace remains retained for preservation and physical cleanup decisions.
+- NC-60 faulted SQLite after the native archive. A recovery-only grant discovered and confirmed the native result, the previous grant was rejected, and the workspace file and peer enrollment survived. Delivery and acceptance were fixtures. A productive Desktop retirement and physical cleanup of a used workspace remain open. [NC-60](WORKSPACE-RECONCILIATION.md#nc-60--managed-writer-archive-recovery)

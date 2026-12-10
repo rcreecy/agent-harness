@@ -39,3 +39,24 @@ func TestUnusedWritableArchiveDoesNotResendAnUncertainMutation(t *testing.T) {
 		})
 	}
 }
+
+func TestManagedWriterArchiveRejectsReportedOutstandingActivity(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		replies []string
+		want    string
+	}{
+		{"queued work", []string{`{"id":1,"result":{"data":[{}]}}`}, "native_archive_outstanding_activity"},
+		{"background terminal", []string{`{"id":1,"result":{"data":[]}}`, `{"id":2,"result":{"data":[{}]}}`}, "native_archive_outstanding_activity"},
+		{"incomplete list", []string{`{"id":1,"result":{"data":[],"nextCursor":"later"}}`}, "native_archive_outstanding_activity"},
+		{"unsupported list", []string{`{"id":1,"error":{"code":-32601,"message":"unavailable"}}`}, "native_archive_activity_unconfirmed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sent bytes.Buffer
+			client := newRPCClient(strings.NewReader(strings.Join(tc.replies, "\n")+"\n"), &sent)
+			if reason := outstandingArchiveActivity(client, testThread); reason != tc.want || strings.Contains(sent.String(), `thread/archive`) {
+				t.Fatalf("unexpected archive preflight: %s, calls: %s", reason, sent.String())
+			}
+		})
+	}
+}
