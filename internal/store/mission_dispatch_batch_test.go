@@ -68,6 +68,95 @@ func TestAcceptedArtifactCapacityIntentSurvivesCompletionBeforeBatch(t *testing.
 	}
 }
 
+func TestUnstartedArtifactCapacityRecoversAfterReplacement(t *testing.T) {
+	s := openCoordinatorFixture(t)
+	const project, coordinator, successor = "lab", "coordinator", "successor"
+	for _, session := range []string{coordinator, successor} {
+		if err := s.EnrollSessionForProject(session, project); err != nil {
+			t.Fatal(err)
+		}
+	}
+	target, observation := coordinatorArtifactHandoff(t, s, project, "writer")
+	executable := artifactExecutableFixture(t)
+	grant, err := s.IssueCoordinatorArtifactGrant(project, target.MissionID, coordinator, 0, 3, executable, "", executable, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant.WorkspaceWriters = true
+	grant.WritableCodexProfile = t.TempDir()
+	grant = issueNativeWorkerFixture(t, s, grant)
+	evidence, err := s.CoordinatorAcceptArtifactForContinuation(grant, target, observation, func() error { return nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := grant
+	replacement.SessionID = successor
+	replacement.MaxConcurrency = 2
+	replacement = issueNativeWorkerFixture(t, s, replacement)
+	checkFenced := func(grant CoordinatorGrant, reason string) {
+		t.Helper()
+		if pending, _, err := s.CoordinatorPendingArtifactContinuations(grant); err != nil || len(pending) != 0 {
+			t.Fatalf("%s appeared recoverable in inventory: %+v, %v", reason, pending, err)
+		}
+		if _, err := s.CoordinatorAcceptedArtifact(grant, target.TaskID, target.Version, observation.Revision); err == nil {
+			t.Fatalf("%s reached exact acceptance replay", reason)
+		}
+		if _, err := s.ReserveArtifactDispatchBatch(grant, evidence, grant.MaxConcurrency); err == nil {
+			t.Fatalf("%s acquired a dispatch batch", reason)
+		}
+	}
+	checkFenced(replacement, "mismatched capacity")
+	replacement.MaxConcurrency = grant.MaxConcurrency
+	replacement = issueNativeWorkerFixture(t, s, replacement)
+	if _, err := s.ReserveArtifactDispatchBatch(grant, evidence, grant.MaxConcurrency); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("displaced grant reached its intent: %v", err)
+	}
+	want := PendingArtifactContinuation{TaskID: target.TaskID, Version: target.Version, Revision: observation.Revision,
+		EvidenceID: evidence, CapacityLimit: grant.MaxConcurrency, UnstartedPriorGrant: true}
+	if pending, more, err := s.CoordinatorPendingArtifactContinuations(replacement); err != nil || more || len(pending) != 1 || pending[0] != want {
+		t.Fatalf("replacement could not discover exact prior intent: %+v, %t, %v", pending, more, err)
+	}
+	if got, err := s.CoordinatorAcceptedArtifact(replacement, target.TaskID, target.Version, observation.Revision); err != nil || got["evidence_id"] != evidence {
+		t.Fatalf("replacement could not read the recorded acceptance: %+v, %v", got, err)
+	}
+	if _, err := s.db.Exec(`CREATE TRIGGER fixture_refuse_artifact_batch BEFORE INSERT ON mission_dispatch_batches
+		BEGIN SELECT RAISE(ABORT,'fixture refused artifact batch'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ReserveArtifactDispatchBatch(replacement, evidence, grant.MaxConcurrency); err == nil {
+		t.Fatal("fixture did not interrupt the replacement reservation")
+	}
+	checkBinding := func(grant CoordinatorGrant, expectedEvents int) {
+		t.Helper()
+		var owner string
+		var version, events int
+		err := s.db.QueryRow(`SELECT coordinator_session_id,grant_version FROM committed_artifact_continuations WHERE evidence_id=?`, evidence).Scan(&owner, &version)
+		if err != nil || owner != grant.SessionID || version != grant.Version {
+			t.Fatalf("durable owner = %s/%d, want %s/%d: %v", owner, version, grant.SessionID, grant.Version, err)
+		}
+		err = s.db.QueryRow(`SELECT count(*) FROM events WHERE kind='ARTIFACT_CONTINUATION_REBOUND' AND task_id=?`, target.TaskID).Scan(&events)
+		if err != nil || events != expectedEvents {
+			t.Fatalf("rebind audit records = %d, want %d: %v", events, expectedEvents, err)
+		}
+	}
+	checkBinding(grant, 0)
+	if _, err := s.db.Exec(`DROP TRIGGER fixture_refuse_artifact_batch`); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := s.ReserveArtifactDispatchBatch(replacement, evidence, grant.MaxConcurrency)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replay, err := s.ReserveArtifactDispatchBatch(replacement, evidence, grant.MaxConcurrency)
+	if err != nil || replay.NextSlot() != batch.NextSlot() {
+		t.Fatalf("retry changed the original batch slot: %+v, %v", replay, err)
+	}
+	checkBinding(replacement, 1)
+	next := issueNativeWorkerFixture(t, s, replacement)
+	checkFenced(next, "previous reservation with zero recorded slots")
+	checkBinding(replacement, 1)
+}
+
 func makeDispatchBatchFixture(t *testing.T) (*workerHoldFixture, CoordinatorGrant) {
 	t.Helper()
 	f := newWorkerHoldFixture(t)

@@ -132,9 +132,10 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		}
 	}
 	t.Logf("scoped storage inventory observed logical bytes and volume free space for %d registered worktrees", len(storage.Workspaces))
-	if os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE") == "1" {
+	if mode := os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE"); mode == "1" || mode == "replacement" {
 		checkWorkspaceArtifactCapacityContinuation(t, ctx, binding, db, grant, control, base,
-			[]store.NativeWorkerReservation{lanes[0].writer, lanes[1].writer}, []core.Task{lanes[0].task, lanes[1].task})
+			[]store.NativeWorkerReservation{lanes[0].writer, lanes[1].writer}, []core.Task{lanes[0].task, lanes[1].task},
+			harness, git, mode == "replacement")
 		return
 	}
 	if lanes[0].writer.NativeSessionID == lanes[1].writer.NativeSessionID {
@@ -1111,7 +1112,7 @@ func prepareWorkspaceWriterFixtureThroughMCP(t *testing.T, ctx context.Context, 
 
 func checkWorkspaceArtifactCapacityContinuation(t *testing.T, ctx context.Context, binding CoordinatorBinding,
 	db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver, revision string,
-	writers []store.NativeWorkerReservation, tasks []core.Task,
+	writers []store.NativeWorkerReservation, tasks []core.Task, harness, git string, replace bool,
 ) {
 	t.Helper()
 	// A fixture handoff stands in for prior productive execution. The two
@@ -1143,9 +1144,14 @@ func checkWorkspaceArtifactCapacityContinuation(t *testing.T, ctx context.Contex
 		t.Fatal(err)
 	}
 	defer injector.Close()
-	if _, err := injector.Exec(`CREATE TRIGGER fixture_interrupt_accepted_batch BEFORE UPDATE OF results ON mission_dispatch_batches
-		WHEN OLD.request_id LIKE 'artifact-capacity-%' AND OLD.results='[]'
-		BEGIN SELECT RAISE(ABORT,'fixture interrupts accepted capacity bookkeeping'); END`); err != nil {
+	fault := `BEFORE UPDATE OF results ON mission_dispatch_batches WHEN OLD.request_id LIKE 'artifact-capacity-%' AND OLD.results='[]'`
+	firstReceipts := 1
+	if replace {
+		fault = `BEFORE INSERT ON mission_dispatch_batches WHEN NEW.request_id LIKE 'artifact-capacity-%'`
+		firstReceipts = 0
+	}
+	if _, err := injector.Exec(`CREATE TRIGGER fixture_interrupt_accepted_batch ` + fault +
+		` BEGIN SELECT RAISE(ABORT,'fixture interrupts accepted capacity bookkeeping'); END`); err != nil {
 		t.Fatal(err)
 	}
 	args := map[string]any{"task_id": task.ID, "expected_version": target.Version, "revision": revision}
@@ -1161,11 +1167,17 @@ func checkWorkspaceArtifactCapacityContinuation(t *testing.T, ctx context.Contex
 		t.Fatalf("interrupted continuation lost independent acceptance: %+v, %v", response, err)
 	}
 	readBack, err := db.ProjectSnapshot(grant.ProjectID)
-	if err != nil || readBack.AssignmentCapacity["live_assignments"] != 1 || readBack.NativeDelivery.States["SUBMITTED_UNKNOWN"] != 1 {
-		t.Fatalf("first native receipt was not durably retained: %+v, %v", readBack.NativeDelivery, err)
+	if err != nil || readBack.AssignmentCapacity["live_assignments"] != firstReceipts || readBack.NativeDelivery.States["SUBMITTED_UNKNOWN"] != firstReceipts {
+		t.Fatalf("fault left an unexpected number of native receipts: %+v, %v", readBack.NativeDelivery, err)
 	}
 	if _, err := injector.Exec(`DROP TRIGGER fixture_interrupt_accepted_batch`); err != nil {
 		t.Fatal(err)
+	}
+	if replace {
+		grant = replaceManagedCoordinatorFixture(t, ctx, harness, git, binding, grant, "", "")
+		if err := callProductiveCoordinator(ctx, control, operation, args, nil); err == nil {
+			t.Fatal("displaced grant retained artifact continuation authority")
+		}
 	}
 	fresh := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
 	var inventory struct {
@@ -1173,13 +1185,25 @@ func checkWorkspaceArtifactCapacityContinuation(t *testing.T, ctx context.Contex
 		Standalone []store.UnfinishedCapacityRequest   `json:"unfinished_capacity_requests"`
 	}
 	if err := callProductiveCoordinator(ctx, fresh, "coordinator_context", map[string]any{}, &inventory); err != nil ||
-		len(inventory.Pending) != 1 || inventory.Pending[0].TaskID != task.ID || inventory.Pending[0].CapacityLimit != grant.MaxConcurrency || len(inventory.Standalone) != 0 {
+		len(inventory.Pending) != 1 || inventory.Pending[0].TaskID != task.ID || inventory.Pending[0].CapacityLimit != grant.MaxConcurrency ||
+		inventory.Pending[0].UnstartedPriorGrant != replace || len(inventory.Standalone) != 0 {
 		t.Fatalf("fresh connection lost pending accepted capacity: %+v, %v", inventory, err)
 	}
 	if err := callProductiveCoordinator(ctx, fresh, "coordinator_fill_capacity", map[string]any{"request_id": response.Request, "limit": grant.MaxConcurrency}, nil); err == nil {
 		t.Fatal("generic capacity tool accepted a reserved artifact continuation key")
 	}
-	if err := callProductiveCoordinator(ctx, fresh, operation, args, &response); err != nil || response.Status != "RECORDED" || len(response.Batch.Results) != 3 {
+	if replace {
+		for _, writer := range writers {
+			var adopted store.NativeWorkerReservation
+			if err := callProductiveCoordinator(ctx, fresh, "coordinator_adopt_unassigned_writer", map[string]string{"reservation_id": writer.ID}, &adopted); err != nil ||
+				adopted.NativeSessionID != writer.NativeSessionID {
+				t.Fatalf("replacement could not adopt the verified idle writer: %+v, %v", adopted, err)
+			}
+		}
+	}
+	originalRequest, originalEvidence := response.Request, response.Acceptance["evidence_id"]
+	if err := callProductiveCoordinator(ctx, fresh, operation, args, &response); err != nil || response.Status != "RECORDED" || len(response.Batch.Results) != 3 ||
+		response.Request != originalRequest || response.Acceptance["evidence_id"] != originalEvidence {
 		t.Fatalf("one acceptance replay did not fill both independent slots: %+v, %v", response, err)
 	}
 	queues := make(map[string]bool)
@@ -1195,6 +1219,7 @@ func checkWorkspaceArtifactCapacityContinuation(t *testing.T, ctx context.Contex
 				}
 				queues[queue], matched = true, true
 				queuedTasks[task.ID] = true
+				t.Logf("coordinator %s grant %d recovered task %s queue %s", grant.SessionID, grant.Version, task.ID, queue)
 			}
 		}
 		if !matched {

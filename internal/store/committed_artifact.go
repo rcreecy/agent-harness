@@ -56,12 +56,29 @@ type CommittedArtifactHandoff struct {
 }
 
 type PendingArtifactContinuation struct {
-	TaskID        string `json:"task_id"`
-	Version       int    `json:"expected_version"`
-	Revision      string `json:"revision"`
-	EvidenceID    string `json:"evidence_id"`
-	CapacityLimit int    `json:"capacity_limit,omitempty"`
-	IntegrationID string `json:"integration_candidate_id,omitempty"`
+	TaskID              string `json:"task_id"`
+	Version             int    `json:"expected_version"`
+	Revision            string `json:"revision"`
+	EvidenceID          string `json:"evidence_id"`
+	CapacityLimit       int    `json:"capacity_limit,omitempty"`
+	IntegrationID       string `json:"integration_candidate_id,omitempty"`
+	UnstartedPriorGrant bool   `json:"unstarted_prior_grant,omitempty"`
+}
+
+// A previous coordinator may already have acted once a batch was reserved.
+// Integration acceptance and legacy single-slot dispatch keep their original
+// grant binding. Only unstarted standalone capacity intents can be rebound.
+const canRebindArtifactContinuation = `c.grant_version<:current_version AND c.capacity_limit=:current_capacity
+	AND c.capacity_limit>0 AND :managed_dispatch
+	AND NOT EXISTS(SELECT 1 FROM integration_acceptances i WHERE i.right_evidence=c.evidence_id)
+	AND NOT EXISTS(SELECT 1 FROM mission_dispatch_batches b
+		WHERE b.project_id=m.project_id AND b.mission_id=m.id AND b.request_id=c.request_id)`
+
+func artifactContinuationGrantArgs(grant CoordinatorGrant) []any {
+	return []any{
+		sql.Named("current_version", grant.Version), sql.Named("current_capacity", grant.MaxConcurrency),
+		sql.Named("managed_dispatch", validWorkspaceWriterGrant(grant) && grant.NativeSocket != ""),
+	}
 }
 
 func ArtifactContinuationRequestID(evidenceID string) string {
@@ -135,24 +152,28 @@ func (s *Store) CoordinatorPendingArtifactContinuations(grant CoordinatorGrant) 
 	if grant.ArtifactGitExecutable == "" {
 		return nil, false, errors.New("artifact continuation discovery requires verification authority")
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT c.task_id,t.version-1,v.revision,c.evidence_id,c.capacity_limit,COALESCE(i2.id,'') FROM committed_artifact_continuations c
+	rows, err := tx.QueryContext(ctx, `SELECT c.task_id,t.version-1,v.revision,c.evidence_id,c.capacity_limit,COALESCE(i2.id,''),
+		c.grant_version<>:current_version FROM committed_artifact_continuations c
 		JOIN committed_artifact_verifications v ON v.task_id=c.task_id AND v.evidence_id=c.evidence_id
 		JOIN tasks t ON t.id=c.task_id JOIN missions m ON m.id=t.mission_id
 		LEFT JOIN integration_acceptances ia ON ia.right_evidence=c.evidence_id
 		LEFT JOIN integration_candidates i2 ON i2.id=ia.candidate_id AND i2.project_id=m.project_id AND i2.mission_id=m.id
-		WHERE m.project_id=?1 AND m.id=?2 AND c.coordinator_session_id=?3 AND c.grant_version=?4
-		AND t.state='ACCEPTED' AND t.required_gate=?5 AND t.version>1
-		AND c.request_id IS NOT NULL AND ((c.capacity_limit=0 AND m.status<>?8 AND NOT EXISTS(SELECT 1 FROM idempotency i
-			WHERE i.scope='mission_continue/'||m.id AND i.request_id=c.request_id AND i.payload_hash=?6
+		WHERE m.project_id=:project AND m.id=:mission
+		AND ((c.coordinator_session_id=:session AND c.grant_version=:current_version) OR (`+canRebindArtifactContinuation+`))
+		AND t.state='ACCEPTED' AND t.required_gate=:gate AND t.version>1
+		AND c.request_id IS NOT NULL AND ((c.capacity_limit=0 AND m.status<>:closed AND NOT EXISTS(SELECT 1 FROM idempotency i
+			WHERE i.scope='mission_continue/'||m.id AND i.request_id=c.request_id AND i.payload_hash=:continuation_hash
 			AND CASE WHEN length(CAST(i.response AS BLOB))<=16384 AND json_valid(i.response)
-				THEN json_extract(i.response,'$.project_id')=?1 AND json_extract(i.response,'$.mission_id')=?2
-					AND json_extract(i.response,'$.coordinator_session')=?3
+				THEN json_extract(i.response,'$.project_id')=:project AND json_extract(i.response,'$.mission_id')=:mission
+					AND json_extract(i.response,'$.coordinator_session')=:session
 					AND NOT (json_extract(i.response,'$.action')='DISPATCH' AND json_type(i.response,'$.dispatch') IS NULL)
 				ELSE 0 END)) OR (c.capacity_limit>0 AND NOT EXISTS(SELECT 1 FROM mission_dispatch_batches b
-				WHERE b.project_id=?1 AND b.mission_id=?2 AND b.coordinator_session_id=?3 AND b.grant_version=?4
+				WHERE b.project_id=:project AND b.mission_id=:mission AND b.coordinator_session_id=:session AND b.grant_version=:current_version
 				AND b.request_id=c.request_id AND b.artifact_evidence_id=c.evidence_id AND b.slot_limit=c.capacity_limit AND b.stop_reason<>'')))
-		ORDER BY v.verified_at,c.task_id LIMIT ?7`, grant.ProjectID, grant.MissionID, grant.SessionID, grant.Version, CommittedArtifactGate,
-		hashMissionContinuation(grant.ProjectID, grant.MissionID), limit+1, core.MissionCompleted)
+		ORDER BY v.verified_at,c.task_id LIMIT :limit`, append(artifactContinuationGrantArgs(grant),
+		sql.Named("project", grant.ProjectID), sql.Named("mission", grant.MissionID), sql.Named("session", grant.SessionID),
+		sql.Named("gate", CommittedArtifactGate), sql.Named("closed", core.MissionCompleted),
+		sql.Named("continuation_hash", hashMissionContinuation(grant.ProjectID, grant.MissionID)), sql.Named("limit", limit+1))...)
 	if err != nil {
 		return nil, false, err
 	}
@@ -160,7 +181,7 @@ func (s *Store) CoordinatorPendingArtifactContinuations(grant CoordinatorGrant) 
 	var pending []PendingArtifactContinuation
 	for rows.Next() {
 		var item PendingArtifactContinuation
-		if err := rows.Scan(&item.TaskID, &item.Version, &item.Revision, &item.EvidenceID, &item.CapacityLimit, &item.IntegrationID); err != nil {
+		if err := rows.Scan(&item.TaskID, &item.Version, &item.Revision, &item.EvidenceID, &item.CapacityLimit, &item.IntegrationID, &item.UnstartedPriorGrant); err != nil {
 			return nil, false, err
 		}
 		if validateCoordinatorIdentifier("task", item.TaskID) != nil || !reviewRevisionPattern.MatchString(item.Revision) ||
@@ -224,10 +245,13 @@ func (s *Store) CoordinatorAcceptedArtifact(grant CoordinatorGrant, taskID strin
 		return nil, errors.New("recorded artifact acceptance does not match the exact handoff and revision")
 	}
 	var capacity int
-	err = tx.QueryRowContext(ctx, `SELECT capacity_limit FROM committed_artifact_continuations c
-		WHERE c.task_id=? AND c.evidence_id=? AND c.coordinator_session_id=? AND c.grant_version=?
+	err = tx.QueryRowContext(ctx, `SELECT c.capacity_limit FROM committed_artifact_continuations c
+		JOIN tasks t ON t.id=c.task_id JOIN missions m ON m.id=t.mission_id
+		WHERE c.task_id=:task AND c.evidence_id=:evidence
+		AND ((c.coordinator_session_id=:session AND c.grant_version=:current_version) OR (`+canRebindArtifactContinuation+`))
 		AND NOT EXISTS(SELECT 1 FROM integration_acceptances i WHERE i.right_evidence=c.evidence_id)`,
-		taskID, acceptance.EvidenceID, grant.SessionID, grant.Version).Scan(&capacity)
+		append(artifactContinuationGrantArgs(grant), sql.Named("task", taskID),
+			sql.Named("evidence", acceptance.EvidenceID), sql.Named("session", grant.SessionID))...).Scan(&capacity)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, errors.New("the recorded artifact was accepted without continuation authority under this grant")
 	}
@@ -534,6 +558,43 @@ func recordArtifactContinuation(tx *sql.Tx, grant CoordinatorGrant, taskID, evid
 	}
 	_, err := tx.Exec(`INSERT INTO committed_artifact_continuations(task_id,evidence_id,coordinator_session_id,grant_version,request_id,capacity_limit)
 		VALUES(?,?,?,?,?,?)`, taskID, evidenceID, grant.SessionID, grant.Version, request, capacity)
+	return err
+}
+
+func artifactCapacityAuthorized(tx *sql.Tx, grant CoordinatorGrant, request string, limit int, evidence string) error {
+	var task, owner string
+	var version int
+	err := tx.QueryRow(`SELECT c.task_id,c.coordinator_session_id,c.grant_version FROM committed_artifact_continuations c
+		JOIN committed_artifact_verifications v ON v.task_id=c.task_id AND v.evidence_id=c.evidence_id
+		JOIN tasks t ON t.id=c.task_id JOIN missions m ON m.id=t.mission_id
+		WHERE m.project_id=:project AND m.id=:mission AND t.state='ACCEPTED' AND t.required_gate=:gate
+		AND c.request_id=:request AND c.capacity_limit=:limit AND c.evidence_id=:evidence
+		AND ((c.coordinator_session_id=:session AND c.grant_version=:current_version) OR (`+canRebindArtifactContinuation+`))`,
+		append(artifactContinuationGrantArgs(grant), sql.Named("project", grant.ProjectID), sql.Named("mission", grant.MissionID),
+			sql.Named("gate", CommittedArtifactGate), sql.Named("request", request), sql.Named("limit", limit),
+			sql.Named("evidence", evidence), sql.Named("session", grant.SessionID))...).Scan(&task, &owner, &version)
+	if errors.Is(err, sql.ErrNoRows) {
+		return errors.New("artifact capacity request has no matching accepted continuation")
+	}
+	if err != nil || version == grant.Version {
+		return err
+	}
+	// This transaction also creates the first batch. A failure to reserve
+	// leaves the previous grant and its audit history intact.
+	result, err := tx.Exec(`UPDATE committed_artifact_continuations SET coordinator_session_id=?,grant_version=?
+		WHERE task_id=? AND evidence_id=? AND coordinator_session_id=? AND grant_version=?`,
+		grant.SessionID, grant.Version, task, evidence, owner, version)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n != 1 {
+		return errors.New("prior artifact continuation changed before reservation")
+	}
+	_, err = tx.Exec(`INSERT INTO events(id,kind,task_id,payload,created_at)
+		VALUES(?,'ARTIFACT_CONTINUATION_REBOUND',?,?,?)`, core.NewID(), task, Marshal(map[string]any{
+		"project_id": grant.ProjectID, "mission_id": grant.MissionID, "evidence_id": evidence, "request_id": request,
+		"prior_session_id": owner, "prior_grant_version": version, "coordinator_session_id": grant.SessionID, "grant_version": grant.Version,
+	}), time.Now().UTC().Format(time.RFC3339Nano))
 	return err
 }
 

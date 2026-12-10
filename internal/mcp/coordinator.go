@@ -231,7 +231,7 @@ func (s *Server) coordinatorTools() []interface{} {
 		(mission.MutationsAvailable || s.Coordinator.WorkspaceWriters && mission.State == core.MissionCompleted) {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_verify_and_continue",
-			"description": "Verify a handed-off committed artifact, then reconcile the mission. Managed workspace grants fill eligible capacity in a bounded batch. Repeat the original task version and revision after an uncertain result.",
+			"description": "Verify a handed-off committed artifact, then reconcile the mission. Managed workspace grants fill eligible capacity in a bounded batch. Repeat the original task version and revision after an uncertain result or for an unstarted prior-grant entry discovered in coordinator_context.",
 			"inputSchema": objectSchemaRequired(map[string]string{
 				"task_id": "string", "expected_version": "integer", "revision": "string",
 			}, "task_id", "expected_version"),

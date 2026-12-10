@@ -77,7 +77,7 @@ To delegate writer interruption, add `--allow-writer-interruption` to the writab
 
 For an existing mission with operator-admitted `COMMITTED_ARTIFACT` tasks, add `--artifact-git <approved-absolute-git-path>` when enabling its grant. `coordinator_context` reports pending handoffs with their task IDs and current versions. `coordinator_verify_artifact` checks the current handoff against its pinned policy. It records the current Git HEAD, or checks an exact revision if supplied. The tool has no inputs for changing Git, the artifact path, or the expected digest.
 
-When both artifact verification and native dispatch are delegated, `coordinator_verify_and_continue` verifies the handoff, then reconciles the mission once. It reports acceptance separately from the continuation outcome. A queue receipt leaves delivery unconfirmed until the worker acknowledges it. Repeat the same handoff version and revision under the same grant after a lost reply.
+When both artifact verification and native dispatch are delegated, `coordinator_verify_and_continue` verifies the handoff, then reconciles the mission once. It reports acceptance separately from the continuation outcome. A queue receipt leaves delivery unconfirmed until the worker acknowledges it. Repeat the same handoff version and revision after a lost reply. A replacement managed coordinator with the same approved capacity can reuse that request for a standalone artifact whose dispatch batch was never reserved.
 
 For integration preparation, also add `--integration-target refs/heads/agent-harness/<name>` to the existing mission grant. `coordinator_context` shows the exact delegated target. Preparation preserves the candidate and leaves the target branch at its current revision. Independent verification and operator-controlled promotion are separate steps. [Integration procedure](OPERATIONS.md#verify-an-integration-revision)
 
@@ -126,7 +126,9 @@ linked receipts. Report each delivery state and preserve existing ownership
 while reconciling an uncertain send.
 If coordinator_context lists pending_artifact_continuations, use its task ID,
 handoff version and Git revision to repeat coordinator_verify_and_continue.
-These requests already have recorded acceptance under the current grant.
+These requests already have recorded acceptance. An unstarted_prior_grant
+entry identifies a standalone managed continuation the replacement may
+recover. The first batch reservation records the authority transfer.
 For an entry with integration_candidate_id, repeat
 coordinator_integration_accept_and_continue with that ID and exact revision.
 Read worker_interruptions for unresolved interruption attempts or observed

@@ -1090,7 +1090,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		if mode := os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE"); mode == "1" || mode == "single" {
 			args = append(args, "--integration-target", "refs/heads/agent-harness/integration-continuation", "--allow-integration-acceptance")
 		}
-		if os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE") == "1" {
+		if mode := os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE"); mode == "1" || mode == "replacement" {
 			for i := range args {
 				if args[i] == "--max-concurrency" {
 					args[i+1] = "3"

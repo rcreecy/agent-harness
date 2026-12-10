@@ -283,6 +283,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		}
 		if os.Getenv(productiveTaskRecovery) == "workspace-writers" &&
 			(os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE") == "1" || os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" ||
+				os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE") == "replacement" ||
 				os.Getenv("AGENT_HARNESS_REVIEW_CONTINUATION_PROBE") == "replacement" || os.Getenv("AGENT_HARNESS_REVIEW_CONTINUATION_PROBE") == "replacement-reserved") {
 			cleanupWorkspace := filepath.Join(manifest.StateRoot, "coordinator-4")
 			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, cleanupWorkspace)

@@ -81,18 +81,8 @@ func (s *Store) reserveDispatchBatch(grant CoordinatorGrant, request string, lim
 			return MissionDispatchBatch{}, err
 		}
 	} else if evidenceID != "" {
-		var authorized bool
-		err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM committed_artifact_continuations c
-			JOIN committed_artifact_verifications v ON v.task_id=c.task_id AND v.evidence_id=c.evidence_id
-			JOIN tasks t ON t.id=c.task_id JOIN missions m ON m.id=t.mission_id
-			WHERE m.project_id=? AND m.id=? AND c.coordinator_session_id=? AND c.grant_version=?
-			AND t.state='ACCEPTED' AND c.request_id=? AND c.capacity_limit=? AND c.evidence_id=?)`,
-			grant.ProjectID, grant.MissionID, grant.SessionID, grant.Version, request, limit, evidenceID).Scan(&authorized)
-		if err != nil {
+		if err := artifactCapacityAuthorized(tx, grant, request, limit, evidenceID); err != nil {
 			return MissionDispatchBatch{}, err
-		}
-		if !authorized {
-			return MissionDispatchBatch{}, errors.New("artifact capacity request has no matching accepted continuation")
 		}
 	}
 	batch, err := readDispatchBatch(tx, grant, request)

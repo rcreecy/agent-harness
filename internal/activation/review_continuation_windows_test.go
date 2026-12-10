@@ -270,46 +270,14 @@ func checkReviewReplacement(t *testing.T, ctx context.Context, harness, git stri
 	if snapshot, err := db.ProjectSnapshot(grant.ProjectID); err != nil || snapshot.AssignmentCapacity["live_assignments"] != wantLive {
 		t.Fatalf("approval fault left an unexpected live assignment: %+v, %v", snapshot.AssignmentCapacity, err)
 	}
-	native, err := nativecontrol.ProvisionPaused(ctx, grant.NativeSocket, binding.Manifest.ProjectRoot)
-	if err != nil || native.State != nativecontrol.Observed || native.ThreadID == grant.SessionID {
-		t.Fatalf("replacement coordinator identity was not observed: %+v, %v", native, err)
-	}
-	entry, err := SelfEnroll(binding.Manifest, native.ThreadID, core.RoleCoordinator)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, _, err := Approve(binding.Manifest, entry.Code); err != nil {
-		t.Fatal(err)
-	}
-	current, err := BindCoordinator(binding.Manifest.ProjectRoot)
-	if err != nil {
-		t.Fatal(err)
-	}
-	// Enrollment invalidates activation. Use the same disposable activation
-	// fixtures as the original grant to exercise the actual replacement path.
-	current.Manifest.DispatchMode = "ACTIVE"
-	current.Manifest.CanaryVerified, current.Manifest.TaskCanaryVerified = true, true
-	current.Manifest.NativeDelivery, current.Manifest.Scheduler = "PASS", "PASS"
-	if err := writeManifest(filepath.Join(current.Manifest.StateRoot, "manifest.json"), current.Manifest); err != nil {
-		t.Fatal(err)
-	}
-	rotateArgs := []string{"coordinator", "enable", "--project-root", binding.Manifest.ProjectRoot,
-		"--mission", grant.MissionID, "--expected-version", fmt.Sprint(grant.Version + 1), "--max-concurrency", fmt.Sprint(grant.MaxConcurrency),
-		"--dispatch-codex", grant.CodexExecutable, "--worker-socket", grant.NativeSocket, "--artifact-git", git,
-		"--writable-worker-profile", grant.WritableCodexProfile, "--workspace-writers", "--confirm"}
+	pool, base := "", ""
 	if productive {
-		pool := filepath.Join(filepath.Dir(binding.Manifest.ProjectRoot), "wt")
+		pool, base = filepath.Join(filepath.Dir(binding.Manifest.ProjectRoot), "wt"), revision
 		if err := os.Mkdir(pool, 0700); err != nil {
 			t.Fatal(err)
 		}
-		rotateArgs = append(rotateArgs, "--workspace-pool", pool, "--workspace-base", revision)
 	}
-	rotate := exec.CommandContext(ctx, harness, rotateArgs...)
-	var replacement struct{ Grant store.CoordinatorGrant }
-	if out, err := rotate.CombinedOutput(); err != nil || json.Unmarshal(out, &replacement) != nil || replacement.Grant.Version != grant.Version+2 ||
-		replacement.Grant.SessionID != native.ThreadID {
-		t.Fatalf("rotate the approved review grant: %s, %v", out, err)
-	}
+	replacement := replaceManagedCoordinatorFixture(t, ctx, harness, git, binding, grant, pool, base)
 	const operation = "coordinator_continue_approved_review"
 	const readback = "coordinator_review_continuation_status"
 	args := map[string]string{"evidence_id": evidence}
@@ -321,7 +289,7 @@ func checkReviewReplacement(t *testing.T, ctx context.Context, harness, git stri
 	if err := callProductiveCoordinator(ctx, control, readback, args, &status); err == nil {
 		t.Fatal("displaced connection still read approval continuation receipts")
 	}
-	grant = replacement.Grant
+	grant = replacement
 	fresh := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), !productive)
 	var inventory struct {
 		Pending []store.PendingReviewContinuation `json:"pending_review_continuations"`
@@ -390,6 +358,49 @@ func checkReviewReplacement(t *testing.T, ctx context.Context, harness, git stri
 	if productive {
 		observeReplacementReviewSuccessor(t, ctx, binding, fresh, worker, observer, assignment, queue)
 	}
+}
+
+func replaceManagedCoordinatorFixture(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
+	grant store.CoordinatorGrant, pool, base string,
+) store.CoordinatorGrant {
+	t.Helper()
+	native, err := nativecontrol.ProvisionPaused(ctx, grant.NativeSocket, binding.Manifest.ProjectRoot)
+	if err != nil || native.State != nativecontrol.Observed || native.ThreadID == grant.SessionID {
+		t.Fatalf("replacement coordinator identity was not observed: %+v, %v", native, err)
+	}
+	entry, err := SelfEnroll(binding.Manifest, native.ThreadID, core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Approve(binding.Manifest, entry.Code); err != nil {
+		t.Fatal(err)
+	}
+	current, err := BindCoordinator(binding.Manifest.ProjectRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Enrollment invalidates activation. Use the same disposable activation
+	// fixtures as the original grant to exercise the actual replacement path.
+	current.Manifest.DispatchMode = "ACTIVE"
+	current.Manifest.CanaryVerified, current.Manifest.TaskCanaryVerified = true, true
+	current.Manifest.NativeDelivery, current.Manifest.Scheduler = "PASS", "PASS"
+	if err := writeManifest(filepath.Join(current.Manifest.StateRoot, "manifest.json"), current.Manifest); err != nil {
+		t.Fatal(err)
+	}
+	rotateArgs := []string{"coordinator", "enable", "--project-root", binding.Manifest.ProjectRoot,
+		"--mission", grant.MissionID, "--expected-version", fmt.Sprint(grant.Version + 1), "--max-concurrency", fmt.Sprint(grant.MaxConcurrency),
+		"--dispatch-codex", grant.CodexExecutable, "--worker-socket", grant.NativeSocket, "--artifact-git", git,
+		"--writable-worker-profile", grant.WritableCodexProfile, "--workspace-writers", "--confirm"}
+	if pool != "" {
+		rotateArgs = append(rotateArgs, "--workspace-pool", pool, "--workspace-base", base)
+	}
+	rotate := exec.CommandContext(ctx, harness, rotateArgs...)
+	var replacement struct{ Grant store.CoordinatorGrant }
+	if out, err := rotate.CombinedOutput(); err != nil || json.Unmarshal(out, &replacement) != nil || replacement.Grant.Version != grant.Version+2 ||
+		replacement.Grant.SessionID != native.ThreadID {
+		t.Fatalf("replace the managed coordinator grant: %s, %v", out, err)
+	}
+	return replacement.Grant
 }
 
 func provisionReplacementReviewSuccessor(t *testing.T, ctx context.Context, binding CoordinatorBinding, db *store.Store,
