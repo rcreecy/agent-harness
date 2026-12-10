@@ -38,9 +38,9 @@ type IntegrationCandidate struct {
 	TargetRef      string `json:"target_ref"`
 	TargetRevision string `json:"target_revision"`
 	LeftWorkspace  string `json:"left_workspace_id"`
-	RightWorkspace string `json:"right_workspace_id"`
+	RightWorkspace string `json:"right_workspace_id,omitempty"`
 	LeftRevision   string `json:"left_revision"`
-	RightRevision  string `json:"right_revision"`
+	RightRevision  string `json:"right_revision,omitempty"`
 	Revision       string `json:"candidate_revision,omitempty"`
 	State          string `json:"state"`
 	Evidence       string `json:"evidence,omitempty"`
@@ -68,6 +68,11 @@ func scanIntegration(row interface{ Scan(...any) error }) (IntegrationCandidate,
 		&c.RightWorkspace, &c.LeftRevision, &c.RightRevision, &c.Revision, &c.State, &c.Evidence)
 	if errors.Is(err, sql.ErrNoRows) {
 		return IntegrationCandidate{}, false, nil
+	}
+	if err == nil && c.RightWorkspace == c.LeftWorkspace && c.RightRevision == "" {
+		// Single-input rows retain the existing non-null foreign key by
+		// referencing the one real workspace in both storage slots.
+		c.RightWorkspace = ""
 	}
 	return c, err == nil, err
 }
@@ -119,9 +124,18 @@ func (s *Store) reserveIntegrationCandidate(c IntegrationCandidate, grant *Coord
 	if err := validateBoundedIdentifier("integration request", c.RequestID); err != nil {
 		return IntegrationCandidate{}, err
 	}
-	if c.LeftWorkspace == c.RightWorkspace || c.LeftRevision == c.RightRevision ||
+	if c.LeftWorkspace == "" || c.LeftRevision == "" || c.LeftWorkspace == c.RightWorkspace || c.LeftRevision == c.RightRevision ||
 		(c.State != "PENDING" && c.State != "CONFLICT") || (c.State == "PENDING") != (c.Revision != "") {
 		return IntegrationCandidate{}, errors.New("invalid integration candidate reservation")
+	}
+	rightWorkspace, rightRevision := c.RightWorkspace, c.RightRevision
+	if c.RightWorkspace == "" {
+		if c.RightRevision != "" || c.State != "PENDING" || c.Revision != c.LeftRevision || c.Revision == c.TargetRevision {
+			return IntegrationCandidate{}, errors.New("single-workspace integration requires the exact preserved revision")
+		}
+		rightWorkspace, rightRevision = c.LeftWorkspace, c.LeftRevision
+	} else if c.RightRevision == "" {
+		return IntegrationCandidate{}, errors.New("two-workspace integration requires both preserved revisions")
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -141,13 +155,13 @@ func (s *Store) reserveIntegrationCandidate(c IntegrationCandidate, grant *Coord
 		JOIN workspaces b ON b.mission_id=m.id AND b.project_id=m.project_id
 		JOIN workspace_candidates ac ON ac.workspace_id=a.id JOIN workspace_candidates bc ON bc.workspace_id=b.id
 		WHERE m.project_id=? AND m.id=? AND a.id=? AND b.id=? AND ac.revision=? AND bc.revision=?
-		AND ac.state='PRESERVED' AND bc.state='PRESERVED'`, c.ID, c.RequestID, c.TargetRef, c.TargetRevision, c.LeftWorkspace, c.RightWorkspace,
-		c.LeftRevision, c.RightRevision, c.Revision, c.State, now, now, c.ProjectID, c.MissionID, c.LeftWorkspace, c.RightWorkspace, c.LeftRevision, c.RightRevision)
+		AND ac.state='PRESERVED' AND bc.state='PRESERVED'`, c.ID, c.RequestID, c.TargetRef, c.TargetRevision, c.LeftWorkspace, rightWorkspace,
+		c.LeftRevision, c.RightRevision, c.Revision, c.State, now, now, c.ProjectID, c.MissionID, c.LeftWorkspace, rightWorkspace, c.LeftRevision, rightRevision)
 	if err != nil {
 		return IntegrationCandidate{}, err
 	}
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
-		return IntegrationCandidate{}, errors.New("integration requires two exact preserved candidates in its mission")
+		return IntegrationCandidate{}, errors.New("integration requires exact preserved candidates in its mission")
 	}
 	if err := recordIntegrationEvent(tx, c, grant, nil); err != nil {
 		return IntegrationCandidate{}, err

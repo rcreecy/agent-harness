@@ -62,10 +62,10 @@ func (s *Server) coordinatorTools() []interface{} {
 	}
 	if mission.MutationsAvailable && s.Coordinator.IntegrationTarget != "" && s.PrepareIntegration != nil {
 		available = append(available, map[string]interface{}{
-			"name": "coordinator_integration_prepare", "description": "Prepare a combined Git candidate from two preserved workspaces in this mission for the target shown by coordinator_context. A clean merge tree requires independent combined verification before promotion. Replay an uncertain result using the same request ID and inputs.",
+			"name": "coordinator_integration_prepare", "description": "Prepare a Git integration candidate from one or two preserved workspaces in this mission for the delegated target. Omit right_workspace_id for a single input. The exact candidate requires independent verification before promotion.",
 			"inputSchema": objectSchemaRequired(map[string]string{
 				"request_id": "string", "left_workspace_id": "string", "right_workspace_id": "string", "target_revision": "string",
-			}, "request_id", "left_workspace_id", "right_workspace_id", "target_revision"),
+			}, "request_id", "left_workspace_id", "target_revision"),
 		})
 	}
 	if mission.MutationsAvailable && s.Coordinator.IntegrationRecipeSHA256 != "" && s.CheckIntegration != nil {
@@ -76,12 +76,12 @@ func (s *Server) coordinatorTools() []interface{} {
 	}
 	if s.Coordinator.AllowIntegrationAccept && s.AcceptIntegration != nil {
 		available = append(available, map[string]interface{}{
-			"name": "coordinator_integration_accept", "description": "Verify both pinned handoff files in the exact operator-promoted revision, accept the matching tasks together and release eligible dependents. Can replay an existing acceptance after mission completion.",
+			"name": "coordinator_integration_accept", "description": "Verify the pinned handoff files in the exact operator-promoted revision, accept the matching tasks together, and release eligible dependents. Can replay an existing acceptance after mission completion.",
 			"inputSchema": objectSchemaRequired(map[string]string{"candidate_id": "string", "candidate_revision": "string"}, "candidate_id", "candidate_revision"),
 		})
 		if s.Coordinator.WorkspaceWriters && s.FillAcceptedCapacity != nil {
 			available = append(available, map[string]interface{}{
-				"name": "coordinator_integration_accept_and_continue", "description": "Accept both captured artifacts after exact operator promotion and fill eligible managed native capacity. Replay the same inputs to recover an unfinished continuation.",
+				"name": "coordinator_integration_accept_and_continue", "description": "Accept one or two captured artifacts after exact operator promotion and fill eligible managed native capacity. Replay the same inputs to recover an unfinished continuation.",
 				"inputSchema": objectSchemaRequired(map[string]string{"candidate_id": "string", "candidate_revision": "string"}, "candidate_id", "candidate_revision"),
 			})
 		}
@@ -388,8 +388,8 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			Right   string `json:"right_workspace_id"`
 			Base    string `json:"target_revision"`
 		}
-		if err := decoder.Decode(&args); err != nil || args.Request == "" || args.Left == "" || args.Right == "" || args.Base == "" {
-			return nil, errors.New("integration preparation requires a request ID, two workspace IDs and the pinned target revision")
+		if err := decoder.Decode(&args); err != nil || args.Request == "" || args.Left == "" || args.Base == "" {
+			return nil, errors.New("integration preparation requires a request ID, at least one workspace ID and the pinned target revision")
 		}
 		candidate, err := s.PrepareIntegration(args.Request, args.Left, args.Right, args.Base)
 		if err != nil {
@@ -438,8 +438,9 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			if err == nil && capacity == 0 {
 				response["continuation_status"] = disposition
 			} else if err == nil {
-				response["continuation_request_id"] = store.ArtifactCapacityRequestID(acceptance.RightEvidence)
-				if batch, err := s.FillAcceptedCapacity(acceptance.RightEvidence, capacity); err == nil {
+				evidence := acceptance.ContinuationEvidence()
+				response["continuation_request_id"] = store.ArtifactCapacityRequestID(evidence)
+				if batch, err := s.FillAcceptedCapacity(evidence, capacity); err == nil {
 					response["continuation_status"], response["capacity_batch"] = "RECORDED", batch
 				}
 			}

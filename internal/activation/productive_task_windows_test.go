@@ -371,7 +371,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		return
 	}
 	if os.Getenv(productiveTaskRecovery) == "workspace-writers" {
-		if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "1" {
+		if mode := os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE"); mode == "1" || mode == "single" {
 			checkNativeIntegrationContinuation(t, ctx, harness, artifactGit, binding, grant, control, artifactRevision)
 			return
 		}

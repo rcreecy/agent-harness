@@ -11,8 +11,15 @@ type IntegrationAcceptance struct {
 	CandidateID          string `json:"candidate_id"`
 	Revision             string `json:"candidate_revision"`
 	LeftEvidence         string `json:"left_evidence_id"`
-	RightEvidence        string `json:"right_evidence_id"`
+	RightEvidence        string `json:"right_evidence_id,omitempty"`
 	VerificationEvidence string `json:"integration_verification_evidence"`
+}
+
+func (a IntegrationAcceptance) ContinuationEvidence() string {
+	if a.RightEvidence != "" {
+		return a.RightEvidence
+	}
+	return a.LeftEvidence
 }
 
 // CoordinatorIntegrationContinuation returns the capacity reserved atomically
@@ -38,7 +45,8 @@ func (s *Store) CoordinatorIntegrationContinuation(grant CoordinatorGrant, id, r
 	err = tx.QueryRow(`SELECT c.capacity_limit,c.grant_version,c.coordinator_session_id FROM committed_artifact_continuations c
 		JOIN committed_artifact_verifications v ON v.task_id=c.task_id AND v.evidence_id=c.evidence_id
 		JOIN tasks t ON t.id=c.task_id WHERE t.mission_id=? AND t.state='ACCEPTED' AND v.revision=?
-		AND c.evidence_id=? AND c.request_id=?`, c.MissionID, c.Revision, accepted.RightEvidence, ArtifactCapacityRequestID(accepted.RightEvidence)).Scan(&capacity, &version, &session)
+		AND c.evidence_id=? AND c.request_id=?`, c.MissionID, c.Revision, accepted.ContinuationEvidence(),
+		ArtifactCapacityRequestID(accepted.ContinuationEvidence())).Scan(&capacity, &version, &session)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, "NO_RESERVED_CONTINUATION", nil
 	}
@@ -58,6 +66,12 @@ func readIntegrationAcceptance(tx *sql.Tx, c IntegrationCandidate) (IntegrationA
 	result := IntegrationAcceptance{CandidateID: c.ID, Revision: c.Revision}
 	err := tx.QueryRow(`SELECT left_evidence,right_evidence,verification_evidence FROM integration_acceptances WHERE candidate_id=?`, c.ID).
 		Scan(&result.LeftEvidence, &result.RightEvidence, &result.VerificationEvidence)
+	if err == nil && c.RightWorkspace == "" {
+		if result.LeftEvidence != result.RightEvidence {
+			return IntegrationAcceptance{}, errors.New("single-workspace acceptance has inconsistent stored evidence")
+		}
+		result.RightEvidence = ""
+	}
 	return result, err
 }
 
@@ -98,9 +112,12 @@ func (s *Store) CoordinatorIntegrationAcceptance(grant CoordinatorGrant, id, rev
 	return c, recorded, err
 }
 
-func integrationArtifactInputs(tx *sql.Tx, c IntegrationCandidate) ([2]WorkspaceArtifactCapture, error) {
-	var inputs [2]WorkspaceArtifactCapture
+func integrationArtifactInputs(tx *sql.Tx, c IntegrationCandidate) ([]WorkspaceArtifactCapture, error) {
+	inputs := make([]WorkspaceArtifactCapture, 0, 2)
 	for i, workspace := range []string{c.LeftWorkspace, c.RightWorkspace} {
+		if i == 1 && workspace == "" {
+			break
+		}
 		w, err := scanWorkspace(tx.QueryRow(`SELECT `+workspaceColumns+` FROM workspaces WHERE id=? AND project_id=? AND mission_id=?`, workspace, c.ProjectID, c.MissionID))
 		if err != nil || w.BaseRevision != c.TargetRevision {
 			return inputs, errors.New("integration requires the exact captured workspaces at its pinned base")
@@ -108,31 +125,31 @@ func integrationArtifactInputs(tx *sql.Tx, c IntegrationCandidate) ([2]Workspace
 		captured, found, err := readWorkspaceArtifactCapture(tx, w)
 		if err != nil || !found || captured.State != "PRESERVED" || captured.Revision != [2]string{c.LeftRevision, c.RightRevision}[i] ||
 			captured.Ref != "refs/agent-harness/candidates/"+workspace {
-			return inputs, errors.New("integration requires two exact preserved artifact handoffs")
+			return nil, errors.New("integration requires exact preserved artifact handoffs")
 		}
-		inputs[i] = captured
+		inputs = append(inputs, captured)
 	}
-	if inputs[0].TaskID == inputs[1].TaskID || inputs[0].AssignmentID == inputs[1].AssignmentID || inputs[0].Path == inputs[1].Path {
+	if len(inputs) == 2 && (inputs[0].TaskID == inputs[1].TaskID || inputs[0].AssignmentID == inputs[1].AssignmentID || inputs[0].Path == inputs[1].Path) {
 		return inputs, errors.New("integration acceptance requires two distinct assignments and artifact paths")
 	}
 	return inputs, nil
 }
 
-func (s *Store) CoordinatorIntegratedArtifactInputs(grant CoordinatorGrant, c IntegrationCandidate) ([2]WorkspaceArtifactCapture, error) {
+func (s *Store) CoordinatorIntegratedArtifactInputs(grant CoordinatorGrant, c IntegrationCandidate) ([]WorkspaceArtifactCapture, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return [2]WorkspaceArtifactCapture{}, err
+		return nil, err
 	}
 	defer tx.Rollback()
 	current, err := integrationAcceptanceCandidate(tx, grant, c.ID, c.Revision)
 	if err != nil || current != c {
-		return [2]WorkspaceArtifactCapture{}, errors.New("integration candidate changed before artifact readback")
+		return nil, errors.New("integration candidate changed before artifact readback")
 	}
 	return integrationArtifactInputs(tx, c)
 }
 
-// AcceptCoordinatorIntegratedArtifacts updates both task gates and creates
-// one durable linkage to the verified, operator-promoted combined revision.
+// AcceptCoordinatorIntegratedArtifacts updates the task gates and creates one
+// durable linkage to the verified, operator-promoted revision.
 func (s *Store) AcceptCoordinatorIntegratedArtifacts(grant CoordinatorGrant, c IntegrationCandidate,
 	observations [2]CommittedArtifactObservation, confirmTarget func() error, continueAfter bool) (IntegrationAcceptance, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -175,19 +192,22 @@ func (s *Store) AcceptCoordinatorIntegratedArtifacts(grant CoordinatorGrant, c I
 		}
 		target, err := readCommittedArtifactTarget(tx, c.ProjectID, c.MissionID, input.TaskID)
 		if err != nil || target.Version != input.TaskVersion || target.Assignment.ID != input.AssignmentID || target.Assignment.Generation != input.Generation {
-			return IntegrationAcceptance{}, errors.New("integration acceptance requires both exact pending artifact handoffs")
+			return IntegrationAcceptance{}, errors.New("integration acceptance requires exact pending artifact handoffs")
 		}
 		evidence[i], err = recordCommittedArtifactAcceptance(tx, target, observation, &grant)
 		if err != nil {
 			return IntegrationAcceptance{}, err
 		}
 	}
+	result := IntegrationAcceptance{c.ID, c.Revision, evidence[0], evidence[1], c.Evidence}
+	// Keep the legacy right-evidence index as the continuation lookup for
+	// either arity. The single-input row references its one real evidence.
 	if _, err := tx.Exec(`INSERT INTO integration_acceptances(candidate_id,left_evidence,right_evidence,verification_evidence,created_at)
-		VALUES(?,?,?,?,?)`, c.ID, evidence[0], evidence[1], c.Evidence, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+		VALUES(?,?,?,?,?)`, c.ID, evidence[0], result.ContinuationEvidence(), c.Evidence, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return IntegrationAcceptance{}, err
 	}
 	if continueAfter {
-		if err := recordArtifactContinuation(tx, grant, inputs[1].TaskID, evidence[1]); err != nil {
+		if err := recordArtifactContinuation(tx, grant, inputs[len(inputs)-1].TaskID, result.ContinuationEvidence()); err != nil {
 			return IntegrationAcceptance{}, err
 		}
 	}
@@ -200,6 +220,5 @@ func (s *Store) AcceptCoordinatorIntegratedArtifacts(grant CoordinatorGrant, c I
 	if err := confirmTarget(); err != nil {
 		return IntegrationAcceptance{}, err
 	}
-	result := IntegrationAcceptance{c.ID, c.Revision, evidence[0], evidence[1], c.Evidence}
 	return result, tx.Commit()
 }

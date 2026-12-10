@@ -19,6 +19,10 @@ import (
 func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
 	grant store.CoordinatorGrant, control *productiveTaskObserver, base string) {
 	t.Helper()
+	files := []string{"integration-left.txt", "integration-right.txt"}
+	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "single" {
+		files = files[:1]
+	}
 	db, err := store.Open(binding.Database)
 	if err != nil {
 		t.Fatal(err)
@@ -38,9 +42,9 @@ func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harne
 		}
 		return out
 	}
-	inputs := [2]store.Workspace{}
-	tasks := [2]core.Task{}
-	for i, file := range []string{"integration-left.txt", "integration-right.txt"} {
+	inputs := make([]store.Workspace, len(files))
+	tasks := make([]string, len(files))
+	for i, file := range files {
 		out := run(harness, "workspace", "prepare", "--project-root", root, "--workspace-root", parent,
 			"--mission", grant.MissionID, "--base", base, "--git", git, "--request-id", "prepare-"+file, "--confirm")
 		if err := json.Unmarshal(out, &inputs[i]); err != nil || inputs[i].State != "READY" {
@@ -48,7 +52,7 @@ func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harne
 		}
 		content := []byte("fixture artifact " + file + "\n")
 		digest := fmt.Sprintf("%x", sha256.Sum256(content))
-		_, tasks[i], err = db.AdmitCommittedArtifactTask(grant.ProjectID, grant.MissionID, "Preserve "+file,
+		_, task, err := db.AdmitCommittedArtifactTask(grant.ProjectID, grant.MissionID, "Preserve "+file,
 			core.RoleImplementation, file, digest, nil)
 		if err != nil {
 			t.Fatal(err)
@@ -57,7 +61,8 @@ func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harne
 		if err := db.EnrollSessionForProjectRole(worker, grant.ProjectID, core.RoleImplementation); err != nil {
 			t.Fatal(err)
 		}
-		a, outbox, _, err := db.ClaimAndQueueTaskDirective(tasks[i].ID, worker, grant.ProjectID, tasks[i].Version, "claim-"+file)
+		tasks[i] = task.ID
+		a, outbox, _, err := db.ClaimAndQueueTaskDirective(task.ID, worker, grant.ProjectID, task.Version, "claim-"+file)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -69,31 +74,34 @@ func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harne
 			Receipt: "sha256:fixture", Payload: "fixture handoff", Kind: "TEST", Outcome: "PASS", Digest: "sha256:" + digest}); err != nil {
 			t.Fatal(err)
 		}
-		target, err := db.CommittedArtifactTarget(grant.ProjectID, tasks[i].ID)
+		target, err := db.CommittedArtifactTarget(grant.ProjectID, task.ID)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(inputs[i].Directory, file), content, 0600); err != nil {
 			t.Fatal(err)
 		}
-		run(harness, "task", "prepare-artifact", "--project-root", root, "--git", git, "--task", tasks[i].ID,
+		run(harness, "task", "prepare-artifact", "--project-root", root, "--git", git, "--task", task.ID,
 			"--workspace", inputs[i].ID, "--base", base, "--expected-version", fmt.Sprint(target.Version), "--confirm")
 	}
 	var reviewer store.NativeWorkerReservation
-	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_reviewer", map[string]string{"request_id": "pair-successor-reviewer"}, &reviewer); err != nil ||
+	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_reviewer", map[string]string{"request_id": "integration-successor-reviewer"}, &reviewer); err != nil ||
 		reviewer.State != store.NativeWorkerObserved {
 		t.Fatalf("successor reviewer provisioning failed: %+v, %v", reviewer, err)
 	}
 	_, successor, err := db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "Inert successor for the integrated artifacts", "TEST", core.RoleReviewer,
-		[]string{tasks[0].ID, tasks[1].ID})
+		tasks)
 	if err != nil {
 		t.Fatal(err)
 	}
 	run(git, "-C", root, "update-ref", grant.IntegrationTarget, base)
 	var prepared struct{ Candidate store.IntegrationCandidate }
-	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_prepare", map[string]any{"request_id": "prepare-pair", "left_workspace_id": inputs[0].ID,
-		"right_workspace_id": inputs[1].ID, "target_revision": base}, &prepared); err != nil || prepared.Candidate.State != "READY" {
-		t.Fatalf("pair preparation failed: %+v, %v", prepared, err)
+	prepare := map[string]any{"request_id": "prepare-integration", "left_workspace_id": inputs[0].ID, "target_revision": base}
+	if len(inputs) == 2 {
+		prepare["right_workspace_id"] = inputs[1].ID
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_prepare", prepare, &prepared); err != nil || prepared.Candidate.State != "READY" {
+		t.Fatalf("integration preparation failed: %+v, %v", prepared, err)
 	}
 	c := prepared.Candidate
 	run(harness, "integration", "verify", "--project-root", root, "--git", git, "--id", c.ID, "--revision", c.Revision,
@@ -105,7 +113,7 @@ func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harne
 		t.Fatal(err)
 	}
 	defer inject.Close()
-	if _, err := inject.Exec(`CREATE TRIGGER fixture_interrupt_pair_capacity BEFORE UPDATE OF results ON mission_dispatch_batches
+	if _, err := inject.Exec(`CREATE TRIGGER fixture_interrupt_integration_capacity BEFORE UPDATE OF results ON mission_dispatch_batches
 		WHEN OLD.request_id LIKE 'artifact-capacity-%' AND OLD.results='[]'
 		BEGIN SELECT RAISE(ABORT,'fixture interrupts integration capacity bookkeeping'); END`); err != nil {
 		t.Fatal(err)
@@ -119,14 +127,15 @@ func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harne
 		Batch      store.MissionDispatchBatch `json:"capacity_batch"`
 	}
 	if err := callProductiveCoordinator(ctx, control, operation, args, &result); err != nil || result.Status != "UNCONFIRMED" ||
-		result.Acceptance.LeftEvidence == "" || result.Acceptance.RightEvidence == "" {
+		result.Acceptance.LeftEvidence == "" || (result.Acceptance.RightEvidence != "") != (len(inputs) == 2) {
 		t.Fatalf("interrupted continuation lost atomic integration acceptance: %+v, %v", result, err)
 	}
 	accepted, request := result.Acceptance, result.Request
-	if request != store.ArtifactCapacityRequestID(accepted.RightEvidence) {
+	evidence := accepted.ContinuationEvidence()
+	if evidence == "" || request != store.ArtifactCapacityRequestID(evidence) {
 		t.Fatalf("continuation was not bound to the accepted evidence: %s", request)
 	}
-	if _, err := inject.Exec(`DROP TRIGGER fixture_interrupt_pair_capacity`); err != nil {
+	if _, err := inject.Exec(`DROP TRIGGER fixture_interrupt_integration_capacity`); err != nil {
 		t.Fatal(err)
 	}
 	fresh := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
@@ -134,7 +143,7 @@ func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harne
 		Pending []store.PendingArtifactContinuation `json:"pending_artifact_continuations"`
 	}
 	if err := callProductiveCoordinator(ctx, fresh, "coordinator_context", map[string]any{}, &inventory); err != nil || len(inventory.Pending) != 1 ||
-		inventory.Pending[0].IntegrationID != c.ID || inventory.Pending[0].EvidenceID != accepted.RightEvidence {
+		inventory.Pending[0].IntegrationID != c.ID || inventory.Pending[0].EvidenceID != evidence {
 		t.Fatalf("fresh connection lost exact pending integration intent: %+v, %v", inventory, err)
 	}
 	if err := callProductiveCoordinator(ctx, fresh, "coordinator_verify_and_continue", map[string]any{"task_id": inventory.Pending[0].TaskID,
@@ -208,5 +217,5 @@ func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harne
 		result.Status != "CONTINUATION_BOUND_TO_PRIOR_GRANT" || len(result.Batch.Results) != 0 {
 		t.Fatalf("replacement grant gained continuation authority or lost recorded acceptance: %s, %v", output, err)
 	}
-	t.Logf("integration %s preserved acceptance %s and one successor queue %s across interrupted bookkeeping", c.ID, accepted.RightEvidence, queue)
+	t.Logf("integration %s with %d input(s) preserved acceptance %s and one successor queue %s across interrupted bookkeeping", c.ID, len(inputs), evidence, queue)
 }

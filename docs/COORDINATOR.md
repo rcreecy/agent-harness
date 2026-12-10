@@ -156,16 +156,17 @@ to verify work. Read back acceptance and successor eligibility before reporting.
 If workspace_capture_delegated is available, find the managed workspace and
 current artifact handoff version before preserving the pinned file. Report
 the preserved candidate separately from verification and acceptance.
-For combined integration preparation, use coordinator_integration_inputs to
+For integration preparation, use coordinator_integration_inputs to
 read the current delegated target revision and matching preserved workspace IDs.
-Retain the request ID and inputs for replay. Report textual conflict or the
-combined revision awaiting independent verification.
+Pass one workspace ID for an individual captured change or two to check a
+combined change. Retain the request ID and inputs for replay. Report textual
+conflict or the exact revision awaiting independent verification.
 When integration_check_delegated is available, use coordinator_integration_check
 with the exact candidate ID and revision. Report the observed evidence and
 any remaining approval or reconciliation before promotion.
 After operator promotion, use coordinator_integration_accept if acceptance
-is delegated and the candidate contains the two captured handoffs. Report
-both evidence IDs and eligible dependents.
+is delegated and every input has a captured handoff. Report the acceptance
+evidence for each input and any eligible dependents.
 Use coordinator_integration_accept_and_continue when the operator wants
 eligible native successors dispatched in the same operation and managed
 continuation is delegated. Report the recorded queue state separately from

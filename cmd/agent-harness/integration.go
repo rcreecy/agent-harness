@@ -25,9 +25,9 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 	root := f.String("project-root", "", "installed project root")
 	git := f.String("git", "", "approved absolute local Git executable")
 	request := f.String("request-id", "", "stable integration preparation request")
-	mission := f.String("mission", "", "mission owning both workspaces")
+	mission := f.String("mission", "", "mission owning the integrated workspaces")
 	left := f.String("left", "", "first preserved workspace UUID")
-	right := f.String("right", "", "second preserved workspace UUID")
+	right := f.String("right", "", "optional second preserved workspace UUID")
 	target := f.String("target", "", "exact local branch ref")
 	base := f.String("base", "", "expected full target commit")
 	id := f.String("id", "", "integration candidate UUID")
@@ -72,8 +72,8 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 	switch operation {
 	case "prepare":
 		if !*confirm || *mission == "" || *request == "" || len(*request) > 256 || !workspaceIDPattern.MatchString(*left) ||
-			strings.IndexFunc(*request, unicode.IsControl) >= 0 || !workspaceIDPattern.MatchString(*right) || *left == *right || !integrationTargetRef.MatchString(*target) || !artifactGitOID.MatchString(*base) {
-			return errors.New("integration preparation requires confirmation, a request and mission, two exact workspaces and a local branch at a pinned commit")
+			strings.IndexFunc(*request, unicode.IsControl) >= 0 || (*right != "" && !workspaceIDPattern.MatchString(*right)) || *left == *right || !integrationTargetRef.MatchString(*target) || !artifactGitOID.MatchString(*base) {
+			return errors.New("integration preparation requires confirmation, a request and mission, one or two exact workspaces and a local branch at a pinned commit")
 		}
 		record, err = prepareIntegration(db, g, store.IntegrationCandidate{ProjectID: project, MissionID: *mission, RequestID: *request,
 			TargetRef: *target, TargetRevision: *base, LeftWorkspace: *left, RightWorkspace: *right})
@@ -194,8 +194,8 @@ func localIntegrationPreparation(db *store.Store) integrationPreparation {
 func prepareCoordinatorIntegration(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant,
 	request, left, right, base string) (store.IntegrationCandidate, error) {
 	if strings.TrimSpace(request) == "" || len(request) > 256 || !utf8.ValidString(request) || strings.IndexFunc(request, unicode.IsControl) >= 0 ||
-		!workspaceIDPattern.MatchString(left) || !workspaceIDPattern.MatchString(right) || left == right || !artifactGitOID.MatchString(base) {
-		return store.IntegrationCandidate{}, errors.New("integration preparation requires a stable request, two distinct workspace UUIDs and the full pinned target revision")
+		!workspaceIDPattern.MatchString(left) || (right != "" && !workspaceIDPattern.MatchString(right)) || left == right || !artifactGitOID.MatchString(base) {
+		return store.IntegrationCandidate{}, errors.New("integration preparation requires a stable request, one or two distinct workspace UUIDs and the full pinned target revision")
 	}
 	requested := store.IntegrationCandidate{ProjectID: grant.ProjectID, MissionID: grant.MissionID, RequestID: request,
 		TargetRef: grant.IntegrationTarget, TargetRevision: base, LeftWorkspace: left, RightWorkspace: right}
@@ -304,6 +304,18 @@ func prepareIntegrationCandidate(db *store.Store, g committedArtifactGit, reques
 		}
 		requested.LeftRevision, err = preservedIntegrationInput(db, g, requested, requested.LeftWorkspace)
 		if err != nil {
+			return err
+		}
+		if requested.RightWorkspace == "" {
+			requested.Revision, requested.State = requested.LeftRevision, "PENDING"
+			var reserved store.IntegrationCandidate
+			if err := authority.effect(func() error {
+				reserved, err = authority.reserve(requested)
+				return err
+			}); err != nil {
+				return err
+			}
+			result, err = preserveIntegration(g, reserved, authority)
 			return err
 		}
 		requested.RightRevision, err = preservedIntegrationInput(db, g, requested, requested.RightWorkspace)
@@ -422,9 +434,18 @@ func preserveIntegration(g committedArtifactGit, c store.IntegrationCandidate, a
 		!integrationTargetRef.MatchString(c.TargetRef) || !artifactGitOID.MatchString(c.TargetRevision) {
 		return c, errors.New("recorded integration identity is invalid")
 	}
-	parents, err := g.workspaceGit(200, "rev-list", "--parents", "-n", "1", c.Revision)
-	if err != nil || strings.TrimSpace(string(parents)) != c.Revision+" "+c.LeftRevision+" "+c.RightRevision {
-		return c, errors.New("recorded integration commit does not match its exact inputs")
+	if c.RightWorkspace == "" {
+		if c.Revision != c.LeftRevision || c.Revision == c.TargetRevision {
+			return c, errors.New("single-workspace integration does not match its preserved input")
+		}
+		if _, err := g.workspaceGit(0, "merge-base", "--is-ancestor", c.TargetRevision, c.Revision); err != nil {
+			return c, errors.New("single-workspace integration does not descend from its pinned target")
+		}
+	} else {
+		parents, err := g.workspaceGit(200, "rev-list", "--parents", "-n", "1", c.Revision)
+		if err != nil || strings.TrimSpace(string(parents)) != c.Revision+" "+c.LeftRevision+" "+c.RightRevision {
+			return c, errors.New("recorded integration commit does not match its exact inputs")
+		}
 	}
 	ref, err := workspaceCandidateRef(g, c.Ref())
 	if err != nil {

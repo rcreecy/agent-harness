@@ -1055,7 +1055,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 			}
 			args = append(args, "--workspace-pool", pool, "--workspace-base", base, "--allow-workspace-cleanup", "--allow-unused-worktree-cleanup")
 		}
-		if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "1" {
+		if mode := os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE"); mode == "1" || mode == "single" {
 			args = append(args, "--integration-target", "refs/heads/agent-harness/integration-continuation", "--allow-integration-acceptance")
 		}
 		if os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE") == "1" {
