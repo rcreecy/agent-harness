@@ -60,7 +60,23 @@ func missionCompletionBlockers(tx *sql.Tx, projectID, missionID string) (map[str
 	if interrupts != 0 {
 		blockers["unresolved_native_interrupts"] = interrupts
 	}
+	retirements, err := countUnresolvedWriterRetirements(tx, projectID, missionID)
+	if err != nil {
+		return nil, err
+	}
+	if retirements != 0 {
+		blockers["unresolved_writer_retirements"] = retirements
+	}
 	return blockers, nil
+}
+
+func hasMissionCompletionBlockers(blockers map[string]int) bool {
+	for _, count := range blockers {
+		if count > 0 {
+			return true
+		}
+	}
+	return false
 }
 
 func countUnresolvedDirectives(tx *sql.Tx, projectID, missionID, taskID string) (int, error) {

@@ -544,3 +544,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 - Coordinator MCP can hold or release future dispatch for the exact observed implementation reservation under the current writable runtime grant. The versioned hold fences selection, fresh claims and fresh retries. An existing assignment keeps its owner and the checkout and native turn keep their current state.
 - NC-42 observed `held → WAIT → released → one native queue acknowledgment` in the isolated anonymous App Server. Store regressions covered reopen, stale release, retry denial and preserved checkpoint authority. Full Go tests, vet and module verification passed. Productive Desktop adjustment remains open. [NC-42](COORDINATOR-MCP-PROBE.md#nc-42--scoped-writer-dispatch-hold-and-release)
+
+## 2026-12-09 checkpoint — unresolved writer archive gates
+
+- An unfinished archive reservation now blocks mission completion and emergency instance resume. Read-only reconciliation lists the exact reservation, mission, session and request time. The checkout remains fenced. Only the current archive readback path can settle this reservation, and it does not resend an uncertain archive.
+- `TestUnconfirmedWriterRetirementBlocksCompletionAndResume` reopened a disposable SQLite database with its only task accepted and archive outcome unconfirmed. It observed a manual-reconcile report, continuation `WAIT` and rejected instance resume. Simulated exact archive readback cleared the report and permitted resume and completion. NC-40 supplies separate installed runtime archive evidence. Recovery across grant replacement for an unresolved archive remains open.

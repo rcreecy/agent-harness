@@ -1,12 +1,48 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"time"
 
 	"agent-harness/internal/core"
 )
+
+const openWriterRetirement = ` FROM writable_worker_retirements r
+	JOIN native_worker_provisions p ON p.id=r.reservation_id
+	WHERE p.project_id=?1 AND (?2='' OR p.mission_id=?2) AND r.finished_at IS NULL`
+
+func countUnresolvedWriterRetirements(tx *sql.Tx, projectID, missionID string) (int, error) {
+	var count int
+	err := tx.QueryRow(`SELECT count(*)`+openWriterRetirement, projectID, missionID).Scan(&count)
+	return count, err
+}
+
+func (s *Store) unresolvedWriterRetirementItems(ctx context.Context, projectID string) (int, []map[string]string, error) {
+	items := []map[string]string{}
+	var installed bool
+	if err := s.db.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='writable_worker_retirements')`).Scan(&installed); err != nil || !installed {
+		return 0, items, err
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT p.id,p.mission_id,p.native_session_id,r.requested_at,count(*) OVER()`+
+		openWriterRetirement+` ORDER BY r.requested_at,p.id LIMIT 50`, projectID, "")
+	if err != nil {
+		return 0, nil, err
+	}
+	defer rows.Close()
+	var count int
+	for rows.Next() {
+		var reservationID, missionID, sessionID, requestedAt string
+		if err := rows.Scan(&reservationID, &missionID, &sessionID, &requestedAt, &count); err != nil {
+			return 0, nil, err
+		}
+		items = append(items, map[string]string{
+			"reservation_id": reservationID, "mission_id": missionID, "session_id": sessionID, "requested_at": requestedAt,
+		})
+	}
+	return count, items, rows.Err()
+}
 
 // ReserveUnusedWriterRetirementWithLockHeld fences dispatch before the native
 // archive. An in-flight reservation can be inspected but never sent twice.

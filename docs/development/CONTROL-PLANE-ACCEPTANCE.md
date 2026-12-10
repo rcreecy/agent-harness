@@ -86,6 +86,8 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 
 | AH-003, AH-005, AH-008, AH-011, AH-016 / V-08–10, V-14, V-20 | `TestWritableWorkerDispatchHoldPreservesCheckoutAndAssignment`, anonymous writer MCP probe | Installed Windows Codex MXC App Server and SQLite, fixture activation | Expected a versioned hold to fence new dispatch and preserve current ownership. Observed hold, WAIT with no dispatch, release and one native queue receipt. SQLite regression denied stale release, fresh retry and a second checkout owner. | Verified writer dispatch control. Active connected Desktop work remains open. [NC-42](COORDINATOR-MCP-PROBE.md#nc-42--scoped-writer-dispatch-hold-and-release) |
 
+| AH-005, AH-010–011, AH-017 / V-09–10, V-17, V-20, V-28 | `TestUnconfirmedWriterRetirementBlocksCompletionAndResume` | Windows Go 1.27.4, disposable SQLite, simulated native archive readback | Expected an unfinished archive to remain visible after reopen and gate completion and resume. Observed exact recovery report, WAIT and refused resume, then cleared report and completion after simulated confirmation. | Store regression verified. Live readback after a lost archive acknowledgement and recovery across grant replacement remain open. [State checkpoint](STATE.md#2026-12-09-checkpoint--unresolved-writer-archive-gates) |
+
 ## Next gates
 
 1. Extend the verified single productive task to connected-coordinator dispatch and independent acceptance. NC-26 verified exact receipt, evidence and handoff. NC-23 closed connected planning.

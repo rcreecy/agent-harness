@@ -3,11 +3,88 @@ package store
 import (
 	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"agent-harness/internal/core"
 	"agent-harness/internal/nativequeue"
 )
+
+func TestUnconfirmedWriterRetirementBlocksCompletionAndResume(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	const session = "coordinator"
+	ready, err := f.db.ReadyTasksForSession(f.grant.ProjectID, session, 1)
+	if err != nil || len(ready) != 1 {
+		t.Fatalf("completion fixture task: %+v, %v", ready, err)
+	}
+	a, err := f.db.ClaimIdempotentForProject(ready[0].ID, f.grant.ProjectID, session, ready[0].Version, "finish-fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Checkpoint(a, "fixture handoff"); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := f.db.SubmitEvidence(a, "TEST", "OBSERVED", "sha256:fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.Accept(a, evidence); err != nil {
+		t.Fatal(err)
+	}
+	opted := f.grant
+	opted.MaxConcurrency = 1
+	opted.WritableCodexProfile = filepath.Join(t.TempDir(), "profile")
+	f.grant = issueNativeWorkerFixture(t, f.db, opted)
+	worker := f.provision(t, "writer", "c2345678-abcd-7abc-8abc-123456789abc", core.RoleImplementation)
+	if err := f.db.WithDispatchLock(func() error {
+		_, err := f.db.ReserveUnusedWriterRetirementWithLockHeld(f.grant, worker)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	f.reopen(t)
+	inspection, err := OpenReadOnly(f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := inspection.ReconcileReport(f.grant.ProjectID, t.TempDir())
+	if closeErr := inspection.Close(); err != nil || closeErr != nil {
+		t.Fatalf("read-only reconciliation: %v, close: %v", err, closeErr)
+	}
+	items := report["unresolved_writer_retirement_items"].([]map[string]string)
+	if report["action"] != "MANUAL_RECONCILE_REQUIRED" || report["unresolved_writer_retirements"] != 1 ||
+		len(items) != 1 || items[0]["reservation_id"] != worker.ID || items[0]["mission_id"] != f.grant.MissionID {
+		t.Fatalf("read-only recovery report lost archive attempt: %+v", report)
+	}
+	result, err := f.db.ContinueMission(f.grant.ProjectID, f.grant.MissionID, "wait-for-archive")
+	if err != nil || result["action"] != "WAIT" || result["completion_blockers"].(map[string]int)["unresolved_writer_retirements"] != 1 {
+		t.Fatalf("unconfirmed archive did not block completion: %+v, %v", result, err)
+	}
+	if err := f.db.PauseDispatch(); err != nil {
+		t.Fatal(err)
+	}
+	generation, err := f.db.DispatchGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.ResumeDispatchWithManifest(f.grant.ProjectID, session, generation, nil); err == nil || !strings.Contains(err.Error(), "writer retirements") {
+		t.Fatalf("unconfirmed archive did not block dispatch resume: %v", err)
+	}
+	if err := f.db.WithDispatchLock(func() error { return f.db.FinishUnusedWriterRetirementWithLockHeld(f.grant, worker) }); err != nil {
+		t.Fatal(err)
+	}
+	report, err = f.db.ReconcileReport(f.grant.ProjectID, t.TempDir())
+	if err != nil || report["unresolved_writer_retirements"] != 0 {
+		t.Fatalf("confirmed archive remained visible as unconfirmed: %+v, %v", report, err)
+	}
+	if err := f.db.ResumeDispatchWithManifest(f.grant.ProjectID, session, generation, nil); err != nil {
+		t.Fatal(err)
+	}
+	result, err = f.db.ContinueMission(f.grant.ProjectID, f.grant.MissionID, "finish-after-archive")
+	if err != nil || result["action"] != "COMPLETE" || result["mission_state"] != core.MissionCompleted {
+		t.Fatalf("confirmed retirement did not permit completion: %+v, %v", result, err)
+	}
+}
 
 func TestWritableWorkerDispatchHoldPreservesCheckoutAndAssignment(t *testing.T) {
 	f := newWorkerHoldFixture(t)

@@ -289,9 +289,13 @@ func (s *Store) ReconcileReport(projectID, artifactRoot string) (map[string]any,
 	if err != nil {
 		return nil, err
 	}
-	interruptContext, cancelInterruptRead := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancelInterruptRead()
-	unresolvedInterruptCount, unresolvedInterrupts, err := s.unresolvedNativeInterruptItems(interruptContext, projectID)
+	effectContext, cancelEffectRead := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelEffectRead()
+	unresolvedInterruptCount, unresolvedInterrupts, err := s.unresolvedNativeInterruptItems(effectContext, projectID)
+	if err != nil {
+		return nil, err
+	}
+	unresolvedRetirementCount, unresolvedRetirements, err := s.unresolvedWriterRetirementItems(effectContext, projectID)
 	if err != nil {
 		return nil, err
 	}
@@ -305,40 +309,42 @@ func (s *Store) ReconcileReport(projectID, artifactRoot string) (map[string]any,
 	}
 	action := "NO_ACTIONABLE_EXTERNAL_EFFECTS"
 	if unknownNative > 0 || deliveredUnknown > 0 || submitted > 0 || pendingNative > 0 ||
-		unresolvedProvisionCount > 0 || unresolvedGoalCount > 0 || unresolvedInterruptCount > 0 || len(orphans) > 0 {
+		unresolvedProvisionCount > 0 || unresolvedGoalCount > 0 || unresolvedInterruptCount > 0 || unresolvedRetirementCount > 0 || len(orphans) > 0 {
 		action = "MANUAL_RECONCILE_REQUIRED"
 	} else if definiteFailureCount > 0 {
 		action = "REVIEW_DEFINITE_NATIVE_DISPATCH_FAILURE"
 	}
 	return map[string]any{
-		"project_id":                        projectID,
-		"read_only":                         true,
-		"dispatch_mode":                     mode,
-		"generation":                        generation,
-		"task_count":                        projectTasks,
-		"task_states":                       counts,
-		"pending_outbox":                    pending,
-		"pending_native_directives":         pendingNative,
-		"submitted_unconfirmed_directives":  submitted,
-		"delivered_unknown_directives":      deliveredUnknown,
-		"unknown_outbox":                    unknown,
-		"unknown_native_directives":         unknownNative,
-		"unknown_outbox_items":              unknownItems,
-		"unresolved_native_directive_items": unresolvedDirectives,
-		"definite_native_dispatch_failures": definiteFailureCount,
-		"definite_native_dispatch_items":    definiteFailures,
-		"unresolved_worker_provisions":      unresolvedProvisionCount,
-		"unresolved_worker_provision_items": unresolvedProvisions,
-		"unresolved_native_goal_edits":      unresolvedGoalCount,
-		"unresolved_native_goal_edit_items": unresolvedGoals,
-		"unresolved_native_interrupts":      unresolvedInterruptCount,
-		"unresolved_native_interrupt_items": unresolvedInterrupts,
-		"reconciled_unknown_outbox":         reconciledUnknown,
-		"reconciled_unknown_outbox_items":   reconciledUnknownItems,
-		"orphan_artifacts":                  orphans,
-		"orphan_artifact_bytes":             orphanBytes,
-		"orphan_artifacts_truncated":        orphanTruncated,
-		"action":                            action,
+		"project_id":                         projectID,
+		"read_only":                          true,
+		"dispatch_mode":                      mode,
+		"generation":                         generation,
+		"task_count":                         projectTasks,
+		"task_states":                        counts,
+		"pending_outbox":                     pending,
+		"pending_native_directives":          pendingNative,
+		"submitted_unconfirmed_directives":   submitted,
+		"delivered_unknown_directives":       deliveredUnknown,
+		"unknown_outbox":                     unknown,
+		"unknown_native_directives":          unknownNative,
+		"unknown_outbox_items":               unknownItems,
+		"unresolved_native_directive_items":  unresolvedDirectives,
+		"definite_native_dispatch_failures":  definiteFailureCount,
+		"definite_native_dispatch_items":     definiteFailures,
+		"unresolved_worker_provisions":       unresolvedProvisionCount,
+		"unresolved_worker_provision_items":  unresolvedProvisions,
+		"unresolved_native_goal_edits":       unresolvedGoalCount,
+		"unresolved_native_goal_edit_items":  unresolvedGoals,
+		"unresolved_native_interrupts":       unresolvedInterruptCount,
+		"unresolved_native_interrupt_items":  unresolvedInterrupts,
+		"unresolved_writer_retirements":      unresolvedRetirementCount,
+		"unresolved_writer_retirement_items": unresolvedRetirements,
+		"reconciled_unknown_outbox":          reconciledUnknown,
+		"reconciled_unknown_outbox_items":    reconciledUnknownItems,
+		"orphan_artifacts":                   orphans,
+		"orphan_artifact_bytes":              orphanBytes,
+		"orphan_artifacts_truncated":         orphanTruncated,
+		"action":                             action,
 	}, nil
 }
 
@@ -1182,9 +1188,7 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 			if err != nil {
 				return nil, err
 			}
-			if blockers["unresolved_directives"] > 0 || blockers["blocking_findings"] > 0 ||
-				blockers["unresolved_worker_provisions"] > 0 || blockers["unresolved_native_goal_effect"] > 0 ||
-				blockers["unresolved_native_interrupts"] > 0 {
+			if hasMissionCompletionBlockers(blockers) {
 				result["action"] = "WAIT"
 				result["reason"] = "mission has unresolved completion evidence"
 				result["completion_blockers"] = blockers

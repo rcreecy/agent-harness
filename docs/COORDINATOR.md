@@ -39,7 +39,7 @@ For the initial writable-worker workflow, use a standalone checkout dedicated to
 
 When both private reviewer provisioning and native dispatch are granted, newly admitted reviewer tasks require that delegated route. The task keeps its route across restart and grant replacement. A replacement coordinator needs a current bound runtime grant with an eligible reviewer before sending the task.
 
-A grant combining private reviewer provisioning and native dispatch can also hold or release future Harness assignments to one reviewer. `coordinator_worker_dispatch_hold` supplies the current hold version. `coordinator_set_worker_dispatch_hold` requires that version. Read back the policy after a lost response. Running turns, pending native approvals and Goal state are controlled separately by Codex.
+A private runtime grant with native dispatch can hold or release future Harness assignments to a provisioned reviewer or to its isolated implementation worker. `coordinator_worker_dispatch_hold` supplies the current hold version. `coordinator_set_worker_dispatch_hold` requires that version. Read back the policy after a lost response. Running turns, pending native approvals and Goal state are controlled separately by Codex.
 
 To delegate exact-turn interruption during setup, add `--allow-reviewer-interruption` together with `--worker-socket` and an existing mission. It applies to reviewers provisioned under that grant. The coordinator reads the current native turn through `coordinator_worker_status`. The turn must be in progress with a paused or absent Goal. After `coordinator_interrupt_reviewer`, the task retains its assignment and the coordinator must reconcile the writer separately. An uncertain write requires operator disposition. [Recovery procedures](OPERATIONS.md#reconcile-and-resume-an-activated-instance)
 
@@ -77,7 +77,7 @@ Use the current task version for priority, hold and release commands. Limit
 those changes to the granted mission. Check coordinator_context's availability
 and recent provisioning attempts before asking for another native reviewer.
 Use worker reservation IDs from the current grant internally. Check the
-reviewer's current dispatch hold version before holding or releasing future
+worker's current dispatch hold version before holding or releasing future
 assignments. Read native execution separately through coordinator_worker_status.
 For an operator-requested interruption, check reviewer_interruption_delegated.
 Use the exact in-progress turn from worker status and a stable request ID.

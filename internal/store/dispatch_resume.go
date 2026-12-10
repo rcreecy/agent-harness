@@ -135,6 +135,13 @@ func ensureResumeEffectsResolved(tx *sql.Tx, projectID string) error {
 	if interrupts != 0 {
 		return errors.New("dispatch resume requires reconciliation of unresolved native interruptions")
 	}
+	retirements, err := countUnresolvedWriterRetirements(tx, projectID, "")
+	if err != nil {
+		return err
+	}
+	if retirements != 0 {
+		return errors.New("dispatch resume requires reconciliation of unresolved writer retirements")
+	}
 	return nil
 }
 
