@@ -57,7 +57,10 @@ func prepareCoordinatorWorkspaceArtifact(db *store.Store, binding activation.Coo
 			if err != nil {
 				return err
 			}
-			if err := activation.ValidateWritableWorktreeRoute(binding.Manifest, source.Workspace, grant.WritableCodexProfile); err != nil {
+			if source.Workspace.Strategy != "GIT_WORKTREE" {
+				return errors.New("Git artifact capture requires a managed worktree")
+			}
+			if err := activation.ValidateManagedWriterRoute(binding.Manifest, source.Workspace, grant.WritableCodexProfile); err != nil {
 				return err
 			}
 			observe := func() (*nativecontrol.TurnState, error) {

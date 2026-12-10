@@ -391,7 +391,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	if s.Coordinator.WorkspaceWriters && s.ProvisionWorkspaceWriter != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_provision_workspace_writer",
-			"description": "Provision a paused native implementation worker for one exact ready task or task waiting on prerequisites, using a managed detached worktree. Dispatch still requires satisfied prerequisites. Use the same request ID after a lost reply.",
+			"description": "Provision a paused native implementation worker for one exact task in a managed workspace. An explicitly delegated scratch workspace requires an independent-review task with submitted text. Dispatch requires satisfied prerequisites. Replay the same request ID after a lost reply.",
 			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "workspace_id": "string", "task_id": "string", "expected_version": "integer"},
 				"request_id", "workspace_id", "task_id", "expected_version"),
 		})
@@ -407,7 +407,7 @@ func (s *Server) coordinatorTools() []interface{} {
 		description := "Prepare a detached worktree from the operator-pinned revision in the approved pool. Repeat the request to recover interrupted preparation."
 		if s.Coordinator.AllowScratchWorkspace {
 			strategies["strategy"] = "string"
-			description += " Pass SCRATCH_DIRECTORY as strategy for an empty directory without a Git checkout. No worker may be assigned to a scratch directory yet."
+			description += " Pass SCRATCH_DIRECTORY as strategy for an empty directory without a Git checkout."
 		}
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_workspace_prepare",

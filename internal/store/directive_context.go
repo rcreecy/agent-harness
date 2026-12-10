@@ -8,15 +8,16 @@ import (
 )
 
 type DirectiveTaskContext struct {
-	SnapshotCapture  *DirectiveSnapshotCapture `json:"snapshot_capture,omitempty"`
-	Objective        string                    `json:"objective"`
-	RequiredGate     string                    `json:"required_gate"`
-	AgentDefinition  *AgentDefinition          `json:"agent_definition,omitempty"`
-	SnapshotRevision string                    `json:"snapshot_revision,omitempty"`
-	ReviewRepair     *ReviewRepairContext      `json:"review_repair,omitempty"`
-	Artifact         *committedArtifactPolicy  `json:"committed_artifact_policy,omitempty"`
-	Prerequisites    []DirectivePrerequisite   `json:"prerequisites,omitempty"`
-	PrereqsTruncated bool                      `json:"prerequisites_truncated,omitempty"`
+	SnapshotCapture   *DirectiveSnapshotCapture `json:"snapshot_capture,omitempty"`
+	WorkspaceStrategy string                    `json:"workspace_strategy,omitempty"`
+	Objective         string                    `json:"objective"`
+	RequiredGate      string                    `json:"required_gate"`
+	AgentDefinition   *AgentDefinition          `json:"agent_definition,omitempty"`
+	SnapshotRevision  string                    `json:"snapshot_revision,omitempty"`
+	ReviewRepair      *ReviewRepairContext      `json:"review_repair,omitempty"`
+	Artifact          *committedArtifactPolicy  `json:"committed_artifact_policy,omitempty"`
+	Prerequisites     []DirectivePrerequisite   `json:"prerequisites,omitempty"`
+	PrereqsTruncated  bool                      `json:"prerequisites_truncated,omitempty"`
 }
 
 type DirectiveSnapshotCapture struct {
@@ -58,6 +59,12 @@ func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, 
 		return task, err
 	}
 	task.AgentDefinition = definition
+	err = tx.QueryRow(`SELECT w.strategy FROM workspace_native_writers ww JOIN workspaces w ON w.id=ww.workspace_id
+		JOIN assignments a ON a.id=ww.assignment_id WHERE a.task_id=? AND a.generation=? AND a.state IN ('CLAIMED','ACTIVE','HANDOFF')`,
+		taskID, generation).Scan(&task.WorkspaceStrategy)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return task, err
+	}
 	err = tx.QueryRow(`SELECT w.base_revision FROM workspace_native_reviewers r
 		JOIN workspaces w ON w.id=r.workspace_id JOIN assignments a ON a.id=r.assignment_id
 		WHERE a.task_id=? AND a.generation=? AND a.state IN ('CLAIMED','ACTIVE','HANDOFF')`,

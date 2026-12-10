@@ -65,6 +65,16 @@ func recordReviewAttestation(tx *sql.Tx, projectID string, a core.Assignment, ev
 	if err == nil && (snapshotRevision != attestation.Revision || !attestation.UseSubmittedArtifact) {
 		return "", errors.New("snapshot review requires its pinned revision and exact submitted report")
 	}
+	if !attestation.UseSubmittedArtifact {
+		var scratch bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN workspaces w ON w.id=ww.workspace_id
+			WHERE ww.assignment_id=? AND w.strategy='SCRATCH_DIRECTORY')`, a.ID).Scan(&scratch); err != nil {
+			return "", err
+		}
+		if scratch {
+			return "", errors.New("scratch review requires its exact submitted report")
+		}
+	}
 	if a.Generation < 1 {
 		return "", core.ErrStaleGeneration
 	}

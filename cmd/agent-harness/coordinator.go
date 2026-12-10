@@ -536,6 +536,16 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 					var provisionErr error
 					result, provisionErr = activation.ProvisionDelegatedWorkspaceWriter(current, grant, request, workspaceID, taskID, version,
 						func(w store.Workspace) error {
+							if w.Strategy == "SCRATCH_DIRECTORY" {
+								if filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot ||
+									checkCoordinatorWorktreePool(current.Manifest, grant.WorkspacePrepareRoot, grant.WritableCodexProfile, grant.NativeSocket) != nil {
+									return errors.New("scratch writer requires the current approved workspace pool")
+								}
+								if state, err := previewScratchDirectory(w); err != nil || state != "ELIGIBLE" {
+									return errors.New("scratch writer provisioning requires its empty owned directory")
+								}
+								return nil
+							}
 							return checkWorktreeProvisioningSource(current.Manifest, grant.ArtifactGitExecutable, w)
 						})
 					return provisionErr
@@ -589,7 +599,7 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 							workspace := binding.Manifest.ProjectRoot
 							if grant.WorkspaceWriters {
 								writer, found, err := db.NativeWriterWorkspace(grant, thread)
-								if err != nil || !found || activation.ValidateWritableWorktreeRoute(binding.Manifest, writer.Workspace, grant.WritableCodexProfile) != nil {
+								if err != nil || !found || activation.ValidateManagedWriterRoute(binding.Manifest, writer.Workspace, grant.WritableCodexProfile) != nil {
 									return nativecontrol.InterruptResult{State: nativecontrol.Mismatch, Reason: "workspace_write_paths_unavailable", ThreadID: thread, TurnID: turn}, nil
 								}
 								workspace = writer.Workspace.Directory
@@ -603,7 +613,7 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 					return db.CoordinatorPauseManagedWriterGoal(grant, reservationID, requestID, checkEnrollment,
 						func(socket, thread, _ string, _ int64) (nativecontrol.GoalEditResult, error) {
 							writer, found, err := db.NativeWriterWorkspace(grant, thread)
-							if err != nil || !found || activation.ValidateWritableWorktreeRoute(binding.Manifest, writer.Workspace, grant.WritableCodexProfile) != nil {
+							if err != nil || !found || activation.ValidateManagedWriterRoute(binding.Manifest, writer.Workspace, grant.WritableCodexProfile) != nil {
 								return nativecontrol.GoalEditResult{State: nativecontrol.Mismatch, Reason: "workspace_write_paths_unavailable", ThreadID: thread}, nil
 							}
 							return nativecontrol.PauseManagedWriterGoal(context.Background(), socket, writer.Workspace.Directory, grant.WritableCodexProfile, thread)

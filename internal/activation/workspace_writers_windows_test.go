@@ -28,6 +28,10 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		t.Fatal(err)
 	}
 	defer db.Close()
+	if os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" {
+		checkScratchWorkspaceThroughMCP(t, ctx, harness, git, binding, db, control, grant)
+		return
+	}
 	parent := filepath.Join(filepath.Dir(binding.Manifest.ProjectRoot), "wt")
 	prepareViaMCP := os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE") == "1"
 	captureSnapshot := os.Getenv(snapshotReviewerPolicyProbe) == "capture"
@@ -283,7 +287,7 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 			}
 		}
 	}()
-	if err := ValidateWritableWorktree(binding.Manifest, target.workspace, grant.WritableCodexProfile); err == nil {
+	if err := ValidateManagedWriterWorkspace(binding.Manifest, target.workspace, grant.WritableCodexProfile); err == nil {
 		t.Fatal("drifted Git metadata still permits dispatch")
 	}
 	interruptArgs := map[string]string{"reservation_id": target.writer.ID, "turn_id": turn, "request_id": "workspace-turn-interrupt"}
@@ -319,12 +323,11 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		drifted = false
 		checkRetireAcceptedManagedWriter(t, ctx, harness, git, binding, db, grant, control, target.writer, target.workspace, assignments[0], outboxes[0], queues[0], peer.writer, cleanupProbe)
 	}
-	if os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" {
-		checkScratchWorkspaceThroughMCP(t, ctx, control, grant)
-	}
 }
 
-func checkScratchWorkspaceThroughMCP(t *testing.T, ctx context.Context, control *productiveTaskObserver, grant store.CoordinatorGrant) {
+func checkScratchWorkspaceThroughMCP(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
+	db *store.Store, control *productiveTaskObserver, grant store.CoordinatorGrant,
+) {
 	t.Helper()
 	prepare := func(request string) store.Workspace {
 		t.Helper()
@@ -372,6 +375,158 @@ func checkScratchWorkspaceThroughMCP(t *testing.T, ctx context.Context, control 
 		t.Fatalf("scratch quarantine lost bytes: %q, %v", data, err)
 	}
 	t.Logf("scoped MCP provisioned and removed empty scratch %s once, preserving the populated peer %s in quarantine", clean.ID, dirty.ID)
+	w := prepare("scratch-review")
+	admit := func(request, gate string) core.Task {
+		t.Helper()
+		var result struct {
+			ID      string `json:"task_id"`
+			Version int    `json:"admitted_version"`
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]string{
+			"request_id": request, "objective": "Produce a bounded fixture report in the isolated scratch assignment", "required_gate": gate, "role": core.RoleImplementation,
+		}, &result); err != nil || result.ID == "" || result.Version < 1 {
+			t.Fatalf("scratch task admission failed: %+v, %v", result, err)
+		}
+		return core.Task{ID: result.ID, Version: result.Version}
+	}
+	provision := func(task core.Task, request string, result *store.NativeWorkerReservation) error {
+		frame, err := control.requestFrame(ctx, "mcpServer/tool/call", map[string]any{
+			"threadId": control.threadID, "server": "agent_harness_control", "tool": "coordinator_provision_workspace_writer",
+			"arguments": map[string]any{"request_id": request, "workspace_id": w.ID, "task_id": task.ID, "expected_version": task.Version},
+		})
+		if err != nil {
+			return err
+		}
+		if frame.Error != nil {
+			return fmt.Errorf("scratch fixture MCP RPC error: %.600s", frame.Error)
+		}
+		var reply struct {
+			IsError bool
+			Content []struct{ Text string }
+		}
+		if json.Unmarshal(frame.Result, &reply) != nil || len(reply.Content) != 1 {
+			return errors.New("scratch fixture MCP reply unconfirmed")
+		}
+		if reply.IsError {
+			return fmt.Errorf("scratch fixture MCP error: %.600s", reply.Content[0].Text)
+		}
+		return json.Unmarshal([]byte(reply.Content[0].Text), result)
+	}
+	var worker store.NativeWorkerReservation
+	if err := provision(admit("scratch-incorrect-gate", "TEST"), "scratch-incorrect-gate", &worker); err == nil {
+		t.Fatal("scratch worker was offered a gate without durable submitted text")
+	}
+	control = connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
+	task := admit("scratch-review", store.IndependentReviewGate)
+	if err := provision(task, "scratch-review", &worker); err != nil || worker.State != store.NativeWorkerObserved || worker.WorkspaceID != w.ID {
+		t.Fatalf("scratch native provisioning failed: %+v, %v", worker, err)
+	}
+	if _, err := callScratchWorkspaceCleanup(ctx, control, w); err == nil {
+		t.Fatal("scratch cleanup bypassed enrolled writer custody")
+	}
+	if _, err := db.CoordinatorSetTaskPriority(grant, task.ID, task.Version, 10); err != nil {
+		t.Fatal(err)
+	}
+	var dispatch map[string]any
+	if err := callProductiveCoordinator(ctx, control, "coordinator_reconcile", map[string]string{"request_id": "dispatch-scratch-review"}, &dispatch); err != nil {
+		t.Fatal(err)
+	}
+	assignment, outbox, queue := productiveTaskDispatch(t, dispatch, task.ID, worker.NativeSessionID)
+	assignment.Generation = 1
+	delivery, err := db.DirectiveStatusForWorker(grant.ProjectID, assignment, outbox)
+	capsule, _ := delivery["task_context"].(store.DirectiveTaskContext)
+	if err != nil || capsule.WorkspaceStrategy != "SCRATCH_DIRECTORY" {
+		t.Fatalf("scratch assignment lost strategy context: %+v, %v", capsule, err)
+	}
+	var active WorkerStatus
+	for range 6 {
+		if err := callProductiveCoordinator(ctx, control, "coordinator_worker_status", map[string]string{"reservation_id": worker.ID}, &active); err != nil {
+			t.Fatal(err)
+		}
+		if active.Observation != nil && active.Observation.Turn != nil && active.Observation.Turn.Status == "inProgress" {
+			break
+		}
+	}
+	if active.Observation == nil || active.Observation.Turn == nil || active.Observation.Turn.Status != "inProgress" {
+		t.Fatal("inert scratch worker did not start an exact turn")
+	}
+	var stop store.NativeInterruptAttempt
+	if err := callProductiveCoordinator(ctx, control, "coordinator_interrupt_writer", map[string]string{
+		"reservation_id": worker.ID, "turn_id": active.Observation.Turn.ID, "request_id": "scratch-fixture-interrupt",
+	}, &stop); err != nil || stop.State != "OBSERVED" {
+		t.Fatalf("scratch worker interruption was unconfirmed: %+v, %v", stop, err)
+	}
+	const reportText = "Durable scratch fixture report."
+	input := store.NativeHandoff{ProjectID: grant.ProjectID, Assignment: assignment, OutboxID: outbox, QueueID: queue,
+		Receipt: "sha256:fixture", Digest: "sha256:fixture", Kind: store.IndependentReviewGate, Outcome: "PASS", Payload: "Synthetic scratch report handoff"}
+	if _, err := db.CompleteNativeHandoff(input); err == nil {
+		t.Fatal("scratch handoff accepted PASS without preserving its text")
+	}
+	input.Digest, input.ReviewText = "", reportText
+	receipt, err := db.CompleteNativeHandoff(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := receipt["evidence_id"]
+	report, err := db.CoordinatorNativeReviewArtifact(grant, task.ID, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var attester store.NativeWorkerReservation
+	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_reviewer", map[string]string{"request_id": "scratch-fixture-attester"}, &attester); err != nil ||
+		attester.NativeSessionID == "" {
+		t.Fatalf("distinct fixture attester unavailable: %+v, %v", attester, err)
+	}
+	head, err := exec.CommandContext(ctx, git, "-C", binding.Manifest.ProjectRoot, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := strings.TrimSpace(string(head))
+	approve := exec.CommandContext(ctx, harness, "task", "approve-review", "--project-root", binding.Manifest.ProjectRoot, "--task", task.ID,
+		"--expected-version", fmt.Sprint(report.Version), "--evidence", id, "--reviewer", attester.NativeSessionID, "--revision", revision,
+		"--git", git, "--review-sha256", report.SHA256, "--submitted-artifact", "--explanation", "Disposable fixture approval", "--confirm")
+	if output, err := approve.CombinedOutput(); err != nil {
+		t.Fatalf("scratch fixture attestation failed: %s, %v", output, err)
+	}
+	if _, err := callScratchWorkspaceCleanup(ctx, control, w); err == nil {
+		t.Fatal("scratch cleanup bypassed native archive")
+	}
+	var archived WorkerStatus
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_completed_managed_writer", map[string]string{"reservation_id": worker.ID}, &archived); err != nil ||
+		archived.Execution != "OBSERVED_ARCHIVED" {
+		t.Fatalf("scratch writer archive was unconfirmed: %s, %v", store.Marshal(archived), err)
+	}
+	inject, err := sql.Open("sqlite", binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inject.Close()
+	if _, err := inject.Exec("UPDATE native_review_artifacts SET body=? WHERE evidence_id=?", "corrupted fixture report", id); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callScratchWorkspaceCleanup(ctx, control, w); err == nil {
+		t.Fatal("scratch cleanup accepted corrupted retained bytes")
+	}
+	if _, err := os.Stat(w.Directory); err != nil {
+		t.Fatalf("corrupted report did not fence the directory: %v", err)
+	}
+	if _, err := inject.Exec("UPDATE native_review_artifacts SET body=? WHERE evidence_id=?", reportText, id); err != nil {
+		t.Fatal(err)
+	}
+	if got := cleanup(w); got.State != "REMOVED" || got.Attempts != 1 {
+		t.Fatalf("scratch accepted workspace did not retire: %+v", got)
+	}
+	if stored, err := db.CoordinatorNativeReviewArtifact(grant, task.ID, id); err != nil || stored.Text != reportText || stored.DecisionState != "ACCEPTANCE_RECORDED" {
+		t.Fatalf("scratch cleanup lost the exact report: %+v, %v", stored, err)
+	}
+	t.Logf("scratch workspace %s bound native worker %s to exact turn %s and queue %s. Fixture handoff %s survived independently confirmed archive and physical removal.",
+		w.ID, worker.NativeSessionID, active.Observation.Turn.ID, queue, id)
+}
+
+func callScratchWorkspaceCleanup(ctx context.Context, control *productiveTaskObserver, w store.Workspace) (store.Workspace, error) {
+	var result store.Workspace
+	err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup", map[string]any{"workspace_id": w.ID, "expected_version": w.Version}, &result)
+	return result, err
 }
 
 func checkUnusedWorktreeCleanupThroughMCP(t *testing.T, ctx context.Context, control *productiveTaskObserver, db *store.Store, grant store.CoordinatorGrant, git string) {

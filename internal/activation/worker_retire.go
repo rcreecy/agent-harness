@@ -149,7 +149,7 @@ func RetireCompletedManagedWriter(binding CoordinatorBinding, grant store.Coordi
 			return errors.New("retirement requires the current enrolled managed writer")
 		}
 		workspace, err := db.CoordinatorWorkspaceForWriterArchive(grant, worker)
-		if err != nil || ValidateWritableWorktreeRoute(current.Manifest, workspace, grant.WritableCodexProfile) != nil {
+		if err != nil || ValidateManagedWriterRoute(current.Manifest, workspace, grant.WritableCodexProfile) != nil {
 			return errors.New("retirement requires the exact managed worktree route")
 		}
 		observed, err := nativecontrol.ArchiveCompletedManagedWriter(context.Background(), grant.NativeSocket,
@@ -203,7 +203,10 @@ func ArchiveManagedWriterForRepair(binding CoordinatorBinding, outbox, turn, aba
 			result.Enrollment, result.Execution = core.SessionRetired, "ARCHIVE_RECORDED"
 			return nil
 		}
-		if err := ValidateWritableWorktreeRoute(current.Manifest, target.Workspace, target.Profile); err != nil {
+		if target.Workspace.Strategy != "GIT_WORKTREE" {
+			return errors.New("managed repair archive currently requires a worktree")
+		}
+		if err := ValidateManagedWriterRoute(current.Manifest, target.Workspace, target.Profile); err != nil {
 			return err
 		}
 		abandoned := false

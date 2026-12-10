@@ -394,16 +394,54 @@ func (s *Store) CoordinatorScratchCleanup(grant CoordinatorGrant, w Workspace) e
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM coordinator_worktree_requests r JOIN workspaces w ON w.id=r.workspace_id
 		WHERE r.project_id=? AND r.mission_id=? AND w.project_id=r.project_id AND w.mission_id=r.mission_id AND w.id=? AND w.version=?
 		AND w.strategy='SCRATCH_DIRECTORY' AND NOT EXISTS(SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=w.id)
-		AND NOT EXISTS(SELECT 1 FROM workspace_native_writers ww WHERE ww.workspace_id=w.id)
 		AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers rr WHERE rr.workspace_id=w.id)
-		AND NOT EXISTS(SELECT 1 FROM workspace_candidates c WHERE c.workspace_id=w.id))`,
+		AND NOT EXISTS(SELECT 1 FROM workspace_candidates c WHERE c.workspace_id=w.id)
+		AND (NOT EXISTS(SELECT 1 FROM workspace_native_writers ww WHERE ww.workspace_id=w.id) OR `+acceptedScratchRetirement+`))`,
 		w.ProjectID, w.MissionID, w.ID, w.Version).Scan(&eligible); err != nil {
 		return err
 	}
 	if !eligible {
-		return errors.New("scratch cleanup requires a matching delegated reservation without retained output or worker history")
+		return errors.New("scratch cleanup requires a delegated reservation and independently preserved handoff for used workspace")
 	}
-	return nil
+	return verifyRetainedScratchReport(tx, w)
+}
+
+const acceptedScratchRows = `FROM workspace_native_writers sw
+	JOIN native_worker_provisions p ON p.id=sw.reservation_id AND p.project_id=w.project_id AND p.mission_id=w.mission_id
+	JOIN writable_worker_retirements retired ON retired.reservation_id=p.id AND retired.finished_at IS NOT NULL AND retired.repair_outbox_id IS NULL
+	JOIN sessions s ON s.id=p.native_session_id AND s.project_id=p.project_id AND s.role='implementation' AND s.status='RETIRED'
+	JOIN assignments a ON a.id=sw.assignment_id AND a.session_id=s.id AND a.task_id=sw.task_id AND a.state='RELEASED'
+	JOIN tasks t ON t.id=a.task_id AND t.mission_id=w.mission_id AND t.generation=a.generation AND t.state='ACCEPTED'
+	JOIN events accepted ON accepted.kind='TASK_ACCEPTED' AND accepted.task_id=t.id AND accepted.assignment_id=a.id AND accepted.generation=a.generation
+	JOIN evidence e ON e.id=CASE WHEN json_valid(accepted.payload) THEN json_extract(accepted.payload,'$.evidence_id') END
+		AND e.task_id=t.id AND e.assignment_id=a.id AND e.generation=a.generation
+	JOIN native_review_artifacts ar ON ar.evidence_id=e.id AND e.digest='sha256:'||ar.sha256
+	JOIN events review ON review.kind='REVIEW_ATTESTED' AND review.task_id=t.id AND review.assignment_id=a.id AND review.generation=a.generation
+		AND review.created_at=accepted.created_at AND CASE WHEN json_valid(review.payload) THEN
+			json_extract(review.payload,'$.submitted_artifact')=1 AND json_extract(review.payload,'$.evidence_id')=e.id
+			AND json_extract(review.payload,'$.artifact_id')=e.id AND json_extract(review.payload,'$.artifact_sha256')=ar.sha256
+			AND json_extract(review.payload,'$.assurance')='OPERATOR_ATTESTED'
+			AND json_extract(review.payload,'$.project_id')=w.project_id AND json_extract(review.payload,'$.mission_id')=w.mission_id END
+	WHERE sw.workspace_id=w.id AND p.state='OBSERVED'
+	AND NOT EXISTS(SELECT 1 FROM assignments other WHERE other.session_id=s.id AND other.id<>a.id)
+	AND ` + noUnresolvedNativeInterruptForRoute + ` AND ` + noUnresolvedNativeGoalForRoute
+
+const acceptedScratchRetirement = `EXISTS(SELECT 1 ` + acceptedScratchRows + `)`
+
+func verifyRetainedScratchReport(tx *sql.Tx, w Workspace) error {
+	var task, evidence string
+	err := tx.QueryRow(`SELECT (SELECT t.id `+acceptedScratchRows+`),(SELECT e.id `+acceptedScratchRows+`)
+		FROM workspaces w WHERE w.id=? AND w.project_id=? AND w.version=?
+		AND EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
+			WHERE ww.workspace_id=w.id AND p.state<>'FAILED_DEFINITE')`, w.ID, w.ProjectID, w.Version).Scan(&task, &evidence)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return errors.New("scratch cleanup could not identify its preserved report")
+	}
+	_, err = readNativeReviewArtifact(tx, w.ProjectID, w.MissionID, task, evidence)
+	return err
 }
 
 func workspaceCleanupObligation(db interface{ QueryRow(string, ...any) *sql.Row }, w Workspace, beforeSnapshotReviewers bool) (string, error) {
@@ -412,9 +450,14 @@ func workspaceCleanupObligation(db interface{ QueryRow(string, ...any) *sql.Row 
 	if w.Strategy == "READ_ONLY_SNAPSHOT" && !beforeSnapshotReviewers {
 		archiveRequired = snapshotCleanupObligation
 	}
+	preservedScratch := "0"
+	if w.Strategy == "SCRATCH_DIRECTORY" {
+		preservedScratch = acceptedScratchRetirement
+	}
 	err := db.QueryRow(`SELECT CASE
 		WHEN ? THEN 'RETENTION_PINNED'
 		WHEN `+archiveRequired+` THEN 'NATIVE_REVIEWER_ARCHIVE_REQUIRED'
+		WHEN `+preservedScratch+` THEN ''
 		WHEN EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN writable_worker_retirements r ON r.reservation_id=ww.reservation_id
 			WHERE ww.workspace_id=w.id AND r.finished_at IS NOT NULL) THEN 'RETAINED_USED_WRITER_WORKSPACE'
 		WHEN EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
@@ -517,6 +560,11 @@ func (s *Store) transitionWorkspace(w Workspace, state, admin, reason string, ca
 			return Workspace{}, errors.New("preserved worktree cleanup proof changed")
 		}
 	}
+	if w.Strategy == "SCRATCH_DIRECTORY" && (state == "CLEANUP_PENDING" || state == "REMOVED") {
+		if err := verifyRetainedScratchReport(tx, w); err != nil {
+			return Workspace{}, err
+		}
+	}
 	result, err := tx.Exec(`UPDATE workspaces SET state=?,version=version+1,admin_id=?,reason=?,updated_at=?,cleanup_attempts=?,retry_at=?
 		WHERE id=? AND project_id=? AND version=? AND state=? AND strategy=?
 		AND (?<>'PROVISIONING' OR EXISTS(SELECT 1 FROM missions m WHERE m.id=workspaces.mission_id AND m.status='ACTIVE'))
@@ -528,8 +576,9 @@ func (s *Store) transitionWorkspace(w Workspace, state, admin, reason string, ca
 			SELECT 1 FROM workspace_native_reviewers rr WHERE rr.workspace_id=workspaces.id))
 		AND (? OR ? NOT IN ('CLEANUP_PENDING','REMOVED') OR (
 			NOT EXISTS(SELECT 1 FROM workspace_artifact_captures a WHERE a.workspace_id=workspaces.id)
-			AND NOT EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
-				WHERE ww.workspace_id=workspaces.id AND p.state<>'FAILED_DEFINITE')))`,
+			AND (NOT EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
+				WHERE ww.workspace_id=workspaces.id AND p.state<>'FAILED_DEFINITE')
+				OR (strategy='SCRATCH_DIRECTORY' AND EXISTS(SELECT 1 FROM workspaces w WHERE w.id=workspaces.id AND `+acceptedScratchRetirement+`)))))`,
 		state, admin, reason, now, attempts, retry, w.ID, w.ProjectID, w.Version, w.State, w.Strategy, state, state, state, state, capture != nil, state)
 	if err != nil {
 		return Workspace{}, err

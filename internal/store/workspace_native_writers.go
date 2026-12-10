@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"path/filepath"
 
 	"agent-harness/internal/core"
 )
@@ -69,7 +70,11 @@ func reserveWorkspaceWriter(tx *sql.Tx, grant CoordinatorGrant, reservation, wor
 	var eligible bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspaces w JOIN tasks t ON t.mission_id=w.mission_id
 		LEFT JOIN task_workstreams tw ON tw.task_id=t.id
-		WHERE w.id=? AND w.project_id=? AND w.mission_id=? AND w.state='READY' AND w.strategy='GIT_WORKTREE' AND w.admin_id=w.id
+		WHERE w.id=? AND w.project_id=? AND w.mission_id=? AND w.state='READY'
+		AND ((w.strategy='GIT_WORKTREE' AND w.admin_id=w.id) OR
+			(? AND w.strategy='SCRATCH_DIRECTORY' AND w.admin_id<>'' AND w.base_revision=''
+			AND t.required_gate='INDEPENDENT_REVIEW' AND EXISTS(
+				SELECT 1 FROM coordinator_worktree_requests cr WHERE cr.workspace_id=w.id AND cr.project_id=w.project_id AND cr.mission_id=w.mission_id)))
 		AND t.id=? AND t.version=? AND t.required_role='implementation'
 		AND (t.state='READY' OR (t.state='PENDING' AND EXISTS(SELECT 1 FROM task_dependencies d
 			JOIN tasks p ON p.id=d.prerequisite_id AND p.mission_id=t.mission_id
@@ -80,11 +85,19 @@ func reserveWorkspaceWriter(tx *sql.Tx, grant CoordinatorGrant, reservation, wor
 		AND NOT EXISTS(SELECT 1 FROM workspace_native_writers other JOIN native_worker_provisions p ON p.id=other.reservation_id
 			WHERE other.task_id=t.id AND p.state IN ('PENDING','OBSERVED','UNKNOWN','RECONCILED_UNKNOWN')
 			AND `+unreleasedWorkspaceTaskRoute+`))`,
-		workspace, grant.ProjectID, grant.MissionID, task, version).Scan(&eligible); err != nil {
+		workspace, grant.ProjectID, grant.MissionID, grant.AllowScratchWorkspace, task, version).Scan(&eligible); err != nil {
 		return err
 	}
 	if !eligible {
 		return errors.New("workspace and task must be independently eligible in the granted workstream")
+	}
+	var scratchDirectory string
+	err := tx.QueryRow(`SELECT directory FROM workspaces WHERE id=? AND strategy='SCRATCH_DIRECTORY'`, workspace).Scan(&scratchDirectory)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
+	if scratchDirectory != "" && filepath.Dir(scratchDirectory) != grant.WorkspacePrepareRoot {
+		return errors.New("scratch worker reservation requires the current approved pool")
 	}
 	if _, err := tx.Exec(`INSERT INTO workspace_native_writers(workspace_id,reservation_id,task_id,requested_version,task_version) VALUES(?,?,?,?,?)`,
 		workspace, reservation, task, version, version); err != nil {
@@ -94,7 +107,7 @@ func reserveWorkspaceWriter(tx *sql.Tx, grant CoordinatorGrant, reservation, wor
 		VALUES(?,?,?,?,?)`, reservation, grant.NativeSocket, grant.WritableCodexProfile, grant.Version, grant.SessionID); err != nil {
 		return err
 	}
-	_, err := tx.Exec(`UPDATE tasks SET native_required=1 WHERE id=? AND version=?`, task, version)
+	_, err = tx.Exec(`UPDATE tasks SET native_required=1 WHERE id=? AND version=?`, task, version)
 	return err
 }
 
@@ -156,6 +169,9 @@ func attachWorkspaceAssignment(tx *sql.Tx, grant *CoordinatorGrant, assignment c
 	if role != core.RoleImplementation {
 		return nil
 	}
+	if err := requireScratchWriterPool(tx, *grant, assignment.SessionID); err != nil {
+		return err
+	}
 	result, err := tx.Exec(`UPDATE workspace_native_writers SET assignment_id=? WHERE assignment_id IS NULL
 		AND task_id=? AND task_version=? AND reservation_id IN (
 			SELECT p.id FROM native_worker_provisions p JOIN workspaces w ON w.id=workspace_native_writers.workspace_id
@@ -167,6 +183,24 @@ func attachWorkspaceAssignment(tx *sql.Tx, grant *CoordinatorGrant, assignment c
 	}
 	if count, err := result.RowsAffected(); err != nil || count != 1 {
 		return errors.New("workspace writer can only claim its reserved task version once")
+	}
+	return nil
+}
+
+func requireScratchWriterPool(tx *sql.Tx, grant CoordinatorGrant, session string) error {
+	var directory string
+	err := tx.QueryRow(`SELECT w.directory FROM workspace_native_writers ww
+		JOIN native_worker_provisions p ON p.id=ww.reservation_id JOIN workspaces w ON w.id=ww.workspace_id
+		WHERE p.native_session_id=? AND p.project_id=? AND p.mission_id=? AND p.grant_version=? AND p.coordinator_session_id=?
+		AND w.strategy='SCRATCH_DIRECTORY'`, session, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID).Scan(&directory)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !grant.AllowScratchWorkspace || filepath.Dir(directory) != grant.WorkspacePrepareRoot {
+		return errors.New("scratch writer launch requires the current workspace pool and explicit delegation")
 	}
 	return nil
 }

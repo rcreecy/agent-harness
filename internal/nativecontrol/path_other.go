@@ -15,6 +15,10 @@ func RemoveEmptyDirectory(string, string, func() error) error {
 	return errors.New("verified empty directory removal requires Windows")
 }
 
+func WithDirectoryIdentity(string, string, func() error) error {
+	return errors.New("verified directory custody requires Windows")
+}
+
 func directLocalPath(path string) bool {
 	resolved, err := filepath.EvalSymlinks(path)
 	return err == nil && resolved == path

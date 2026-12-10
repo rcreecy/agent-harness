@@ -39,6 +39,28 @@ func localDirectoryIdentity(handle windows.Handle) (string, error) {
 		info.CreationTime.HighDateTime, info.CreationTime.LowDateTime), nil
 }
 
+// Keep the pool and workspace directory identities stable during native
+// operations that resolve their working directory by path.
+func WithDirectoryIdentity(path, expected string, operation func() error) error {
+	for _, dir := range []string{filepath.Dir(path), path} {
+		name, err := windows.UTF16PtrFromString(dir)
+		if err != nil {
+			return err
+		}
+		handle, err := windows.CreateFile(name, windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE,
+			nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+		if err != nil {
+			return err
+		}
+		defer windows.CloseHandle(handle)
+		identity, err := localDirectoryIdentity(handle)
+		if err != nil || (dir == path && identity != expected) {
+			return errors.New("native workspace directory identity changed")
+		}
+	}
+	return operation()
+}
+
 // Remove an exact empty directory through its verified handle. The kernel
 // checks emptiness at disposition and the open excludes other delete handles.
 func RemoveEmptyDirectory(path, expectedIdentity string, inspect func() error) error {

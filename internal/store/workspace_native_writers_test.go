@@ -9,6 +9,84 @@ import (
 	"agent-harness/internal/nativecontrol"
 )
 
+func TestScratchWriterRequiresCurrentPoolAfterGrantRotation(t *testing.T) {
+	f, grant := makeDispatchBatchFixture(t)
+	db := f.db
+	grant.WorkspacePrepareRoot = t.TempDir()
+	grant.WorkspacePrepareBase = strings.Repeat("a", 40)
+	grant.AllowScratchWorkspace = true
+	grant = issueNativeWorkerFixture(t, db, grant)
+	_, task, err := db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "Draft in approved scratch workspace",
+		IndependentReviewGate, core.RoleImplementation, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := db.CoordinatorReserveWorkspace(grant, "", "repo", "prepare-scratch", "SCRATCH_DIRECTORY")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = db.TransitionWorkspace(w, "PROVISIONING", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = db.RecordWorkspaceDirectory(w, "scratch-identity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = db.TransitionWorkspace(w, "READY", w.AdminID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := db.ReserveWorkspaceWriter(grant, "scratch-worker", w.ID, task.ID, task.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const session = "ac0a93e2-7765-7062-85f5-969c8e486a4b"
+	if _, err := db.FinishNativeWorker(grant, worker.ID, NativeWorkerObserved, session); err != nil {
+		t.Fatal(err)
+	}
+	rotate := func(next CoordinatorGrant) CoordinatorGrant {
+		t.Helper()
+		next.Version++
+		tx, err := db.db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if err := writeCoordinatorGrant(tx, next, "COORDINATOR_GRANT_ISSUED", "fixture replacement on the same socket"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		return next
+	}
+	replacement := grant
+	replacement.AllowScratchWorkspace = false
+	replacement = rotate(replacement)
+	if _, _, err := db.CoordinatorUnassignedWriterForRecovery(replacement, worker.ID); err == nil {
+		t.Fatal("replacement without scratch delegation adopted the worker")
+	}
+	replacement.AllowScratchWorkspace = true
+	replacement.WorkspacePrepareRoot = t.TempDir()
+	replacement = rotate(replacement)
+	if _, _, err := db.CoordinatorUnassignedWriterForRecovery(replacement, worker.ID); err == nil {
+		t.Fatal("replacement with a different pool adopted the worker")
+	}
+	replacement.WorkspacePrepareRoot = grant.WorkspacePrepareRoot
+	replacement = rotate(replacement)
+	prior, route, err := db.CoordinatorUnassignedWriterForRecovery(replacement, worker.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.AdoptUnassignedWriterWithLockHeld(replacement, prior, route); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := db.ClaimAndQueueDelegatedTaskDirective(replacement, task.ID, session, task.Version, "scratch-dispatch"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestPendingWorkspaceWriterRoutesOnlyAfterLastPrerequisite(t *testing.T) {
 	f, grant := makeDispatchBatchFixture(t)
 	db := f.db

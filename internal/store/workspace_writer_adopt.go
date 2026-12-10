@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"path/filepath"
 
 	"agent-harness/internal/core"
 )
@@ -96,6 +97,10 @@ func readUnassignedWriterRecovery(tx *sql.Tx, grant CoordinatorGrant, id string)
 	writer, present, err := readWorkspaceWriter(tx, worker.ID)
 	if err != nil || !present {
 		return worker, writer, errors.Join(err, errors.New("managed writer binding is unavailable"))
+	}
+	if writer.Workspace.Strategy == "SCRATCH_DIRECTORY" &&
+		(!grant.AllowScratchWorkspace || filepath.Dir(writer.Workspace.Directory) != grant.WorkspacePrepareRoot) {
+		return worker, writer, errors.New("scratch worker adoption requires the current workspace pool and explicit delegation")
 	}
 	worker.WorkspaceID = writer.Workspace.ID
 	return worker, writer, loadWorkerProvisionAuthority(tx, &worker)

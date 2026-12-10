@@ -79,9 +79,28 @@ func inspectDelegatedDispatchTarget(ctx context.Context, db *store.Store, m Mani
 	}
 	writer, bound, err := db.NativeWriterWorkspace(grant, session)
 	if err != nil || !bound {
-		return nativecontrol.Inspection{}, errors.New("native writer has no current worktree binding")
+		return nativecontrol.Inspection{}, errors.New("native writer has no current workspace binding")
 	}
-	if err := ValidateWritableWorktree(m, writer.Workspace, grant.WritableCodexProfile); err != nil {
+	if writer.Workspace.Strategy == "SCRATCH_DIRECTORY" && (!grant.AllowScratchWorkspace ||
+		!samePath(filepath.Dir(writer.Workspace.Directory), grant.WorkspacePrepareRoot)) {
+		return nativecontrol.Inspection{State: nativecontrol.Mismatch, Reason: "scratch_workspace_delegation_unconfirmed"}, nil
+	}
+	if writer.Workspace.Strategy == "SCRATCH_DIRECTORY" {
+		var observed nativecontrol.Inspection
+		err := nativecontrol.WithDirectoryIdentity(writer.Workspace.Directory, writer.Workspace.AdminID, func() error {
+			if err := ValidateManagedWriterWorkspace(m, writer.Workspace, grant.WritableCodexProfile); err != nil {
+				return err
+			}
+			var err error
+			observed, err = nativecontrol.CheckManagedWorkspaceWriter(ctx, grant.NativeSocket, writer.Workspace.Directory, grant.WritableCodexProfile, session)
+			return err
+		})
+		if err != nil {
+			return nativecontrol.Inspection{State: nativecontrol.Mismatch, Reason: "scratch_workspace_identity_unconfirmed"}, nil
+		}
+		return observed, nil
+	}
+	if err := ValidateManagedWriterWorkspace(m, writer.Workspace, grant.WritableCodexProfile); err != nil {
 		return nativecontrol.Inspection{State: nativecontrol.Mismatch, Reason: "workspace_identity_unconfirmed"}, nil
 	}
 	return nativecontrol.CheckManagedWorkspaceWriter(ctx, grant.NativeSocket, writer.Workspace.Directory, grant.WritableCodexProfile, session)
@@ -104,6 +123,18 @@ func ProvisionDelegatedWorkspaceWriter(binding CoordinatorBinding, grant store.C
 ) (store.NativeWorkerReservation, error) {
 	var workspace store.Workspace
 	return provisionDelegatedWorker(binding, grant, request, core.RoleImplementation, func(store.NativeWorkerReservation) (nativecontrol.ProvisionResult, error) {
+		if workspace.Strategy == "SCRATCH_DIRECTORY" {
+			var observed nativecontrol.ProvisionResult
+			err := nativecontrol.WithDirectoryIdentity(workspace.Directory, workspace.AdminID, func() error {
+				if err := ValidateManagedWriterWorkspace(binding.Manifest, workspace, grant.WritableCodexProfile); err != nil {
+					return err
+				}
+				var err error
+				observed, err = nativecontrol.ProvisionPausedWritable(context.Background(), grant.NativeSocket, workspace.Directory, grant.WritableCodexProfile)
+				return err
+			})
+			return observed, err
+		}
 		return nativecontrol.ProvisionPausedWritable(context.Background(), grant.NativeSocket, workspace.Directory, grant.WritableCodexProfile)
 	}, func(db *store.Store) (store.NativeWorkerReservation, error) {
 		// Read a persisted identity before inspecting mutable workspace
@@ -116,7 +147,10 @@ func ProvisionDelegatedWorkspaceWriter(binding CoordinatorBinding, grant store.C
 		if err != nil {
 			return store.NativeWorkerReservation{}, err
 		}
-		if err := ValidateWritableWorktree(binding.Manifest, workspace, grant.WritableCodexProfile); err != nil {
+		if workspace.Strategy == "SCRATCH_DIRECTORY" && !grant.AllowScratchWorkspace {
+			return store.NativeWorkerReservation{}, errors.New("scratch worker requires explicit workspace delegation")
+		}
+		if err := ValidateManagedWriterWorkspace(binding.Manifest, workspace, grant.WritableCodexProfile); err != nil {
 			return store.NativeWorkerReservation{}, err
 		}
 		if err := check(workspace); err != nil {
@@ -155,7 +189,11 @@ func AdoptUnassignedWorkspaceWriter(binding CoordinatorBinding, grant store.Coor
 			result = worker
 			return nil
 		}
-		if err := ValidateWritableWorktree(current.Manifest, route.Workspace, grant.WritableCodexProfile); err != nil {
+		if route.Workspace.Strategy == "SCRATCH_DIRECTORY" && (!grant.AllowScratchWorkspace ||
+			!samePath(filepath.Dir(route.Workspace.Directory), grant.WorkspacePrepareRoot)) {
+			return errors.New("scratch worker adoption requires explicit workspace delegation")
+		}
+		if err := ValidateManagedWriterWorkspace(current.Manifest, route.Workspace, grant.WritableCodexProfile); err != nil {
 			return err
 		}
 		observed, err := nativecontrol.CheckUnassignedManagedWorkspaceWriter(context.Background(), grant.NativeSocket, route.Workspace.Directory,
@@ -170,20 +208,22 @@ func AdoptUnassignedWorkspaceWriter(binding CoordinatorBinding, grant store.Coor
 	return result, err
 }
 
-func ValidateWritableWorktree(m Manifest, workspace store.Workspace, profile string) error {
-	if err := ValidateWritableWorktreeRoute(m, workspace, profile); err != nil {
+func ValidateManagedWriterWorkspace(m Manifest, workspace store.Workspace, profile string) error {
+	if err := ValidateManagedWriterRoute(m, workspace, profile); err != nil {
 		return err
 	}
-	admin := filepath.Join(m.ProjectRoot, ".git", "worktrees", workspace.ID)
-	dotGit := filepath.Join(workspace.Directory, ".git")
-	for path, expected := range map[string]string{
-		dotGit: "gitdir: " + filepath.ToSlash(admin), filepath.Join(admin, "gitdir"): filepath.ToSlash(dotGit),
-		filepath.Join(admin, "commondir"): "../..", filepath.Join(admin, "HEAD"): workspace.BaseRevision,
-		filepath.Join(admin, "locked"):              "AgentHarness workspace " + workspace.ID,
-		filepath.Join(admin, "agent-harness-owner"): "AgentHarness workspace " + workspace.ID,
-	} {
-		if !workspaceWriterMetadataMatches(path, expected) {
-			return errors.New("native writer worktree registration differs from its pinned identity")
+	if workspace.Strategy == "GIT_WORKTREE" {
+		admin := filepath.Join(m.ProjectRoot, ".git", "worktrees", workspace.ID)
+		dotGit := filepath.Join(workspace.Directory, ".git")
+		for path, expected := range map[string]string{
+			dotGit: "gitdir: " + filepath.ToSlash(admin), filepath.Join(admin, "gitdir"): filepath.ToSlash(dotGit),
+			filepath.Join(admin, "commondir"): "../..", filepath.Join(admin, "HEAD"): workspace.BaseRevision,
+			filepath.Join(admin, "locked"):              "AgentHarness workspace " + workspace.ID,
+			filepath.Join(admin, "agent-harness-owner"): "AgentHarness workspace " + workspace.ID,
+		} {
+			if !workspaceWriterMetadataMatches(path, expected) {
+				return errors.New("native writer worktree registration differs from its pinned identity")
+			}
 		}
 	}
 	// Dispatch may resume the session and load its local configuration.
@@ -193,6 +233,11 @@ func ValidateWritableWorktree(m Manifest, workspace store.Workspace, profile str
 		return err
 	}
 	for root := workspace.Directory; !samePath(root, home); root = filepath.Dir(root) {
+		if workspace.Strategy == "SCRATCH_DIRECTORY" {
+			if _, err := os.Lstat(filepath.Join(root, ".git")); !errors.Is(err, os.ErrNotExist) {
+				return errors.New("scratch worker workspace overlaps Git metadata")
+			}
+		}
 		for _, name := range []string{".codex", ".mcp.json"} {
 			if _, err := os.Lstat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
 				return errors.New("native writer requires no unreviewed local Codex configuration in its workspace ancestry")
@@ -205,17 +250,30 @@ func ValidateWritableWorktree(m Manifest, workspace store.Workspace, profile str
 	return nil
 }
 
-// ValidateWritableWorktreeRoute checks the recorded directory for observing or
-// stopping an existing turn. Starting work also requires valid Git metadata.
-func ValidateWritableWorktreeRoute(m Manifest, workspace store.Workspace, profile string) error {
+// ValidateManagedWriterRoute checks the recorded directory for observing or
+// stopping an existing turn. Starting work also checks its configuration.
+func ValidateManagedWriterRoute(m Manifest, workspace store.Workspace, profile string) error {
 	if workspace.ProjectID != m.ProjectID || !samePath(workspace.Repository, m.ProjectRoot) ||
-		workspace.Strategy != "GIT_WORKTREE" || workspace.State != "READY" || workspace.AdminID != workspace.ID ||
+		workspace.State != "READY" || workspace.AdminID == "" ||
 		!nativecontrol.IsDirectLocalDirectory(workspace.Directory) ||
 		containsPath(m.ProjectRoot, workspace.Directory) || containsPath(workspace.Directory, m.ProjectRoot) {
-		return errors.New("native writer requires a direct isolated managed worktree")
+		return errors.New("native writer requires a direct isolated managed workspace")
 	}
 	if workspace.ID != filepath.Base(workspace.Directory) {
 		return errors.New("native writer workspace directory does not match its identity")
+	}
+	switch workspace.Strategy {
+	case "GIT_WORKTREE":
+		if workspace.AdminID != workspace.ID {
+			return errors.New("native writer requires its recorded worktree registration")
+		}
+	case "SCRATCH_DIRECTORY":
+		identity, err := nativecontrol.SnapshotDirectoryIdentity(workspace.Directory)
+		if err != nil || identity != workspace.AdminID || workspace.BaseRevision != "" {
+			return errors.New("native writer requires its recorded scratch directory identity")
+		}
+	default:
+		return errors.New("workspace strategy does not support native writing")
 	}
 	m.ProjectRoot = workspace.Directory
 	return ValidateWritableWorkspace(m, profile)

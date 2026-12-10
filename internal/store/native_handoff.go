@@ -99,6 +99,17 @@ func (s *Store) CompleteNativeHandoff(h NativeHandoff) (map[string]string, error
 	if state != "SUBMITTED_UNKNOWN" && state != "DELIVERED_UNKNOWN" {
 		return nil, errors.New("native directive is not awaiting a combined receipt and handoff")
 	}
+	if h.Outcome == "PASS" && h.ReviewText == "" {
+		var scratch bool
+		err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN workspaces w ON w.id=ww.workspace_id
+			WHERE ww.assignment_id=? AND w.strategy='SCRATCH_DIRECTORY')`, a.ID).Scan(&scratch)
+		if err != nil {
+			return nil, err
+		}
+		if scratch {
+			return nil, errors.New("scratch worker PASS requires submitting its bounded review text for independent verification")
+		}
+	}
 	if h.ReviewText != "" {
 		var gate string
 		if err := tx.QueryRow(`SELECT required_gate FROM tasks WHERE id=?`, a.TaskID).Scan(&gate); err != nil {
