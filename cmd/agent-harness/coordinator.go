@@ -30,6 +30,7 @@ func runCoordinator() error {
 	dispatchCodex := f.String("dispatch-codex", "", "explicitly delegate native dispatch via this approved absolute Codex executable")
 	workerSocket := f.String("worker-socket", "", "explicitly authorize read-only reviewer provisioning via this local runtime socket")
 	writableProfile := f.String("writable-worker-profile", "", "delegate one MXC implementation worker using this private Codex profile")
+	workspaceWriters := f.Bool("workspace-writers", false, "delegate isolated managed worktree writers instead of a primary checkout writer")
 	recoverWriterProfile := f.String("recover-writer-profile", "", "reconcile an existing writer archive using this private profile, without native dispatch")
 	amendObjective := f.Bool("allow-objective-amendment", false, "explicitly authorize objective amendments in the selected existing mission")
 	interruptReviewer := f.Bool("allow-reviewer-interruption", false, "explicitly delegate interruption of exact in-progress turns for reviewers provisioned under this private runtime grant")
@@ -92,6 +93,9 @@ func runCoordinator() error {
 		if *interruptWriter && *writableProfile == "" {
 			return errors.New("writer interruption requires --writable-worker-profile")
 		}
+		if *workspaceWriters && (*writableProfile == "" || *artifactGit == "" || *interruptWriter) {
+			return errors.New("managed workspace writers require a writable profile and approved artifact Git, without legacy writer interruption")
+		}
 		if *recoverWriterProfile != "" {
 			if *mission == "" || *workerSocket == "" || *ceiling != 1 || *dispatchCodex != "" || *writableProfile != "" ||
 				*interruptReviewer || *amendObjective || *artifactGit != "" {
@@ -102,7 +106,7 @@ func runCoordinator() error {
 			}
 		}
 		if *writableProfile != "" {
-			if *mission == "" || *workerSocket == "" || *dispatchCodex == "" || *ceiling != 1 {
+			if *mission == "" || *workerSocket == "" || *dispatchCodex == "" || (!*workspaceWriters && *ceiling != 1) {
 				return errors.New("writable worker delegation requires --mission, --worker-socket, --dispatch-codex and --max-concurrency 1")
 			}
 			if err := activation.ValidateWritableWorkspace(binding.Manifest, *writableProfile); err != nil {
@@ -122,6 +126,7 @@ func runCoordinator() error {
 				CodexExecutable: *dispatchCodex, NativeSocket: *workerSocket, ArtifactGitExecutable: *artifactGit,
 				AllowObjectiveAmendment: *amendObjective, AllowReviewerInterrupt: *interruptReviewer, WritableCodexProfile: *writableProfile,
 				AllowWriterInterrupt: *interruptWriter,
+				WorkspaceWriters:     *workspaceWriters,
 			}, *expected)
 		} else if *interruptReviewer {
 			grant, err = db.IssueCoordinatorReviewerInterruptGrant(store.CoordinatorGrant{
@@ -241,12 +246,32 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		}
 	}
 	if grant.NativeSocket != "" {
-		if grant.WritableCodexProfile != "" {
+		if grant.WritableCodexProfile != "" && !grant.WorkspaceWriters {
 			server.RetireUnusedWriter = func(reservationID string) (any, error) {
 				return activation.RetireUnusedWritableWorker(binding, grant, reservationID)
 			}
 		}
-		if grant.CodexExecutable != "" && grant.WritableCodexProfile != "" {
+		if grant.CodexExecutable != "" && grant.WorkspaceWriters {
+			server.ProvisionWorkspaceWriter = func(request, workspaceID, taskID string, version int) (store.NativeWorkerReservation, error) {
+				if !workspaceIDPattern.MatchString(workspaceID) {
+					return store.NativeWorkerReservation{}, errors.New("writer provisioning requires an exact workspace UUID")
+				}
+				current, err := activation.BindCoordinator(root)
+				if err != nil || current.Database != binding.Database {
+					return store.NativeWorkerReservation{}, errors.New("coordinator database binding changed")
+				}
+				var result store.NativeWorkerReservation
+				err = db.WithWorkspaceLock(workspaceID, func() error {
+					var provisionErr error
+					result, provisionErr = activation.ProvisionDelegatedWorkspaceWriter(current, grant, request, workspaceID, taskID, version,
+						func(w store.Workspace) error {
+							return checkWorktreeProvisioningSource(current.Manifest, grant.ArtifactGitExecutable, w)
+						})
+					return provisionErr
+				})
+				return result, err
+			}
+		} else if grant.CodexExecutable != "" && grant.WritableCodexProfile != "" {
 			server.ProvisionImplementation = func(requestID string) (store.NativeWorkerReservation, error) {
 				current, err := activation.BindCoordinator(root)
 				if err != nil {

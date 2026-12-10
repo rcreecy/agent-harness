@@ -88,6 +88,15 @@ func validateWorkspaceCapture(tx *sql.Tx, w Workspace, target CommittedArtifactV
 	if err != nil || (workspaceState != "READY" && workspaceState != "QUARANTINED") || taskStream != workspaceStream {
 		return errors.New("artifact capture requires a retained workspace in the task's workstream")
 	}
+	var mismatch bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspace_native_writers
+		WHERE (workspace_id=? AND COALESCE(assignment_id,'')<>?) OR (assignment_id=? AND workspace_id<>?))`,
+		w.ID, target.Assignment.ID, target.Assignment.ID, w.ID).Scan(&mismatch); err != nil {
+		return err
+	}
+	if mismatch {
+		return errors.New("artifact capture source differs from the native assignment workspace")
+	}
 	return nil
 }
 

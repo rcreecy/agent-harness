@@ -28,6 +28,7 @@ type Server struct {
 	VerifyArtifactForContinuation func(taskID string, version int, revision string) (map[string]any, error)
 	ProvisionReviewer             func(requestID string) (store.NativeWorkerReservation, error)
 	ProvisionImplementation       func(requestID string) (store.NativeWorkerReservation, error)
+	ProvisionWorkspaceWriter      func(request, workspaceID, taskID string, version int) (store.NativeWorkerReservation, error)
 	InspectWorker                 func(reservationID string) (any, error)
 	RetireReviewer                func(reservationID string) (any, error)
 	RetireUnusedWriter            func(reservationID string) (any, error)
@@ -185,7 +186,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		switch p.Name {
 		case "coordinator_context", "coordinator_initialize", "coordinator_amend_objective", "coordinator_task_admit", "coordinator_set_concurrency",
 			"coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock", "coordinator_reconcile", "coordinator_provision_reviewer", "coordinator_provision_implementation",
-			"coordinator_workstreams", "coordinator_workstream_create", "coordinator_worker_status", "coordinator_retry_prelaunch",
+			"coordinator_workstreams", "coordinator_workstream_create", "coordinator_worker_status", "coordinator_retry_prelaunch", "coordinator_provision_workspace_writer",
 			"coordinator_worker_dispatch_hold", "coordinator_set_worker_dispatch_hold", "coordinator_verify_artifact", "coordinator_verify_and_continue", "coordinator_set_mission_paused",
 			"coordinator_retire_reviewer", "coordinator_interrupt_reviewer", "coordinator_interrupt_writer", "coordinator_retire_unused_writer":
 			return s.callCoordinatorTool(p.Name, argsRaw)

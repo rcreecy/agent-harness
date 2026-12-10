@@ -36,13 +36,13 @@ func (s *Store) MissionRuntimePools(grant CoordinatorGrant, requestID string) ([
 	if err != nil || used >= limit {
 		return nil, err
 	}
-	tasks, err := readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, "", grant.SessionID, nativeRouteRoleLimit, grant.Version, true)
+	tasks, err := readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, "", grant.SessionID, nativeRouteRoleLimit, grant.Version, !grant.WorkspaceWriters)
 	if err != nil {
 		return nil, err
 	}
 	var pools [][]string
 	for _, task := range tasks {
-		pool, err := unassignedBoundNativeWorkers(tx, grant, task.RequiredRole)
+		pool, err := unassignedBoundNativeWorkers(tx, grant, task.RequiredRole, task.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -56,13 +56,13 @@ const nativeRouteRoleLimit = 6
 func probeMissionRoutes(tx *sql.Tx, grant CoordinatorGrant, probe func([]string) (string, string, error), result map[string]any) ([]core.Task, string, error) {
 	// The first task per role is enough because all tasks for that role share
 	// the same worker pool. Lower-priority tasks cannot bypass a dependency.
-	candidates, err := readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, "", grant.SessionID, nativeRouteRoleLimit, grant.Version, true)
+	candidates, err := readyDispatchTasks(tx, grant.ProjectID, grant.MissionID, "", grant.SessionID, nativeRouteRoleLimit, grant.Version, !grant.WorkspaceWriters)
 	if err != nil {
 		return nil, "", err
 	}
 	var waits []map[string]string
 	for _, task := range candidates {
-		pool, err := unassignedBoundNativeWorkers(tx, grant, task.RequiredRole)
+		pool, err := unassignedBoundNativeWorkers(tx, grant, task.RequiredRole, task.ID)
 		if err != nil {
 			return nil, "", err
 		}

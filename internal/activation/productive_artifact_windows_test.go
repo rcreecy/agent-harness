@@ -26,7 +26,7 @@ const productiveArtifactPath = "review-fixture.txt"
 
 func productiveTaskWritableRecovery() bool {
 	mode := os.Getenv(productiveTaskRecovery)
-	return mode == "writable-worker" || mode == "writer-archive-recovery"
+	return mode == "writable-worker" || mode == "writer-archive-recovery" || mode == "workspace-writers"
 }
 
 func productiveTaskWriterEnabled() bool {
@@ -1023,7 +1023,8 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		t.Fatal(err)
 	}
 	ceiling := "1"
-	if os.Getenv(productiveTaskRecovery) == "runtime-outage" {
+	workspaceWriters := os.Getenv(productiveTaskRecovery) == "workspace-writers"
+	if os.Getenv(productiveTaskRecovery) == "runtime-outage" || workspaceWriters {
 		ceiling = "2"
 	}
 	args := []string{"coordinator", "enable", "--project-root", manifest.ProjectRoot,
@@ -1037,6 +1038,9 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if productiveTaskWritableRecovery() || productiveTaskWriterEnabled() {
 		writerProfile = os.Getenv("CODEX_HOME")
 		args = append(args, "--writable-worker-profile", writerProfile)
+	}
+	if workspaceWriters {
+		args = append(args, "--workspace-writers")
 	}
 	writerInterrupt := os.Getenv(productiveTaskWriter) == "interrupt"
 	if writerInterrupt {

@@ -824,6 +824,11 @@ CREATE TABLE IF NOT EXISTS task_blockers (task_id TEXT NOT NULL REFERENCES tasks
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_task_blocker ON task_blockers(task_id) WHERE resolved_at IS NULL;
 CREATE TABLE IF NOT EXISTS native_worker_provisions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), grant_version INTEGER NOT NULL, coordinator_session_id TEXT NOT NULL, request_id TEXT NOT NULL, role TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('PENDING','OBSERVED','UNKNOWN','FAILED_DEFINITE','RECONCILED_UNKNOWN')), native_session_id TEXT, created_at TEXT NOT NULL, finished_at TEXT, UNIQUE(project_id,mission_id,request_id));
 CREATE UNIQUE INDEX IF NOT EXISTS one_native_worker_provision_identity ON native_worker_provisions(native_session_id) WHERE native_session_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS workspace_native_writers (
+  workspace_id TEXT PRIMARY KEY REFERENCES workspaces(id), reservation_id TEXT NOT NULL UNIQUE REFERENCES native_worker_provisions(id),
+  task_id TEXT NOT NULL REFERENCES tasks(id), requested_version INTEGER NOT NULL, task_version INTEGER NOT NULL,
+  assignment_id TEXT UNIQUE REFERENCES assignments(id)
+);
 CREATE TABLE IF NOT EXISTS writable_worker_fences (project_id TEXT PRIMARY KEY, reservation_id TEXT NOT NULL UNIQUE REFERENCES native_worker_provisions(id));
 CREATE TABLE IF NOT EXISTS writable_worker_retirements (reservation_id TEXT PRIMARY KEY REFERENCES native_worker_provisions(id), requested_at TEXT NOT NULL, finished_at TEXT);
 CREATE TABLE IF NOT EXISTS worker_dispatch_holds (reservation_id TEXT PRIMARY KEY NOT NULL REFERENCES native_worker_provisions(id), held INTEGER NOT NULL CHECK(held IN (0,1)), version INTEGER NOT NULL CHECK(version>0), updated_at TEXT NOT NULL);
@@ -1611,7 +1616,8 @@ func readyDispatchTasks(db interface {
 		      AND (t.required_role<>'coordinator' OR s.id=?4)
 		      AND ((?6=0 AND ` + noSocketNativeWorker + `) OR (?6>0 AND EXISTS (
 		        SELECT 1 FROM native_worker_provisions p WHERE ` + observedNativeWorkerBinding + `
-		        AND p.mission_id=m.id AND p.grant_version=?6 AND p.coordinator_session_id=?4)))
+		        AND p.mission_id=m.id AND p.grant_version=?6 AND p.coordinator_session_id=?4
+		        AND ` + workspaceRouteForTask + ` AND ` + noForeignWorkspaceRouteForTask + `)))
 	      AND (` + noWritableWorkerFence + `
 	        OR EXISTS(SELECT 1 FROM writable_worker_fences f JOIN native_worker_provisions w ON w.id=f.reservation_id
 	          WHERE f.project_id=m.project_id AND w.state='OBSERVED' AND w.native_session_id=s.id
@@ -2421,6 +2427,9 @@ func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 	a := core.Assignment{ID: core.NewID(), TaskID: taskID, SessionID: sessionID, Generation: generation, State: "CLAIMED"}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err = tx.Exec(`INSERT INTO assignments(id,task_id,session_id,generation,state,created_at) VALUES(?,?,?,?,?,?)`, a.ID, a.TaskID, a.SessionID, a.Generation, a.State, now); err != nil {
+		return core.Assignment{}, "", "", err
+	}
+	if err := attachWorkspaceAssignment(tx, grant, a, expectedVersion); err != nil {
 		return core.Assignment{}, "", "", err
 	}
 	if _, err = tx.Exec(`UPDATE tasks SET state='ASSIGNED',version=version+1,generation=? WHERE id=? AND version=?`, generation, taskID, expectedVersion); err != nil {

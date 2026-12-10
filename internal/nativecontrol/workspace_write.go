@@ -2,6 +2,7 @@ package nativecontrol
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -70,6 +71,14 @@ func validateWritablePaths(socket, workspace, profile string) error {
 // effective sandbox before dispatch. It never starts a turn or responds to
 // native approvals. Callers must serialize this with their own dispatch.
 func CheckWritableWorker(ctx context.Context, socket, workspace, profile, threadID string) (Inspection, error) {
+	return checkWritableWorkerAtSocket(ctx, socket, workspace, profile, threadID, false)
+}
+
+func CheckManagedWorkspaceWriter(ctx context.Context, socket, workspace, profile, threadID string) (Inspection, error) {
+	return checkWritableWorkerAtSocket(ctx, socket, workspace, profile, threadID, true)
+}
+
+func checkWritableWorkerAtSocket(ctx context.Context, socket, workspace, profile, threadID string, requireHandoffTools bool) (Inspection, error) {
 	if err := validateWritablePaths(socket, workspace, profile); err != nil {
 		return Inspection{}, err
 	}
@@ -86,7 +95,42 @@ func CheckWritableWorker(ctx context.Context, socket, workspace, profile, thread
 		return Inspection{State: Unknown, Reason: "control_socket_upgrade_unavailable"}, nil
 	}
 	defer conn.CloseNow()
-	return checkWritableWorker(newSocketRPC(ctx, conn), filepath.Clean(workspace), filepath.Clean(profile), threadID), nil
+	client := newSocketRPC(ctx, conn)
+	checked := checkWritableWorker(client, filepath.Clean(workspace), filepath.Clean(profile), threadID)
+	if requireHandoffTools && checked.State == Observed && !checkWorkspaceHandoffTools(client, threadID) {
+		checked.State, checked.Reason = Mismatch, "workspace_worker_handoff_tools_unconfirmed"
+	}
+	return checked, nil
+}
+
+func checkWorkspaceHandoffTools(client *rpcClient, threadID string) bool {
+	var inventory struct {
+		Data []struct {
+			Name               string
+			Tools              map[string]json.RawMessage
+			ServerCapabilities json.RawMessage
+			ToolsError         *string
+		}
+		NextCursor *string
+	}
+	if err := client.call("mcpServerStatus/list", map[string]any{
+		"threadId": threadID, "detail": "toolsAndAuthOnly", "limit": 10,
+	}, &inventory); err != nil || inventory.NextCursor != nil {
+		return false
+	}
+	found := false
+	for _, server := range inventory.Data {
+		if server.Name == "codex_apps" && len(server.Tools) == 0 {
+			continue
+		}
+		if found || server.Name != "agent_harness" || server.ToolsError != nil ||
+			len(server.ServerCapabilities) == 0 || string(server.ServerCapabilities) == "null" || len(server.Tools) != 2 ||
+			len(server.Tools["task_delivery_status"]) == 0 || len(server.Tools["task_complete_native_handoff"]) == 0 {
+			return false
+		}
+		found = true
+	}
+	return found
 }
 
 func checkWritableWorker(client *rpcClient, workspace, profile, threadID string) Inspection {

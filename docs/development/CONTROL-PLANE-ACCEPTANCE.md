@@ -49,7 +49,7 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 
 | Scenario | Status | Evidence needed for acceptance |
 |---|---|---|
-| V-CONCURRENT-01 | Partial | NC-53 observed one installed anonymous MXC worker’s inert writes and peer, primary, shared Git and protected-path denials. Two simultaneous productive native writers with durable ownership remain open. |
+| V-CONCURRENT-01 | Partial | NC-53 observed one installed anonymous MXC worker’s inert writes and peer, primary, shared Git and protected-path denials. NC-54 provisioned two exact worktree writers, verified their handoff catalogs and acknowledged both queues. Simultaneous productive writes remain open. |
 | V-CONCURRENT-02 | Open | Three productive lanes, independent review and deterministic capacity filling. |
 | V-CONCURRENT-03 | Open | Confirm an approval or prerequisite blocker while peers continue productive work. |
 | V-CONCURRENT-04 | Open | Interrupt an active writer, preserve partial work and recover while a peer continues. |

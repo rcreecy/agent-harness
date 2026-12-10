@@ -157,7 +157,10 @@ func (s *Store) TransitionWorkspace(w Workspace, state, admin, reason string) (W
 	result, err := tx.Exec(`UPDATE workspaces SET state=?,version=version+1,admin_id=?,reason=?,updated_at=?,cleanup_attempts=?,retry_at=?
 		WHERE id=? AND project_id=? AND version=? AND state=?
 		AND (?<>'PROVISIONING' OR EXISTS(SELECT 1 FROM missions m WHERE m.id=workspaces.mission_id AND m.status='ACTIVE'))
-		AND (?<>'CLEANUP_PENDING' OR NOT EXISTS(SELECT 1 FROM workspace_artifact_captures a WHERE a.workspace_id=workspaces.id))`,
+		AND (?<>'CLEANUP_PENDING' OR (
+			NOT EXISTS(SELECT 1 FROM workspace_artifact_captures a WHERE a.workspace_id=workspaces.id)
+			AND NOT EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
+				WHERE ww.workspace_id=workspaces.id AND p.state<>'FAILED_DEFINITE')))`,
 		state, admin, reason, now, attempts, retry, w.ID, w.ProjectID, w.Version, w.State, state, state)
 	if err != nil {
 		return Workspace{}, err

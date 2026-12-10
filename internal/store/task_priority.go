@@ -64,6 +64,9 @@ func (s *Store) setTaskPriority(projectID, taskID string, expectedVersion, prior
 	if changed, err := update.RowsAffected(); err != nil || changed != 1 {
 		return nil, core.ErrStaleVersion
 	}
+	if err := carryUnassignedWorkspaceTaskVersion(tx, taskID, version); err != nil {
+		return nil, err
+	}
 	result["version"] = version + 1
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := tx.Exec(`INSERT INTO events(id,kind,task_id,generation,payload,created_at)

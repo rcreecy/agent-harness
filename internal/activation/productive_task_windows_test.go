@@ -74,7 +74,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 	if preflight == "native-budget" && os.Getenv(productiveTaskArtifactGit) == "" {
 		t.Fatal("native budget observation requires the isolated coordinator MCP fixture")
 	}
-	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt" && mode != "coordinator-replacement" && mode != "writable-worker" && mode != "writer-archive-recovery" && mode != "artifact-continuation" && mode != "runtime-outage") || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
+	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt" && mode != "coordinator-replacement" && mode != "writable-worker" && mode != "writer-archive-recovery" && mode != "artifact-continuation" && mode != "runtime-outage" && mode != "workspace-writers") || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("recovery probes require the anonymous artifact preflight")
 	}
 	if os.Getenv(productiveTaskProcess) != "1" {
@@ -235,6 +235,13 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if errors.Join(err, config.Close()) != nil {
 		t.Fatal("could not restrict the disposable MCP catalog to the authorized tools")
 	}
+	if os.Getenv(productiveTaskRecovery) == "workspace-writers" {
+		workerConfig := fmt.Sprintf("[mcp_servers.agent_harness]\ncommand = %q\nargs = [\"mcp\", \"--project\", %q, \"--db\", %q]\ncwd = %q\nenabled_tools = [\"task_delivery_status\", \"task_complete_native_handoff\"]\n",
+			harness, manifest.ProjectID, filepath.Join(manifest.StateRoot, "agent-harness.db"), filepath.Dir(harness))
+		if err := os.WriteFile(filepath.Join(profile, "config.toml"), []byte(workerConfig), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	artifactGit := os.Getenv(productiveTaskArtifactGit)
 	var artifactRevision, artifactDigest string
 	trustedProjects := fmt.Sprintf(`%q={trust_level="trusted"}`, workspace)
@@ -347,6 +354,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	}
 	if os.Getenv(productiveTaskRecovery) == "writable-worker" {
 		checkNativeCoordinatorWritableWorker(t, ctx, binding, grant, control)
+		return
+	}
+	if os.Getenv(productiveTaskRecovery) == "workspace-writers" {
+		checkNativeCoordinatorWorkspaceWriters(t, ctx, harness, artifactGit, binding, grant, control, artifactRevision)
 		return
 	}
 	if os.Getenv(productiveTaskRecovery) == "writer-archive-recovery" {

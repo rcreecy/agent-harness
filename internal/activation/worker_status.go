@@ -49,7 +49,15 @@ func inspectDelegatedWorker(binding CoordinatorBinding, grant store.CoordinatorG
 	if enrollment != core.SessionEnrolled {
 		return status, nil
 	}
-	inspection, err := inspect(context.Background(), grant.NativeSocket, binding.Manifest.ProjectRoot, item.NativeSessionID)
+	workspace := binding.Manifest.ProjectRoot
+	if item.WorkspaceID != "" {
+		writer, bound, err := db.NativeWriterWorkspace(grant, item.NativeSessionID)
+		if err != nil || !bound || writer.Workspace.ID != item.WorkspaceID {
+			return WorkerStatus{}, errors.New("native worker workspace binding could not be read")
+		}
+		workspace = writer.Workspace.Directory
+	}
+	inspection, err := inspect(context.Background(), grant.NativeSocket, workspace, item.NativeSessionID)
 	if err != nil {
 		return WorkerStatus{}, err
 	}

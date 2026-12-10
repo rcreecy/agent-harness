@@ -31,6 +31,9 @@ func requireWritableWorkerRoute(tx *sql.Tx, projectID, sessionID string, grant *
 		FROM writable_worker_fences f JOIN native_worker_provisions p ON p.id=f.reservation_id
 		WHERE f.project_id=?`, projectID).Scan(&session, &state, &mission, &version, &coordinator, &retiring)
 	if errors.Is(err, sql.ErrNoRows) {
+		if grant != nil && grant.WorkspaceWriters {
+			return nil // The exact task and one-use workspace are fenced in the claim transaction.
+		}
 		if grant != nil && grant.WritableCodexProfile != "" {
 			var implementation bool
 			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sessions WHERE id=? AND project_id=? AND role='implementation')`,

@@ -17,7 +17,28 @@ func continueWithNativeRoutes(db *store.Store, m Manifest, grant store.Coordinat
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	observations, err := inspectMissionRuntimePools(ctx, pools, func(ctx context.Context, session string) string {
-		observed, err := nativecontrol.Inspect(ctx, grant.NativeSocket, m.ProjectRoot, session)
+		workspace := m.ProjectRoot
+		managed := false
+		if grant.WorkspaceWriters {
+			writer, bound, err := db.NativeWriterWorkspace(grant, session)
+			if err != nil {
+				return "NATIVE_TARGET_UNCONFIRMED"
+			}
+			if bound {
+				managed = true
+				workspace = writer.Workspace.Directory
+				if err := ValidateWritableWorktree(m, writer.Workspace, grant.WritableCodexProfile); err != nil {
+					return "NATIVE_WORKSPACE_BINDING_UNCONFIRMED"
+				}
+			}
+		}
+		var observed nativecontrol.Inspection
+		var err error
+		if managed {
+			observed, err = nativecontrol.CheckManagedWorkspaceWriter(ctx, grant.NativeSocket, workspace, grant.WritableCodexProfile, session)
+		} else {
+			observed, err = nativecontrol.Inspect(ctx, grant.NativeSocket, workspace, session)
+		}
 		if err != nil {
 			return "NATIVE_TARGET_UNCONFIRMED"
 		}

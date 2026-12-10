@@ -1096,7 +1096,7 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 		var pool []string
 		if task.RequiredRole != "" && task.RequiredRole != core.RoleCoordinator {
 			if grant != nil && grant.NativeSocket != "" {
-				pool, err = db.UnassignedBoundNativeWorkers(*grant, task.RequiredRole)
+				pool, err = db.UnassignedBoundNativeWorkersForTask(*grant, task.RequiredRole, task.ID)
 				if err == nil && selectedSession != "" {
 					if slices.Contains(pool, selectedSession) {
 						pool = []string{selectedSession}
@@ -1133,11 +1133,8 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 				if err := db.ValidateCoordinatorGrant(*grant); err != nil {
 					return err
 				}
-				inspect := nativecontrol.Inspect
-				if task.RequiredRole == core.RoleImplementation && grant.WritableCodexProfile != "" {
-					inspect = func(ctx context.Context, socket, workspace, thread string) (nativecontrol.Inspection, error) {
-						return inspectWritableDispatchTarget(ctx, m, *grant, thread)
-					}
+				inspect := func(ctx context.Context, _, _, thread string) (nativecontrol.Inspection, error) {
+					return inspectDelegatedDispatchTarget(ctx, db, m, *grant, thread)
 				}
 				checked, err := selectNativeDispatchTarget(grant.NativeSocket, m.ProjectRoot, pool, inspect)
 				if err != nil {

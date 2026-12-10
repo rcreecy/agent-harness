@@ -3,8 +3,10 @@ package activation
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"agent-harness/internal/core"
 	"agent-harness/internal/nativecontrol"
@@ -16,7 +18,7 @@ import (
 func ProvisionDelegatedReviewer(binding CoordinatorBinding, grant store.CoordinatorGrant, requestID string) (store.NativeWorkerReservation, error) {
 	return provisionDelegatedWorker(binding, grant, requestID, core.RoleReviewer, func() (nativecontrol.ProvisionResult, error) {
 		return nativecontrol.ProvisionPaused(context.Background(), grant.NativeSocket, binding.Manifest.ProjectRoot)
-	})
+	}, nil)
 }
 
 // ValidateWritableWorkspace checks the installed boundaries independently of
@@ -48,8 +50,29 @@ func inspectWritableDispatchTarget(ctx context.Context, m Manifest, grant store.
 	return nativecontrol.CheckWritableWorker(ctx, grant.NativeSocket, m.ProjectRoot, grant.WritableCodexProfile, session)
 }
 
+func inspectDelegatedDispatchTarget(ctx context.Context, db *store.Store, m Manifest, grant store.CoordinatorGrant, session string) (nativecontrol.Inspection, error) {
+	role, err := db.SessionRole(grant.ProjectID, session)
+	if err != nil {
+		return nativecontrol.Inspection{}, err
+	}
+	if role != core.RoleImplementation || grant.WritableCodexProfile == "" {
+		return nativecontrol.Inspect(ctx, grant.NativeSocket, m.ProjectRoot, session)
+	}
+	if !grant.WorkspaceWriters {
+		return inspectWritableDispatchTarget(ctx, m, grant, session)
+	}
+	writer, bound, err := db.NativeWriterWorkspace(grant, session)
+	if err != nil || !bound {
+		return nativecontrol.Inspection{}, errors.New("native writer has no current worktree binding")
+	}
+	if err := ValidateWritableWorktree(m, writer.Workspace, grant.WritableCodexProfile); err != nil {
+		return nativecontrol.Inspection{State: nativecontrol.Mismatch, Reason: "workspace_identity_unconfirmed"}, nil
+	}
+	return nativecontrol.CheckManagedWorkspaceWriter(ctx, grant.NativeSocket, writer.Workspace.Directory, grant.WritableCodexProfile, session)
+}
+
 func ProvisionDelegatedImplementation(binding CoordinatorBinding, grant store.CoordinatorGrant, requestID string) (store.NativeWorkerReservation, error) {
-	if grant.WritableCodexProfile == "" || grant.MaxConcurrency != 1 || grant.CodexExecutable == "" {
+	if grant.WorkspaceWriters || grant.WritableCodexProfile == "" || grant.MaxConcurrency != 1 || grant.CodexExecutable == "" {
 		return store.NativeWorkerReservation{}, errors.New("coordinator grant does not authorize an isolated writable worker")
 	}
 	if err := ValidateWritableWorkspace(binding.Manifest, grant.WritableCodexProfile); err != nil {
@@ -57,11 +80,101 @@ func ProvisionDelegatedImplementation(binding CoordinatorBinding, grant store.Co
 	}
 	return provisionDelegatedWorker(binding, grant, requestID, core.RoleImplementation, func() (nativecontrol.ProvisionResult, error) {
 		return nativecontrol.ProvisionPausedWritable(context.Background(), grant.NativeSocket, binding.Manifest.ProjectRoot, grant.WritableCodexProfile)
+	}, nil)
+}
+
+func ProvisionDelegatedWorkspaceWriter(binding CoordinatorBinding, grant store.CoordinatorGrant, request, workspaceID, taskID string, version int,
+	check func(store.Workspace) error,
+) (store.NativeWorkerReservation, error) {
+	var workspace store.Workspace
+	return provisionDelegatedWorker(binding, grant, request, core.RoleImplementation, func() (nativecontrol.ProvisionResult, error) {
+		return nativecontrol.ProvisionPausedWritable(context.Background(), grant.NativeSocket, workspace.Directory, grant.WritableCodexProfile)
+	}, func(db *store.Store) (store.NativeWorkerReservation, error) {
+		// Read a persisted identity before inspecting mutable workspace
+		// contents. A replay never launches or reconfigures a thread.
+		if previous, found, err := db.ReplayWorkspaceWriter(grant, request, workspaceID, taskID, version); err != nil || found {
+			return previous, err
+		}
+		var err error
+		workspace, err = db.Workspace(grant.ProjectID, workspaceID)
+		if err != nil {
+			return store.NativeWorkerReservation{}, err
+		}
+		if err := ValidateWritableWorktree(binding.Manifest, workspace, grant.WritableCodexProfile); err != nil {
+			return store.NativeWorkerReservation{}, err
+		}
+		if err := check(workspace); err != nil {
+			return store.NativeWorkerReservation{}, err
+		}
+		return db.ReserveWorkspaceWriter(grant, request, workspaceID, taskID, version)
 	})
+}
+
+func ValidateWritableWorktree(m Manifest, workspace store.Workspace, profile string) error {
+	if workspace.ProjectID != m.ProjectID || !samePath(workspace.Repository, m.ProjectRoot) ||
+		workspace.Strategy != "GIT_WORKTREE" || workspace.State != "READY" || workspace.AdminID != workspace.ID ||
+		!nativecontrol.IsDirectLocalDirectory(workspace.Directory) ||
+		containsPath(m.ProjectRoot, workspace.Directory) || containsPath(workspace.Directory, m.ProjectRoot) {
+		return errors.New("native writer requires a direct isolated managed worktree")
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	for root := workspace.Directory; !samePath(root, home); root = filepath.Dir(root) {
+		for _, name := range []string{".codex", ".mcp.json"} {
+			if _, err := os.Lstat(filepath.Join(root, name)); !errors.Is(err, os.ErrNotExist) {
+				return errors.New("native writer requires no unreviewed local Codex configuration in its workspace ancestry")
+			}
+		}
+		if filepath.Dir(root) == root {
+			break
+		}
+	}
+	if workspace.ID != filepath.Base(workspace.Directory) {
+		return errors.New("native writer workspace directory does not match its identity")
+	}
+	admin := filepath.Join(m.ProjectRoot, ".git", "worktrees", workspace.ID)
+	dotGit := filepath.Join(workspace.Directory, ".git")
+	for path, expected := range map[string]string{
+		dotGit: "gitdir: " + filepath.ToSlash(admin), filepath.Join(admin, "gitdir"): filepath.ToSlash(dotGit),
+		filepath.Join(admin, "commondir"): "../..", filepath.Join(admin, "HEAD"): workspace.BaseRevision,
+		filepath.Join(admin, "locked"):              "AgentHarness workspace " + workspace.ID,
+		filepath.Join(admin, "agent-harness-owner"): "AgentHarness workspace " + workspace.ID,
+	} {
+		if !workspaceWriterMetadataMatches(path, expected) {
+			return errors.New("native writer worktree registration differs from its pinned identity")
+		}
+	}
+	m.ProjectRoot = workspace.Directory
+	return ValidateWritableWorkspace(m, profile)
+}
+
+func workspaceWriterMetadataMatches(path, expected string) bool {
+	if requireDirectCoordinatorPath(path) != nil {
+		return false
+	}
+	before, err := os.Lstat(path)
+	if err != nil || !before.Mode().IsRegular() || before.Size() < 1 || before.Size() > 4096 {
+		return false
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer file.Close()
+	current, err := file.Stat()
+	if err != nil || !os.SameFile(before, current) {
+		return false
+	}
+	content, err := io.ReadAll(io.LimitReader(file, 4097))
+	actual := strings.TrimSuffix(strings.TrimSuffix(string(content), "\n"), "\r")
+	return err == nil && len(content) <= 4096 && filepath.ToSlash(actual) == expected
 }
 
 func provisionDelegatedWorker(binding CoordinatorBinding, grant store.CoordinatorGrant, requestID, role string,
 	provision func() (nativecontrol.ProvisionResult, error),
+	reserve func(*store.Store) (store.NativeWorkerReservation, error),
 ) (store.NativeWorkerReservation, error) {
 	session, err := binding.ApprovedSession()
 	if err != nil {
@@ -86,7 +199,13 @@ func provisionDelegatedWorker(binding CoordinatorBinding, grant store.Coordinato
 				return errors.New("writable worker allocation requires current verified ACTIVE native activation")
 			}
 		}
-		reservation, err := db.ReserveNativeWorker(grant, requestID, role)
+		var reservation store.NativeWorkerReservation
+		var err error
+		if reserve == nil {
+			reservation, err = db.ReserveNativeWorker(grant, requestID, role)
+		} else {
+			reservation, err = reserve(db)
+		}
 		if err != nil {
 			return err
 		}

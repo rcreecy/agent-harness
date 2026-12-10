@@ -108,6 +108,11 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 		} else if captured && w.State != "QUARANTINED" {
 			disposition = "RETAINED_ARTIFACT_WORKSPACE"
 		}
+		if bound, err := db.WorkspaceWriterObligation(w); err != nil {
+			return err
+		} else if bound {
+			disposition = "NATIVE_WRITER_RETIREMENT_REQUIRED"
+		}
 		_, err = fmt.Fprintln(output, store.Marshal(map[string]any{"workspace": w, "cleanup": disposition}))
 		return err
 	}
@@ -263,6 +268,11 @@ func inspectWorkspaceCleanup(g committedArtifactGit, w store.Workspace) (string,
 func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, destructiveAuthorized bool) (store.Workspace, error) {
 	if w.State == "REMOVED" || w.State == "QUARANTINED" {
 		return w, nil
+	}
+	if bound, err := db.WorkspaceWriterObligation(w); err != nil {
+		return w, err
+	} else if bound {
+		return w, errors.New("settle the native workspace writer before retirement")
 	}
 	if _, captured, err := db.WorkspaceArtifactCapture(w); err != nil {
 		return w, err

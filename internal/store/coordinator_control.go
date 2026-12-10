@@ -37,6 +37,7 @@ type CoordinatorGrant struct {
 	AllowReviewerInterrupt  bool   `json:"allow_reviewer_interrupt,omitempty"`
 	WritableCodexProfile    string `json:"writable_codex_profile,omitempty"`
 	AllowWriterInterrupt    bool   `json:"allow_writer_interrupt,omitempty"`
+	WorkspaceWriters        bool   `json:"workspace_writers,omitempty"`
 }
 
 // CoordinatorGrant returns the persisted grant. A project without a grant has
@@ -67,6 +68,7 @@ func readCoordinatorGrant(db interface {
 		(grant.InitializeMission && grant.AllowObjectiveAmendment) ||
 		(grant.AllowReviewerInterrupt && grant.NativeSocket == "") ||
 		(grant.WritableCodexProfile != "" && !validWritableRuntimeGrant(grant)) ||
+		(grant.WorkspaceWriters && !validWorkspaceWriterGrant(grant)) ||
 		(grant.AllowWriterInterrupt && (grant.WritableCodexProfile == "" || grant.CodexExecutable == "")) ||
 		(grant.CodexExecutable != "" && (grant.InitializeMission || len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) ||
 		(grant.NativeSocket != "" && (grant.InitializeMission || len(grant.NativeSocket) > 4096 || !filepath.IsAbs(grant.NativeSocket))) ||
@@ -123,8 +125,8 @@ func (s *Store) IssueCoordinatorReviewerInterruptGrant(grant CoordinatorGrant, e
 }
 
 func (s *Store) IssueCoordinatorWritableWorkerGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
-	if !validWritableRuntimeGrant(grant) || grant.CodexExecutable == "" {
-		return CoordinatorGrant{}, errors.New("writable worker delegation requires an initialized mission, a private socket and profile, native dispatch and a concurrency ceiling of one")
+	if !validWritableRuntimeGrant(grant) || grant.CodexExecutable == "" || (grant.WorkspaceWriters && !validWorkspaceWriterGrant(grant)) {
+		return CoordinatorGrant{}, errors.New("writable worker delegation requires an initialized mission, a private socket and profile, and either a single-writer ceiling or a managed workspace policy")
 	}
 	return s.issueCoordinatorGrant(grant, expectedVersion)
 }
@@ -138,8 +140,13 @@ func (s *Store) IssueCoordinatorWriterRecoveryGrant(projectID, missionID, sessio
 }
 
 func validWritableRuntimeGrant(grant CoordinatorGrant) bool {
-	return !grant.InitializeMission && grant.NativeSocket != "" && grant.MaxConcurrency == 1 &&
+	return !grant.InitializeMission && grant.NativeSocket != "" && (grant.MaxConcurrency == 1 || validWorkspaceWriterGrant(grant)) &&
 		len(grant.WritableCodexProfile) <= 4096 && filepath.IsAbs(grant.WritableCodexProfile)
+}
+
+func validWorkspaceWriterGrant(grant CoordinatorGrant) bool {
+	return grant.WorkspaceWriters && grant.WritableCodexProfile != "" && grant.CodexExecutable != "" &&
+		filepath.IsAbs(grant.ArtifactGitExecutable) && !grant.AllowWriterInterrupt
 }
 
 func (g CoordinatorGrant) WriterArchiveRecoveryOnly() bool {

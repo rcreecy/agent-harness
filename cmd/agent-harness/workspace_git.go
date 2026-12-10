@@ -16,8 +16,26 @@ import (
 	"strconv"
 	"strings"
 
+	"agent-harness/internal/activation"
 	"agent-harness/internal/store"
 )
+
+func checkWorktreeProvisioningSource(m activation.Manifest, git string, w store.Workspace) error {
+	if !safeWorkspaceParent(m, filepath.Dir(w.Directory)) || w.ID != filepath.Base(w.Directory) {
+		return errors.New("writer worktree is outside the managed directory boundary")
+	}
+	for _, name := range []string{".codex", ".mcp.json"} {
+		if _, err := os.Lstat(filepath.Join(w.Directory, name)); !errors.Is(err, os.ErrNotExist) {
+			return errors.New("managed writer workspace contains unverified local Codex configuration")
+		}
+	}
+	g := committedArtifactGit{executable: git, root: m.ProjectRoot}
+	state, err := inspectWorkspaceCleanup(g, w)
+	if err != nil || state != "ELIGIBLE" {
+		return errors.New("writer provisioning requires a verified pristine managed worktree")
+	}
+	return nil
+}
 
 type workspaceRegistration struct {
 	Head, Lock string

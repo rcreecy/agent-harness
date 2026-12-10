@@ -197,6 +197,14 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string"}, "request_id"),
 		})
 	}
+	if s.Coordinator.WorkspaceWriters && s.ProvisionWorkspaceWriter != nil {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_provision_workspace_writer",
+			"description": "Provision a paused native implementation worker for one exact ready task and managed detached worktree. Use the same request ID after a lost reply.",
+			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "workspace_id": "string", "task_id": "string", "expected_version": "integer"},
+				"request_id", "workspace_id", "task_id", "expected_version"),
+		})
+	}
 	return available
 }
 
@@ -231,6 +239,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"mission_dispatch_paused":              available && mission.State == core.MissionPaused,
 			"reviewer_provisioning_delegated":      available && mission.MutationsAvailable && grant.NativeSocket != "" && s.ProvisionReviewer != nil,
 			"writable_worker_delegated":            available && mission.MutationsAvailable && grant.WritableCodexProfile != "" && grant.CodexExecutable != "" && s.ProvisionImplementation != nil,
+			"workspace_writer_delegated":           available && mission.MutationsAvailable && grant.WorkspaceWriters && s.ProvisionWorkspaceWriter != nil,
 			"worker_status_available":              available && grant.NativeSocket != "" && s.InspectWorker != nil,
 			"reviewer_retirement_delegated":        available && grant.NativeSocket != "" && s.RetireReviewer != nil,
 			"unused_writer_retirement_delegated":   available && grant.WritableCodexProfile != "" && grant.CodexExecutable != "" && s.RetireUnusedWriter != nil,
@@ -599,6 +608,24 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, errors.New("mission pause and resume require the current mission version and paused state")
 		}
 		outcome, err := s.Store.CoordinatorSetMissionPaused(grant, args.ExpectedVersion, *args.Paused)
+		if err != nil {
+			return nil, err
+		}
+		result = outcome
+	case "coordinator_provision_workspace_writer":
+		if !grant.WorkspaceWriters || s.ProvisionWorkspaceWriter == nil {
+			return nil, errors.New("workspace writer provisioning is unavailable on this coordinator connection")
+		}
+		var args struct {
+			RequestID   string `json:"request_id"`
+			WorkspaceID string `json:"workspace_id"`
+			TaskID      string `json:"task_id"`
+			Version     int    `json:"expected_version"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.RequestID == "" || args.WorkspaceID == "" || args.TaskID == "" || args.Version < 1 {
+			return nil, errors.New("workspace writer provisioning requires request, workspace, task and current task version")
+		}
+		outcome, err := s.ProvisionWorkspaceWriter(args.RequestID, args.WorkspaceID, args.TaskID, args.Version)
 		if err != nil {
 			return nil, err
 		}

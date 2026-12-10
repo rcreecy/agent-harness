@@ -241,6 +241,9 @@ func recordTaskBlockerTransition(tx *sql.Tx, projectID, taskID string, task bloc
 	if rows, err := updated.RowsAffected(); err != nil || rows != 1 {
 		return nil, core.ErrStaleVersion
 	}
+	if err := carryUnassignedWorkspaceTaskVersion(tx, taskID, task.version); err != nil {
+		return nil, err
+	}
 	result := map[string]any{"project_id": projectID, "mission_id": task.missionID, "task_id": taskID,
 		"previous_state": task.state, "state": next, "version": task.version + 1, "generation": task.generation,
 		"blocker": blocker, "actor": "operator"}

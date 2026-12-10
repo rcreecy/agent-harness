@@ -31,3 +31,14 @@ Git worktrees share objects, most refs and configuration. Treat checkout content
 ### NC-53 — Installed MXC linked-worktree probe
 
 `python scripts/probe-native-control.py --verify-linked-worktrees --sandbox-backend mxc` ran against installed Windows Codex 0.174.0-alpha.17, with two detached Git worktrees and an anonymous private profile. The runtime reported ready and retained a paused Goal. An inert write succeeded in the selected worker’s directory through both App Server and the sandbox CLI. Attempts to write to its peer, the primary checkout, shared Git metadata, refs and objects, the selected worker’s Git administrative directory, Harness state and the temporary parent were denied. Git staging exited 128 at the index lock and the existing linked index was byte-identical afterward. No model turn ran, no approval was answered, and the probe exited 0 and removed its disposable root. This covers selected command execution destinations for one native worker. Actual concurrent productive model writes, profile isolation and repository configuration trust still require proof. [Native trace](../../lab/codex-native-validation-20261209/linked-worktrees-mxc-final.json)
+
+### NC-54 — Two native worktree bindings and queue receipts
+
+Windows Codex 0.174.0-alpha.17 ran `go test ./internal/activation -run '^TestProductiveHarnessTask$' -count=1 -v` with anonymous preflight and `AGENT_HARNESS_PRODUCTIVE_MCP_RECOVERY=workspace-writers`. The starting source was `8cd95d0` with the workspace routing changes. Build SHA-256 was `78655356a22a110cb3e77e368a2746915d56c59fcdc541090b3c17ea8026517a`. The empty private profile received the exact two-tool worker declaration before its App Server launched. Activation and canaries were fixtures. The isolated native coordinator MCP provisioned two paused persistent MXC writers, recovered their original provisioning requests, changed the first task's priority, and preserved its original replay identity. Dispatch checked exact worktree metadata, sandbox and handoff tool catalog before each native queue effect.
+
+| Worker | Worktree | Queue acknowledgement |
+|---|---|---|
+| `01a25daf-c919-7312-9031-7906c5b2c619` | `2f28f5a5-8298-4401-bf87-ee35b8f79a4f` | `01a25daf-d551-7bd2-8e72-01d1df4d9f62` |
+| `01a25daf-d0d9-7f41-8740-f75d0277e52e` | `842770bc-5a7c-4f40-a695-cd8cc5e1ff43` | `01a25daf-d6dd-79c3-a15e-9efe036c40b8` |
+
+The wrong writer could not claim the peer task, and retirement was denied while the writer obligation remained. The probe exited 0 in 7.22 seconds and removed the owned lab. It used no signed-in inference or native approvals. Queues remain unconfirmed deliveries. A separate SQLite test confirmed an unknown provision blocks just its task/worktree, while an independent peer remains eligible. It also refused primary checkout allocation and stale dispatch after grant rotation. [Trace](../../lab/codex-native-validation-20261209/workspace-writers-native-final.log)

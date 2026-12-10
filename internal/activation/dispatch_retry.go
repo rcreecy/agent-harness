@@ -5,8 +5,6 @@ import (
 	"errors"
 	"path/filepath"
 
-	"agent-harness/internal/core"
-	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/nativequeue"
 	"agent-harness/internal/store"
 )
@@ -40,16 +38,7 @@ func RetryDelegatedDirective(m Manifest, grant store.CoordinatorGrant, outboxID,
 		if target.Replayed {
 			return nil
 		}
-		role, err := db.SessionRole(grant.ProjectID, target.Assignment.SessionID)
-		if err != nil {
-			return err
-		}
-		var observation nativecontrol.Inspection
-		if role == core.RoleImplementation && grant.WritableCodexProfile != "" {
-			observation, err = inspectWritableDispatchTarget(context.Background(), m, grant, target.Assignment.SessionID)
-		} else {
-			observation, err = nativecontrol.Inspect(context.Background(), grant.NativeSocket, m.ProjectRoot, target.Assignment.SessionID)
-		}
+		observation, err := inspectDelegatedDispatchTarget(context.Background(), db, m, grant, target.Assignment.SessionID)
 		if err != nil {
 			return err
 		}
