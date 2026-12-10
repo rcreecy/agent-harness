@@ -119,13 +119,20 @@ to four outstanding coordinator-prepared worktrees.
 Use `coordinator_teams` to recover team instances and current stage tasks.
 `coordinator_team_publish` publishes a workflow revision. Use expected version
 zero for its first revision and the current version for a later revision.
+`coordinator_team_publish_reference` publishes version 1 of
+`software-development` or `technical-writing` under a project-local name.
+The development reference takes an independently pinned artifact path and
+digest. The writing reference uses the independent review gate for draft,
+editorial report and revision. Publish a custom workflow with
+`coordinator_team_publish` if the project needs different stages.
 `coordinator_team_instantiate` takes an exact definition revision, one bounded
 objective, a stable request ID, an optional workstream and optional prerequisites
 from the same mission. A repeated request returns the same team and its current
 stage states. Use `coordinator_team_definition` to read the pinned definition.
 Stage roles use the current implementation and reviewer routes. A TEST stage
 requires a cooperative acceptance route. Use `INDEPENDENT_REVIEW` for an
-implementation task that requires an operator-attested independent review.
+stage that requires operator-attested independent review. Each approval needs
+an enrolled reviewer distinct from the stage's assignee.
 Use `coordinator_team_set_state` with the instance's `lifecycle_version`
 to set `PAUSED` or `ACTIVE`. Pausing fences new assignments and native
 launches for that team. Current assignments can finish and hand off. A team
@@ -181,6 +188,9 @@ requires intervention and what evidence would resolve the gap.
 ```
 
 ## Example requests
+
+- “Create a development team for this feature using the approved artifact path and SHA-256. Start a writing team when the implementation is accepted, and keep independent verification moving.” The coordinator instantiates the writing team with the development `implement` task as its prerequisite. Use the development `validate` task instead when documentation must wait for verification as well.
+- “Show me the draft, editorial and revision stages and tell me which independent review is holding the next stage.” The coordinator reads the pinned definitions and stage tasks and reports the outstanding attestation. [Review procedure](OPERATIONS.md#approve-an-independent-review)
 
 - “Where does the project stand? Show the objective, each task state, and anything waiting on a prerequisite.”
 - “Initialize this mission to verify the isolated build and produce a reproducible test report.”

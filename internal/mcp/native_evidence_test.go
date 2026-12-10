@@ -31,6 +31,13 @@ func TestNativeHandoffToolKeepsEvidenceAtClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	worker := &Server{Store: db, Project: project}
+	statusArgs := map[string]any{"project_id": project, "task_id": task.ID, "assignment_id": a.ID,
+		"generation": strconv.Itoa(a.Generation), "session_id": session, "outbox_id": outbox}
+	status, err := callCoordinatorTaskFixture(t, worker, "task_delivery_status", statusArgs)
+	context, _ := status["task_context"].(map[string]any)
+	if err != nil || status["queued_message_id"] != queue || context["required_gate"] != "TEST" || context["objective"] != "Verify fixture" {
+		t.Fatalf("worker delivery context = %+v, %v", status, err)
+	}
 	args := map[string]any{"project_id": project, "task_id": task.ID, "assignment_id": a.ID,
 		"generation": strconv.Itoa(a.Generation), "session_id": session, "outbox_id": outbox,
 		"queued_message_id": queue, "receipt_digest": "sha256:receipt", "payload": `{"fixture":"done"}`,

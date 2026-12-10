@@ -13,16 +13,34 @@ import (
 // DirectiveStatus reads the delivery record for a current assignment. A queued
 // message ID is a receipt input, not proof that execution or acceptance passed.
 func (s *Store) DirectiveStatus(projectID string, a core.Assignment, outboxID string) (map[string]string, error) {
-	return s.directiveStatus(projectID, a, outboxID, true)
+	return s.directiveStatus(projectID, a, outboxID, true, nil)
 }
 
 // HistoricalDirectiveStatus supplies exact readback after an assignment has
 // been released. It is used by the operator-scoped canary lifecycle.
 func (s *Store) HistoricalDirectiveStatus(projectID string, a core.Assignment, outboxID string) (map[string]string, error) {
-	return s.directiveStatus(projectID, a, outboxID, false)
+	return s.directiveStatus(projectID, a, outboxID, false, nil)
 }
 
-func (s *Store) directiveStatus(projectID string, a core.Assignment, outboxID string, requireLive bool) (map[string]string, error) {
+// DirectiveStatusForWorker reads delivery and task context under the same
+// exact binding so a replacement or stale outbox cannot disclose the context.
+func (s *Store) DirectiveStatusForWorker(projectID string, a core.Assignment, outboxID string) (map[string]any, error) {
+	var task DirectiveTaskContext
+	delivery, err := s.directiveStatus(projectID, a, outboxID, true, &task)
+	if err != nil {
+		return nil, err
+	}
+	result := make(map[string]any, len(delivery)+1)
+	for field, value := range delivery {
+		result[field] = value
+	}
+	if task.RequiredGate != "" {
+		result["task_context"] = task
+	}
+	return result, nil
+}
+
+func (s *Store) directiveStatus(projectID string, a core.Assignment, outboxID string, requireLive bool, task *DirectiveTaskContext) (map[string]string, error) {
 	if err := validateBoundedIdentifier("outbox", outboxID); err != nil {
 		return nil, err
 	}
@@ -60,6 +78,16 @@ func (s *Store) directiveStatus(projectID string, a core.Assignment, outboxID st
 	if (state == "SUBMITTED_UNKNOWN" || state == "DELIVERED_UNKNOWN" || state == "DELIVERED") &&
 		validateBoundedIdentifier("queued message", directive.QueuedMessageID) == nil {
 		result["queued_message_id"] = directive.QueuedMessageID
+	}
+	if task != nil {
+		context, contextErr := readDirectiveTaskContext(tx, a.TaskID)
+		if contextErr != nil || context.RequiredGate == "" || (context.RequiredGate == CommittedArtifactGate && context.Artifact == nil) {
+			// Keep a valid receipt reachable even when old task metadata is
+			// unusable. No malformed or partial context is sent to the model.
+			result["task_context_status"] = "UNAVAILABLE"
+		} else {
+			*task = context
+		}
 	}
 	return result, nil
 }

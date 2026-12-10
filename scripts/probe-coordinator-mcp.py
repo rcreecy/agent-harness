@@ -21,6 +21,7 @@ DELEGATED = {
     "coordinator_integration_candidates",
     "coordinator_workspace_history",
     "coordinator_teams", "coordinator_team_definition", "coordinator_team_publish", "coordinator_team_instantiate",
+    "coordinator_team_publish_reference",
     "coordinator_team_set_state",
 }
 READ_TOOLS = {"project_status", "status_get", "task_get", "knowledge_query"}
@@ -314,27 +315,23 @@ def run_probe(root, source, report, pending, amend, verify_artifact, team_artifa
                 )
             if verify_artifact:
                 if team_artifact:
-                    definition = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_publish", {
-                        "name": "development", "expected_version": 0, "stages": [{
-                            "id": "build", "objective": "Prepare the pinned fixture", "role": "implementation",
-                            "gate": "COMMITTED_ARTIFACT", "artifact": {"path": artifact_path, "expected_sha256": artifact["sha256"]},
-                        }],
+                    definition = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_publish_reference", {
+                        "name": "development", "expected_version": 0, "reference": "software-development", "reference_version": 1,
+                        "artifact": {"path": artifact_path, "expected_sha256": artifact["sha256"]},
                     })
                     team = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_instantiate", {
                         "name": "build", "request_id": "build", "definition_name": definition["name"], "definition_version": definition["version"],
                         "objective": "Verify the expected feature bytes",
                     })
                     artifact["task_id"] = team["stages"][0]["task_id"]
-                    writing = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_publish", {
-                        "name": "writing", "expected_version": 0, "stages": [{
-                            "id": "draft", "objective": "Document the accepted feature", "role": "implementation", "gate": "TEST",
-                        }],
+                    writing = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_publish_reference", {
+                        "name": "writing", "expected_version": 0, "reference": "technical-writing", "reference_version": 1,
                     })
                     consumer = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_instantiate", {
                         "name": "write", "request_id": "write", "definition_name": writing["name"], "definition_version": writing["version"],
                         "objective": "Document the result", "prerequisites": [artifact["task_id"]],
                     })
-                    if consumer["stages"][0]["state"] != "PENDING":
+                    if any(stage["state"] != "PENDING" for stage in consumer["stages"]):
                         raise RuntimeError("consumer ran before its artifact gate")
                 visible_hold = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_task_block", {
                     "task_id": artifact["task_id"], "expected_version": 1, "cause": "DEPENDENCY",
@@ -394,10 +391,16 @@ def run_probe(root, source, report, pending, amend, verify_artifact, team_artifa
                 if team_artifact:
                     inventory = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_teams")
                     writer = next(item for item in inventory["teams"] if item["team_id"] == consumer["team_id"])
+                    engineer = next(item for item in inventory["teams"] if item["team_id"] == team["team_id"])
+                    writing_states = {stage["stage_id"]: stage["state"] for stage in writer["stages"]}
+                    development_states = {stage["stage_id"]: stage["state"] for stage in engineer["stages"]}
                     report["team_artifact"] = {
                         "producer_task_id": artifact["task_id"], "consumer_task_id": writer["stages"][0]["task_id"],
                         "consumer_state": writer["stages"][0]["state"],
-                        "confirmed": context["team_artifact_admission_delegated"] and writer["stages"][0]["state"] == "READY",
+                        "writing_states": writing_states, "development_states": development_states,
+                        "confirmed": (context["team_artifact_admission_delegated"]
+                                      and writing_states == {"draft": "READY", "edit": "PENDING", "revise": "PENDING"}
+                                      and development_states == {"implement": "ACCEPTED", "validate": "READY"}),
                     }
             report["turn_started"] = any(event["method"] == "turn/started" for event in client.events)
         finally:

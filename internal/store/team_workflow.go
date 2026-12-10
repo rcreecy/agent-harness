@@ -59,8 +59,8 @@ func (stage TeamStage) validateGate() error {
 		}
 		return committedArtifactPolicy(*stage.Artifact).validate()
 	case "TEST", IndependentReviewGate:
-		if stage.Artifact != nil || (stage.Gate == IndependentReviewGate && stage.Role != core.RoleImplementation) {
-			return errors.New("artifact policy requires COMMITTED_ARTIFACT; INDEPENDENT_REVIEW requires an implementation stage")
+		if stage.Artifact != nil {
+			return errors.New("artifact policy requires COMMITTED_ARTIFACT")
 		}
 		return nil
 	default:

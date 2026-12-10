@@ -1390,11 +1390,19 @@ func checkNativeArtifactContinuation(t *testing.T, ctx context.Context, socket, 
 		"project_id": grant.ProjectID, "task_id": next.ID, "assignment_id": b.ID, "session_id": reviewer.NativeSessionID,
 		"generation": fmt.Sprint(status["generation"]), "outbox_id": nextOutbox,
 	}
-	var receipt map[string]string
+	var receipt struct {
+		State   string                     `json:"state"`
+		QueueID string                     `json:"queued_message_id"`
+		Context store.DirectiveTaskContext `json:"task_context"`
+	}
 	if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", workerArgs, &receipt); err != nil ||
-		receipt["state"] != "SUBMITTED_UNKNOWN" || receipt["queued_message_id"] != queue {
+		receipt.State != "SUBMITTED_UNKNOWN" || receipt.QueueID != queue || receipt.Context.RequiredGate != store.CommittedArtifactGate ||
+		receipt.Context.Artifact == nil || receipt.Context.Artifact.ExpectedSHA256 != digest || len(receipt.Context.Prerequisites) != 1 ||
+		receipt.Context.Prerequisites[0].TaskID != first.ID || receipt.Context.Prerequisites[0].Acceptance == nil ||
+		receipt.Context.Prerequisites[0].Acceptance.EvidenceID != id || receipt.Context.Prerequisites[0].Acceptance.Revision != revision {
 		t.Fatalf("exact worker queue was not discoverable: %+v, %v", receipt, err)
 	}
+	t.Logf("native worker rediscovered exact %s policy and accepted prerequisite %s at %s", receipt.Context.RequiredGate, first.ID, revision)
 	workerArgs["queued_message_id"], workerArgs["receipt_digest"] = queue, "sha256:fixture-receipt"
 	workerArgs["payload"], workerArgs["kind"], workerArgs["outcome"], workerArgs["digest"] = "fixture handoff", "TEST", "PASS", "sha256:fixture-claim"
 	var combined map[string]string

@@ -1,0 +1,46 @@
+package store
+
+import (
+	"errors"
+
+	"agent-harness/internal/core"
+)
+
+// CoordinatorPublishReferenceTeam expands an explicit reference version into
+// an ordinary durable workflow definition. The existing admission and
+// acceptance rules continue to govern every stage.
+func (s *Store) CoordinatorPublishReferenceTeam(grant CoordinatorGrant, name string, expectedVersion int,
+	reference string, referenceVersion int, artifact *TeamStageArtifact,
+) (TeamDefinition, error) {
+	if referenceVersion != 1 {
+		return TeamDefinition{}, errors.New("reference workflow version must be 1")
+	}
+	var stages []TeamStage
+	switch reference {
+	case "software-development":
+		if artifact == nil {
+			return TeamDefinition{}, errors.New("software development requires a pinned implementation artifact path and SHA-256")
+		}
+		stages = []TeamStage{
+			{ID: "implement", Role: core.RoleImplementation, Gate: CommittedArtifactGate, Artifact: artifact,
+				Objective: "Implement the bounded change and hand off the pinned artifact. Use COMMITTED_ARTIFACT as the evidence kind. The pinned Git observation and any authorized integration are handled separately."},
+			{ID: "validate", Role: core.RoleReviewer, Gate: IndependentReviewGate, Prerequisites: []string{"implement"},
+				Objective: "Independently inspect the accepted change and record the exact tested revision, verification results and findings. Use INDEPENDENT_REVIEW as the evidence kind. Submit the report for operator-attested acceptance."},
+		}
+	case "technical-writing":
+		if artifact != nil {
+			return TeamDefinition{}, errors.New("technical writing uses independently reviewed draft and revision artifacts")
+		}
+		stages = []TeamStage{
+			{ID: "draft", Role: core.RoleImplementation, Gate: IndependentReviewGate,
+				Objective: "Gather sources from any accepted prerequisites and draft the document. Use INDEPENDENT_REVIEW as the evidence kind. Hand off the draft and source references for operator-attested technical validation."},
+			{ID: "edit", Role: core.RoleReviewer, Gate: IndependentReviewGate, Prerequisites: []string{"draft"},
+				Objective: "Review the validated draft against its sources and audience needs. Use INDEPENDENT_REVIEW as the evidence kind. Hand off a prioritized editorial report and cite the exact draft revision."},
+			{ID: "revise", Role: core.RoleImplementation, Gate: IndependentReviewGate, Prerequisites: []string{"draft", "edit"},
+				Objective: "Revise the draft using the accepted editorial report. Use INDEPENDENT_REVIEW as the evidence kind. Hand off the revised document and the disposition of each finding for independent final acceptance."},
+		}
+	default:
+		return TeamDefinition{}, errors.New("unknown team reference; choose software-development or technical-writing")
+	}
+	return s.CoordinatorPublishTeamDefinition(grant, name, expectedVersion, stages)
+}

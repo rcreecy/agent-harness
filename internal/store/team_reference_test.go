@@ -1,0 +1,181 @@
+package store
+
+import (
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"agent-harness/internal/core"
+)
+
+func TestReferenceTeamsReleaseWritingAndRequireIndependentEditorialAcceptance(t *testing.T) {
+	s, planning, _ := sessionAuthorityFixture(t)
+	project := planning.ProjectID
+	artifact := &TeamStageArtifact{Path: "feature.txt", ExpectedSHA256: strings.Repeat("a", 64)}
+	if _, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 2, artifact); err == nil {
+		t.Fatal("unknown reference version was published")
+	}
+	if _, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 1, nil); err == nil {
+		t.Fatal("development was published without its exact artifact policy")
+	}
+	dev, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 1, artifact)
+	if err != nil || dev.Version != 1 {
+		t.Fatalf("development definition: %+v, %v", dev, err)
+	}
+	if replay, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 1, artifact); err != nil || replay.Version != dev.Version {
+		t.Fatalf("reference replay changed: %+v, %v", replay, err)
+	}
+	input := TeamInstanceInput{Name: "feature", DefinitionName: dev.Name, DefinitionVersion: dev.Version, Objective: "Deliver the feature"}
+	if _, err := s.CoordinatorInstantiateTeam(planning, "feature", input); err == nil || !strings.Contains(err.Error(), "does not delegate team artifact admission") {
+		t.Fatalf("reference bypassed delegated artifact authority: %v", err)
+	}
+	grant, err := s.IssueCoordinatorTeamArtifactGrant(project, planning.MissionID, planning.SessionID, planning.Version, 2, "", "", artifactExecutableFixture(t), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engineering, err := s.CoordinatorInstantiateTeam(grant, "feature", input)
+	if err != nil || len(engineering.Stages) != 2 || engineering.Stages[0].StageID != "implement" || engineering.Stages[1].State != core.Pending {
+		t.Fatalf("engineering instance: %+v, %v", engineering, err)
+	}
+	if _, err := s.CoordinatorPublishReferenceTeam(planning, "writing", 0, "technical-writing", 1, nil); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("displaced grant published a reference: %v", err)
+	}
+	writing, err := s.CoordinatorPublishReferenceTeam(grant, "writing", 0, "technical-writing", 1, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	consumer, err := s.CoordinatorInstantiateTeam(grant, "document", TeamInstanceInput{Name: "document", DefinitionName: writing.Name,
+		DefinitionVersion: writing.Version, Objective: "Document the accepted feature", Prerequisites: []string{engineering.Stages[0].TaskID}})
+	if err != nil || len(consumer.Stages) != 3 {
+		t.Fatalf("writing instance: %+v, %v", consumer, err)
+	}
+	for _, stage := range consumer.Stages {
+		if stage.State != core.Pending {
+			t.Fatalf("writing ignored its development prerequisite: %+v", stage)
+		}
+	}
+	for session, role := range map[string]string{"implementer": core.RoleImplementation, "editor": core.RoleReviewer, "auditor": core.RoleReviewer} {
+		if err := s.EnrollSessionForProjectRole(session, project, role); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claim := func(stage TeamStageTask, session string) (core.Assignment, DirectiveTaskContext) {
+		t.Helper()
+		status, err := s.StatusForProject(stage.TaskID, project)
+		if err != nil || status["state"] != core.Ready {
+			t.Fatalf("stage %s is not ready: %+v, %v", stage.StageID, status, err)
+		}
+		a, outbox, _, err := s.ClaimAndQueueTaskDirective(stage.TaskID, session, project, status["version"].(int), "reference-"+stage.TaskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		queue := "fixture-" + outbox
+		if err := s.SetOutboxSubmittedUnknown(outbox, queue); err != nil {
+			t.Fatal(err)
+		}
+		worker, err := s.DirectiveStatusForWorker(project, a, outbox)
+		if err != nil || worker["queued_message_id"] != queue {
+			t.Fatalf("bounded directive context was unavailable: %+v, %v", worker, err)
+		}
+		foreign := a
+		foreign.Generation++
+		if _, err := s.DirectiveStatusForWorker(project, foreign, outbox); err == nil {
+			t.Fatal("stale assignment generation received the task context")
+		}
+		if _, err := s.DirectiveStatusForWorker("foreign-project", a, outbox); err == nil {
+			t.Fatal("foreign project received the task context")
+		}
+		if _, err := s.AcknowledgeDirectiveDelivery(project, a.TaskID, a.ID, a.Generation, a.SessionID, outbox, queue, "sha256:fixture", "ack-"+outbox); err != nil {
+			t.Fatal(err)
+		}
+		return a, worker["task_context"].(DirectiveTaskContext)
+	}
+	development, directive := claim(engineering.Stages[0], "implementer")
+	if directive.RequiredGate != CommittedArtifactGate || directive.Artifact == nil || directive.Artifact.Path != artifact.Path ||
+		directive.Artifact.ExpectedSHA256 != artifact.ExpectedSHA256 {
+		t.Fatalf("implementation did not receive its exact artifact policy: %+v", directive)
+	}
+	if _, err := s.CheckpointForSession(project, development, "fixture implementation handoff"); err != nil {
+		t.Fatal(err)
+	}
+	target, err := s.CoordinatorCommittedArtifactTarget(grant, development.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	revision := strings.Repeat("b", 40)
+	observation := CommittedArtifactObservation{Revision: revision, Path: artifact.Path, SHA256: artifact.ExpectedSHA256, Size: 12}
+	if _, err := s.CoordinatorAcceptCommittedArtifact(grant, target, observation, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	// The verification stage can run while the writing lane starts the draft.
+	verification, _ := claim(engineering.Stages[1], "auditor")
+	draft, directive := claim(consumer.Stages[0], "implementer")
+	if directive.RequiredGate != IndependentReviewGate || len(directive.Prerequisites) != 1 || directive.Prerequisites[0].Artifact == nil ||
+		directive.Prerequisites[0].Artifact.Path != artifact.Path || directive.Prerequisites[0].Acceptance.Revision != revision {
+		t.Fatalf("writing did not receive the accepted implementation: %+v", directive)
+	}
+	proofRoot := t.TempDir()
+	approve := func(assignment core.Assignment, reviewer string) {
+		t.Helper()
+		if _, err := s.CheckpointForSession(project, assignment, "fixture reviewed-stage handoff"); err != nil {
+			t.Fatal(err)
+		}
+		content := []byte("independent fixture evidence for " + assignment.TaskID)
+		digest := fmt.Sprintf("%x", sha256.Sum256(content))
+		evidence, assurance, err := s.SubmitWorkerEvidence(project, assignment, IndependentReviewGate, "CLAIM", "PASS", "sha256:"+digest)
+		if err != nil || assurance != "CLAIM" {
+			t.Fatalf("worker claim: %s, %v", assurance, err)
+		}
+		if err := s.AcceptForSession(project, assignment, evidence); err == nil {
+			t.Fatal("worker claim bypassed independent approval")
+		}
+		file := assignment.TaskID + ".txt"
+		if err := os.WriteFile(filepath.Join(proofRoot, file), content, 0600); err != nil {
+			t.Fatal(err)
+		}
+		registered, err := s.RegisterReviewedArtifact(project, assignment.TaskID, proofRoot, file, digest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		status, err := s.StatusForProject(assignment.TaskID, project)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proof := ReviewAttestation{Revision: revision, ArtifactID: registered["artifact_id"].(string), ReviewerSessionID: assignment.SessionID, Explanation: "fixture independent validation"}
+		if err := s.AcceptReviewed(project, assignment.TaskID, status["version"].(int), evidence, digest, proof, func() error { return nil }); err == nil {
+			t.Fatal("self-review can accept a reference stage")
+		}
+		proof.ReviewerSessionID = reviewer
+		if err := s.AcceptReviewed(project, assignment.TaskID, status["version"].(int), evidence, digest, proof, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	approve(draft, "editor")
+	edit, directive := claim(consumer.Stages[1], "editor")
+	if len(directive.Prerequisites) != 1 || directive.Prerequisites[0].Review == nil ||
+		directive.Prerequisites[0].Review.Path != draft.TaskID+".txt" || directive.Prerequisites[0].Acceptance.Assurance != OperatorAttestedAssurance {
+		t.Fatalf("editor did not receive the independently reviewed draft: %+v", directive)
+	}
+	approve(edit, "auditor")
+	revisionAssignment, directive := claim(consumer.Stages[2], "implementer")
+	received := make(map[string]string)
+	for _, prerequisite := range directive.Prerequisites {
+		if prerequisite.Review != nil {
+			received[prerequisite.TaskID] = prerequisite.Review.Path
+		}
+	}
+	if len(directive.Prerequisites) != 2 || received[draft.TaskID] != draft.TaskID+".txt" || received[edit.TaskID] != edit.TaskID+".txt" {
+		t.Fatalf("revision did not receive its draft and editorial report references: %+v", directive)
+	}
+	approve(revisionAssignment, "editor")
+	approve(verification, "editor")
+	for _, team := range []TeamInstance{engineering, consumer} {
+		if done, err := s.CoordinatorSetTeamState(grant, team.ID, team.Lifecycle.Version, teamRetired); err != nil || done.Lifecycle.State != teamRetired {
+			t.Fatalf("reference team did not reach accepted retirement: %+v, %v", done, err)
+		}
+	}
+}

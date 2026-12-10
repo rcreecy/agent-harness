@@ -228,12 +228,19 @@ func (s *Server) coordinatorTools() []interface{} {
 	publishTeamSchema["properties"].(map[string]interface{})["stages"] = map[string]interface{}{
 		"type": "array", "minItems": 1, "maxItems": 12, "items": teamStageSchema,
 	}
+	referenceTeamSchema := objectSchemaRequired(map[string]string{"name": "string", "expected_version": "integer", "reference": "string", "reference_version": "integer"},
+		"name", "expected_version", "reference", "reference_version")
+	referenceTeamSchema["properties"].(map[string]interface{})["artifact"] = teamStageSchema["properties"].(map[string]interface{})["artifact"]
 	instantiateTeamSchema := objectSchemaRequired(map[string]string{"request_id": "string", "name": "string", "definition_name": "string",
 		"definition_version": "integer", "objective": "string", "workstream_id": "string"}, "request_id", "name", "definition_name", "definition_version", "objective")
 	instantiateTeamSchema["properties"].(map[string]interface{})["prerequisites"] = map[string]interface{}{
 		"type": "array", "items": map[string]string{"type": "string"}, "maxItems": 16,
 	}
 	available = append(available,
+		map[string]interface{}{
+			"name": "coordinator_team_publish_reference", "description": "Publish the software-development or technical-writing reference workflow at reference_version 1 as a project-local definition. For software-development supply the approved implementation artifact path and exact SHA-256. Instantiate separately with the workstream and any accepted-feature prerequisites.",
+			"inputSchema": referenceTeamSchema,
+		},
 		map[string]interface{}{
 			"name": "coordinator_team_publish", "description": "Publish a versioned team workflow. Stages use implementation or reviewer routes with TEST, INDEPENDENT_REVIEW, or COMMITTED_ARTIFACT. COMMITTED_ARTIFACT requires a Git path and exact SHA-256. Expected version zero creates a definition.",
 			"inputSchema": publishTeamSchema,
@@ -493,6 +500,22 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, errors.New("team publication requires a name, expected version, and stages")
 		}
 		definition, err := s.Store.CoordinatorPublishTeamDefinition(grant, args.Name, *args.ExpectedVersion, args.Stages)
+		if err != nil {
+			return nil, err
+		}
+		result = definition
+	case "coordinator_team_publish_reference":
+		var args struct {
+			Name             string                   `json:"name"`
+			ExpectedVersion  *int                     `json:"expected_version"`
+			Reference        string                   `json:"reference"`
+			ReferenceVersion int                      `json:"reference_version"`
+			Artifact         *store.TeamStageArtifact `json:"artifact"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.ExpectedVersion == nil {
+			return nil, errors.New("reference workflow publication requires a name, reference, reference version and expected definition version")
+		}
+		definition, err := s.Store.CoordinatorPublishReferenceTeam(grant, args.Name, *args.ExpectedVersion, args.Reference, args.ReferenceVersion, args.Artifact)
 		if err != nil {
 			return nil, err
 		}
