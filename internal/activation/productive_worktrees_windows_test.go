@@ -376,8 +376,22 @@ func checkProductiveCoordinatorReplacement(t *testing.T, ctx context.Context, ha
 	refuse("coordinator_task_admit", map[string]string{
 		"request_id": "displaced-task", "objective": "This task must be refused", "required_gate": "TEST", "role": core.RoleImplementation,
 	})
+	current, err = BindCoordinator(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Enrollment invalidates activation. Restore only the disposable lab's
+	// fixture prerequisites before issuing the replacement managed grant.
+	current.Manifest.DispatchMode = "ACTIVE"
+	current.Manifest.CanaryVerified, current.Manifest.TaskCanaryVerified = true, true
+	current.Manifest.NativeDelivery, current.Manifest.Scheduler = "PASS", "PASS"
+	if err := writeManifest(filepath.Join(current.Manifest.StateRoot, "manifest.json"), current.Manifest); err != nil {
+		t.Fatal(err)
+	}
 	command := exec.CommandContext(ctx, harness, "coordinator", "enable", "--project-root", root, "--mission", original.MissionID,
-		"--expected-version", fmt.Sprint(original.Version+1), "--max-concurrency", fmt.Sprint(original.MaxConcurrency), "--confirm")
+		"--expected-version", fmt.Sprint(original.Version+1), "--max-concurrency", fmt.Sprint(original.MaxConcurrency),
+		"--worker-socket", original.NativeSocket, "--dispatch-codex", original.CodexExecutable, "--artifact-git", original.ArtifactGitExecutable,
+		"--writable-worker-profile", original.WritableCodexProfile, "--workspace-writers", "--confirm")
 	var issued struct {
 		Grant     store.CoordinatorGrant
 		Workspace string `json:"coordinator_workspace"`
@@ -414,6 +428,10 @@ func checkProductiveCoordinatorReplacement(t *testing.T, ctx context.Context, ha
 	for _, w := range view.Workspaces {
 		workspaces[w.ID] = true
 	}
+	var inventory NativeAssignmentInventory
+	if err := callProductiveCoordinator(ctx, fresh, "coordinator_native_assignments", map[string]any{}, &inventory); err != nil || inventory.Truncated || len(inventory.Assignments) != len(assignments) {
+		t.Fatalf("replacement could not observe prior native assignments: %+v, %v", inventory, err)
+	}
 	for _, active := range assignments {
 		matches := 0
 		for _, readback := range view.Assignments {
@@ -426,6 +444,18 @@ func checkProductiveCoordinatorReplacement(t *testing.T, ctx context.Context, ha
 		if matches != 1 || !workspaces[active.Workspace.ID] {
 			t.Fatalf("replacement missed assignment %s or workspace %s", active.Assignment.ID, active.Workspace.ID)
 		}
+		matches = 0
+		for _, readback := range inventory.Assignments {
+			if readback.AssignmentID == active.Assignment.ID && readback.Generation == active.Assignment.Generation && !readback.CurrentGrant &&
+				readback.NativeSessionID == active.Assignment.SessionID && readback.TurnID == active.Turn &&
+				readback.Execution == "WAITING_ON_APPROVAL" && readback.NativeInteraction == "NATIVE_CLIENT_REQUIRED" &&
+				readback.DeliveryState == "SUBMITTED_UNKNOWN" {
+				matches++
+			}
+		}
+		if matches != 1 {
+			t.Fatalf("replacement missed exact prior-grant approval wait for %s: %+v", active.Assignment.ID, inventory)
+		}
 		if receipt, err := db.HistoricalDirectiveStatus(original.ProjectID, active.Assignment, active.Outbox); err != nil ||
 			receipt["queued_message_id"] != active.Queue || receipt["state"] != "SUBMITTED_UNKNOWN" {
 			t.Fatalf("coordinator replacement altered an owned native directive: %+v, %v", receipt, err)
@@ -435,7 +465,7 @@ func checkProductiveCoordinatorReplacement(t *testing.T, ctx context.Context, ha
 			classifyNativeExecution(observed) != "WAITING_ON_APPROVAL" {
 			t.Fatalf("coordinator replacement altered active worker turn: %+v, %v", observed, err)
 		}
-		t.Logf("replacement recovered assignment %s worktree %s turn %s queue %s", active.Assignment.ID, active.Workspace.ID, active.Turn, active.Queue)
+		t.Logf("replacement MCP observed prior-grant approval wait for assignment %s worktree %s turn %s queue %s", active.Assignment.ID, active.Workspace.ID, active.Turn, active.Queue)
 	}
 	t.Logf("replacement native coordinator %s recovered mission %s with %d owned assignments; displaced %s was refused", native.ThreadID, original.MissionID, len(assignments), original.SessionID)
 }

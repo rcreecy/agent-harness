@@ -2,10 +2,72 @@ package store
 
 import (
 	"context"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"agent-harness/internal/core"
 )
+
+func TestPriorWriterObservationRequiresExactRuntimeRoute(t *testing.T) {
+	f, grant := makeDispatchBatchFixture(t)
+	db := f.db
+	_, task, err := db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "write the fixture", "TEST", core.RoleImplementation, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := db.ReserveWorktree(grant.ProjectID, grant.MissionID, "", "repo", "pool", strings.Repeat("a", 40), "prepare")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = db.TransitionWorkspace(w, "PROVISIONING", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = db.TransitionWorkspace(w, "READY", w.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker, err := db.ReserveWorkspaceWriter(grant, "writer", w.ID, task.ID, task.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const session = "ac0a93e2-7765-7062-85f5-969c8e486a4b"
+	if _, err := db.FinishNativeWorker(grant, worker.ID, NativeWorkerObserved, session); err != nil {
+		t.Fatal(err)
+	}
+	a, _, _, err := db.ClaimAndQueueDelegatedTaskDirective(grant, task.ID, session, task.Version, "dispatch")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ socket, profile, session string }{
+		{filepath.Join(t.TempDir(), "other.sock"), grant.WritableCodexProfile, ""},
+		{grant.NativeSocket, filepath.Join(t.TempDir(), "other-profile"), ""},
+		{grant.NativeSocket, grant.WritableCodexProfile, session},
+	} {
+		previous := grant
+		grant.Version++
+		grant.NativeSocket, grant.WritableCodexProfile = tc.socket, tc.profile
+		tx, err := db.db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeCoordinatorGrant(tx, grant, "COORDINATOR_GRANT_ISSUED", "fixture matching route"); err != nil {
+			_ = tx.Rollback()
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		items, more, err := db.CoordinatorNativeAssignmentInventory(context.Background(), grant)
+		if err != nil || more || len(items) != 1 || items[0].CurrentGrant || items[0].AssignmentID != a.ID || items[0].PriorWriterSession != tc.session {
+			t.Fatalf("prior workspace route: %+v, %v", items, err)
+		}
+		if _, _, err := db.CoordinatorNativeAssignmentInventory(context.Background(), previous); err == nil {
+			t.Fatal("displaced grant retained observation authority")
+		}
+	}
+}
 
 func TestNativeAssignmentInventorySeparatesCurrentAndDisplacedOwners(t *testing.T) {
 	f := newWorkerHoldFixture(t)

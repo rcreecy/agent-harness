@@ -7,18 +7,20 @@ import (
 )
 
 type NativeAssignmentInventoryItem struct {
-	TaskID          string `json:"task_id"`
-	WorkstreamID    string `json:"workstream_id,omitempty"`
-	AssignmentID    string `json:"assignment_id"`
-	Generation      int    `json:"generation"`
-	TaskState       string `json:"task_state"`
-	AssignmentState string `json:"assignment_state"`
-	DeliveryState   string `json:"delivery_state"`
-	ReservationID   string `json:"reservation_id"`
-	Role            string `json:"role"`
-	WorkspaceID     string `json:"workspace_id,omitempty"`
-	CurrentGrant    bool   `json:"current_grant"`
-	Enrollment      string `json:"enrollment"`
+	TaskID                string `json:"task_id"`
+	WorkstreamID          string `json:"workstream_id,omitempty"`
+	AssignmentID          string `json:"assignment_id"`
+	Generation            int    `json:"generation"`
+	TaskState             string `json:"task_state"`
+	AssignmentState       string `json:"assignment_state"`
+	DeliveryState         string `json:"delivery_state"`
+	ReservationID         string `json:"reservation_id"`
+	Role                  string `json:"role"`
+	WorkspaceID           string `json:"workspace_id,omitempty"`
+	CurrentGrant          bool   `json:"current_grant"`
+	Enrollment            string `json:"enrollment"`
+	PriorWriterSession    string `json:"-"`
+	PriorWorkspaceVersion int    `json:"-"`
 }
 
 // CoordinatorNativeAssignmentInventory returns recorded, generation-bound
@@ -39,13 +41,18 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		SELECT t.id,COALESCE(tw.workstream_id,''),a.id,a.generation,t.state,a.state,
 		CASE WHEN count(d.id)=1 THEN min(d.state) ELSE 'UNKNOWN' END,p.id,p.role,COALESCE(w.id,''),
 		p.grant_version=?3 AND p.coordinator_session_id=?4,
-		CASE WHEN s.status IN ('ENROLLED','PROVISIONAL','RETIRED') THEN s.status ELSE 'MISMATCH' END
+		CASE WHEN s.status IN ('ENROLLED','PROVISIONAL','RETIRED') THEN s.status ELSE 'MISMATCH' END,
+		CASE WHEN ?6 AND p.grant_version<?3 AND p.role='implementation' AND s.status='ENROLLED'
+			AND w.strategy='GIT_WORKTREE' AND w.state='READY' AND wr.socket_path=?7 AND wr.profile_path=?8
+			AND wr.provision_grant_version<=p.grant_version THEN p.native_session_id ELSE '' END,
+		COALESCE(w.version,0)
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
 		JOIN assignments a ON a.task_id=t.id AND a.generation=t.generation
 		JOIN native_worker_provisions p ON p.native_session_id=a.session_id AND p.project_id=m.project_id AND p.mission_id=m.id
 		LEFT JOIN sessions s ON s.id=a.session_id AND s.project_id=p.project_id AND s.role=p.role AND s.role=t.required_role
 		LEFT JOIN task_workstreams tw ON tw.task_id=t.id AND tw.mission_id=m.id
 		LEFT JOIN workspace_native_writers ww ON ww.reservation_id=p.id
+		LEFT JOIN workspace_writer_runtime_routes wr ON wr.reservation_id=ww.reservation_id
 		LEFT JOIN workspace_native_reviewers sr ON sr.reservation_id=p.id
 		LEFT JOIN workspaces w ON w.id=COALESCE(ww.workspace_id,sr.workspace_id) AND w.project_id=p.project_id AND w.mission_id=p.mission_id
 		LEFT JOIN directive_bindings d ON d.assignment_id=a.id AND d.project_id=m.project_id AND d.mission_id=m.id
@@ -53,7 +60,8 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		AND a.state IN ('CLAIMED','ACTIVE','HANDOFF')
 		AND (ww.reservation_id IS NULL OR (ww.assignment_id=a.id AND ww.task_id=t.id AND w.id IS NOT NULL))
 		AND (sr.reservation_id IS NULL OR (sr.assignment_id=a.id AND sr.task_id=t.id AND w.id IS NOT NULL))
-		GROUP BY a.id ORDER BY a.id LIMIT ?5`, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, instanceConcurrencyLimit+1)
+		GROUP BY a.id ORDER BY a.id LIMIT ?5`, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, instanceConcurrencyLimit+1,
+		grant.WorkspaceWriters && grant.WritableCodexProfile != "", grant.NativeSocket, grant.WritableCodexProfile)
 	if err != nil {
 		return nil, false, err
 	}
@@ -65,7 +73,8 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		}
 		var item NativeAssignmentInventoryItem
 		if err := rows.Scan(&item.TaskID, &item.WorkstreamID, &item.AssignmentID, &item.Generation, &item.TaskState,
-			&item.AssignmentState, &item.DeliveryState, &item.ReservationID, &item.Role, &item.WorkspaceID, &item.CurrentGrant, &item.Enrollment); err != nil {
+			&item.AssignmentState, &item.DeliveryState, &item.ReservationID, &item.Role, &item.WorkspaceID, &item.CurrentGrant, &item.Enrollment,
+			&item.PriorWriterSession, &item.PriorWorkspaceVersion); err != nil {
 			return nil, false, err
 		}
 		items = append(items, item)

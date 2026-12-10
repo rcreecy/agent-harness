@@ -63,12 +63,18 @@ func inspectNativeAssignmentInventory(binding CoordinatorBinding, grant store.Co
 		if item.CurrentGrant && item.Enrollment != core.SessionEnrolled {
 			status.Execution = "ENROLLMENT_UNCONFIRMED"
 		}
-		if item.CurrentGrant && item.Enrollment == core.SessionEnrolled {
+		if item.Enrollment == core.SessionEnrolled && (item.CurrentGrant || item.PriorWriterSession != "") {
 			status.Execution = "OBSERVATION_BUDGET_EXHAUSTED"
 			if ctx.Err() == nil {
 				started++
 				go func() {
-					worker, err := inspectDelegatedWorkerWithContext(ctx, binding, grant, item.ReservationID, inspect)
+					var worker WorkerStatus
+					var err error
+					if item.PriorWriterSession != "" {
+						worker, err = inspectPriorAssignmentWriter(ctx, db, binding, grant, item, inspect)
+					} else {
+						worker, err = inspectDelegatedWorkerWithContext(ctx, binding, grant, item.ReservationID, inspect)
+					}
 					observations <- observation{index, worker, err}
 				}()
 			}
@@ -111,6 +117,22 @@ collect:
 	return result, nil
 }
 
+func inspectPriorAssignmentWriter(ctx context.Context, db *store.Store, binding CoordinatorBinding, grant store.CoordinatorGrant,
+	item store.NativeAssignmentInventoryItem, inspect func(context.Context, string, string, string) (nativecontrol.Inspection, error),
+) (WorkerStatus, error) {
+	w, err := db.Workspace(grant.ProjectID, item.WorkspaceID)
+	if err != nil || w.MissionID != grant.MissionID || w.Version != item.PriorWorkspaceVersion ||
+		!nativequeue.ValidThreadID(item.PriorWriterSession) || ValidateManagedWriterRoute(binding.Manifest, w, grant.WritableCodexProfile) != nil {
+		return WorkerStatus{}, errors.New("prior writer workspace cannot be verified")
+	}
+	seen, err := inspect(ctx, grant.NativeSocket, w.Directory, item.PriorWriterSession)
+	if err != nil {
+		return WorkerStatus{}, err
+	}
+	return WorkerStatus{Provision: store.NativeWorkerReservation{ID: item.ReservationID, NativeSessionID: item.PriorWriterSession},
+		Enrollment: item.Enrollment, Execution: classifyNativeExecution(seen), Observation: &seen, CheckedAt: time.Now().UTC().Format(time.RFC3339Nano)}, nil
+}
+
 func (status *NativeAssignmentStatus) applyObservation(worker WorkerStatus) {
 	status.Execution, status.CheckedAt = worker.Execution, worker.CheckedAt
 	if worker.Observation != nil && worker.Observation.Turn != nil {
@@ -121,7 +143,8 @@ func (status *NativeAssignmentStatus) applyObservation(worker WorkerStatus) {
 	}
 	if worker.Observation == nil || worker.Observation.State != nativecontrol.Observed || worker.Observation.TurnUnavailable ||
 		!worker.Observation.WaitConfirmed || !nativequeue.ValidThreadID(status.TurnID) || status.TurnStatus != "inProgress" ||
-		!status.CurrentGrant || status.ReservationID != worker.Provision.ID || worker.Enrollment != core.SessionEnrolled ||
+		(!status.CurrentGrant && (status.PriorWriterSession == "" || status.PriorWriterSession != worker.Provision.NativeSessionID)) ||
+		status.ReservationID != worker.Provision.ID || worker.Enrollment != core.SessionEnrolled ||
 		!nativequeue.ValidThreadID(worker.Provision.NativeSessionID) {
 		status.Execution = "NATIVE_WAIT_UNCORRELATED"
 		status.TurnID, status.TurnStatus = "", ""
