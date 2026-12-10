@@ -721,6 +721,10 @@ Do not mark a requirement verified solely because the specification exists or a 
 
 ### Delegated worktree preparation
 
-- An operator can pin a dedicated checkout pool and exact base on a managed writer grant via `coordinator enable --workspace-pool <directory> --workspace-base <commit>`. The coordinator can prepare or recover an exact worktree through MCP and pass it to native writer provisioning. The request scope and outstanding reservation cap persist in SQLite. Windows config and filesystem custody are rechecked before Git runs. Physical cleanup of an unused delegated worktree still needs the operator recovery path.
+- An operator can pin a dedicated checkout pool and exact base on a managed writer grant via `coordinator enable --workspace-pool <directory> --workspace-base <commit>`. The coordinator can prepare or recover an exact worktree through MCP and pass it to native writer provisioning. The request scope and outstanding reservation cap persist in SQLite. Windows config and filesystem custody are rechecked before Git runs.
 - NC-70 prepared two isolated native writer worktrees through installed App Server MCP, recovered after interrupted provisioning finalization, and observed two distinct native queue acknowledgements. No signed-in worker handoff or connected Desktop turn occurred. [NC-70](WORKSPACE-RECONCILIATION.md#nc-70--delegated-native-worktree-preparation)
 - Focused race-detector validation could not build on this Windows host. Enabling CGO reached `C compiler "gcc" not found`. Standard tests, vet, and module verification passed.
+
+### Cleanup of unused delegated worktrees
+
+- The explicit unused-worktree cleanup grant uses the existing preview and cleanup tools for a worktree from its exact pinned pool and revision. It requires durable preparation provenance and zero writer, candidate or capture history. The harness verifies base blobs before removal, checks exact filesystem and Git absence afterward, and retains the audit record. A destructive retry still needs renewed operator custody. [NC-71](WORKSPACE-RECONCILIATION.md#nc-71--cleanup-of-an-unused-delegated-worktree)

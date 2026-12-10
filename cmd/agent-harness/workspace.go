@@ -386,7 +386,7 @@ func inspectWorkspaceCleanupAgainst(g committedArtifactGit, w store.Workspace, p
 			return result, err
 		}
 	}
-	return compareWorkspaceFiles(g, w, w.BaseRevision, preservedRevision != "")
+	return compareWorkspaceFiles(g, w, w.BaseRevision, true)
 }
 
 func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, destructiveAuthorized bool, withEffect func(store.Workspace, func() error) error) (store.Workspace, error) {

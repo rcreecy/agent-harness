@@ -74,7 +74,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	}
 	if s.Coordinator.AllowWorkspaceCleanup && s.CleanupWorkspace != nil {
 		available = append(available, map[string]interface{}{
-			"name": "coordinator_workspace_cleanup", "description": "Remove one eligible archived writer worktree under delegated exclusive custody or reconcile observed absence. Requires an independently accepted preserved capture and exact workspace version from preview. A destructive retry requires renewed operator custody confirmation.",
+			"name": "coordinator_workspace_cleanup", "description": "Remove one eligible worktree under delegated exclusive custody or reconcile observed absence. Requires its exact preview version and either an archived writer with accepted preserved capture or an explicit unused cleanup grant for the approved preparation pool. A destructive retry requires renewed operator custody confirmation.",
 			"inputSchema": objectSchemaRequired(map[string]string{"workspace_id": "string", "expected_version": "integer"}, "workspace_id", "expected_version"),
 		})
 	}
@@ -475,6 +475,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"writer_interruption_delegated":        available && mission.MutationsAvailable && grant.AllowWriterInterrupt && s.InterruptWriter != nil,
 			"managed_writer_goal_pause_delegated":  available && mission.MutationsAvailable && grant.AllowManagedGoalPause && s.PauseManagedWriterGoal != nil,
 			"workspace_cleanup_delegated":          available && grant.AllowWorkspaceCleanup && s.CleanupWorkspace != nil,
+			"unused_worktree_cleanup_delegated":    available && grant.AllowUnusedWorktreeCleanup && s.CleanupWorkspace != nil,
 			"workspace_capture_delegated":          available && mission.MutationsAvailable && grant.AllowWorkspaceCapture && s.CaptureWorkspaceArtifact != nil,
 			"worker_dispatch_hold_delegated":       available && mission.MutationsAvailable && grant.NativeSocket != "" && grant.CodexExecutable != "",
 			"workstream_dispatch_hold_delegated":   available && mission.MutationsAvailable,

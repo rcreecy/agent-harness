@@ -98,6 +98,8 @@ For a managed writer with a preserved single-file artifact, Harness can retire t
 
 Delegate the first removal through the coordinator with `--allow-workspace-cleanup` when the applicable worktrees and repository are in exclusive Harness custody. Add the flag to a managed writer grant, or issue a cleanup-only grant with `coordinator enable --project-root <root> --mission <id> --expected-version <version> --max-concurrency 1 --artifact-git <absolute-exe> --allow-workspace-cleanup --confirm`. Cleanup-only also works after mission completion. Ask the coordinator to preview the exact workspace, then remove it and report the resulting state. If recovery shows absence, the same MCP tool records it using the current workspace version. If a further removal is needed, renew the custody confirmation with `workspace reconcile --id <id> --project-root <root> --git <absolute-exe> --confirm`.
 
+Add `--allow-unused-worktree-cleanup` to the managed writer grant with cleanup and worktree preparation to cover clean unused worktrees from its exact pool and revision. The unused path requires zero writer, candidate, and artifact capture records. The operator can still use the existing recovery tools for other worktrees.
+
 To preserve an exact committed deliverable in a retained disposable worktree, use `workspace preserve-candidate` with the observed detached HEAD and custody confirmation. The resulting local ref keeps the commit reachable even if its checkout disappears. The ref covers committed content. Use the workspace preview and keep changed worktrees for separate preservation and integration. [Git update-ref](https://git-scm.com/docs/git-update-ref)
 
 ## Verify a combined integration revision

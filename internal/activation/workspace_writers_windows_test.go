@@ -29,7 +29,9 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 	defer db.Close()
 	parent := filepath.Join(filepath.Dir(binding.Manifest.ProjectRoot), "wt")
 	prepareViaMCP := os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE") == "1"
-	if !prepareViaMCP {
+	if prepareViaMCP {
+		checkUnusedWorktreeCleanupThroughMCP(t, ctx, control, db, grant, git)
+	} else {
 		if err := os.Mkdir(parent, 0700); err != nil {
 			t.Fatal(err)
 		}
@@ -83,6 +85,13 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup_preview", previewArgs, &preview); err != nil ||
 			preview.Cleanup != "NATIVE_WRITER_RETIREMENT_REQUIRED" || preview.Version != current.workspace.Version {
 			t.Fatalf("MCP did not report the native writer obligation: %+v, %v", preview, err)
+		}
+		if prepareViaMCP {
+			if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup", map[string]any{
+				"workspace_id": current.workspace.ID, "expected_version": preview.Version,
+			}, nil); err == nil {
+				t.Fatal("unused cleanup removed a workspace with an observed writer")
+			}
 		}
 		writer, bound, err := db.NativeWriterWorkspace(grant, current.writer.NativeSessionID)
 		if err != nil || !bound || writer.Workspace.ID != current.workspace.ID || writer.TaskID != task.ID {
@@ -287,6 +296,54 @@ func checkNativeCoordinatorWorkspaceWriters(t *testing.T, ctx context.Context, h
 		drifted = false
 		checkRetireAcceptedManagedWriter(t, ctx, harness, git, binding, db, grant, control, target.writer, target.workspace, assignments[0], outboxes[0], queues[0], peer.writer, cleanupProbe)
 	}
+}
+
+func checkUnusedWorktreeCleanupThroughMCP(t *testing.T, ctx context.Context, control *productiveTaskObserver, db *store.Store, grant store.CoordinatorGrant, git string) {
+	t.Helper()
+	var w store.Workspace
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare",
+		map[string]string{"request_id": "unused-worktree"}, &w); err != nil || w.State != "READY" {
+		t.Fatalf("unused worktree preparation = %+v, %v", w, err)
+	}
+	args := map[string]any{"workspace_id": w.ID}
+	var preview struct {
+		Cleanup string
+		Version int
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup_preview", args, &preview); err != nil || preview.Cleanup != "ELIGIBLE" {
+		t.Fatalf("unused worktree preview = %+v, %v", preview, err)
+	}
+	const cleanup = "coordinator_workspace_cleanup"
+	args["expected_version"] = preview.Version + 1
+	if err := callProductiveCoordinator(ctx, control, cleanup, args, nil); err == nil {
+		t.Fatal("unused cleanup accepted a stale workspace version")
+	}
+	args["expected_version"] = preview.Version
+	withMissingWorktreeBlob(t, ctx, git, w, productiveArtifactPath, func() {
+		if err := callProductiveCoordinator(ctx, control, cleanup, args, nil); err == nil {
+			t.Fatalf("unused cleanup failed to protect the only remaining blob: %v", err)
+		}
+		if recorded, err := db.Workspace(grant.ProjectID, w.ID); err != nil || recorded != w {
+			t.Fatalf("unreadable blob changed workspace state: %+v, %v", recorded, err)
+		}
+	})
+	var result struct{ State string }
+	if err := callProductiveCoordinator(ctx, control, cleanup, args, &result); err != nil || result.State != "REMOVED" {
+		t.Fatalf("unused worktree cleanup = %+v, %v", result, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, cleanup, args, &result); err != nil || result.State != "REMOVED" {
+		t.Fatalf("unused worktree cleanup replay = %+v, %v", result, err)
+	}
+	recorded, err := db.Workspace(grant.ProjectID, w.ID)
+	if err != nil || recorded.State != "REMOVED" || recorded.Attempts != 1 {
+		t.Fatalf("unused cleanup durable state = %+v, %v", recorded, err)
+	}
+	for _, path := range []string{w.Directory, filepath.Join(w.Repository, ".git", "worktrees", w.AdminID)} {
+		if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			t.Fatalf("removed workspace resource still exists: %s, %v", path, err)
+		}
+	}
+	t.Logf("MCP retired unused worktree %s with one attempt and verified both directory and Git registration absence", w.ID)
 }
 
 func prepareWorkspaceWriterFixtureThroughMCP(t *testing.T, ctx context.Context, control *productiveTaskObserver, database string,
@@ -586,7 +643,18 @@ func checkPreservedWorkspaceCleanup(t *testing.T, ctx context.Context, harness, 
 func checkMissingWorkspaceBlob(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, w store.Workspace) {
 	t.Helper()
 	const auxiliary = "preserved-base-fixture.txt"
-	cmd := exec.CommandContext(ctx, git, "-C", w.Repository, "rev-parse", w.BaseRevision+":"+auxiliary)
+	withMissingWorktreeBlob(t, ctx, git, w, auxiliary, func() {
+		cmd := exec.CommandContext(ctx, harness, "workspace", "retire", "--project-root", binding.Manifest.ProjectRoot,
+			"--id", w.ID, "--git", git, "--confirm")
+		if output, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(output), "workspace blob is missing") {
+			t.Fatalf("cleanup did not reject missing base blob: %q, %v", output, err)
+		}
+	})
+}
+
+func withMissingWorktreeBlob(t *testing.T, ctx context.Context, git string, w store.Workspace, path string, check func()) {
+	t.Helper()
+	cmd := exec.CommandContext(ctx, git, "-C", w.Repository, "rev-parse", w.BaseRevision+":"+path)
 	output, err := cmd.Output()
 	oid := strings.TrimSpace(string(output))
 	if err != nil || len(oid) != len(w.BaseRevision) {
@@ -602,12 +670,8 @@ func checkMissingWorkspaceBlob(t *testing.T, ctx context.Context, harness, git s
 			t.Error(err)
 		}
 	}()
-	cmd = exec.CommandContext(ctx, harness, "workspace", "retire", "--project-root", binding.Manifest.ProjectRoot,
-		"--id", w.ID, "--git", git, "--confirm")
-	if output, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(output), "workspace blob is missing") {
-		t.Fatalf("cleanup did not reject missing base blob: %q, %v", output, err)
-	}
-	if _, err := os.Stat(filepath.Join(w.Directory, auxiliary)); err != nil {
+	check()
+	if _, err := os.Stat(filepath.Join(w.Directory, path)); err != nil {
 		t.Fatalf("cleanup lost the remaining copy of the auxiliary file: %v", err)
 	}
 }

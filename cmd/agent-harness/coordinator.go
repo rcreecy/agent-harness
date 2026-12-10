@@ -42,6 +42,7 @@ func runCoordinator() error {
 	pauseManagedGoal := f.Bool("allow-managed-goal-pause", false, "delegate status-only Goal pause for assigned managed worktree writers")
 	retireManaged := f.Bool("allow-managed-writer-retirement", false, "delegate archive of accepted managed writers with settled delivery in a private runtime under exclusive Harness control")
 	cleanupWorkspaces := f.Bool("allow-workspace-cleanup", false, "delegate preserved-worktree removal under exclusive Harness custody")
+	cleanupUnusedWorktrees := f.Bool("allow-unused-worktree-cleanup", false, "delegate removal of unused worktrees from the pinned preparation pool under exclusive Harness custody")
 	captureWorkspaces := f.Bool("allow-workspace-capture", false, "delegate capture of approved managed writer handoffs under exclusive private runtime custody")
 	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
 	integrationTarget := f.String("integration-target", "", "delegate candidate preparation for this exact dedicated Harness local branch using --artifact-git")
@@ -60,6 +61,9 @@ func runCoordinator() error {
 	}
 	if (*workspacePool != "" || *workspaceBase != "") && (operation != "enable" || !*workspaceWriters || *workspacePool == "" || *workspaceBase == "") {
 		return errors.New("workspace preparation requires coordinator enable with --workspace-writers, --workspace-pool, and --workspace-base")
+	}
+	if *cleanupUnusedWorktrees && (operation != "enable" || !*cleanupWorkspaces || *workspacePool == "") {
+		return errors.New("unused worktree cleanup requires coordinator enable with --allow-workspace-cleanup, --workspace-pool and --workspace-base")
 	}
 	binding, err := activation.BindCoordinator(*root)
 	if err != nil {
@@ -196,6 +200,7 @@ func runCoordinator() error {
 				AllowIntegrationAccept: *integrationAccept,
 				IntegrationRecipePath:  *integrationRecipePath, IntegrationRecipeSHA256: recipeDigest,
 				WorkspacePrepareRoot: *workspacePool, WorkspacePrepareBase: *workspaceBase,
+				AllowUnusedWorktreeCleanup: *cleanupUnusedWorktrees,
 			}, *expected)
 		} else if *cleanupWorkspaces {
 			grant, err = db.IssueCoordinatorWorkspaceCleanupGrant(project, *mission, session, *expected, *artifactGit)
@@ -566,9 +571,7 @@ func cleanupCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 		if err != nil {
 			return err
 		}
-		if capture.Revision == "" {
-			return errors.New("delegated workspace cleanup requires an accepted preserved capture and verified writer archive")
-		}
+		unused := capture.Revision == ""
 		authorize := func(expected store.Workspace) error {
 			current, err := activation.BindCoordinator(binding.Manifest.ProjectRoot)
 			if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID ||
@@ -582,6 +585,12 @@ func cleanupCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 			observed, _, currentCapture, err := db.CoordinatorWorkspaceCleanup(grant, id)
 			if err != nil || observed != expected || currentCapture != capture {
 				return errors.New("workspace cleanup authorization or evidence changed")
+			}
+			if unused {
+				if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+					return err
+				}
+				return db.CoordinatorUnusedWorktreeCleanup(grant, expected)
 			}
 			return nil
 		}

@@ -229,6 +229,38 @@ func (s *Store) WorkspaceCleanupObligation(w Workspace) (string, error) {
 	return workspaceCleanupObligation(s.db, w)
 }
 
+// CoordinatorUnusedWorktreeCleanup authorizes only a worktree prepared through
+// the delegated pool. Even a failed writer reservation is excluded from this
+// path so native history must be resolved by the normal recovery procedures.
+func (s *Store) CoordinatorUnusedWorktreeCleanup(grant CoordinatorGrant, w Workspace) error {
+	if !grant.AllowUnusedWorktreeCleanup || !validUnusedWorktreeCleanupGrant(grant) ||
+		w.ProjectID != grant.ProjectID || w.MissionID != grant.MissionID ||
+		filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot || w.BaseRevision != grant.WorkspacePrepareBase {
+		return errors.New("unused workspace cleanup requires the matching delegated pool and revision")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+		return err
+	}
+	var eligible bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM coordinator_worktree_requests r JOIN workspaces w ON w.id=r.workspace_id
+		WHERE r.project_id=? AND r.mission_id=? AND w.project_id=r.project_id AND w.mission_id=r.mission_id AND w.id=? AND w.version=?
+		AND NOT EXISTS(SELECT 1 FROM workspace_native_writers ww WHERE ww.workspace_id=w.id)
+		AND NOT EXISTS(SELECT 1 FROM workspace_candidates c WHERE c.workspace_id=w.id)
+		AND NOT EXISTS(SELECT 1 FROM workspace_artifact_captures a WHERE a.workspace_id=w.id))`,
+		w.ProjectID, w.MissionID, w.ID, w.Version).Scan(&eligible); err != nil {
+		return err
+	}
+	if !eligible {
+		return errors.New("unused workspace cleanup requires a delegated worktree without writer or candidate history")
+	}
+	return nil
+}
+
 func workspaceCleanupObligation(db interface{ QueryRow(string, ...any) *sql.Row }, w Workspace) (string, error) {
 	var disposition string
 	err := db.QueryRow(`SELECT CASE

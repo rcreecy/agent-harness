@@ -23,31 +23,32 @@ const coordinatorGrantMaxBytes = 16 << 10
 // CoordinatorGrant records operator delegation for the configured local
 // control process. It is a policy record and carries no authentication secret.
 type CoordinatorGrant struct {
-	ProjectID               string `json:"project_id"`
-	MissionID               string `json:"mission_id,omitempty"`
-	SessionID               string `json:"session_id,omitempty"`
-	Version                 int    `json:"version"`
-	MaxConcurrency          int    `json:"max_concurrency,omitempty"`
-	Active                  bool   `json:"active"`
-	CodexExecutable         string `json:"codex_executable,omitempty"`
-	NativeSocket            string `json:"native_socket,omitempty"`
-	InitializeMission       bool   `json:"initialize_mission,omitempty"`
-	AllowObjectiveAmendment bool   `json:"allow_objective_amendment,omitempty"`
-	ArtifactGitExecutable   string `json:"artifact_git_executable,omitempty"`
-	AllowReviewerInterrupt  bool   `json:"allow_reviewer_interrupt,omitempty"`
-	WritableCodexProfile    string `json:"writable_codex_profile,omitempty"`
-	AllowWriterInterrupt    bool   `json:"allow_writer_interrupt,omitempty"`
-	WorkspaceWriters        bool   `json:"workspace_writers,omitempty"`
-	AllowManagedGoalPause   bool   `json:"allow_managed_goal_pause,omitempty"`
-	AllowManagedRetirement  bool   `json:"allow_managed_retirement,omitempty"`
-	AllowWorkspaceCleanup   bool   `json:"allow_workspace_cleanup,omitempty"`
-	IntegrationTarget       string `json:"integration_target,omitempty"`
-	IntegrationRecipePath   string `json:"integration_recipe_path,omitempty"`
-	IntegrationRecipeSHA256 string `json:"integration_recipe_sha256,omitempty"`
-	AllowWorkspaceCapture   bool   `json:"allow_workspace_capture,omitempty"`
-	AllowIntegrationAccept  bool   `json:"allow_integration_accept,omitempty"`
-	WorkspacePrepareRoot    string `json:"workspace_prepare_root,omitempty"`
-	WorkspacePrepareBase    string `json:"workspace_prepare_base,omitempty"`
+	ProjectID                  string `json:"project_id"`
+	MissionID                  string `json:"mission_id,omitempty"`
+	SessionID                  string `json:"session_id,omitempty"`
+	Version                    int    `json:"version"`
+	MaxConcurrency             int    `json:"max_concurrency,omitempty"`
+	Active                     bool   `json:"active"`
+	CodexExecutable            string `json:"codex_executable,omitempty"`
+	NativeSocket               string `json:"native_socket,omitempty"`
+	InitializeMission          bool   `json:"initialize_mission,omitempty"`
+	AllowObjectiveAmendment    bool   `json:"allow_objective_amendment,omitempty"`
+	ArtifactGitExecutable      string `json:"artifact_git_executable,omitempty"`
+	AllowReviewerInterrupt     bool   `json:"allow_reviewer_interrupt,omitempty"`
+	WritableCodexProfile       string `json:"writable_codex_profile,omitempty"`
+	AllowWriterInterrupt       bool   `json:"allow_writer_interrupt,omitempty"`
+	WorkspaceWriters           bool   `json:"workspace_writers,omitempty"`
+	AllowManagedGoalPause      bool   `json:"allow_managed_goal_pause,omitempty"`
+	AllowManagedRetirement     bool   `json:"allow_managed_retirement,omitempty"`
+	AllowWorkspaceCleanup      bool   `json:"allow_workspace_cleanup,omitempty"`
+	IntegrationTarget          string `json:"integration_target,omitempty"`
+	IntegrationRecipePath      string `json:"integration_recipe_path,omitempty"`
+	IntegrationRecipeSHA256    string `json:"integration_recipe_sha256,omitempty"`
+	AllowWorkspaceCapture      bool   `json:"allow_workspace_capture,omitempty"`
+	AllowIntegrationAccept     bool   `json:"allow_integration_accept,omitempty"`
+	WorkspacePrepareRoot       string `json:"workspace_prepare_root,omitempty"`
+	WorkspacePrepareBase       string `json:"workspace_prepare_base,omitempty"`
+	AllowUnusedWorktreeCleanup bool   `json:"allow_unused_worktree_cleanup,omitempty"`
 }
 
 // CoordinatorGrant returns the persisted grant. A project without a grant has
@@ -81,7 +82,7 @@ func readCoordinatorGrant(db interface {
 		(grant.WorkspaceWriters && !validWorkspaceWriterGrant(grant)) ||
 		((grant.AllowManagedGoalPause || grant.AllowManagedRetirement || grant.AllowWorkspaceCapture) && !validWorkspaceWriterGrant(grant)) ||
 		(grant.AllowWorkspaceCleanup && !validWorkspaceCleanupGrant(grant)) ||
-		!validWorkspacePreparationGrant(grant) ||
+		!validWorkspacePreparationGrant(grant) || !validUnusedWorktreeCleanupGrant(grant) ||
 		!validIntegrationPreparationGrant(grant) || !validIntegrationCheckGrant(grant) || (grant.AllowIntegrationAccept && grant.IntegrationTarget == "") ||
 		(grant.AllowWriterInterrupt && (grant.WritableCodexProfile == "" || grant.CodexExecutable == "")) ||
 		(grant.CodexExecutable != "" && (grant.InitializeMission || len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) ||
@@ -200,6 +201,10 @@ func validWorkspacePreparationGrant(grant CoordinatorGrant) bool {
 			reviewRevisionPattern.MatchString(grant.WorkspacePrepareBase))
 }
 
+func validUnusedWorktreeCleanupGrant(grant CoordinatorGrant) bool {
+	return !grant.AllowUnusedWorktreeCleanup || (grant.AllowWorkspaceCleanup && grant.WorkspacePrepareRoot != "" && validWorkspacePreparationGrant(grant))
+}
+
 func (g CoordinatorGrant) WriterArchiveRecoveryOnly() bool {
 	return g.WritableCodexProfile != "" && g.CodexExecutable == ""
 }
@@ -207,6 +212,9 @@ func (g CoordinatorGrant) WriterArchiveRecoveryOnly() bool {
 func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion int) (CoordinatorGrant, error) {
 	if !validWorkspacePreparationGrant(grant) {
 		return CoordinatorGrant{}, errors.New("workspace preparation requires a managed writer grant, an approved pool and exact base revision")
+	}
+	if !validUnusedWorktreeCleanupGrant(grant) {
+		return CoordinatorGrant{}, errors.New("unused worktree cleanup requires explicit preparation and cleanup delegation")
 	}
 	if !validIntegrationPreparationGrant(grant) || !validIntegrationCheckGrant(grant) || (grant.AllowIntegrationAccept && grant.IntegrationTarget == "") || (grant.AllowWorkspaceCapture && !validWorkspaceWriterGrant(grant)) {
 		return CoordinatorGrant{}, errors.New("invalid integration preparation target or authority")

@@ -15,6 +15,7 @@ func TestCoordinatorWorktreeReservationIsScopedReplayableAndBounded(t *testing.T
 	s, previous := f.db, f.grant
 	grant := previous
 	grant.WorkspaceWriters = true
+	grant.AllowWorkspaceCleanup = true
 	grant.WritableCodexProfile = filepath.Join(t.TempDir(), "profile")
 	grant.ArtifactGitExecutable = grant.CodexExecutable
 	grant.WorkspacePrepareRoot = t.TempDir()
@@ -39,6 +40,17 @@ func TestCoordinatorWorktreeReservationIsScopedReplayableAndBounded(t *testing.T
 	w, err := s.CoordinatorReserveWorktree(grant, lane.ID, "repo", request)
 	if err != nil || w.ID == operator.ID || w.WorkstreamID != lane.ID || filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot {
 		t.Fatalf("scoped reservation = %+v, %v", w, err)
+	}
+	if err := s.CoordinatorUnusedWorktreeCleanup(grant, w); err == nil {
+		t.Fatal("preserved-worktree cleanup grant authorized unused removal")
+	}
+	grant.AllowUnusedWorktreeCleanup = true
+	grant = issueNativeWorkerFixture(t, s, grant)
+	if err := s.CoordinatorUnusedWorktreeCleanup(grant, operator); err == nil {
+		t.Fatal("unused workspace cleanup accepted an operator-owned reservation")
+	}
+	if err := s.CoordinatorUnusedWorktreeCleanup(grant, w); err != nil {
+		t.Fatalf("unused delegated workspace cleanup scope failed: %v", err)
 	}
 	if _, err := s.CoordinatorReserveWorktree(grant, "", "repo", request); err == nil {
 		t.Fatal("request replay rewrote workstream membership")
