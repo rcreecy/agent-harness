@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 )
 
 type WorkspaceCleanupCandidate struct {
@@ -63,8 +64,20 @@ func (s *Store) ReservePreservedCleanupPass(grant CoordinatorGrant, request stri
 		AND NOT EXISTS(SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=w.id)
 		UNION SELECT w.id,w.version FROM workspaces w `+snapshotCleanupProofRows+`
 		AND w.project_id=?1 AND w.mission_id=?2 AND w.strategy='READ_ONLY_SNAPSHOT'
-		AND w.state IN ('READY','CLEANUP_PENDING','CLEANUP_RETRY') AND w.id>?3 AND ?5)
-		ORDER BY id LIMIT ?4`, grant.ProjectID, grant.MissionID, after, limit+1, grant.AllowSnapshotCleanup)
+		AND w.state IN ('READY','CLEANUP_PENDING','CLEANUP_RETRY') AND w.id>?3 AND ?5
+		UNION SELECT w.id,w.version FROM workspaces w
+		JOIN coordinator_worktree_requests r ON r.workspace_id=w.id AND r.project_id=w.project_id AND r.mission_id=w.mission_id
+		WHERE w.project_id=?1 AND w.mission_id=?2 AND w.id>?3 AND w.directory=?8||w.id
+		AND w.state IN ('READY','CLEANUP_PENDING','CLEANUP_RETRY')
+		AND ((?6 AND w.strategy='SCRATCH_DIRECTORY') OR (?7 AND w.strategy='ARTIFACT_DIRECTORY'))
+		AND NOT EXISTS(SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=w.id)
+		AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers reviewer WHERE reviewer.workspace_id=w.id)
+		AND NOT EXISTS(SELECT 1 FROM workspace_candidates candidate WHERE candidate.workspace_id=w.id)
+		AND EXISTS(SELECT 1 `+acceptedScratchRows+`
+			AND (w.strategy='SCRATCH_DIRECTORY' OR EXISTS(SELECT 1 FROM workspace_directory_deliverables file
+				WHERE file.workspace_id=w.id AND file.evidence_id=e.id))))
+		ORDER BY id LIMIT ?4`, grant.ProjectID, grant.MissionID, after, limit+1, grant.AllowSnapshotCleanup,
+		grant.AllowScratchWorkspace, grant.AllowArtifactWorkspace, grant.WorkspacePrepareRoot+string(filepath.Separator))
 	if err != nil {
 		return nil, false, err
 	}

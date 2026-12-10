@@ -126,7 +126,7 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"workspace_id": "string", "expected_version": "integer"}, "workspace_id", "expected_version"),
 		})
 		available = append(available, map[string]interface{}{
-			"name": "coordinator_workspace_cleanup_pass", "description": "Run a bounded cleanup pass over archived writer workspaces with accepted preserved artifacts. Reuses exact workspace custody and version checks. Retained and still-active work are left alone. An uncertain earlier removal can be observed without resending it.",
+			"name": "coordinator_workspace_cleanup_pass", "description": "Run a bounded cleanup pass over eligible preserved worktrees, delegated capture snapshots, and delegated scratch or artifact directories with accepted preserved handoffs. Reuses exact workspace custody and version checks. Retained and still-active work are left alone. An uncertain earlier removal can be observed without resending it.",
 			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "limit": "integer", "after_workspace_id": "string"}, "request_id", "limit"),
 		})
 		available = append(available, map[string]interface{}{

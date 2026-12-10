@@ -381,6 +381,23 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 	}
 	t.Logf("scoped MCP prepared and removed empty %s %s once, preserving the populated peer %s in quarantine", strategy, clean.ID, dirty.ID)
 	w := prepare("scratch-review")
+	const cleanupPass = "coordinator_workspace_cleanup_pass"
+	type cleanupPassItem struct {
+		ID       string `json:"workspace_id"`
+		State    string `json:"state"`
+		Attempts int    `json:"cleanup_attempts"`
+	}
+	runCleanupPass := func(request string) []cleanupPassItem {
+		t.Helper()
+		var result struct{ Workspaces []cleanupPassItem }
+		if err := callProductiveCoordinator(ctx, control, cleanupPass, map[string]any{"request_id": request, "limit": 4}, &result); err != nil {
+			t.Fatal(err)
+		}
+		return result.Workspaces
+	}
+	if items := runCleanupPass("before-handoff"); len(items) != 0 {
+		t.Fatalf("preserved cleanup selected a directory without a handoff: %+v", items)
+	}
 	admit := func(request, gate string) core.Task {
 		t.Helper()
 		var result struct {
@@ -603,6 +620,9 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 	if _, err := callScratchWorkspaceCleanup(ctx, control, w); err == nil {
 		t.Fatal("scratch cleanup bypassed native archive")
 	}
+	if items := runCleanupPass("before-archive"); len(items) != 0 {
+		t.Fatalf("preserved cleanup selected a directory before native archive: %+v", items)
+	}
 	var archived WorkerStatus
 	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_completed_managed_writer", map[string]string{"reservation_id": worker.ID}, &archived); err != nil ||
 		archived.Execution != "OBSERVED_ARCHIVED" {
@@ -624,15 +644,35 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 	if _, err := callScratchWorkspaceCleanup(ctx, control, w); err == nil {
 		t.Fatal("scratch cleanup accepted corrupted retained bytes")
 	}
+	if items := runCleanupPass("corrupt-directory-report"); len(items) != 1 || items[0] != (cleanupPassItem{ID: w.ID, State: "UNCONFIRMED"}) {
+		t.Fatalf("cleanup pass accepted corrupted retained bytes: %+v", items)
+	}
 	if _, err := os.Stat(w.Directory); err != nil {
 		t.Fatalf("corrupted report did not fence the directory: %v", err)
 	}
 	if _, err := inject.Exec("UPDATE native_review_artifacts SET body=? WHERE evidence_id=?", reportText, id); err != nil {
 		t.Fatal(err)
 	}
-	if got := cleanup(w); got.State != "REMOVED" || got.Attempts != 1 {
-		t.Fatalf("scratch accepted workspace did not retire: %+v", got)
+	if _, err := inject.Exec(`CREATE TRIGGER interrupt_directory_cleanup BEFORE UPDATE OF state ON workspaces
+		WHEN OLD.id='` + w.ID + `' AND NEW.state='REMOVED' BEGIN SELECT RAISE(ABORT,'interrupt directory cleanup'); END`); err != nil {
+		t.Fatal(err)
 	}
+	if items := runCleanupPass("accepted-directory"); len(items) != 1 || items[0].ID != w.ID || items[0].State != "UNCONFIRMED" {
+		t.Fatalf("cleanup pass did not expose interrupted directory finalization: %+v", items)
+	}
+	if _, err := os.Lstat(w.Directory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("physical removal was not confirmed after interrupted bookkeeping: %v", err)
+	}
+	if _, err := inject.Exec(`DROP TRIGGER interrupt_directory_cleanup`); err != nil {
+		t.Fatal(err)
+	}
+	if items := runCleanupPass("accepted-directory"); len(items) != 1 || items[0] != (cleanupPassItem{ID: w.ID, State: "REMOVED", Attempts: 1}) {
+		t.Fatalf("cleanup replay did not confirm exact directory absence: %+v", items)
+	}
+	if items := runCleanupPass("after-directory-removal"); len(items) != 0 {
+		t.Fatalf("cleanup pass selected an already removed directory: %+v", items)
+	}
+	t.Logf("cleanup pass recovered %s directory %s from interrupted finalization after one removal attempt", strategy, w.ID)
 	if stored, err := db.CoordinatorNativeReviewArtifact(grant, task.ID, id); err != nil || stored.Text != reportText || stored.DecisionState != "ACCEPTANCE_RECORDED" {
 		t.Fatalf("scratch cleanup lost the exact report: %+v, %v", stored, err)
 	}
