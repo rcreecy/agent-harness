@@ -129,6 +129,26 @@ func checkCaptureSnapshotReview(t *testing.T, ctx context.Context, harness, git 
 		!strings.Contains(err.Error(), "awaiting its independent review acceptance") {
 		t.Fatalf("source acceptance bypassed its pending snapshot review: %v", err)
 	}
+	candidate, err := db.ReserveIntegrationCandidate(store.IntegrationCandidate{
+		ProjectID: grant.ProjectID, MissionID: grant.MissionID, RequestID: "capture-review-promotion-fixture",
+		TargetRef: "refs/heads/agent-harness/review-fixture", TargetRevision: source.BaseRevision,
+		LeftWorkspace: source.ID, LeftRevision: capture.Revision, Revision: capture.Revision, State: "PENDING",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err = db.TransitionIntegrationCandidate(candidate, "READY", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate, err = db.TransitionIntegrationCandidate(candidate, "VERIFIED", "fixture-git-verification")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.TransitionIntegrationCandidate(candidate, "PROMOTING", candidate.Evidence); err == nil ||
+		!strings.Contains(err.Error(), "awaiting its independent review acceptance") {
+		t.Fatalf("promotion intent bypassed its pending snapshot review: %v", err)
+	}
 	args["review_task_id"] = task.ID
 	if err := callProductiveCoordinator(ctx, control, tool, args, nil); err == nil {
 		t.Fatal("snapshot request was rebound to a different review task")
@@ -198,6 +218,13 @@ func checkCaptureSnapshotReview(t *testing.T, ctx context.Context, harness, git 
 		}
 		ref(capture.Revision, source.BaseRevision)
 	})
+	if _, err := db.TransitionIntegrationCandidate(candidate, "PROMOTING", candidate.Evidence); err != nil {
+		t.Fatalf("settled exact snapshot review did not release the promotion gate: %v", err)
+	}
+	if _, err := db.CoordinatorReserveCaptureSnapshot(grant, "late-review-fixture", source.ID, task.ID); err == nil ||
+		!strings.Contains(err.Error(), "before integration promotion begins") {
+		t.Fatalf("fresh review reservation crossed the durable promotion intent: %v", err)
+	}
 	if _, err := db.AcceptCommittedArtifact(writerTarget, writerObservation, func() error { return nil }); err != nil {
 		t.Fatalf("settled exact snapshot review did not release the writer acceptance gate: %v", err)
 	}

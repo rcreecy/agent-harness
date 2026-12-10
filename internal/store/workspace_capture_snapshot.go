@@ -136,6 +136,16 @@ func (s *Store) CoordinatorReserveCaptureSnapshot(grant CoordinatorGrant, reques
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Workspace{}, err
 	}
+	var promotionStarted bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM integration_candidates
+		WHERE project_id=? AND mission_id=? AND state IN ('PROMOTING','PROMOTED')
+		AND ((left_workspace=? AND left_revision=?) OR (right_workspace=? AND right_revision=?)))`,
+		grant.ProjectID, grant.MissionID, source.ID, capture.Revision, source.ID, capture.Revision).Scan(&promotionStarted); err != nil {
+		return Workspace{}, err
+	}
+	if promotionStarted {
+		return Workspace{}, errors.New("capture review must be bound before integration promotion begins")
+	}
 	var scoped bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks t LEFT JOIN task_workstreams tw ON tw.task_id=t.id
 		WHERE t.id=? AND t.mission_id=? AND COALESCE(tw.workstream_id,'')=? AND t.required_role='reviewer'

@@ -337,6 +337,31 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 			return IntegrationCandidate{}, errors.New("integration check execution still requires reconciliation")
 		}
 	}
+	if state == "PROMOTING" {
+		current, found, err := scanIntegration(tx.QueryRow(`SELECT `+integrationColumns+` FROM integration_candidates WHERE project_id=? AND id=?`, c.ProjectID, c.ID))
+		if err != nil {
+			return IntegrationCandidate{}, err
+		}
+		if !found || current != c {
+			return IntegrationCandidate{}, errors.New("integration candidate changed before promotion")
+		}
+		for _, workspace := range []string{current.LeftWorkspace, current.RightWorkspace} {
+			if workspace == "" {
+				continue
+			}
+			capture, found, err := readWorkspaceArtifactCapture(tx, Workspace{ID: workspace, ProjectID: c.ProjectID})
+			if err != nil {
+				return IntegrationCandidate{}, err
+			}
+			if found {
+				target := CommittedArtifactVerificationTarget{ProjectID: c.ProjectID, MissionID: c.MissionID, TaskID: capture.TaskID,
+					Assignment: core.Assignment{ID: capture.AssignmentID, Generation: capture.Generation}}
+				if err := requireCapturedArtifactReview(tx, target); err != nil {
+					return IntegrationCandidate{}, err
+				}
+			}
+		}
+	}
 	result, err := tx.Exec(`UPDATE integration_candidates SET state=?,evidence=?,updated_at=?
 		WHERE id=? AND project_id=? AND mission_id=? AND target_ref=? AND target_revision=? AND state=? AND candidate_revision=? AND evidence=?`,
 		state, evidence, time.Now().UTC().Format(time.RFC3339Nano), c.ID, c.ProjectID, c.MissionID, c.TargetRef, c.TargetRevision, c.State, c.Revision, c.Evidence)
