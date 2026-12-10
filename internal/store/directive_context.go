@@ -28,11 +28,17 @@ type DirectiveSnapshotCapture struct {
 }
 
 type DirectivePrerequisite struct {
-	TaskID     string                   `json:"task_id"`
-	State      string                   `json:"state"`
-	Acceptance *taskAcceptance          `json:"acceptance,omitempty"`
-	Artifact   *committedArtifactPolicy `json:"committed_artifact,omitempty"`
-	Review     *directiveReviewArtifact `json:"review_artifact,omitempty"`
+	TaskID      string                         `json:"task_id"`
+	State       string                         `json:"state"`
+	Acceptance  *taskAcceptance                `json:"acceptance,omitempty"`
+	Artifact    *committedArtifactPolicy       `json:"committed_artifact,omitempty"`
+	Review      *directiveReviewArtifact       `json:"review_artifact,omitempty"`
+	Deliverable *DirectiveDirectoryDeliverable `json:"directory_deliverable,omitempty"`
+}
+
+type DirectiveDirectoryDeliverable struct {
+	ID     string `json:"deliverable_id"`
+	SHA256 string `json:"sha256"`
 }
 
 type directiveReviewArtifact struct {
@@ -162,6 +168,10 @@ func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, 
 					item.Artifact = &policy
 				case IndependentReviewGate:
 					item.Review, err = readDirectiveReviewArtifact(tx, item.TaskID, acceptance)
+					if err != nil {
+						return task, err
+					}
+					item.Deliverable, err = readSharedDirectoryReference(tx, item.TaskID, acceptance)
 					if err != nil {
 						return task, err
 					}

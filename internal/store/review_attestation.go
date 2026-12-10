@@ -26,6 +26,7 @@ type ReviewAttestation struct {
 	ReviewerSessionID    string
 	Explanation          string
 	ShareWithDependents  bool
+	ShareDeliverable     bool
 	UseSubmittedArtifact bool
 }
 
@@ -97,6 +98,7 @@ func recordReviewAttestation(tx *sql.Tx, projectID string, a core.Assignment, ev
 
 	var missionID, digest sql.NullString
 	var size int64
+	var sharedDeliverable *DirectoryDeliverable
 	if attestation.UseSubmittedArtifact {
 		if attestation.ArtifactID != evidenceID {
 			return "", errors.New("submitted review artifact must match the evidence ID")
@@ -115,6 +117,9 @@ func recordReviewAttestation(tx *sql.Tx, projectID string, a core.Assignment, ev
 			deliverable, err := readDirectoryDeliverable(tx, directory)
 			if err != nil || deliverable.EvidenceID != evidenceID || !reportPinsDirectoryDeliverable(artifact.Text, deliverable.SHA256) {
 				return "", errors.New("artifact directory acceptance requires its verified preserved file and matching report")
+			}
+			if attestation.ShareDeliverable {
+				sharedDeliverable = &deliverable
 			}
 		}
 		digest = sql.NullString{String: artifact.SHA256, Valid: true}
@@ -136,6 +141,9 @@ func recordReviewAttestation(tx *sql.Tx, projectID string, a core.Assignment, ev
 			return "", err
 		}
 	}
+	if attestation.ShareDeliverable && sharedDeliverable == nil {
+		return "", errors.New("deliverable sharing requires the exact submitted artifact directory report")
+	}
 	if !missionID.Valid || validateCoordinatorIdentifier("mission", missionID.String) != nil ||
 		!digest.Valid || !reviewDigestPattern.MatchString(digest.String) {
 		return "", errors.New("review artifact has invalid registered scope or digest")
@@ -154,14 +162,19 @@ func recordReviewAttestation(tx *sql.Tx, projectID string, a core.Assignment, ev
 		return "", errors.New("review requires an explicitly enrolled reviewer in this project")
 	}
 
-	payload := Marshal(map[string]any{
+	fields := map[string]any{
 		"project_id": projectID, "mission_id": missionID.String, "task_id": a.TaskID, "assignment_id": a.ID,
 		"generation": a.Generation, "worker_session_id": a.SessionID, "reviewer_session_id": attestation.ReviewerSessionID,
 		"evidence_id": evidenceID, "artifact_id": attestation.ArtifactID, "artifact_sha256": digest.String,
 		"revision": attestation.Revision, "explanation": explanation, "gate": IndependentReviewGate, "assurance": OperatorAttestedAssurance,
 		"share_with_dependents": attestation.ShareWithDependents,
 		"submitted_artifact":    attestation.UseSubmittedArtifact,
-	})
+	}
+	if sharedDeliverable != nil {
+		fields["shared_deliverable_workspace_id"] = sharedDeliverable.WorkspaceID
+		fields["shared_deliverable_sha256"] = sharedDeliverable.SHA256
+	}
+	payload := Marshal(fields)
 	if _, err := tx.Exec(`INSERT INTO events(id,kind,task_id,assignment_id,generation,payload,created_at)
 		VALUES(?,'REVIEW_ATTESTED',?,?,?,?,?)`, core.NewID(), a.TaskID, a.ID, a.Generation, payload, now); err != nil {
 		return "", err

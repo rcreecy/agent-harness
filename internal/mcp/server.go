@@ -153,7 +153,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			map[string]interface{}{"name": "reconcile_get", "description": "List bounded READY work for the registered session role.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "limit": "string"}, "project_id", "session_id", "limit")},
 			map[string]interface{}{"name": "task_claim", "description": "Claim one READY task for an explicitly registered session with version and role fencing. Apply any returned agent definition only within the task and authorized policies.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "session_id": "string", "expected_version": "string", "request_id": "string"}, "project_id", "task_id", "session_id", "expected_version", "request_id")},
 			map[string]interface{}{"name": "task_writer_heartbeat", "description": "Record a bounded heartbeat for the exact local MCP runtime that claimed an assignment; this never authorizes takeover.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id")},
-			map[string]interface{}{"name": "task_delivery_status", "description": "Read exact live delivery, required gate and prerequisite references. Supply an optional prerequisite_artifact_id to read one bounded text artifact explicitly shared with this dependent assignment.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "prerequisite_artifact_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id")},
+			map[string]interface{}{"name": "task_delivery_status", "description": "Read exact live delivery, required gate and prerequisite references. Supply prerequisite_artifact_id for a shared text report or prerequisite_deliverable_id for shared base64 file bytes. Sharing requires an explicit approval and a direct dependency.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "prerequisite_artifact_id": "string", "prerequisite_deliverable_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id")},
 			map[string]interface{}{"name": "task_delivery_ack", "description": "Record a bounded observed native receipt for a submitted task directive; this is cooperative same-user evidence, not authentication.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "queued_message_id": "string", "receipt_digest": "string", "request_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id", "queued_message_id", "receipt_digest", "request_id")},
 			map[string]interface{}{"name": "task_complete_native_handoff", "description": "Record the exact delivery receipt, checkpoint and worker claim atomically. For an INDEPENDENT_REVIEW PASS claim with review_text up to 16 KiB, omit digest to have Harness compute SHA-256. Directory workspaces require review_text on PASS. For ARTIFACT_DIRECTORY, add one line 'deliverable-sha256: ' and the lowercase SHA-256 of the fixed deliverable file. Repeat the same inputs after a lost response. Independent acceptance is separate.", "inputSchema": nativeHandoffSchema()},
 			map[string]interface{}{"name": "status_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
@@ -358,6 +358,16 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			outboxID, _ := p.Arguments["outbox_id"].(string)
 			if p.Name == "task_delivery_status" {
 				assignment := core.Assignment{TaskID: taskID, ID: assignmentID, Generation: generation, SessionID: sessionID}
+				if id, supplied := p.Arguments["prerequisite_deliverable_id"].(string); supplied {
+					if _, together := p.Arguments["prerequisite_artifact_id"]; together || strings.TrimSpace(id) == "" {
+						return nil, errors.New("choose exactly one prerequisite deliverable or report")
+					}
+					result, err := s.Store.ReadSharedDirectoryDeliverable(project, assignment, outboxID, id)
+					if err != nil {
+						return nil, err
+					}
+					return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(result)}}, "isError": false}, nil
+				}
 				if artifact, supplied := p.Arguments["prerequisite_artifact_id"].(string); supplied {
 					if s.ReviewArtifactRoot == nil || strings.TrimSpace(artifact) == "" {
 						return nil, errors.New("prerequisite artifact read requires an installed project and exact artifact ID")
@@ -535,6 +545,7 @@ func validateArguments(tool string, args map[string]interface{}) error {
 			fields = append(fields, "queued_message_id", "receipt_digest", "request_id")
 		} else {
 			allowed["prerequisite_artifact_id"] = true
+			allowed["prerequisite_deliverable_id"] = true
 		}
 		for _, key := range fields {
 			required[key] = true

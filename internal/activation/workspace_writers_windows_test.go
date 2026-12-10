@@ -535,9 +535,13 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 	}
 	revision := strings.TrimSpace(string(head))
 	approve := func() ([]byte, error) {
-		return exec.CommandContext(ctx, harness, "task", "approve-review", "--project-root", binding.Manifest.ProjectRoot, "--task", task.ID,
+		args := []string{"task", "approve-review", "--project-root", binding.Manifest.ProjectRoot, "--task", task.ID,
 			"--expected-version", fmt.Sprint(report.Version), "--evidence", id, "--reviewer", attester.NativeSessionID, "--revision", revision,
-			"--git", git, "--review-sha256", report.SHA256, "--submitted-artifact", "--explanation", "Disposable fixture approval", "--confirm").CombinedOutput()
+			"--git", git, "--review-sha256", report.SHA256, "--submitted-artifact", "--explanation", "Disposable fixture approval", "--confirm"}
+		if strategy == "ARTIFACT_DIRECTORY" {
+			args = append(args, "--share-deliverable-with-dependents")
+		}
+		return exec.CommandContext(ctx, harness, args...).CombinedOutput()
 	}
 	if strategy == "ARTIFACT_DIRECTORY" {
 		if output, err := approve(); err == nil || !strings.Contains(string(output), "requires its verified preserved file") {
@@ -640,10 +644,114 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 			base64.StdEncoding.EncodeToString(recovered.Body) != retained.Base64 {
 			t.Fatalf("backup did not retain the exact directory file: %+v, %v", recovered, err)
 		}
+		checkDependentDirectoryRead(t, ctx, binding, db, grant, control, task.ID, w.ID, fileDigest, retained.Base64)
 		t.Logf("artifact directory %s preserved and recovered binary digest %s after independently confirmed physical cleanup", w.ID, fileDigest)
 	}
 	t.Logf("%s %s bound native worker %s to exact turn %s and queue %s. Fixture handoff %s survived independently confirmed archive and physical removal.",
 		strategy, w.ID, worker.NativeSessionID, active.Observation.Turn.ID, queue, id)
+}
+
+func checkDependentDirectoryRead(t *testing.T, ctx context.Context, binding CoordinatorBinding, db *store.Store,
+	grant store.CoordinatorGrant, control *productiveTaskObserver, source, workspace, digest, encoded string,
+) {
+	t.Helper()
+	try := func(request string, deps []string, expected bool) {
+		t.Helper()
+		_, task, err := db.AdmitTaskForMission(grant.ProjectID, grant.MissionID, "Read one accepted fixture dependency", store.IndependentReviewGate, core.RoleReviewer, deps)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var worker store.NativeWorkerReservation
+		if err := callProductiveCoordinator(ctx, control, "coordinator_provision_reviewer", map[string]string{"request_id": request}, &worker); err != nil || worker.NativeSessionID == "" {
+			t.Fatalf("consumer native session unavailable: %+v, %v", worker, err)
+		}
+		assignment, outbox, _, err := db.ClaimAndQueueDelegatedTaskDirective(grant, task.ID, worker.NativeSessionID, task.Version, request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if expected {
+			if _, err := db.ReadSharedDirectoryDeliverable(grant.ProjectID, assignment, outbox, workspace); err == nil {
+				t.Fatal("unsubmitted assignment read shared deliverable")
+			}
+		}
+		if err := db.SetOutboxSubmittedUnknown(outbox, "directory-consumer-fixture"); err != nil {
+			t.Fatal(err)
+		}
+		client, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, grant.WritableCodexProfile, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.conn.CloseNow()
+		client.threadID = worker.NativeSessionID
+		if err := client.attach(ctx, binding.Manifest.ProjectRoot); err != nil {
+			t.Fatal(err)
+		}
+		args := map[string]string{"project_id": grant.ProjectID, "task_id": task.ID, "assignment_id": assignment.ID,
+			"session_id": worker.NativeSessionID, "generation": fmt.Sprint(assignment.Generation), "outbox_id": outbox}
+		if expected {
+			var response struct {
+				TaskContext store.DirectiveTaskContext `json:"task_context"`
+			}
+			if err := callProductiveMCP(ctx, client, "agent_harness", "task_delivery_status", args, &response); err != nil ||
+				len(response.TaskContext.Prerequisites) != 1 || response.TaskContext.Prerequisites[0].Deliverable == nil ||
+				response.TaskContext.Prerequisites[0].Deliverable.ID != workspace {
+				t.Fatalf("dependent context missed its approved deliverable: %+v, %v", response, err)
+			}
+		}
+		args["prerequisite_deliverable_id"] = workspace
+		if expected {
+			wrong := assignment
+			wrong.Generation++
+			if _, err := db.ReadSharedDirectoryDeliverable(grant.ProjectID, wrong, outbox, workspace); err == nil {
+				t.Fatal("stale generation read shared deliverable")
+			}
+			if _, err := db.ReadSharedDirectoryDeliverable(grant.ProjectID, assignment, "unrelated-outbox", workspace); err == nil {
+				t.Fatal("wrong outbox read shared deliverable")
+			}
+		}
+		var result store.SharedDirectoryDeliverable
+		err = callProductiveMCP(ctx, client, "agent_harness", "task_delivery_status", args, &result)
+		if expected && (err != nil || result.TaskID != source || result.SHA256 != digest || result.Base64 != encoded) {
+			t.Fatalf("dependent lost exact approved bytes: %+v, %v", result, err)
+		}
+		if !expected && err == nil {
+			t.Fatal("unrelated assignment retrieved shared file")
+		}
+		if expected {
+			inject, err := sql.Open("sqlite", binding.Database)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer inject.Close()
+			if _, err := inject.Exec(`UPDATE events SET payload=json_remove(payload,'$.shared_deliverable_workspace_id')
+				WHERE kind='REVIEW_ATTESTED' AND task_id=?`, source); err != nil {
+				t.Fatal(err)
+			}
+			if err := callProductiveMCP(ctx, client, "agent_harness", "task_delivery_status", args, &result); err == nil {
+				t.Fatal("direct dependency exposed a file without explicit sharing")
+			}
+			if _, err := inject.Exec(`UPDATE events SET payload=json_set(payload,'$.shared_deliverable_workspace_id',?)
+				WHERE kind='REVIEW_ATTESTED' AND task_id=?`, workspace, source); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := inject.Exec("UPDATE workspace_directory_deliverables SET body=? WHERE workspace_id=?", []byte("corrupt fixture bytes"), workspace); err != nil {
+				t.Fatal(err)
+			}
+			if err := callProductiveMCP(ctx, client, "agent_harness", "task_delivery_status", args, &result); err == nil {
+				t.Fatal("dependent received corrupted preserved bytes")
+			}
+			original, err := base64.StdEncoding.DecodeString(encoded)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := inject.Exec("UPDATE workspace_directory_deliverables SET body=? WHERE workspace_id=?", original, workspace); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	try("directory-direct-dependent", []string{source}, true)
+	try("directory-unrelated", nil, false)
+	t.Logf("native worker MCP delivered exact accepted file %s to a direct dependent after removal and denied an unrelated assignment", workspace)
 }
 
 func replaceArtifactCoordinator(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, db *store.Store,
