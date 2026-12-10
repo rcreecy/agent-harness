@@ -279,6 +279,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if productiveTaskAnonymous(preflight) {
 		args = append(args, "-c", `openai_base_url="http://127.0.0.1:0/v1"`, "-c", `chatgpt_base_url="http://127.0.0.1:0/backend-api/"`)
 	}
+	if os.Getenv(productiveTaskWriter) == "worktrees" {
+		args = append(args, "-c", fmt.Sprintf(`mcp_servers={agent_harness={command=%q,args=["mcp","--project",%q,"--db",%q],cwd=%q,enabled_tools=["task_delivery_status","task_complete_native_handoff"]}}`,
+			harness, manifest.ProjectID, filepath.Join(manifest.StateRoot, "agent-harness.db"), filepath.Dir(harness)))
+	}
 	if productiveTaskWritableRecovery() || productiveTaskWriterEnabled() {
 		args = append(args, "-c", `windows.sandbox="mxc"`, "-c", "sandbox_workspace_write.network_access=false",
 			"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true")
@@ -383,6 +387,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		return
 	}
 	if productiveTaskWriterEnabled() {
+		if os.Getenv(productiveTaskWriter) == "worktrees" {
+			checkProductiveWorktreeWriters(t, ctx, harness, artifactGit, binding, grant, control, artifactRevision)
+			return
+		}
 		checkProductiveWriterHandoff(t, ctx, socket, profile, binding, grant, control, observer)
 		return
 	}
@@ -1046,6 +1054,7 @@ type productiveTaskItem struct {
 
 type productiveTaskTurn struct {
 	ID, Status string
+	StartedAt  *int64
 	Items      []productiveTaskItem
 }
 
@@ -1095,7 +1104,7 @@ type productiveTaskApproval struct {
 var productiveTaskAllowedTools = []string{"task_delivery_status", "task_delivery_ack", "task_checkpoint", "evidence_submit"}
 
 func productiveTaskCatalogTools() []string {
-	if os.Getenv(productiveTaskRecovery) == "artifact-continuation" ||
+	if os.Getenv(productiveTaskRecovery) == "artifact-continuation" || os.Getenv(productiveTaskWriter) == "worktrees" ||
 		(os.Getenv(productiveTaskPreflight) == "" && !productiveTaskWriterEnabled()) {
 		return []string{"task_delivery_status", "task_complete_native_handoff"}
 	}

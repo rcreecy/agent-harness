@@ -31,7 +31,7 @@ func productiveTaskWritableRecovery() bool {
 
 func productiveTaskWriterEnabled() bool {
 	mode := os.Getenv(productiveTaskWriter)
-	return mode == "1" || mode == "interrupt"
+	return mode == "1" || mode == "interrupt" || mode == "worktrees"
 }
 
 func checkProductiveWriterHandoff(t *testing.T, ctx context.Context, socket, profile string, binding CoordinatorBinding,
@@ -1030,7 +1030,8 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		t.Fatal(err)
 	}
 	ceiling := "1"
-	workspaceWriters := os.Getenv(productiveTaskRecovery) == "workspace-writers"
+	productiveWorktrees := os.Getenv(productiveTaskWriter) == "worktrees"
+	workspaceWriters := os.Getenv(productiveTaskRecovery) == "workspace-writers" || productiveWorktrees
 	if os.Getenv(productiveTaskRecovery) == "runtime-outage" || workspaceWriters {
 		ceiling = "2"
 	}
@@ -1047,7 +1048,12 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		args = append(args, "--writable-worker-profile", writerProfile)
 	}
 	if workspaceWriters {
-		args = append(args, "--workspace-writers", "--allow-managed-goal-pause")
+		args = append(args, "--workspace-writers")
+		if productiveWorktrees {
+			args = append(args, "--allow-workspace-capture")
+		} else {
+			args = append(args, "--allow-managed-goal-pause")
+		}
 		if os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE") == "1" {
 			pool := filepath.Join(filepath.Dir(manifest.ProjectRoot), "wt")
 			if err := os.Mkdir(pool, 0700); err != nil {
@@ -1073,7 +1079,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 			args = append(args, "--allow-workspace-capture")
 		}
 	}
-	writerInterrupt := os.Getenv(productiveTaskWriter) == "interrupt" || workspaceWriters
+	writerInterrupt := os.Getenv(productiveTaskWriter) == "interrupt" || os.Getenv(productiveTaskRecovery) == "workspace-writers"
 	if writerInterrupt {
 		args = append(args, "--allow-writer-interruption")
 	}
