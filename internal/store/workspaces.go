@@ -81,6 +81,10 @@ func (s *Store) WithWorkspaceLock(id string, fn func() error) error {
 	return withDispatchProjectionLock(s.path+"/workspace/"+id, fn)
 }
 
+func (s *Store) WithWorkspaceArtifactLock(taskID string, fn func() error) error {
+	return withDispatchProjectionLock(s.path+"/workspace-artifact/"+taskID, fn)
+}
+
 func (s *Store) Workspaces(project string) ([]Workspace, bool, error) {
 	return listWorkspaces(s.db, project, "")
 }
@@ -152,8 +156,9 @@ func (s *Store) TransitionWorkspace(w Workspace, state, admin, reason string) (W
 	defer tx.Rollback()
 	result, err := tx.Exec(`UPDATE workspaces SET state=?,version=version+1,admin_id=?,reason=?,updated_at=?,cleanup_attempts=?,retry_at=?
 		WHERE id=? AND project_id=? AND version=? AND state=?
-		AND (?<>'PROVISIONING' OR EXISTS(SELECT 1 FROM missions m WHERE m.id=workspaces.mission_id AND m.status='ACTIVE'))`,
-		state, admin, reason, now, attempts, retry, w.ID, w.ProjectID, w.Version, w.State, state)
+		AND (?<>'PROVISIONING' OR EXISTS(SELECT 1 FROM missions m WHERE m.id=workspaces.mission_id AND m.status='ACTIVE'))
+		AND (?<>'CLEANUP_PENDING' OR NOT EXISTS(SELECT 1 FROM workspace_artifact_captures a WHERE a.workspace_id=workspaces.id))`,
+		state, admin, reason, now, attempts, retry, w.ID, w.ProjectID, w.Version, w.State, state, state)
 	if err != nil {
 		return Workspace{}, err
 	}

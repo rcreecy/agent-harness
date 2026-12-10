@@ -16,6 +16,9 @@ func preserveWorkspaceCandidate(db *store.Store, g committedArtifactGit, m activ
 		revision == w.BaseRevision || len(revision) != len(w.BaseRevision) {
 		return store.WorkspaceCandidate{}, errors.New("candidate requires an identified workspace and changed revision")
 	}
+	if _, captured, err := db.WorkspaceArtifactCapture(w); err != nil || captured {
+		return store.WorkspaceCandidate{}, errors.New("use the exact artifact handoff to reconcile a workspace capture")
+	}
 	ref := "refs/agent-harness/candidates/" + w.ID
 	record, reserved, err := db.WorkspaceCandidate(w)
 	if err != nil {

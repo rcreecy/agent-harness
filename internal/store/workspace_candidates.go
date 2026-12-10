@@ -54,7 +54,8 @@ func (s *Store) ConfirmWorkspaceCandidate(w Workspace, candidate WorkspaceCandid
 	defer tx.Rollback()
 	result, err := tx.Exec(`UPDATE workspace_candidates SET state='PRESERVED',verified_at=COALESCE(verified_at,?)
 		WHERE workspace_id=? AND revision=? AND git_ref=? AND state IN ('PENDING','PRESERVED')
-		AND EXISTS(SELECT 1 FROM workspaces WHERE id=? AND project_id=? AND version=?)`,
+		AND EXISTS(SELECT 1 FROM workspaces WHERE id=? AND project_id=? AND version=?)
+		AND NOT EXISTS(SELECT 1 FROM workspace_artifact_captures a WHERE a.workspace_id=workspace_candidates.workspace_id)`,
 		now, w.ID, candidate.Revision, candidate.Ref, w.ID, w.ProjectID, w.Version)
 	if err != nil {
 		return WorkspaceCandidate{}, err

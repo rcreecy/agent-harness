@@ -20,9 +20,10 @@ func runArtifactCandidate(args []string, output io.Writer) error {
 	root := f.String("project-root", "", "installed project root")
 	task := f.String("task", "", "handed-off task ID")
 	version := f.Int("expected-version", 0, "current handoff version")
-	base := f.String("base", "", "exact current Git HEAD")
+	base := f.String("base", "", "exact current Git HEAD or the managed worktree's pinned base")
+	workspace := f.String("workspace", "", "managed worktree ID for custody-attested capture")
 	git := f.String("git", "", "approved local Git executable")
-	confirm := f.Bool("confirm", false, "confirm the writer is stopped and authorize local candidate creation")
+	confirm := f.Bool("confirm", false, "confirm the writer is stopped, attest source custody, and authorize local candidate creation")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -38,6 +39,21 @@ func runArtifactCandidate(args []string, output io.Writer) error {
 		return err
 	}
 	defer db.Close()
+	if *workspace != "" {
+		if !workspaceIDPattern.MatchString(*workspace) {
+			return errors.New("artifact capture requires an exact workspace UUID")
+		}
+		return db.WithWorkspaceArtifactLock(*task, func() error {
+			return db.WithWorkspaceLock(*workspace, func() error {
+				capture, err := prepareWorkspaceArtifact(db, binding.Manifest, *git, *workspace, *task, *version, *base)
+				if err != nil {
+					return err
+				}
+				_, err = fmt.Fprintln(output, store.Marshal(capture))
+				return err
+			})
+		})
+	}
 	var result map[string]any
 	err = db.WithDispatchLock(func() error {
 		target, err := db.CommittedArtifactTarget(binding.Manifest.ProjectID, *task)
@@ -70,7 +86,18 @@ func (g committedArtifactGit) prepareCandidate(target store.CommittedArtifactVer
 	if err := g.confirmHead(base); err != nil {
 		return store.CommittedArtifactObservation{}, err
 	}
-	content, err := readArtifactCandidate(g.root, target.Path)
+	observed, err := g.buildArtifactCandidate(target, g.root, base, stateRoot)
+	if err != nil {
+		return store.CommittedArtifactObservation{}, err
+	}
+	if err := g.confirmHead(base); err != nil {
+		return store.CommittedArtifactObservation{}, err
+	}
+	return observed, nil
+}
+
+func (g committedArtifactGit) buildArtifactCandidate(target store.CommittedArtifactVerificationTarget, source, base, stateRoot string) (store.CommittedArtifactObservation, error) {
+	content, err := readArtifactCandidate(source, target.Path)
 	if err != nil {
 		return store.CommittedArtifactObservation{}, err
 	}
@@ -129,6 +156,17 @@ func (g committedArtifactGit) prepareCandidate(target store.CommittedArtifactVer
 	if err != nil {
 		return store.CommittedArtifactObservation{}, err
 	}
+	return g.verifyArtifactCandidate(target, base, candidate)
+}
+
+func (g committedArtifactGit) verifyArtifactCandidate(target store.CommittedArtifactVerificationTarget, base, candidate string) (store.CommittedArtifactObservation, error) {
+	if !artifactGitOID.MatchString(base) || !artifactGitOID.MatchString(candidate) || len(base) != len(candidate) {
+		return store.CommittedArtifactObservation{}, errors.New("artifact candidate requires exact Git object IDs")
+	}
+	parents, err := g.read(132, "rev-list", "--parents", "-n", "1", candidate)
+	if err != nil || strings.TrimSpace(string(parents)) != candidate+" "+base {
+		return store.CommittedArtifactObservation{}, errors.New("artifact candidate parent differs from the pinned workspace base")
+	}
 	changed, err := g.read(1024, "diff-tree", "--no-commit-id", "--no-renames", "--no-ext-diff", "--no-textconv", "--name-only", "-r", "-z", base, candidate)
 	if err != nil || string(changed) != target.Path+"\x00" {
 		return store.CommittedArtifactObservation{}, errors.New("candidate needs exactly one changed path matching its artifact policy")
@@ -136,9 +174,6 @@ func (g committedArtifactGit) prepareCandidate(target store.CommittedArtifactVer
 	observed, err := g.observe(candidate, target.Path)
 	if err != nil || observed.SHA256 != target.ExpectedSHA256 {
 		return store.CommittedArtifactObservation{}, errors.New("candidate blob verification failed")
-	}
-	if err := g.confirmHead(base); err != nil {
-		return store.CommittedArtifactObservation{}, err
 	}
 	return observed, nil
 }

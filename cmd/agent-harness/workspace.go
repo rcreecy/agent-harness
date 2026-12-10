@@ -103,6 +103,11 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 		if inspectErr != nil {
 			return inspectErr
 		}
+		if _, captured, err := db.WorkspaceArtifactCapture(w); err != nil {
+			return err
+		} else if captured && w.State != "QUARANTINED" {
+			disposition = "RETAINED_ARTIFACT_WORKSPACE"
+		}
 		_, err = fmt.Fprintln(output, store.Marshal(map[string]any{"workspace": w, "cleanup": disposition}))
 		return err
 	}
@@ -258,6 +263,11 @@ func inspectWorkspaceCleanup(g committedArtifactGit, w store.Workspace) (string,
 func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, destructiveAuthorized bool) (store.Workspace, error) {
 	if w.State == "REMOVED" || w.State == "QUARANTINED" {
 		return w, nil
+	}
+	if _, captured, err := db.WorkspaceArtifactCapture(w); err != nil {
+		return w, err
+	} else if captured {
+		return db.TransitionWorkspace(w, "QUARANTINED", w.AdminID, "captured workspace requires used-work retirement")
 	}
 	disposition, err := inspectWorkspaceCleanup(g, w)
 	if err != nil {
