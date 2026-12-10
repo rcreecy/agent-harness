@@ -19,7 +19,7 @@ import (
 )
 
 func TestReconcileCanceledCanaryRequiresExactTerminalReadback(t *testing.T) {
-	m := Manifest{StateRoot: t.TempDir(), DispatchMode: "CANARY", Revision: 5, CanaryScheduleID: "sch_expected", NativeDelivery: "PASS", Scheduler: "PASS"}
+	m := Manifest{StateRoot: t.TempDir(), DispatchMode: "CANARY", Revision: 5, CanaryScheduleID: "sch_expected", NativeDelivery: "PASS", Scheduler: "PASS", CoordinatorSession: "test-coordinator"}
 	run := func(result scheduler.Result) (Manifest, error) {
 		updated, _, err := reconcileCanceledCanary(m, func(_ context.Context, id string) (scheduler.Result, error) {
 			if id != m.CanaryScheduleID {
@@ -43,10 +43,20 @@ func TestReconcileCanceledCanaryRequiresExactTerminalReadback(t *testing.T) {
 		t.Fatal("cleared a wake with task canary history")
 	}
 	m.TaskCanaryOutboxID = ""
+	m.CanaryEvidence = "native-session=test-coordinator;marker=AGENT_HARNESS_CANARY_OK;schedule=sch_expected"
+	if _, err := run(canceled); err == nil {
+		t.Fatal("cleared a wake with evidence for the current registration")
+	}
+	m.CanaryEvidence = "native-session=test-coordinator;marker=AGENT_HARNESS_CANARY_OK;schedule=sch_previous"
 	updated, err := run(canceled)
-	if err != nil || updated.DispatchMode != "MANUAL" || updated.CanaryScheduleID != "" || updated.CanaryVerified ||
+	if err != nil || updated.DispatchMode != "MANUAL" || updated.CanaryScheduleID != "" || updated.CanaryEvidence != "" || updated.CanaryVerified ||
 		updated.Revision != 6 || updated.NativeDelivery != "PASS" || updated.Scheduler != "PASS" {
 		t.Fatalf("unexpected reconciliation: %+v, %v", updated, err)
+	}
+	m.DispatchMode = "PAUSED"
+	updated, err = run(canceled)
+	if err != nil || updated.DispatchMode != "PAUSED" || updated.CanaryScheduleID != "" {
+		t.Fatalf("reconciliation did not preserve operator pause: %+v, %v", updated, err)
 	}
 }
 

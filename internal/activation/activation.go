@@ -570,7 +570,7 @@ func ReconcileCanceledCanary(m Manifest, confirm bool) (Manifest, scheduler.Resu
 }
 
 func reconcileCanceledCanary(m Manifest, inspect func(context.Context, string) (scheduler.Result, error)) (Manifest, scheduler.Result, error) {
-	if m.DispatchMode != "CANARY" || m.CanaryScheduleID == "" || m.CanaryVerified || m.CanaryEvidence != "" ||
+	if (m.DispatchMode != "CANARY" && m.DispatchMode != "PAUSED") || m.CanaryScheduleID == "" || m.CanaryVerified || validCanaryEvidence(m, m.CanaryEvidence) ||
 		m.TaskCanaryTaskID != "" || m.TaskCanaryAssignID != "" || m.TaskCanaryOutboxID != "" ||
 		m.TaskCanaryQueueID != "" || m.TaskCanaryWakeID != "" || m.TaskCanaryVerified {
 		return m, scheduler.Result{}, errors.New("recovery requires an unverified wake with no task canary")
@@ -586,7 +586,10 @@ func reconcileCanceledCanary(m Manifest, inspect func(context.Context, string) (
 	}
 	updated := m
 	updated.CanaryScheduleID = ""
-	updated.DispatchMode = "MANUAL"
+	updated.CanaryEvidence = ""
+	if updated.DispatchMode == "CANARY" {
+		updated.DispatchMode = "MANUAL"
+	}
 	updated.Revision++
 	updated.UpdatedAt = now()
 	if err := writeManifest(filepath.Join(m.StateRoot, "manifest.json"), updated); err != nil {
@@ -665,6 +668,7 @@ func startCanary(m Manifest) (Manifest, scheduler.Result, error) {
 	}
 	m.CanaryScheduleID = result.ID
 	m.CanaryVerified = false
+	m.CanaryEvidence = ""
 	m.TaskCanaryTaskID = ""
 	m.TaskCanaryAssignID = ""
 	m.TaskCanaryOutboxID = ""
