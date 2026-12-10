@@ -20,9 +20,11 @@ DELEGATED = {
     "coordinator_workstreams", "coordinator_workstream_create", "coordinator_workstream_set_hold",
     "coordinator_integration_candidates",
     "coordinator_workspace_history",
+    "coordinator_review_artifact",
     "coordinator_teams", "coordinator_team_definition", "coordinator_team_publish", "coordinator_team_instantiate",
     "coordinator_team_publish_reference",
     "coordinator_team_set_state",
+    "coordinator_agent_definitions", "coordinator_agent_definition", "coordinator_agent_publish",
 }
 READ_TOOLS = {"project_status", "status_get", "task_get", "knowledge_query"}
 
@@ -206,7 +208,10 @@ def run_probe(root, source, report, pending, amend, verify_artifact, team_artifa
                 and snapshot["task_states"].get("READY", 0) == (0 if pending else 1)
                 and snapshot["activation_mode"] == worker_snapshot["activation_mode"] == "MANUAL"
                 and snapshot["dispatch_mode"] == worker_snapshot["dispatch_mode"] == "ENABLED"
-                and snapshot["scheduler"] == worker_snapshot["scheduler"] == {"recorded_check": "UNKNOWN", "registration": "NONE_RECORDED"}
+                and snapshot["scheduler"] == worker_snapshot["scheduler"] == {
+                    "recorded_check": "UNKNOWN", "registration": "NONE_RECORDED",
+                    "autonomous_continuation": "NO_RECURRING_WAKE_RECORDED",
+                }
                 and snapshot["native_delivery"] == {"status": "LOCAL_STATE", "states": {}}
                 and snapshot["hook_observation"] == {"coverage": "UNKNOWN"}
                 and context["mission_id"] == mission and context["grant_version"] == 1
@@ -315,15 +320,44 @@ def run_probe(root, source, report, pending, amend, verify_artifact, team_artifa
                 )
             if verify_artifact:
                 if team_artifact:
+                    profile = {
+                        "name": "change-verifier", "expected_version": 0, "role": "reviewer",
+                        "description": "Disposable change verifier", "instructions": "Verify the exact accepted revision.",
+                    }
+                    initial = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_agent_publish", profile)
+                    pinned = {"name": initial["name"], "version": initial["version"]}
+                    implementer = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_agent_publish", {
+                        **profile, "name": "change-implementer", "role": "implementation",
+                        "description": "Disposable implementer", "instructions": "Hand off the exact fixture bytes.",
+                    })
                     definition = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_publish_reference", {
                         "name": "development", "expected_version": 0, "reference": "software-development", "reference_version": 1,
                         "artifact": {"path": artifact_path, "expected_sha256": artifact["sha256"]},
+                        "agents_by_stage": {
+                            "validate": pinned, "implement": {"name": implementer["name"], "version": implementer["version"]},
+                        },
                     })
                     team = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_instantiate", {
                         "name": "build", "request_id": "build", "definition_name": definition["name"], "definition_version": definition["version"],
                         "objective": "Verify the expected feature bytes",
                     })
                     artifact["task_id"] = team["stages"][0]["task_id"]
+                    updated = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_agent_publish", {
+                        **profile, "expected_version": 1, "instructions": "Record which prerequisites were accepted.",
+                    })
+                    inventory = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_agent_definitions")
+                    original = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_agent_definition", pinned)
+                    workflow = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_definition", {
+                        "name": definition["name"], "version": definition["version"],
+                    })
+                    validate = next(stage for stage in workflow["stages"] if stage["id"] == "validate")
+                    report["agent_definition_readback"] = {
+                        "workflow_pin": validate["agent_definition"], "latest": inventory["definitions"],
+                        "confirmed": (original == initial and initial["version"] == 1 and updated["version"] == 2
+                                      and validate["agent_definition"] == pinned
+                                      and inventory["definitions"] == [{"name": implementer["name"], "version": 1},
+                                                                         {"name": initial["name"], "version": 2}]),
+                    }
                     writing = read_tool(client, coordinator_thread, "agent_harness_control", "coordinator_team_publish_reference", {
                         "name": "writing", "expected_version": 0, "reference": "technical-writing", "reference_version": 1,
                     })
@@ -357,6 +391,8 @@ def run_probe(root, source, report, pending, amend, verify_artifact, team_artifa
                     "project_id": manifest["project_id"], "task_id": artifact["task_id"], "session_id": worker_thread,
                     "expected_version": str(released["version"]), "request_id": "artifact-fixture-claim",
                 })
+                if team_artifact:
+                    report["agent_definition_readback"]["claim_pin_confirmed"] = assignment.get("agent_definition") == implementer
                 read_tool(client, worker_thread, "agent_harness", "task_checkpoint", {
                     "project_id": manifest["project_id"], "task_id": artifact["task_id"], "session_id": worker_thread,
                     "assignment_id": assignment["assignment_id"], "generation": str(assignment["generation"]), "payload": "{}",
@@ -453,6 +489,7 @@ def main():
         or (amend and not report["native_objective_readback"])
         or ((args.artifact_verification or args.team_artifact) and ("coordinator_verify_artifact" in worker["tools"] or not report["artifact_readback_confirmed"]))
         or (args.team_artifact and not report["team_artifact"]["confirmed"])
+        or (args.team_artifact and not all(report["agent_definition_readback"][key] for key in ("confirmed", "claim_pin_confirmed")))
     ):
         raise SystemExit("native discovery did not match the expected coordinator/worker separation")
 

@@ -10,7 +10,7 @@ import (
 // an ordinary durable workflow definition. The existing admission and
 // acceptance rules continue to govern every stage.
 func (s *Store) CoordinatorPublishReferenceTeam(grant CoordinatorGrant, name string, expectedVersion int,
-	reference string, referenceVersion int, artifact *TeamStageArtifact,
+	reference string, referenceVersion int, artifact *TeamStageArtifact, agentsByStage map[string]AgentDefinitionRef,
 ) (TeamDefinition, error) {
 	if referenceVersion != 1 {
 		return TeamDefinition{}, errors.New("reference workflow version must be 1")
@@ -41,6 +41,16 @@ func (s *Store) CoordinatorPublishReferenceTeam(grant CoordinatorGrant, name str
 		}
 	default:
 		return TeamDefinition{}, errors.New("unknown team reference; choose software-development or technical-writing")
+	}
+	mapped := 0
+	for i, stage := range stages {
+		if ref, ok := agentsByStage[stage.ID]; ok {
+			stages[i].AgentDefinition = &ref
+			mapped++
+		}
+	}
+	if mapped != len(agentsByStage) {
+		return TeamDefinition{}, errors.New("agent mapping names an unknown reference stage")
 	}
 	return s.CoordinatorPublishTeamDefinition(grant, name, expectedVersion, stages)
 }

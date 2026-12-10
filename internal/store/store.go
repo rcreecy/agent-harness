@@ -872,6 +872,11 @@ CREATE TABLE IF NOT EXISTS team_instances (
 CREATE TABLE IF NOT EXISTS team_stage_tasks (
   team_id TEXT NOT NULL REFERENCES team_instances(id), stage_id TEXT NOT NULL, task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
   PRIMARY KEY(team_id,stage_id));
+CREATE TABLE IF NOT EXISTS agent_definitions (
+  project_id TEXT NOT NULL, name TEXT NOT NULL, version INTEGER NOT NULL CHECK(version>0),
+  description TEXT NOT NULL, instructions TEXT NOT NULL,
+  role TEXT NOT NULL CHECK(role IN ('implementation','reviewer')),
+  PRIMARY KEY(project_id,name,version));
 CREATE TABLE IF NOT EXISTS team_lifecycle (
   team_id TEXT PRIMARY KEY NOT NULL REFERENCES team_instances(id),
   state TEXT NOT NULL CHECK(state IN ('ACTIVE','PAUSED','RETIRED')),

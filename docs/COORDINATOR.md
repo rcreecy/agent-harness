@@ -127,6 +127,16 @@ The development reference takes an independently pinned artifact path and
 digest. The writing reference uses the independent review gate for draft,
 editorial report and revision. Publish a custom workflow with
 `coordinator_team_publish` if the project needs different stages.
+To reuse role-specific guidance, publish an agent definition with
+`coordinator_agent_publish`. Provide a lowercase name, expected version, role,
+short description and bounded instructions. Pin its returned name and version
+as a custom stage's `agent_definition`, or map reference stage IDs to pins in
+`agents_by_stage`. For example, publish a technical editor for the `reviewer`
+role and pin it to `edit` in the writing reference. Use
+`coordinator_agent_definitions` to discover current versions and
+`coordinator_agent_definition` to recover an exact revision. A later publication
+affects a team only when a new team definition pins it and is instantiated.
+Agent guidance runs within the worker's existing role, scope and permissions.
 For the writing chain, the operator can share an approved draft or editorial
 report with its direct dependents. The next worker reads the exact approved
 text through its existing delivery tool. [Review and sharing procedure](OPERATIONS.md#approve-an-independent-review)

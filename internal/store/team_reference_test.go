@@ -15,17 +15,17 @@ func TestReferenceTeamsReleaseWritingAndRequireIndependentEditorialAcceptance(t 
 	s, planning, _ := sessionAuthorityFixture(t)
 	project := planning.ProjectID
 	artifact := &TeamStageArtifact{Path: "feature.txt", ExpectedSHA256: strings.Repeat("a", 64)}
-	if _, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 2, artifact); err == nil {
+	if _, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 2, artifact, nil); err == nil {
 		t.Fatal("unknown reference version was published")
 	}
-	if _, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 1, nil); err == nil {
+	if _, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 1, nil, nil); err == nil {
 		t.Fatal("development was published without its exact artifact policy")
 	}
-	dev, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 1, artifact)
+	dev, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 1, artifact, nil)
 	if err != nil || dev.Version != 1 {
 		t.Fatalf("development definition: %+v, %v", dev, err)
 	}
-	if replay, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 1, artifact); err != nil || replay.Version != dev.Version {
+	if replay, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 1, artifact, nil); err != nil || replay.Version != dev.Version {
 		t.Fatalf("reference replay changed: %+v, %v", replay, err)
 	}
 	input := TeamInstanceInput{Name: "feature", DefinitionName: dev.Name, DefinitionVersion: dev.Version, Objective: "Deliver the feature"}
@@ -40,10 +40,10 @@ func TestReferenceTeamsReleaseWritingAndRequireIndependentEditorialAcceptance(t 
 	if err != nil || len(engineering.Stages) != 2 || engineering.Stages[0].StageID != "implement" || engineering.Stages[1].State != core.Pending {
 		t.Fatalf("engineering instance: %+v, %v", engineering, err)
 	}
-	if _, err := s.CoordinatorPublishReferenceTeam(planning, "writing", 0, "technical-writing", 1, nil); !errors.Is(err, core.ErrStaleVersion) {
+	if _, err := s.CoordinatorPublishReferenceTeam(planning, "writing", 0, "technical-writing", 1, nil, nil); !errors.Is(err, core.ErrStaleVersion) {
 		t.Fatalf("displaced grant published a reference: %v", err)
 	}
-	writing, err := s.CoordinatorPublishReferenceTeam(grant, "writing", 0, "technical-writing", 1, nil)
+	writing, err := s.CoordinatorPublishReferenceTeam(grant, "writing", 0, "technical-writing", 1, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

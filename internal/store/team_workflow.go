@@ -33,12 +33,13 @@ func requireTeamNativeDispatch(tx *sql.Tx, taskID string) error {
 var workflowKey = regexp.MustCompile(`^[a-z][a-z0-9-]{0,47}$`)
 
 type TeamStage struct {
-	ID            string             `json:"id"`
-	Objective     string             `json:"objective"`
-	Role          string             `json:"role"`
-	Gate          string             `json:"gate"`
-	Prerequisites []string           `json:"prerequisites,omitempty"`
-	Artifact      *TeamStageArtifact `json:"artifact,omitempty"`
+	ID              string              `json:"id"`
+	Objective       string              `json:"objective"`
+	Role            string              `json:"role"`
+	Gate            string              `json:"gate"`
+	Prerequisites   []string            `json:"prerequisites,omitempty"`
+	Artifact        *TeamStageArtifact  `json:"artifact,omitempty"`
+	AgentDefinition *AgentDefinitionRef `json:"agent_definition,omitempty"`
 }
 
 type TeamStageArtifact struct {
@@ -167,6 +168,11 @@ func (s *Store) CoordinatorPublishTeamDefinition(grant CoordinatorGrant, name st
 	if err != nil {
 		return TeamDefinition{}, err
 	}
+	for _, stage := range stages {
+		if err := validateStageAgent(tx, mission.ProjectID, stage); err != nil {
+			return TeamDefinition{}, fmt.Errorf("workflow stage %s: %w", stage.ID, err)
+		}
+	}
 	var latest int
 	if err := tx.QueryRow(`SELECT coalesce(max(version),0) FROM team_definitions WHERE project_id=? AND name=?`, mission.ProjectID, name).Scan(&latest); err != nil {
 		return TeamDefinition{}, err
@@ -282,6 +288,9 @@ func (s *Store) CoordinatorInstantiateTeam(grant CoordinatorGrant, requestID str
 		return TeamInstance{}, err
 	}
 	for _, stage := range ordered {
+		if err := validateStageAgent(tx, mission.ProjectID, stage); err != nil {
+			return TeamInstance{}, fmt.Errorf("workflow stage %s: %w", stage.ID, err)
+		}
 		if stage.Gate == "TEST" && requiresDelegatedNativeTask(grant, stage.Role) {
 			return TeamInstance{}, fmt.Errorf("workflow stage %s uses TEST without an independent acceptance route for native worker evidence", stage.ID)
 		}

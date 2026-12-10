@@ -10,6 +10,7 @@ import (
 type DirectiveTaskContext struct {
 	Objective        string                   `json:"objective"`
 	RequiredGate     string                   `json:"required_gate"`
+	AgentDefinition  *AgentDefinition         `json:"agent_definition,omitempty"`
 	Artifact         *committedArtifactPolicy `json:"committed_artifact_policy,omitempty"`
 	Prerequisites    []DirectivePrerequisite  `json:"prerequisites,omitempty"`
 	PrereqsTruncated bool                     `json:"prerequisites_truncated,omitempty"`
@@ -42,6 +43,11 @@ func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, 
 		return task, errors.New("assignment has an invalid evidence gate")
 	}
 	task.RequiredGate = gate.String
+	definition, err := readTaskAgentDefinition(tx, taskID)
+	if err != nil {
+		return task, err
+	}
+	task.AgentDefinition = definition
 	if task.RequiredGate == CommittedArtifactGate {
 		policy, err := readCommittedArtifactPolicy(tx, taskID)
 		if err != nil && !errors.Is(err, errCommittedArtifactPolicyRequired) {

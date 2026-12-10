@@ -1,0 +1,245 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"math"
+
+	"agent-harness/internal/core"
+)
+
+type AgentDefinitionRef struct {
+	Name    string `json:"name"`
+	Version int    `json:"version"`
+}
+
+type AgentDefinitionInput struct {
+	Description  string `json:"description"`
+	Instructions string `json:"instructions"`
+	Role         string `json:"role"`
+}
+
+type AgentDefinition struct {
+	AgentDefinitionRef
+	AgentDefinitionInput
+}
+
+func (input AgentDefinitionInput) validate() error {
+	if input.Role != core.RoleImplementation && input.Role != core.RoleReviewer {
+		return errors.New("agent definition role must be implementation or reviewer")
+	}
+	if err := validateBlockerText("agent description", input.Description, 240); err != nil {
+		return err
+	}
+	return validateBlockerText("agent instructions", input.Instructions, 1600)
+}
+
+func readAgentDefinition(tx *sql.Tx, projectID string, ref AgentDefinitionRef) (AgentDefinition, error) {
+	if !workflowKey.MatchString(ref.Name) || ref.Version < 1 {
+		return AgentDefinition{}, errors.New("agent definition requires a lowercase name and exact version")
+	}
+	definition := AgentDefinition{AgentDefinitionRef: ref}
+	err := tx.QueryRow(`SELECT role,CASE WHEN length(CAST(description AS BLOB))<=240 THEN description END,
+		CASE WHEN length(CAST(instructions AS BLOB))<=1600 THEN instructions END
+		FROM agent_definitions WHERE project_id=? AND name=? AND version=?`, projectID, ref.Name, ref.Version).
+		Scan(&definition.Role, &definition.Description, &definition.Instructions)
+	if errors.Is(err, sql.ErrNoRows) {
+		return AgentDefinition{}, errors.New("agent definition version is not registered in this project")
+	}
+	if err != nil || definition.AgentDefinitionInput.validate() != nil {
+		return AgentDefinition{}, errors.New("stored agent definition is invalid or unavailable")
+	}
+	return definition, nil
+}
+
+// CoordinatorPublishAgentDefinition appends behavior context. Role is a
+// compatibility check on the existing admission path and grants no authority.
+func (s *Store) CoordinatorPublishAgentDefinition(grant CoordinatorGrant, name string, expectedVersion int, input AgentDefinitionInput) (AgentDefinition, error) {
+	if !workflowKey.MatchString(name) || expectedVersion < 0 || expectedVersion == math.MaxInt {
+		return AgentDefinition{}, errors.New("agent publication requires a lowercase name and valid expected version")
+	}
+	if err := input.validate(); err != nil {
+		return AgentDefinition{}, err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return AgentDefinition{}, err
+	}
+	defer tx.Rollback()
+	mission, err := requireCoordinatorGrant(tx, grant)
+	if err != nil {
+		return AgentDefinition{}, err
+	}
+	var latest int
+	if err := tx.QueryRow(`SELECT coalesce(max(version),0) FROM agent_definitions WHERE project_id=? AND name=?`,
+		mission.ProjectID, name).Scan(&latest); err != nil {
+		return AgentDefinition{}, err
+	}
+	ref := AgentDefinitionRef{Name: name, Version: expectedVersion + 1}
+	if latest == ref.Version {
+		prior, err := readAgentDefinition(tx, mission.ProjectID, ref)
+		if err != nil {
+			return AgentDefinition{}, err
+		}
+		if prior.AgentDefinitionInput == input {
+			return prior, nil
+		}
+	}
+	if latest != expectedVersion {
+		return AgentDefinition{}, core.ErrStaleVersion
+	}
+	if _, err := tx.Exec(`INSERT INTO agent_definitions(project_id,name,version,description,instructions,role) VALUES(?,?,?,?,?,?)`,
+		mission.ProjectID, ref.Name, ref.Version, input.Description, input.Instructions, input.Role); err != nil {
+		return AgentDefinition{}, err
+	}
+	if err := insertMissionEvent(tx, mission.MissionID, "AGENT_DEFINITION_PUBLISHED", map[string]any{
+		"name": ref.Name, "version": ref.Version, "role": input.Role, "grant_version": grant.Version,
+	}); err != nil {
+		return AgentDefinition{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return AgentDefinition{}, err
+	}
+	return AgentDefinition{AgentDefinitionRef: ref, AgentDefinitionInput: input}, nil
+}
+
+func (s *Store) CoordinatorAgentDefinition(grant CoordinatorGrant, ref AgentDefinitionRef) (AgentDefinition, error) {
+	if grant.WriterArchiveRecoveryOnly() || grant.WorkspaceCleanupOnly() {
+		return AgentDefinition{}, errors.New("recovery and cleanup grants do not authorize agent definition reads")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return AgentDefinition{}, err
+	}
+	defer tx.Rollback()
+	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+		return AgentDefinition{}, err
+	}
+	return readAgentDefinition(tx, grant.ProjectID, ref)
+}
+
+type AgentDefinitionInventory struct {
+	Definitions []AgentDefinitionRef `json:"definitions"`
+	NextAfter   string               `json:"next_after,omitempty"`
+}
+
+func (s *Store) CoordinatorAgentDefinitions(grant CoordinatorGrant, after string) (AgentDefinitionInventory, error) {
+	const limit = 24
+	result := AgentDefinitionInventory{Definitions: []AgentDefinitionRef{}}
+	if grant.WriterArchiveRecoveryOnly() || grant.WorkspaceCleanupOnly() {
+		return result, errors.New("recovery and cleanup grants do not authorize agent definition reads")
+	}
+	if after != "" && !workflowKey.MatchString(after) {
+		return result, errors.New("agent definition cursor must be a lowercase definition name")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return result, err
+	}
+	defer tx.Rollback()
+	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+		return result, err
+	}
+	rows, err := tx.Query(`SELECT name,max(version) FROM agent_definitions WHERE project_id=? AND name>?
+		GROUP BY name ORDER BY name LIMIT ?`, grant.ProjectID, after, limit+1)
+	if err != nil {
+		return result, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		if len(result.Definitions) == limit {
+			result.NextAfter = result.Definitions[limit-1].Name
+			break
+		}
+		var ref AgentDefinitionRef
+		if err := rows.Scan(&ref.Name, &ref.Version); err != nil {
+			return result, err
+		}
+		result.Definitions = append(result.Definitions, ref)
+	}
+	return result, rows.Err()
+}
+
+func validateStageAgent(tx *sql.Tx, projectID string, stage TeamStage) error {
+	if stage.AgentDefinition == nil {
+		return nil
+	}
+	definition, err := readAgentDefinition(tx, projectID, *stage.AgentDefinition)
+	if err != nil {
+		return err
+	}
+	if definition.Role != stage.Role {
+		return errors.New("agent definition is incompatible with the workflow stage role")
+	}
+	return nil
+}
+
+func readTaskAgentDefinition(tx *sql.Tx, taskID string) (*AgentDefinition, error) {
+	var projectID, name, stageID, role, gate string
+	var version int
+	var sameScope bool
+	err := tx.QueryRow(`SELECT m.project_id,i.definition_name,i.definition_version,st.stage_id,t.required_role,t.required_gate,
+		i.project_id=m.project_id AND i.mission_id=t.mission_id
+		FROM team_stage_tasks st JOIN team_instances i ON i.id=st.team_id
+		JOIN tasks t ON t.id=st.task_id JOIN missions m ON m.id=t.mission_id WHERE st.task_id=?`, taskID).
+		Scan(&projectID, &name, &version, &stageID, &role, &gate, &sameScope)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if !sameScope {
+		return nil, errors.New("assignment team is outside its project or mission")
+	}
+	team, err := readTeamDefinition(tx, projectID, name, version)
+	if err != nil {
+		return nil, err
+	}
+	for _, stage := range team.Stages {
+		if stage.ID != stageID {
+			continue
+		}
+		if stage.Role != role || stage.Gate != gate {
+			return nil, errors.New("assignment workflow stage does not match the task role or gate")
+		}
+		if stage.AgentDefinition == nil {
+			return nil, nil
+		}
+		definition, err := readAgentDefinition(tx, projectID, *stage.AgentDefinition)
+		if err != nil {
+			return nil, err
+		}
+		if definition.Role != role {
+			return nil, errors.New("assignment agent definition does not match the task role")
+		}
+		return &definition, nil
+	}
+	return nil, errors.New("assignment workflow stage is missing from its pinned definition")
+}
+
+// CooperativeAgentDefinition supplies context only while the claim identifies
+// a live assignment. A historical claim replay can still return its receipt.
+func (s *Store) CooperativeAgentDefinition(projectID string, assignment core.Assignment) (*AgentDefinition, error) {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if _, err := assignmentTaskState(tx, projectID, assignment); err != nil {
+		return nil, err
+	}
+	definition, err := readTaskAgentDefinition(tx, assignment.TaskID)
+	if err != nil || definition == nil {
+		return nil, err
+	}
+	native, err := requiresNativeVerification(tx, assignment)
+	if err != nil {
+		return nil, err
+	}
+	if native {
+		return nil, errors.New("agent definition requires the exact native delivery receipt")
+	}
+	return definition, nil
+}

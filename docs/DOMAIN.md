@@ -22,7 +22,7 @@ All identifiers are opaque UUIDs or validated externally supplied stable IDs; ge
 | Workspace | Opaque ID, project/mission/workstream, strategy, canonical location, repository identity, pinned base, assignment/generation and runtime binding when issued, access and retention policy, timestamps, recovery and cleanup disposition |
 | Deliverable | Assignment/generation, immutable evidence reference or preserved content digest, retention and verification provenance |
 | Integration candidate | Originating assignment/deliverables, pinned base and candidate, intended target, combined revision, independent evidence and promotion outcome |
-| Agent definition and instance | Immutable definition revision, intended requirements and compatible roles. An instance binds actual native identity to an authorized role and immutable definition revision. |
+| Agent definition and instance | An immutable, project-local definition gives worker guidance for a compatible role. A deployed team stage pins the exact revision it supplies to an assignment. The agent instance binds actual native identity to an authorized role. |
 | Team definition and instance | Immutable workflow revision, role assignments, scoped capacity, workspace and evidence requirements. An instance pins the revision in a mission or workstream. |
 
 ### Workspace lifecycle

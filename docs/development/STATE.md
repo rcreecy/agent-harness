@@ -831,3 +831,8 @@ Do not mark a requirement verified solely because the specification exists or a 
 - NC-92 read logical file lengths and available local volume space for two scoped worktrees through installed App Server MCP. The bounded Windows observation reports its scan start and the oldest outstanding workspace. It does not estimate reclaimable bytes or trigger deletion. [NC-92](WORKSPACE-RECONCILIATION.md#nc-92--bounded-workspace-storage-readback)
 
 - GIT-06 completed 100 real preserve-and-retire Git lifecycles in 18m10.085s. All 100 exact artifacts remained readable, no managed path or registration was left unexplained, and the unrelated checkout stayed unchanged. Worker handoff and archive were fixtures. This passes the bounded V-CLEANUP-01 worktree requirement. Productive runtime and scheduler cleanup remain separate gates. [GIT-06](WORKSPACE-RECONCILIATION.md#git-06--one-hundred-preserved-cleanup-lifecycles)
+
+### Versioned agent guidance for team assignments
+
+- NC-93 confirmed native coordinator MCP publication and exact revision pinning for both implementation and reviewer stages. Cooperative claims returned pinned guidance, and store tests verified the native directive binding before and after backup/restore. Agent guidance uses existing roles. Native permissions, model selection and evidence gates remain enforced through their established routes.
+- The approved development and writing reference workflows accept optional exact stage pins. Current gaps include bounded review-driven remediation, richer definition policy and productive Desktop organization acceptance. [NC-93](COORDINATOR-MCP-PROBE.md#nc-93--versioned-agent-definitions)

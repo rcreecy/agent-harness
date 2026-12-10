@@ -60,7 +60,16 @@ func (s *Server) coordinatorTools() []interface{} {
 		available = append(available, map[string]interface{}{
 			"name": "coordinator_team_set_state", "description": "Pause or resume future dispatch for one team, or retire it once all stages are accepted and assignments settled. Requires its current lifecycle version.",
 			"inputSchema": objectSchemaRequired(map[string]string{"team_id": "string", "expected_version": "integer", "state": "string"}, "team_id", "expected_version", "state"),
-		})
+		},
+			map[string]interface{}{
+				"name": "coordinator_agent_definitions", "description": "List the latest version of each project agent definition. Pass next_after as after to retrieve the next page.",
+				"inputSchema": objectSchemaRequired(map[string]string{"after": "string"}),
+			},
+			map[string]interface{}{
+				"name": "coordinator_agent_definition", "description": "Read the project agent definition at its exact version.",
+				"inputSchema": objectSchemaRequired(map[string]string{"name": "string", "version": "integer"}, "name", "version"),
+			},
+		)
 	}
 	available = append(available, map[string]interface{}{
 		"name": "coordinator_integration_candidates", "description": "Read recent integration candidates and historical dispositions in the delegated mission. Target freshness is unobserved by this inventory.",
@@ -253,12 +262,17 @@ func (s *Server) coordinatorTools() []interface{} {
 	}
 	teamStageSchema["properties"].(map[string]interface{})["artifact"] = objectSchemaRequired(
 		map[string]string{"path": "string", "expected_sha256": "string"}, "path", "expected_sha256")
+	agentReferenceSchema := objectSchemaRequired(map[string]string{"name": "string", "version": "integer"}, "name", "version")
+	teamStageSchema["properties"].(map[string]interface{})["agent_definition"] = agentReferenceSchema
 	publishTeamSchema["properties"].(map[string]interface{})["stages"] = map[string]interface{}{
 		"type": "array", "minItems": 1, "maxItems": 12, "items": teamStageSchema,
 	}
 	referenceTeamSchema := objectSchemaRequired(map[string]string{"name": "string", "expected_version": "integer", "reference": "string", "reference_version": "integer"},
 		"name", "expected_version", "reference", "reference_version")
 	referenceTeamSchema["properties"].(map[string]interface{})["artifact"] = teamStageSchema["properties"].(map[string]interface{})["artifact"]
+	referenceTeamSchema["properties"].(map[string]interface{})["agents_by_stage"] = map[string]interface{}{
+		"type": "object", "maxProperties": 3, "additionalProperties": agentReferenceSchema,
+	}
 	instantiateTeamSchema := objectSchemaRequired(map[string]string{"request_id": "string", "name": "string", "definition_name": "string",
 		"definition_version": "integer", "objective": "string", "workstream_id": "string"}, "request_id", "name", "definition_name", "definition_version", "objective")
 	instantiateTeamSchema["properties"].(map[string]interface{})["prerequisites"] = map[string]interface{}{
@@ -266,7 +280,12 @@ func (s *Server) coordinatorTools() []interface{} {
 	}
 	available = append(available,
 		map[string]interface{}{
-			"name": "coordinator_team_publish_reference", "description": "Publish the software-development or technical-writing reference workflow at reference_version 1 as a project-local definition. For software-development supply the approved implementation artifact path and exact SHA-256. Instantiate separately with the workstream and any accepted-feature prerequisites.",
+			"name": "coordinator_agent_publish", "description": "Publish immutable behavior guidance for an implementation or reviewer stage. Expected version zero creates a definition. Description is limited to 240 UTF-8 bytes and instructions to 1600. Grants no permissions or native runtime settings.",
+			"inputSchema": objectSchemaRequired(map[string]string{"name": "string", "expected_version": "integer",
+				"description": "string", "instructions": "string", "role": "string"}, "name", "expected_version", "description", "instructions", "role"),
+		},
+		map[string]interface{}{
+			"name": "coordinator_team_publish_reference", "description": "Publish a project-local reference workflow at reference_version 1. For software-development supply the approved artifact path and SHA-256. Optionally pin agent versions using agents_by_stage: implement and validate for software-development, or draft, edit and revise for technical-writing.",
 			"inputSchema": referenceTeamSchema,
 		},
 		map[string]interface{}{
@@ -569,6 +588,42 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = definition
+	case "coordinator_agent_definitions":
+		var args struct {
+			After string `json:"after"`
+		}
+		if err := decoder.Decode(&args); err != nil {
+			return nil, errors.New("invalid agent definition inventory arguments")
+		}
+		inventory, err := s.Store.CoordinatorAgentDefinitions(grant, args.After)
+		if err != nil {
+			return nil, err
+		}
+		result = inventory
+	case "coordinator_agent_definition":
+		var ref store.AgentDefinitionRef
+		if err := decoder.Decode(&ref); err != nil {
+			return nil, errors.New("agent definition requires its name and exact version")
+		}
+		definition, err := s.Store.CoordinatorAgentDefinition(grant, ref)
+		if err != nil {
+			return nil, err
+		}
+		result = definition
+	case "coordinator_agent_publish":
+		var args struct {
+			Name            string `json:"name"`
+			ExpectedVersion *int   `json:"expected_version"`
+			store.AgentDefinitionInput
+		}
+		if err := decoder.Decode(&args); err != nil || args.ExpectedVersion == nil {
+			return nil, errors.New("agent publication requires a name, expected version, description, instructions and role")
+		}
+		definition, err := s.Store.CoordinatorPublishAgentDefinition(grant, args.Name, *args.ExpectedVersion, args.AgentDefinitionInput)
+		if err != nil {
+			return nil, err
+		}
+		result = definition
 	case "coordinator_team_publish":
 		var args struct {
 			Name            string            `json:"name"`
@@ -585,16 +640,17 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		result = definition
 	case "coordinator_team_publish_reference":
 		var args struct {
-			Name             string                   `json:"name"`
-			ExpectedVersion  *int                     `json:"expected_version"`
-			Reference        string                   `json:"reference"`
-			ReferenceVersion int                      `json:"reference_version"`
-			Artifact         *store.TeamStageArtifact `json:"artifact"`
+			Name             string                              `json:"name"`
+			ExpectedVersion  *int                                `json:"expected_version"`
+			Reference        string                              `json:"reference"`
+			ReferenceVersion int                                 `json:"reference_version"`
+			Artifact         *store.TeamStageArtifact            `json:"artifact"`
+			AgentsByStage    map[string]store.AgentDefinitionRef `json:"agents_by_stage"`
 		}
 		if err := decoder.Decode(&args); err != nil || args.ExpectedVersion == nil {
 			return nil, errors.New("reference workflow publication requires a name, reference, reference version and expected definition version")
 		}
-		definition, err := s.Store.CoordinatorPublishReferenceTeam(grant, args.Name, *args.ExpectedVersion, args.Reference, args.ReferenceVersion, args.Artifact)
+		definition, err := s.Store.CoordinatorPublishReferenceTeam(grant, args.Name, *args.ExpectedVersion, args.Reference, args.ReferenceVersion, args.Artifact, args.AgentsByStage)
 		if err != nil {
 			return nil, err
 		}
