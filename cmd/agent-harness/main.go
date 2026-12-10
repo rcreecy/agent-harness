@@ -24,7 +24,7 @@ func main() {
 		dbPath = filepath.Join(os.TempDir(), "agent-harness", "lab.db")
 	}
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|bootstrap|setup|enroll|activate|demo|status|session|task|policy|coordinator|reconcile|outbox|hook|mcp")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness doctor|bootstrap|setup|enroll|activate|demo|status|session|task|workspace|policy|coordinator|reconcile|outbox|hook|mcp")
 		os.Exit(2)
 	}
 	if os.Args[1] == "doctor" {
@@ -42,6 +42,17 @@ func main() {
 	}
 	if os.Args[1] == "coordinator" {
 		if err := runCoordinator(); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	if os.Args[1] == "workspace" {
+		if len(os.Args) < 3 {
+			fmt.Fprintln(os.Stderr, "usage: agent-harness workspace prepare|list|preview|reconcile|retire")
+			os.Exit(2)
+		}
+		if err := runWorkspace(os.Args[2], os.Args[3:], os.Stdout); err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
 		}

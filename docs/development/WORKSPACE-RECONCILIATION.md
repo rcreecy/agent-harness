@@ -1,0 +1,33 @@
+# Steering amendment reconciliation
+
+Baseline `1b135e0`, Go 1.27.4, Git 2.52.0.windows.1, installed Windows Codex 0.174.0-alpha.17. NC-52 reached a native approval or input wait after one signed-in queue acknowledgement. An anonymous App Server proved the subsequent handoff and verification path with fixture inputs. Existing Desktop planning and status evidence carries forward. Productive Desktop and supported recurring wake are still open.
+
+| Current constraint | What it protects | Dependency for changing it |
+|---|---|---|
+| Writable grant ceiling one and one project checkout fence in `coordinator_control.go` and `writable_worker.go` | Same-location read/write interference and uncertain writer activity | Prove independent worktree identity, native write boundaries and a generation-bound fence per workspace. Keep the old fence for the old route. |
+| Writer provisioning and inspection in `activation/provision.go` bind to the project root | Exact native cwd/profile and sandbox | Bind the observed workspace to the reservation and recheck the same path and runtime at each native effect. Protect shared Git metadata and the primary checkout separately. |
+| Existing project assignments prevent writable allocation and new routes exclude peers while a project fence exists | An assignment may still use the shared primary checkout | Identify the exact workspace used by each assignment. Unknown legacy ownership keeps its existing checkout exclusion. |
+| Unresolved provisioning blocks fresh attempts for a whole mission in `native_worker.go` | Unknown thread or effect and expensive repeated attempts | Reserve one known workspace and runtime route before starting a thread. Keep bounded attempt accounting and quarantine just that scope when independent peers can be proven safe. |
+| One current project coordinator grant contains one mission ID | Exact scope and revocation | Represent explicitly delegated mission sets before permitting cross-mission writes. Recover from durable state and enforce scope per operation. |
+| Six normalized built-in roles in `core.go` and native worker provisioning selects two | Roles currently carry enforced eligibility | Separate a versioned definition from role authority. Map definitions onto approved capabilities and keep legacy role routing. |
+| Instance cap four and project default two in `dispatch_capacity.go` | Future claim throughput and overload guard | Add authorized scoped ceilings and accounting, retaining conservative defaults and one writer at each location. |
+| Coordinator reconcile produces one durable continuation; lower-level multi-dispatch loop stops after uncertain submission | Replay plus exact effect correlation | Give each reserved effect independent durable identity and fencing. Fill capacity with a bounded repeat only after independent paths can be selected safely. |
+| Dispatch lock includes native inspection, provisioning and queue calls | Pause, revoke and send cannot cross without a recorded effect | Move read-only planning outside the lock after rechecking version. A shorter send fence requires a committed send attempt and acknowledgement or explicit uncertainty. |
+| Committed-artifact gate observes installed project HEAD; candidate preparation uses a local isolated index | Immutable independent evidence and Git effects kept separate from acceptance | Preserve exact worktree candidates under Harness-owned refs and verify a combined revision against a pinned integration target before authorized conditional promotion. |
+| Used writers have no general retirement path; unused archive only | Reconciliation of reusable native sessions and outstanding effects | Prove writer quiescence and unresolved-effect clearance, preserve all required output, then reconcile exact runtime and physical cleanup. |
+| Scheduler default route does not see the private worker-control socket in NC-51 | Wake authority and correct coordinator routing | Confirm a compatible existing-scheduler invocation can reach the exact coordinator. Keep deterministic reconciliation bounded and manual while the supported route is unavailable. |
+
+## Dependency order
+
+1. Durable workspace reservation and exact Git registration → clean never-assigned retirement with restart reconciliation.
+2. Worktree sandbox probes → assignment and runtime binding → scoped ownership and independent route selection.
+3. Durable deliverable and candidate references → used-writer retirement and cleanup → integrated acceptance.
+4. Per-effect dispatch reservations and scoped capacity → recurring bounded capacity filling → productive concurrency.
+5. Validated versioned agent/team/workflow definitions → durable task DAGs and cross-team handoffs → complete coordinator workflow.
+6. Measure actual runtime use and workspace obligations throughout. Validate productive concurrency, Windows cleanup faults and endurance separately from fixtures.
+
+Git worktrees share objects, most refs and configuration. Treat checkout contents, hooks, ignored files, submodules, reparse points and local Codex configuration as inputs to the isolation decision. Harness-controlled Git operations should use bounded commands with fixed effects. [Git worktree](https://git-scm.com/docs/git-worktree) · [Git update-ref](https://git-scm.com/docs/git-update-ref) · [Codex App Server](https://developers.openai.com/codex/app-server)
+
+### NC-53 — Installed MXC linked-worktree probe
+
+`python scripts/probe-native-control.py --verify-linked-worktrees --sandbox-backend mxc` ran against installed Windows Codex 0.174.0-alpha.17, with two detached Git worktrees and an anonymous private profile. The runtime reported ready and retained a paused Goal. An inert write succeeded in the selected worker’s directory through both App Server and the sandbox CLI. Attempts to write to its peer, the primary checkout, shared Git metadata, refs and objects, the selected worker’s Git administrative directory, Harness state and the temporary parent were denied. Git staging exited 128 at the index lock and the existing linked index was byte-identical afterward. No model turn ran, no approval was answered, and the probe exited 0 and removed its disposable root. This covers selected command execution destinations for one native worker. Actual concurrent productive model writes, profile isolation and repository configuration trust still require proof. [Native trace](../../lab/codex-native-validation-20261209/linked-worktrees-mxc-final.json)

@@ -19,6 +19,15 @@ All identifiers are opaque UUIDs or validated externally supplied stable IDs; ge
 | Evidence | ID, type, producer/source, assurance class, task/generation, revision binding, artifact digest/size or typed observation, collection time, limitations |
 | Acceptance | ID, task, policy+contract version, exact revision/context, per-gate outcome and evidence, reviewer provenance, disposition, limitations and timestamp |
 | Capability | Runtime version/path/hash if obtainable, host/profile/surface, probe ID, result (`VERIFIED`, `PARTIAL`, `UNSUPPORTED`, `UNKNOWN`), evidence, observed time |
+| Workspace | Opaque ID, project/mission/workstream, strategy, canonical location, repository identity, pinned base, assignment/generation and runtime binding when issued, access and retention policy, timestamps, recovery and cleanup disposition |
+| Deliverable | Assignment/generation, immutable evidence reference or preserved content digest, retention and verification provenance |
+| Integration candidate | Originating assignment/deliverables, pinned base and candidate, intended target, combined revision, independent evidence and promotion outcome |
+| Agent definition and instance | Immutable definition revision, intended requirements and compatible roles. An instance binds actual native identity to an authorized role and immutable definition revision. |
+| Team definition and instance | Immutable workflow revision, role assignments, scoped capacity, workspace and evidence requirements. An instance pins the revision in a mission or workstream. |
+
+### Workspace lifecycle
+
+Reserve durable identity before mutating Git. A workspace can be ready without a writer. Assignment requires a new durable binding and observed runtime identity. Handoff, review and acceptance preserve the workspace obligation independently of assignment state. Retirement requires quiescence and preservation evidence. Cleanup reaches `REMOVED` only after checking filesystem, Git registration and applicable runtime disposal. Keep uncertain ownership, unpreserved contents and unresolved effects in quarantine. A retry budget limits filesystem recovery. Retention controls eligibility for rechecking.
 
 ### Task states
 

@@ -45,6 +45,29 @@ This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATIO
 | L Sustained run | Partial | `TestSustainedWorkflowSimulatedRuntime` persisted 39 transitions, 15 continuation decisions, 11 assignments, 10 native directive intents, and one reopen with three lanes outstanding. It exercised dependencies, cooperative writer replacement, review and completion. Three simulated authority actions were recorded. | At least 30 lifecycle transitions across real turns, including interruption, recovery, independent review, completion and intervention log. |
 | M Full coordinator workflow | Partial | NC-23 verified initialization, planning and reporting in one connected Desktop coordinator turn. NC-18 verified blocker and acceptance readback using fixture data. | Exercise proper worker provisioning, dispatch, adjustment, recovery, verification and completion in one project from the connected coordinator. |
 
+## Steering amendment scenarios
+
+| Scenario | Status | Evidence needed for acceptance |
+|---|---|---|
+| V-CONCURRENT-01 | Partial | NC-53 observed one installed anonymous MXC worker’s inert writes and peer, primary, shared Git and protected-path denials. Two simultaneous productive native writers with durable ownership remain open. |
+| V-CONCURRENT-02 | Open | Three productive lanes, independent review and deterministic capacity filling. |
+| V-CONCURRENT-03 | Open | Confirm an approval or prerequisite blocker while peers continue productive work. |
+| V-CONCURRENT-04 | Open | Interrupt an active writer, preserve partial work and recover while a peer continues. |
+| V-CONCURRENT-05 | Open | Replace the coordinator with multiple active assignments and reject the displaced grant. |
+| V-INTEGRATION-01 | Open | Independently passing candidates fail semantic checks together. Record remediation and combined verification. |
+| V-INTEGRATION-02 | Open | Conditional promotion refuses target drift and initiates bounded remediation. |
+| V-CLEANUP-01 | Open | At least 100 disposable lifecycles with zero unexplained residuals, lost deliverables or unrelated changes. |
+| V-CLEANUP-02 | Partial | Real Git fixture recovered exact provision and removal after injected database finalization gaps. Capture, active-writer and process interruption cases remain open. |
+| V-CLEANUP-03 | Partial | Real Git fixture quarantined an ignored file, an assume-unchanged tracked file with altered bytes, an NTFS named data stream and unexpected administrative state. Locked file and broader Windows failure cases remain open. |
+| V-CLEANUP-04 | Partial | Real Git fixture refused an unowned workspace request and preserved an unrelated linked worktree. Additional path, ownership and interference cases remain open. |
+| V-CLEANUP-05 | Partial | Quarantine remained visible while a clean peer was removed. Productive peer execution and recovery of preserved work remain open. |
+| V-TEAM-01 | Open | Create, validate, instantiate, modify, suspend, resume and retire a versioned development team. |
+| V-TEAM-02 | Open | Technical writing workflow with independent editorial review and revision. |
+| V-TEAM-03 | Open | Concurrent development and writing with exact artifact and dependency handoffs. |
+| V-TEAM-04 | Open | Unauthorized permissions in agent and team definitions are refused. |
+| V-END-TO-END-01 | Open | From one connected Desktop chat, plan three streams, provision and run changes, interrupt and continue peers, review real deliverables, remediate integration failure, replace coordinator, recover and complete, verify cleanup and report evidence. Classify every intervention. |
+| V-ENDURANCE-01 | Open | Sustained bounded productive assignment, review, remediation, integration, retirement and workspace reuse or recreation. Capture actual duration, transitions, inference, interventions, idle time and residuals. |
+
 ## Verification record
 
 | Requirements | Implementation and test | Environment | Expected and observed outcome | Status, evidence and limits |

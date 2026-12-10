@@ -197,6 +197,10 @@ func (g committedArtifactGit) read(limit int64, args ...string) ([]byte, error) 
 }
 
 func (g committedArtifactGit) plumbing(index string, input io.Reader, limit int64, args ...string) ([]byte, error) {
+	return g.scopedGit(g.root, index, "", input, limit, args...)
+}
+
+func (g committedArtifactGit) scopedGit(worktree, index, workspaceAdmin string, input io.Reader, limit int64, args ...string) ([]byte, error) {
 	if err := nativecontrol.ValidateExecutable(g.executable); err != nil {
 		return nil, errors.New("artifact verification requires an approved direct local Git executable")
 	}
@@ -214,9 +218,20 @@ func (g committedArtifactGit) plumbing(index string, input io.Reader, limit int6
 			name == "core.worktree" || name == "extensions.worktreeconfig" {
 			return nil, errors.New("artifact verification requires Git metadata without external configuration or alternate worktrees")
 		}
+		if workspaceAdmin != "" && (strings.HasPrefix(name, "filter.") || name == "core.attributesfile") {
+			return nil, errors.New("managed worktrees require a repository without external content filters or attributes")
+		}
 	}
-	fixed := []string{"--git-dir=" + gitDir, "--work-tree=" + g.root, "--no-pager", "--no-optional-locks", "--no-replace-objects",
+	if workspaceAdmin != "" && !sameArtifactPath(worktree, g.root) {
+		gitDir = filepath.Join(gitDir, "worktrees", workspaceAdmin)
+	}
+	fixed := []string{"--git-dir=" + gitDir, "--work-tree=" + worktree, "--no-pager", "--no-optional-locks", "--no-replace-objects",
 		"--no-lazy-fetch", "--literal-pathspecs", "-c", "protocol.allow=never"}
+	if workspaceAdmin != "" {
+		fixed = append(fixed, "-c", "core.hooksPath="+os.DevNull, "-c", "core.fsmonitor=false",
+			"-c", "core.untrackedCache=false", "-c", "core.splitIndex=false", "-c", "core.sparseCheckout=false",
+			"-c", "maintenance.auto=false", "-c", "gc.auto=0", "-c", "core.protectNTFS=true", "-c", "core.protectHFS=true")
+	}
 	if index != "" {
 		fixed = append(fixed, "-c", "core.hooksPath="+filepath.Dir(index), "-c", "core.fsmonitor=false",
 			"-c", "core.splitIndex=false", "-c", "core.sparseCheckout=false", "-c", "gc.auto=0",
@@ -241,7 +256,7 @@ func (g committedArtifactGit) executeWithInput(directory, index string, input io
 		}
 	}
 	cmd.Env = append(cmd.Env, "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_TERMINAL_PROMPT=0", "GIT_ALLOW_PROTOCOL=",
-		"GIT_CEILING_DIRECTORIES="+directory)
+		"GIT_CEILING_DIRECTORIES="+directory, "GIT_ATTR_NOSYSTEM=1")
 	if index != "" {
 		cmd.Env = append(cmd.Env, "GIT_INDEX_FILE="+index)
 	}

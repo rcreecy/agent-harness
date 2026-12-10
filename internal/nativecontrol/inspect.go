@@ -91,6 +91,11 @@ func ValidateControlSocket(path string) error {
 	return nil
 }
 
+// IsDirectLocalDirectory checks a clean path, local volume and resolved identity.
+func IsDirectLocalDirectory(path string) bool {
+	return cleanLocalPath(path) && directDirectory(path)
+}
+
 // Inspect connects to an explicitly supplied local Codex control socket.
 // Input errors are returned separately from unavailable or mismatched native
 // observations. Callers must establish authority to use this endpoint first.

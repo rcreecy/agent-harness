@@ -1,4 +1,4 @@
-# Requirements — baseline 0.1.0
+# Requirements — Agent Harness
 
 Normative terms MUST/MUST NOT are requirements; SHOULD is a default requiring a documented material exception; MAY is optional. IDs remain stable. A requirement is accepted only with applicable evidence in VERIFICATION. This is a companion harness for a trusted personal developer environment; adversarial same-user isolation is explicitly not promised.
 
@@ -26,6 +26,12 @@ Normative terms MUST/MUST NOT are requirements; SHOULD is a default requiring a 
 | AH-018 | Demonstrate practical supervision using the connected native Codex Desktop coordinator, with compact status, blocker and acceptance reports suitable for Remote. Retain actual iPhone observations as optional coverage. No PWA or external dashboard in v1. |
 | AH-019 | Preserve engineering sufficiency: use risk-based evidence, explicit iteration budgets, stop once criteria met, and defer speculative improvements. Quantify actual progress where data exists; do not use utilization as a success metric. |
 | AH-020 | Establish repeatable build/test instructions, Windows CI-ready validation, locked dependencies, independent source review and a defect/escape ledger. No global hooks or privileged runtime installation by default. |
+| AH-021 | Track each workspace independently of project, workstream and native session. Pin repository and base, use a canonical isolated location, and fence assignment and runtime access by generation. Default writable engineering to detached Git worktrees after native isolation verification. Support read-only snapshots, artifact directories, scratch directories and workspace-free coordination. |
+| AH-022 | Preserve deliverables, diagnostics and candidate refs before retirement. Classify tracked, untracked and ignored data. Reconcile exact Git, filesystem and runtime resources independently of model inference. Track removal, retention, retry and quarantine durably. Expose bounded inventory, cleanup preview, history and storage pressure in coordinator MCP. |
+| AH-023 | Schedule independent workstreams and missions within explicitly scoped authority, workload budgets, holds, priorities, fairness and role capacity. Fill bounded eligible capacity deterministically through the existing scheduler integration. Scope uncertainty to the smallest safe resource; keep shared integrity fences. |
+| AH-024 | Maintain an exact-revision integration queue with combined verification, independent acceptance, bounded remediation and target freshness checks. Serialize authorized local promotion to each affected target and preserve remote/protected merge and publication controls. |
+| AH-025 | Version reusable agent and team definitions and bounded declarative workflows. Preserve active and historical obligations across definition edits and coordinator replacement. Validate capability, authority, role requirements, dependencies, evidence and repair bounds. Deliver executable development and technical writing reference teams with cross-team dependencies. |
+| AH-026 | Measure productive throughput, runtime-reported inference, idle and approval waits, verification/integration latency, workspace lifecycle and disk consumption, and operator interventions. Report uncovered metrics as unknown. Verify the complete workflow from one connected Desktop coordinator with compact Remote-compatible status. |
 
 ## Explicitly out of scope
 

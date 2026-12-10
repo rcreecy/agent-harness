@@ -4,6 +4,8 @@
 
 Target: one trusted personal operator on CMDCNTR, local native Codex with existing sandbox/approval boundaries, multiple cooperative coding-agent sessions. Assume untrusted repository content, tool outputs, issue text, model reasoning, malformed IPC/hook input, accidents, process failure and potentially malicious external input. The companion service must prevent accidental cross-project and stale-operation mutations and preserve evidence of uncertainty. It is **not** a sandbox for mutually hostile processes running as the same Windows account. A same-user shell can alter files, call local operator CLI, forge role labels or modify config unless external OS restrictions prevent it. ACLs, generation tokens, hashes and local database constraints do not prove independent identity or resist a compromised host. Do not market this as strong enforcement or tamper-proof audit.
 
+Linked worktrees share repository configuration and Git state. Keep native writer routing conditional on verified protections for the primary checkout, sibling workspaces, worktree administration, shared refs and objects, hooks, profiles and Harness state. Workspace retirement must check the exact durable registration and independently reconcile writer and filesystem state. Keep ambiguous paths and valuable unpreserved changes in quarantine.
+
 ## Boundaries
 
 - No direct inference/API endpoints, proxy, token extraction, auth cache copies, new paid provider or OAuth handling. Keep authentication with Codex. Verify mode with documented status; never log secrets. Do not alter approval/sandbox configuration to make tests pass.

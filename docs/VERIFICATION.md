@@ -28,6 +28,12 @@ The [control plane acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md) m
 | AH-018 | V-02, V-29 | Connected Desktop supervision, concise status |
 | AH-019 | V-18, V-24, V-30 | Stop on sufficiency and measurable progress |
 | AH-020 | V-03, V-31 | Build/check commands, dependency review, independent review, regression ledger |
+| AH-021 | V-CONCURRENT-01, V-CLEANUP-02–05 | Pinned independent workspaces, observed native write destinations and classified obligations |
+| AH-022 | V-CLEANUP-01–05 | 100 lifecycles, crash recovery, preservation, residual audit and foreign-workspace safety |
+| AH-023 | V-CONCURRENT-01–05, V-ENDURANCE-01 | Productive peer execution and scoped authority/recovery, independently observed |
+| AH-024 | V-INTEGRATION-01–02 | Semantic conflict, stale target and exact remediation verification |
+| AH-025 | V-TEAM-01–04 | Versioned reusable organizations, cross-team work and permission negatives |
+| AH-026 | V-END-TO-END-01, V-ENDURANCE-01 | Single connected coordinator, actual elapsed/usage measures, interventions and final obligations |
 
 ## Test cases (normative behavior)
 

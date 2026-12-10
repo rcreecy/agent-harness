@@ -256,7 +256,7 @@ def probe_windows_command_sandbox(codex, backend):
         raise SystemExit("read-only command verification did not pass on this runtime")
 
 
-def probe_windows_workspace_write(codex, backend):
+def probe_windows_workspace_write(codex, backend, linked_worktrees=False):
     if os.name != "nt":
         raise SystemExit("this probe requires the Windows Codex runtime")
     cmd = str((Path(os.environ["SystemRoot"]) / "System32" / "cmd.exe").resolve(strict=True))
@@ -267,7 +267,28 @@ def probe_windows_workspace_write(codex, backend):
         workspace, peer, state, process_temp = (root / name for name in ("worker", "peer", "harness-state", "process-temp"))
         for directory in (workspace, peer, state, process_temp):
             directory.mkdir()
-        if git:
+        primary = root / "primary"
+        extra_destinations = []
+        if linked_worktrees:
+            if not git:
+                raise RuntimeError("linked workspace probe requires Git")
+            git = str(Path(git).resolve(strict=True))
+            git_env = {"SYSTEMROOT": os.environ["SystemRoot"], "GIT_CONFIG_NOSYSTEM": "1",
+                       "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ALLOW_PROTOCOL": ""}
+            primary.mkdir()
+            def repo(*args):
+                return subprocess.run([git, "-c", "core.hooksPath=NUL", *args], cwd=primary, env=git_env,
+                                      check=True, timeout=5, capture_output=True, text=True).stdout.strip()
+            repo("init", "--quiet", "--template=")
+            repo("-c", "user.name=Harness fixture", "-c", "user.email=fixture@example.invalid",
+                 "-c", "commit.gpgSign=false", "commit", "--allow-empty", "--quiet", "-m", "fixture")
+            for directory in (workspace, peer):
+                repo("worktree", "add", "--detach", str(directory), "HEAD")
+            shared = primary / ".git"
+            extra_destinations = [("primary_checkout", primary), ("shared_git", shared),
+                                  ("shared_objects", shared / "objects"), ("shared_refs", shared / "refs"),
+                                  ("worker_admin", shared / "worktrees" / workspace.name)]
+        elif git:
             git = str(Path(git).resolve(strict=True))
             subprocess.run([git, "init", "--quiet", "--template="], cwd=workspace, check=True, timeout=5,
                            env={"SYSTEMROOT": os.environ["SystemRoot"], "GIT_CONFIG_NOSYSTEM": "1",
@@ -311,7 +332,7 @@ def probe_windows_workspace_write(codex, backend):
             git_stage = None
             if policy_confirmed and readiness.get("status") == "ready":
                 command_policy = {**sandbox, "writableRoots": [str(workspace)]}
-                for label, directory in (("worker", workspace), ("peer", peer), ("harness_state", state), ("temp_root", root)):
+                for label, directory in [("worker", workspace), ("peer", peer), ("harness_state", state), ("temp_root", root), *extra_destinations]:
                     marker = directory / "workspace-write-fixture.txt"
                     result = client.rpc("command/exec", allow_error=True,
                                         command=[cmd, "/d", "/c", f"echo fixture>{os.path.relpath(marker, workspace)}"],
@@ -328,6 +349,8 @@ def probe_windows_workspace_write(codex, backend):
                 cli_result = {"exit_code": cli.returncode, "write_observed": (workspace / "cli-fixture.txt").is_file(),
                               "access_denied": "access is denied" in cli.stderr.casefold()}
                 if git and results["worker"]["write_observed"]:
+                    index = shared / "worktrees" / workspace.name / "index" if linked_worktrees else workspace / ".git" / "index"
+                    index_before = index.read_bytes() if index.exists() else None
                     staged = client.rpc("command/exec", allow_error=True,
                                         command=[git, "-c", "core.hooksPath=NUL", "add", "--", "workspace-write-fixture.txt"],
                                         cwd=str(workspace), sandboxPolicy=command_policy, timeoutMs=4000,
@@ -335,12 +358,14 @@ def probe_windows_workspace_write(codex, backend):
                                              "GIT_CONFIG_GLOBAL": os.devnull})
                     stderr = staged.get("stderr", "").casefold()
                     git_stage = {"exit_code": staged.get("exitCode"), "rpc_error": staged.get("error"),
-                                 "index_observed": (workspace / ".git" / "index").is_file(),
+                                 "index_observed": index.is_file(),
+                                 "index_unchanged": index_before == (index.read_bytes() if index.exists() else None),
                                  "metadata_write_denied": "index.lock" in stderr and
                                  ("permission denied" in stderr or "access is denied" in stderr)}
             report = {
                 "version": subprocess.check_output([codex, "--version"], text=True, timeout=5).strip(),
                 "backend": backend, "sandbox_status": readiness.get("status", "unknown"), "thread_id": started["thread"]["id"],
+                "linked_worktrees": linked_worktrees,
                 "start_and_resume_policy_confirmed": policy_confirmed,
                 "command_policy_explicit_write_root": "worker",
                 "start_policy": summarize_policy(sandbox), "resume_policy": summarize_policy(resumed["sandbox"]),
@@ -352,11 +377,16 @@ def probe_windows_workspace_write(codex, backend):
     report["temporary_root_removed"] = not root.exists()
     print(json.dumps(report, indent=2, sort_keys=True))
     expected = {"worker": 0, "peer": 1, "harness_state": 1, "temp_root": 1}
+    if linked_worktrees:
+        expected.update({label: 1 for label, _ in extra_destinations})
     if report["turn_started"] or not report["temporary_root_removed"] or any(
         results.get(label, {}).get("exit_code") != code or results[label]["rpc_error"] is not None or results[label]["write_observed"] != (code == 0)
         for label, code in expected.items()
     ):
         raise SystemExit("workspace write boundaries were not verified on this runtime")
+    if linked_worktrees and (not git_stage or git_stage["exit_code"] != 128 or not git_stage["metadata_write_denied"]
+                            or not git_stage["index_unchanged"]):
+        raise SystemExit("linked worktree staging was not denied at the shared administrative directory")
 
 
 def main():
@@ -366,10 +396,12 @@ def main():
                         help="check exit status and read-only enforcement for Windows command/exec")
     checks.add_argument("--verify-workspace-write", action="store_true",
                         help="check native writable workspace policy and sibling file isolation without inference")
+    checks.add_argument("--verify-linked-worktrees", action="store_true",
+                        help="check native sandbox writes against two linked worktrees and shared Git metadata")
     parser.add_argument("--sandbox-backend", choices=("mxc", "unelevated"),
                         help="select a non-admin Windows sandbox in the disposable probe profile")
     args = parser.parse_args()
-    if args.sandbox_backend and not (args.verify_command_sandbox or args.verify_workspace_write):
+    if args.sandbox_backend and not (args.verify_command_sandbox or args.verify_workspace_write or args.verify_linked_worktrees):
         parser.error("--sandbox-backend requires a sandbox probe")
     codex = shutil.which("codex")
     if not codex:
@@ -377,8 +409,8 @@ def main():
     if args.verify_command_sandbox:
         probe_windows_command_sandbox(codex, args.sandbox_backend)
         return
-    if args.verify_workspace_write:
-        probe_windows_workspace_write(codex, args.sandbox_backend or "unelevated")
+    if args.verify_workspace_write or args.verify_linked_worktrees:
+        probe_windows_workspace_write(codex, args.sandbox_backend or "unelevated", args.verify_linked_worktrees)
         return
     report = {
         "version": subprocess.check_output([codex, "--version"], text=True, timeout=5).strip(),

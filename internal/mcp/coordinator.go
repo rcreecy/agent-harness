@@ -247,6 +247,27 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			context["mission_objective"] = mission.Objective
 			context["mission_version"] = mission.Version
 			context["mission_policy_version"] = mission.PolicyVersion
+			items, more, err := s.Store.CoordinatorWorkspaces(grant)
+			if err != nil {
+				context["workspace_status"] = "UNKNOWN"
+			} else if len(items) > 0 {
+				type summary struct {
+					ID         string `json:"workspace_id"`
+					State      string `json:"state"`
+					Workstream string `json:"workstream_id,omitempty"`
+					Reason     string `json:"reason,omitempty"`
+					RetryAt    string `json:"retry_at,omitempty"`
+				}
+				workspaces := make([]summary, 0, len(items))
+				for _, item := range items {
+					workspaces = append(workspaces, summary{item.ID, item.State, item.WorkstreamID, item.Reason, item.RetryAt})
+				}
+				context["workspace_status"] = "RECORDED"
+				context["workspaces"] = workspaces
+				context["workspaces_truncated"] = more
+			} else {
+				context["workspace_status"] = "NONE"
+			}
 			if dispatchDelegated {
 				requests, more, err := s.Store.CoordinatorUnfinishedDispatchRequests(grant)
 				if err != nil {

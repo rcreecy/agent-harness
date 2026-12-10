@@ -18,3 +18,17 @@ A disposable project with one task and a simple required deterministic validatio
 ## Delivery boundaries
 
 Initial mission authorizes local source creation, bounded research, build/tests in the new workspace, and disposable local experiments that do not modify active configuration/jobs or require extra privileges. Do not infer permission to install global tools, trust plugins, change OS startup, use other accounts, write GitHub, run paid/extended model workloads or touch existing projects. At such boundary request concrete approval; continue independent authorized work. No scheduled future promise from the implementing agent; record action and exact resumption trigger. Stop after all achievable milestone gates and explicit final report; remaining external gates listed with owner and minimal action. No speculative next phase or indefinite agent self-improvement.
+
+## Steering amendment sequence
+
+The existing milestones and acceptance evidence carry forward. Work on an independent later prerequisite when an earlier native gate cannot run. The explicit development authorization covers milestone pushes to the existing origin main. Product runtime promotion and publication authority are separate.
+
+| Priority | Bounded delivery and dependency | Exit evidence |
+|---|---|---|
+| P0 Productive loop | Resume the NC-52 native approval path. Use an actual writer deliverable, independent acceptance and one eligible successor. | Connected approval, exact worker receipt and observed subsequent execution. |
+| P1 Workspaces | Prove durable detached worktree reservation, ownership and verified removal before routing workers to it. Add writer binding/retirement, deliverable preservation and remaining workspace strategies through that lifecycle. | AH-021–022, V-CLEANUP-01–05, native write-scope evidence for workspace assignment. |
+| P2 Concurrency and integration | Use independent workspace fences and explicit mission/workstream scope. Move safe observations off dispatch locks only with durable submission fences. Add bounded capacity filling and combine exact candidates before authorized promotion. | AH-023–024, V-CONCURRENT-01–05, V-INTEGRATION-01–02. |
+| P3 Teams | Resolve workflow stages to existing scoped tasks, evidence and dependencies. Version agent, team and workflow definitions. Validate development and technical writing workflows together. | AH-025, V-TEAM-01–04. |
+| P4 Hardening | Repeat the connected workflow with restart and cleanup, then exercise sustained execution and account for interventions and resources. | AH-026, V-END-TO-END-01 and V-ENDURANCE-01. |
+
+[Implementation dependency map](development/WORKSPACE-RECONCILIATION.md) · [Operational acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md)

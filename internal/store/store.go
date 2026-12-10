@@ -794,6 +794,17 @@ CREATE TABLE IF NOT EXISTS missions (id TEXT PRIMARY KEY, project_id TEXT NOT NU
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, project_id TEXT, status TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'coordinator', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id), objective TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0, required_gate TEXT NOT NULL, required_role TEXT NOT NULL DEFAULT 'coordinator', created_at TEXT NOT NULL, native_required INTEGER NOT NULL DEFAULT 0 CHECK(native_required IN (0,1)));
 CREATE TABLE IF NOT EXISTS workstreams (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id), name TEXT NOT NULL, name_key TEXT NOT NULL, objective TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(mission_id,name_key), UNIQUE(id,mission_id));
+CREATE TABLE IF NOT EXISTS workspaces (
+  id TEXT PRIMARY KEY, project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), workstream_id TEXT,
+  strategy TEXT NOT NULL, repository TEXT NOT NULL, directory TEXT NOT NULL UNIQUE, base_revision TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  admin_id TEXT NOT NULL DEFAULT '', state TEXT NOT NULL,
+  cleanup_attempts INTEGER NOT NULL DEFAULT 0, retry_at TEXT NOT NULL DEFAULT '',
+  version INTEGER NOT NULL, reason TEXT NOT NULL DEFAULT '', created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+  FOREIGN KEY(workstream_id,mission_id) REFERENCES workstreams(id,mission_id),
+  UNIQUE(project_id,request_id)
+);
+CREATE INDEX IF NOT EXISTS workspaces_by_project ON workspaces(project_id,created_at,id);
 CREATE UNIQUE INDEX IF NOT EXISTS task_workstream_scope ON tasks(id,mission_id);
 CREATE TABLE IF NOT EXISTS task_workstreams (task_id TEXT PRIMARY KEY NOT NULL, mission_id TEXT NOT NULL, workstream_id TEXT NOT NULL, FOREIGN KEY(task_id,mission_id) REFERENCES tasks(id,mission_id), FOREIGN KEY(workstream_id,mission_id) REFERENCES workstreams(id,mission_id));
 CREATE INDEX IF NOT EXISTS task_workstreams_workstream ON task_workstreams(workstream_id,mission_id);
