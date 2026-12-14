@@ -33,6 +33,17 @@ Normative terms MUST/MUST NOT are requirements; SHOULD is a default requiring a 
 | AH-025 | Version reusable agent and team definitions and bounded declarative workflows. Preserve active and historical obligations across definition edits and coordinator replacement. Validate capability, authority, role requirements, dependencies, evidence and repair bounds. Deliver executable development and technical writing reference teams with cross-team dependencies. |
 | AH-026 | Measure productive throughput, runtime-reported inference, idle and approval waits, verification/integration latency, workspace lifecycle and disk consumption, and operator interventions. Report uncovered metrics as unknown. Verify the complete workflow from one connected Desktop coordinator with compact Remote-compatible status. |
 
+## Profile-driven execution
+
+AH-027 through AH-030 govern new execution. AH-011 remains applicable to legacy delivery and to durable intent and observation of fresh launches. Held Goals and worker-pool availability are compatibility behavior.
+
+| ID | Requirement |
+|---|---|
+| AH-027 | The Director MUST manage objectives, authority, standards and capacity through a native coordinator. Replacement MUST preserve the mission, task graph, evidence and execution obligations. |
+| AH-028 | Fresh execution MUST reserve an eligible task, immutable profile, scope, context and capacity before native allocation. It MUST bind observed identities and MUST NOT require a pre-enrolled worker or held Goal. Ambiguous effects MUST retain fences. |
+| AH-029 | Live execution capacity MUST be accounted separately from custody and pending acceptance. Release MUST require observed quiescence and preserved output or a definitive no-effect disposition. Native permissions and protected acceptance gates MUST remain in force. |
+| AH-030 | Workflows MUST pin applicable versions. Repairs MUST reference the finding and exact candidate, use a bounded budget and receive applicable independent verification. Runtime preferences MUST be supported and within authority. |
+
 ## Explicitly out of scope
 
 - Third-party orchestrator runtime, adapter, migration, fork or scheduling integration. No external orchestrator dependency.

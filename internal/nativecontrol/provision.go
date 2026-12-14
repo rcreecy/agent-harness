@@ -29,7 +29,7 @@ type ProvisionResult struct {
 // supplied local Codex socket. The caller must authorize and persist the intent
 // before calling. Uncertain results require reconciliation rather than a retry.
 func ProvisionPaused(ctx context.Context, socketPath, workspace string) (ProvisionResult, error) {
-	return provisionPaused(ctx, socketPath, workspace, "")
+	return provisionThread(ctx, socketPath, workspace, "", false)
 }
 
 // ProvisionPausedWritable checks the operator-bound private profile and MXC
@@ -39,10 +39,19 @@ func ProvisionPausedWritable(ctx context.Context, socketPath, workspace, profile
 	if err := validateWritablePaths(socketPath, workspace, profile); err != nil {
 		return ProvisionResult{}, err
 	}
-	return provisionPaused(ctx, socketPath, workspace, profile)
+	return provisionThread(ctx, socketPath, workspace, profile, false)
 }
 
-func provisionPaused(ctx context.Context, socketPath, workspace, profile string) (ProvisionResult, error) {
+// PrepareFreshWriter creates a task-specific thread using the managed writer
+// policy. The caller must own the launch reservation and submit the first turn.
+func PrepareFreshWriter(ctx context.Context, socketPath, workspace, profile string) (ProvisionResult, error) {
+	if err := validateWritablePaths(socketPath, workspace, profile); err != nil {
+		return ProvisionResult{}, err
+	}
+	return provisionThread(ctx, socketPath, workspace, profile, true)
+}
+
+func provisionThread(ctx context.Context, socketPath, workspace, profile string, freshWriter bool) (ProvisionResult, error) {
 	if !cleanLocalPath(socketPath) || !cleanLocalPath(workspace) {
 		return ProvisionResult{}, errors.New("paused provisioning requires clean absolute local paths")
 	}
@@ -68,7 +77,11 @@ func provisionPaused(ctx context.Context, socketPath, workspace, profile string)
 		return ProvisionResult{State: Unknown, Reason: "control_socket_upgrade_unavailable"}, nil
 	}
 	defer conn.CloseNow()
-	return provisionPausedThread(ctx, newSocketRPC(ctx, conn), workspace, profile), nil
+	client := newSocketRPC(ctx, conn)
+	if freshWriter {
+		return startThreadWithPolicy(ctx, client, workspace, profile, true, true, nil, nil), nil
+	}
+	return provisionPausedThread(ctx, client, workspace, profile), nil
 }
 
 type pausedThreadMetadata struct {
@@ -96,6 +109,12 @@ func provisionPausedThread(ctx context.Context, client *rpcClient, workspace, pr
 }
 
 func provisionPausedThreadWithPolicy(ctx context.Context, client *rpcClient, workspace, profile string, writable bool,
+	recordIdentity, reserveGoal func(string) error,
+) ProvisionResult {
+	return startThreadWithPolicy(ctx, client, workspace, profile, writable, false, recordIdentity, reserveGoal)
+}
+
+func startThreadWithPolicy(ctx context.Context, client *rpcClient, workspace, profile string, writable, freshWriter bool,
 	recordIdentity, reserveGoal func(string) error,
 ) ProvisionResult {
 	home, err := client.initialize()
@@ -169,6 +188,14 @@ func provisionPausedThreadWithPolicy(ctx context.Context, client *rpcClient, wor
 	}
 	if !isNull(goalReply.Goal) {
 		result.State, result.Reason = Mismatch, "new_thread_already_has_goal"
+		return result
+	}
+	if freshWriter {
+		if !checkWorkspaceHandoffTools(client, result.ThreadID) {
+			result.State, result.Reason = Mismatch, "workspace_worker_handoff_tools_unconfirmed"
+			return result
+		}
+		result.State, result.Thread = Observed, &ThreadState{Status: started.Thread.Status.Type}
 		return result
 	}
 	if reserveGoal != nil && reserveGoal(result.ThreadID) != nil {

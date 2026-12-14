@@ -1,0 +1,167 @@
+package store
+
+import (
+	"errors"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"agent-harness/internal/core"
+)
+
+func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	grant := f.grant
+	grant.WorkspaceWriters, grant.AllowWorkspaceCapture, grant.AllowTeamArtifactAdmission = true, true, true
+	grant.WritableCodexProfile = filepath.Join(t.TempDir(), "private-profile")
+	grant.ArtifactGitExecutable = grant.CodexExecutable
+	grant = issueNativeWorkerFixture(t, f.db, grant)
+	if _, err := f.db.SetProjectConcurrency(grant.ProjectID, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	input := AgentDefinitionInput{Role: core.RoleImplementation, Description: "Implement the fixture", Instructions: "Use the original task instructions."}
+	profile, err := f.db.CoordinatorPublishAgentDefinition(grant, "fresh-fixture", 0, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workflow, err := f.db.CoordinatorPublishTeamDefinition(grant, "fresh-flow", 0, []TeamStage{{
+		ID: "implement", Role: core.RoleImplementation, Objective: "Implement the fixture", Gate: CommittedArtifactGate,
+		AgentDefinition: &profile.AgentDefinitionRef, Artifact: &TeamStageArtifact{Path: "calculator.go", ExpectedSHA256: strings.Repeat("a", 64)},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepare := func(request string) (Workspace, TeamStageTask) {
+		t.Helper()
+		team, err := f.db.CoordinatorInstantiateTeam(grant, request, TeamInstanceInput{Name: request, DefinitionName: workflow.Name,
+			DefinitionVersion: workflow.Version, Objective: "Verify the fresh execution reservation"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := f.db.ReserveWorktree(grant.ProjectID, grant.MissionID, "", "repo", "pool", strings.Repeat("a", 40), request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err = f.db.TransitionWorkspace(w, "PROVISIONING", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err = f.db.TransitionWorkspace(w, "READY", w.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w, team.Stages[0]
+	}
+	workspace, task := prepare("first")
+	peerWorkspace, peer := prepare("peer")
+	if _, err := f.db.ReserveFreshWriter(grant, "stale", workspace.ID, task.TaskID, task.Version+1); err == nil {
+		t.Fatal("a stale task version could reserve a native effect")
+	}
+	pending, err := f.db.ReserveFreshWriter(grant, "fresh", workspace.ID, task.TaskID, task.Version)
+	if err != nil || !pending.Fresh {
+		t.Fatalf("reserve fresh writer: %+v, %v", pending, err)
+	}
+	f.reopen(t)
+	if _, err := f.db.ReserveFreshWriter(grant, "peer", peerWorkspace.ID, peer.TaskID, peer.Version); !errors.Is(err, errAssignmentCapacity) {
+		t.Fatalf("pending fresh writer did not persistently occupy capacity: %v", err)
+	}
+	if _, _, err := f.db.ReplayWorkspaceWriter(grant, "fresh", workspace.ID, task.TaskID, task.Version); err == nil {
+		t.Fatal("fresh reservation replay accepted through legacy provisioning")
+	}
+	replay, found, err := f.db.ReplayFreshWriter(grant, "fresh", workspace.ID, task.TaskID, task.Version)
+	if err != nil || !found || replay.ID != pending.ID || replay.Fresh {
+		t.Fatalf("unexpected replay: %+v, %v, %v", replay, found, err)
+	}
+	input.Instructions = "Use changed instructions."
+	if _, err := f.db.CoordinatorPublishAgentDefinition(grant, profile.Name, 1, input); err != nil {
+		t.Fatal(err)
+	}
+	observed, err := f.db.FinishNativeWorker(grant, pending.ID, NativeWorkerObserved, workerFixtureUUID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pool, err := f.db.UnassignedBoundNativeWorkersForTask(grant, core.RoleImplementation, task.TaskID); err != nil || len(pool) != 0 {
+		t.Fatalf("fresh worker entered legacy pool: %v, %v", pool, err)
+	}
+	if _, _, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(grant, task.TaskID, workerFixtureUUID, task.Version, "legacy"); err == nil {
+		t.Fatal("legacy dispatch could claim a fresh-only worker")
+	}
+	assignment, outbox, _, err := f.db.ClaimFreshWriter(grant, observed, task.TaskID, task.Version)
+	if err != nil || assignment.Generation != 1 {
+		t.Fatalf("claim could not transfer its own prelaunch capacity: %+v, %v", assignment, err)
+	}
+	status, err := f.db.DirectiveStatusForWorker(grant.ProjectID, assignment, outbox)
+	context, ok := status["task_context"].(DirectiveTaskContext)
+	if err != nil || !ok || context.AgentDefinition == nil || *context.AgentDefinition != profile ||
+		context.Execution == nil || context.Execution.Workflow != workflow.Name || context.Execution.BaseRevision != workspace.BaseRevision {
+		t.Fatalf("worker lost its frozen profile, workflow or base: %+v, %v", status, err)
+	}
+	if _, err := f.db.ReserveFreshWriter(grant, "peer", peerWorkspace.ID, peer.TaskID, peer.Version); !errors.Is(err, errAssignmentCapacity) {
+		t.Fatalf("binding the fresh assignment released live capacity early: %v", err)
+	}
+	if _, err := f.db.db.Exec(`UPDATE fresh_writer_contexts SET generation=2 WHERE reservation_id=?`, pending.ID); err != nil {
+		t.Fatal(err)
+	}
+	status, err = f.db.DirectiveStatusForWorker(grant.ProjectID, assignment, outbox)
+	if err != nil || status["task_context_status"] != "UNAVAILABLE" || status["task_context"] != nil {
+		t.Fatalf("invalid fresh manifest fell back to mutable context: %+v, %v", status, err)
+	}
+	if _, err := f.db.db.Exec(`UPDATE fresh_writer_contexts SET generation=1 WHERE reservation_id=?`, pending.ID); err != nil {
+		t.Fatal(err)
+	}
+	const queue = "fixture-queue"
+	if err := f.db.SetOutboxSubmittedUnknown(outbox, queue); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.CompleteNativeHandoff(NativeHandoff{
+		ProjectID: grant.ProjectID, Assignment: assignment, OutboxID: outbox, QueueID: queue,
+		Payload: "Fixture handoff", Kind: CommittedArtifactGate, Outcome: "PASS", Digest: "sha256:" + strings.Repeat("a", 64),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ReserveFreshWriter(grant, "peer", peerWorkspace.ID, peer.TaskID, peer.Version); !errors.Is(err, errAssignmentCapacity) {
+		t.Fatalf("a handoff claim alone released live capacity: %v", err)
+	}
+	target, err := f.db.CommittedArtifactTarget(grant.ProjectID, task.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := f.db.CoordinatorWorkspaceCaptureSource(grant, workspace.ID, task.TaskID, target.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	capture, err := f.db.ReserveCoordinatorWorkspaceArtifactCapture(grant, source, strings.Repeat("b", 40))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.ConfirmCoordinatorWorkspaceArtifactCapture(grant, workspace, capture, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ReserveFreshWriter(grant, "peer", peerWorkspace.ID, peer.TaskID, peer.Version); !errors.Is(err, errAssignmentCapacity) {
+		t.Fatalf("preserved ref without native quiescence released live capacity: %v", err)
+	}
+	capture.State = "PRESERVED"
+	if err := f.db.ConfirmCoordinatorWorkspaceArtifactCapture(grant, workspace, capture, &WorkspaceCaptureObservation{
+		Worker: source.Worker, TurnID: fixtureInterruptTurn,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if binding, err := f.db.CommittedArtifactTarget(grant.ProjectID, task.TaskID); err != nil || binding.Assignment.ID != assignment.ID {
+		t.Fatalf("execution settlement released custody or accepted the task: %+v, %v", binding, err)
+	}
+	next, err := f.db.ReserveFreshWriter(grant, "peer", peerWorkspace.ID, peer.TaskID, peer.Version)
+	if err != nil || !next.Fresh {
+		t.Fatalf("a preserved, quiescent writer could not free a slot: %+v, %v", next, err)
+	}
+	if _, err := f.db.FinishNativeWorker(grant, next.ID, NativeWorkerUnknown, ""); err != nil {
+		t.Fatal(err)
+	}
+	f.reopen(t)
+	replay, found, err = f.db.ReplayFreshWriter(grant, "peer", peerWorkspace.ID, peer.TaskID, peer.Version)
+	if err != nil || !found || replay.State != NativeWorkerUnknown || replay.Fresh || replay.ID != next.ID {
+		t.Fatalf("unknown launch was lost on restart: %+v, %v", replay, err)
+	}
+	if _, err := f.db.ReserveFreshWriter(grant, "new-request", peerWorkspace.ID, peer.TaskID, peer.Version); err == nil {
+		t.Fatal("unknown launch allowed a second writer reservation")
+	}
+}

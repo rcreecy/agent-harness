@@ -901,6 +901,11 @@ CREATE TABLE IF NOT EXISTS task_blockers (task_id TEXT NOT NULL REFERENCES tasks
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_task_blocker ON task_blockers(task_id) WHERE resolved_at IS NULL;
 CREATE TABLE IF NOT EXISTS native_worker_provisions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), grant_version INTEGER NOT NULL, coordinator_session_id TEXT NOT NULL, request_id TEXT NOT NULL, role TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('PENDING','OBSERVED','UNKNOWN','FAILED_DEFINITE','RECONCILED_UNKNOWN')), native_session_id TEXT, created_at TEXT NOT NULL, finished_at TEXT, UNIQUE(project_id,mission_id,request_id));
 CREATE UNIQUE INDEX IF NOT EXISTS one_native_worker_provision_identity ON native_worker_provisions(native_session_id) WHERE native_session_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS fresh_writer_contexts (
+  reservation_id TEXT PRIMARY KEY REFERENCES native_worker_provisions(id),
+  generation INTEGER NOT NULL CHECK(generation>0), manifest TEXT NOT NULL, digest TEXT NOT NULL,
+  outbox_id TEXT UNIQUE REFERENCES outbox(id), settled_turn_id TEXT
+);
 CREATE TABLE IF NOT EXISTS workspace_native_reviewers (
   reservation_id TEXT PRIMARY KEY REFERENCES native_worker_provisions(id),
   workspace_id TEXT NOT NULL REFERENCES workspaces(id), task_id TEXT NOT NULL REFERENCES tasks(id),
@@ -2514,6 +2519,10 @@ func (s *Store) ClaimAndQueueDelegatedTaskDirective(grant CoordinatorGrant, task
 }
 
 func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, expectedVersion int, requestID string, grant *CoordinatorGrant, continuation *MissionDispatch) (core.Assignment, string, string, error) {
+	return s.claimAndQueueNativeExecution(taskID, sessionID, projectID, expectedVersion, requestID, grant, continuation, "")
+}
+
+func (s *Store) claimAndQueueNativeExecution(taskID, sessionID, projectID string, expectedVersion int, requestID string, grant *CoordinatorGrant, continuation *MissionDispatch, freshReservation string) (core.Assignment, string, string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return core.Assignment{}, "", "", err
@@ -2546,6 +2555,9 @@ func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 	}
 	if sessionRole != requiredRole {
 		return core.Assignment{}, "", "", fmt.Errorf("session role %q cannot claim task requiring %q", sessionRole, requiredRole)
+	}
+	if err := requireFreshWriterClaim(tx, projectID, sessionID, taskID, expectedVersion, generation+1, freshReservation); err != nil {
+		return core.Assignment{}, "", "", err
 	}
 	if nativeGrantVersion(grant) > 0 {
 		var bound bool
@@ -2619,7 +2631,7 @@ func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 	if err := requireWritableWorkerRoute(tx, projectID, sessionID, grant); err != nil {
 		return core.Assignment{}, "", "", err
 	}
-	if err := requireAssignmentCapacity(tx, projectID, sessionID); err != nil {
+	if err := requireAssignmentCapacityExcept(tx, projectID, sessionID, freshReservation); err != nil {
 		return core.Assignment{}, "", "", err
 	}
 	generation++
@@ -2644,6 +2656,11 @@ func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 	outboxID := core.NewID()
 	if _, err = tx.Exec(`INSERT INTO outbox(id,kind,payload,state,created_at) VALUES(?,?,?,'PENDING',?)`, outboxID, "TASK_DIRECTIVE", directivePayload, now); err != nil {
 		return core.Assignment{}, "", "", err
+	}
+	if freshReservation != "" {
+		if _, err := tx.Exec(`UPDATE fresh_writer_contexts SET outbox_id=? WHERE reservation_id=?`, outboxID, freshReservation); err != nil {
+			return core.Assignment{}, "", "", err
+		}
 	}
 	if continuation != nil {
 		if err := linkMissionDispatch(tx, projectID, missionID, expectedVersion, *continuation, a, outboxID); err != nil {

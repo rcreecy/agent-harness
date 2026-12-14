@@ -137,6 +137,10 @@ func setProjectConcurrency(tx *sql.Tx, projectID string, expectedVersion, limit 
 // transaction. Include unresolved live assignments even if their owner is retired
 // or their task/project linkage is missing from a legacy database.
 func assignmentCapacity(tx *sql.Tx, projectID string) (active, limit int, err error) {
+	return assignmentCapacityExcept(tx, projectID, "")
+}
+
+func assignmentCapacityExcept(tx *sql.Tx, projectID, reservation string) (active, limit int, err error) {
 	policy, err := readProjectConcurrency(tx, projectID)
 	if err != nil {
 		return 0, 0, err
@@ -149,9 +153,18 @@ func assignmentCapacity(tx *sql.Tx, projectID string) (active, limit int, err er
 		policy.Limit = min(policy.Limit, grant.MaxConcurrency)
 	}
 	var total int
-	err = tx.QueryRow(`SELECT count(*),count(CASE WHEN m.project_id=? THEN 1 END)
+	err = tx.QueryRow(`SELECT count(*),count(CASE WHEN project_id=? THEN 1 END) FROM (
+		SELECT m.project_id
 		FROM assignments a LEFT JOIN tasks t ON t.id=a.task_id LEFT JOIN missions m ON m.id=t.mission_id
-		WHERE a.state IN ('CLAIMED','ACTIVE','HANDOFF')`, projectID).Scan(&total, &active)
+		WHERE a.state IN ('CLAIMED','ACTIVE','HANDOFF') AND NOT EXISTS(
+			SELECT 1 FROM workspace_native_writers w JOIN fresh_writer_contexts f ON f.reservation_id=w.reservation_id
+			WHERE w.assignment_id=a.id AND f.settled_turn_id IS NOT NULL)
+		UNION ALL
+		SELECT p.project_id FROM fresh_writer_contexts f
+		JOIN native_worker_provisions p ON p.id=f.reservation_id
+		JOIN workspace_native_writers w ON w.reservation_id=p.id
+		WHERE p.id<>? AND w.assignment_id IS NULL AND p.state<>'FAILED_DEFINITE'
+	)`, projectID, reservation).Scan(&total, &active)
 	if err != nil {
 		return 0, 0, err
 	}
@@ -159,7 +172,11 @@ func assignmentCapacity(tx *sql.Tx, projectID string) (active, limit int, err er
 }
 
 func requireAssignmentCapacity(tx *sql.Tx, projectID, sessionID string) error {
-	active, limit, err := assignmentCapacity(tx, projectID)
+	return requireAssignmentCapacityExcept(tx, projectID, sessionID, "")
+}
+
+func requireAssignmentCapacityExcept(tx *sql.Tx, projectID, sessionID, reservation string) error {
+	active, limit, err := assignmentCapacityExcept(tx, projectID, reservation)
 	if err != nil {
 		return err
 	}

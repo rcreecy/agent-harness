@@ -1,5 +1,13 @@
 # Coordinator chat quickstart
 
+The Director sets mission outcomes, standards, priorities and budgets. Use the task-first writer for a READY worktree task with a pinned implementation profile when the connection advertises it. The session-oriented commands below document compatibility and recovery. See the [current roadmap](ROADMAP.md#profile-driven-delivery) for fresh reviewer and workflow gates.
+
+## Start a fresh implementation task
+
+Publish an implementation profile and pin its revision in a workflow stage with a committed-artifact policy. Instantiate the workflow, prepare the worktree in the task's workstream and read the current READY task version. Call `coordinator_launch_fresh_writer` with `request_id`, `workspace_id`, `task_id` and `expected_version`. The action uses the existing verified activation, private runtime, managed writer grant and capture delegation.
+
+Use the same inputs for readback after a lost reply. Check `coordinator_native_assignments` for actual execution or approval waits. A queue receipt establishes submission. When the exact handoff is available, use `coordinator_workspace_capture_artifact` to preserve its revision and record terminal activity. Apply the existing review, acceptance and cleanup gates. If a launch has no resolved delivery, keep its reservation and workspace until the original effect is reconciled.
+
 ## One-time setup
 
 Build Agent Harness on Windows with the Go version in `go.mod`. Start with an empty project folder and sign in to Codex Desktop through its native flow. Bootstrap the folder from the Agent Harness checkout. This writes a project-local MCP declaration and initializes a dedicated Agent Harness database. [Build instructions](../README.md#build) · [Activation gates](ACTIVATION.md)

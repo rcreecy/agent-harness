@@ -41,6 +41,10 @@ No replacement mobile UI. Native Remote is the control surface. Agent Harness su
 
 A task record is not a Codex thread; an assignment links the two. No background hook starts a native turn by itself. The service creates a durable intent then invokes the verified native transport only when authorized. Reconciliation is event-driven and bounded, not an agent continuously polling or creating new work. The existing scheduler may wake the coordinator thread if no callback exists, but it cannot independently dispatch arbitrary tasks.
 
+## Task-first execution
+
+The Director delegates outcomes and policy to the coordinator. Harness persists execution obligations before invoking Codex. Codex owns sign-in, runtime state and approvals. A reservation identifies the task and next generation before a thread exists. The assignment and outbox own execution and delivery state after binding. Workspace custody and acceptance retain their existing gates. See [ADR-009](decisions/009-task-first-execution.md).
+
 ## Runtime components (logical modules, not microservices)
 
 | Module | Responsibility |

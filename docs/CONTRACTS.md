@@ -69,6 +69,8 @@ Transport supplies its observed caller/session binding separately from payload; 
 
 ## Agent-facing MCP tools
 
+`coordinator_launch_fresh_writer` starts one committed-artifact workflow stage through a scoped coordinator connection. It takes `request_id`, `workspace_id`, `task_id` and `expected_version`. The task MUST be READY with satisfied prerequisites and an exact implementation profile pin. The worktree MUST match the current managed route and pristine authorized checkout. The tool reserves capacity and context before requesting a native thread, then claims and submits to that exact observed thread. Repeat the same inputs for readback of the original reservation, context digest, generation, delivery and any settled turn. Fresh attempts never enter the legacy worker pool. The delivery status and native turn observation have separate meanings.
+
 Use protocol-compatible names such as `mission_get` (not arbitrary punctuation) and verify actual installed MCP naming. Minimal first slice: status, mission_get, task_get, task_checkpoint, evidence_submit, acceptance_evaluate, blocker_report. The bounded `mission_continue` tool evaluates one durable continuation decision and is idempotent by request ID; it never creates work or retries unknown delivery. Other tools introduced only when their milestone requires them. MCP responses bounded and typed. Mutation methods validate scope/generation and grant; explicit operator enrollment/admission/policy changes are not exposed as agent tools.
 
 | Tool | Effect | Input and output semantics |

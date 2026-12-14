@@ -1,6 +1,20 @@
 # Roadmap and implementation stop conditions
 
-Ordered milestones are bounded by authority and evidence. Continue independent local core work when a native capability is blocked. Each milestone requires applicable code, tests or research evidence, independent review where available, updated STATE and a coherent local checkpoint. Full acceptance requires verified mandatory criteria. Connected Codex Desktop supplies native operator-workflow evidence.
+## Profile-driven delivery
+
+R0–R6 govern new product work. The earlier sequences record the baseline and its acceptance obligations.
+
+| Milestone | Objective | Exit gate |
+|---|---|---|
+| R0 | Reconcile the design and preserve historical evidence | ADR-009, baseline checks, mixed-mode and rollback rules |
+| R1 | Launch one pinned READY worktree task from scoped coordinator MCP | EX-01. A fresh native turn makes a disposable change, hands it off and reaches its gated disposition without an idle worker or intake Goal |
+| R2 | Recover exact attempts and separate live slots from custody | EX-02–12 and MG-01–03. Concurrency one progresses into review after observed quiescence and preservation |
+| R3 | Bind reusable profiles to ordinary and workflow tasks | PR-01–04. Immutable pins, bounded context, supported runtime configuration and distinct sessions |
+| R4 | Execute development and writing workflows with independent review and repair | TM-01–06. Exact artifacts, failed review, verified repair, integration and cleanup |
+| R5 | Deliver mission management and replacement through native Desktop | DR-01–04. One coordinator chat, approval attribution and durable recovery |
+| R6 | Validate sustained delivery, writing and legacy recovery | R4–R5 native demonstrations and compatibility parity before retiring legacy dispatch |
+
+## Historical milestones
 
 | Milestone | Objective and scope | Exit gate |
 |---|---|---|
@@ -11,7 +25,7 @@ Ordered milestones are bounded by authority and evidence. Continue independent l
 | M4 — Engineering verification profile | Exact revision review/CI evidence, stable findings, knowledge lookup, role handoff and acceptance. Exercise the connected Desktop workflow in a disposable repository. Read-only external CI only when authorized. | V-02, V-17–18, V-25–26, V-29–30. End-to-end small local implementation with actual evidence and no automatic merge or publication. |
 | M5 — Operational readiness | Backup/restore, resource bounds, crash/failure suite, docs, measured lab metrics, isolated endurance, optional startup plan only. | V-06, V-10, V-24, V-27–31; bounded inert 24 h endurance if feasible/authorized, report actual duration; no claim of unattended production readiness if tests not run. Human approval for production enrollment/autostart. |
 
-## First vertical slice
+## Historical first vertical slice
 
 A disposable project with one task and a simple required deterministic validation. Explicitly enroll a test session, claim task once, record checkpoint and evidence, evaluate acceptance, then hand off and terminate. Demonstrate restart between claim and acceptance, no duplicate record on repeated request, stale generation denial, and a missing gate blocks. No native integration needed to test M1 pure mechanics. Do not create a complex dashboard, plugin marketplace, provider abstraction or broad framework.
 
@@ -19,9 +33,9 @@ A disposable project with one task and a simple required deterministic validatio
 
 Initial mission authorizes local source creation, bounded research, build/tests in the new workspace, and disposable local experiments that do not modify active configuration/jobs or require extra privileges. Do not infer permission to install global tools, trust plugins, change OS startup, use other accounts, write GitHub, run paid/extended model workloads or touch existing projects. At such boundary request concrete approval; continue independent authorized work. No scheduled future promise from the implementing agent; record action and exact resumption trigger. Stop after all achievable milestone gates and explicit final report; remaining external gates listed with owner and minimal action. No speculative next phase or indefinite agent self-improvement.
 
-## Steering amendment sequence
+## Historical steering amendment sequence
 
-The existing milestones and acceptance evidence carry forward. Work on an independent later prerequisite when an earlier native gate cannot run. The explicit development authorization covers milestone pushes to the existing origin main. Product runtime promotion and publication authority are separate.
+The prior sequence is retained to identify legacy work and evidence. Any publication requires current authorization.
 
 | Priority | Bounded delivery and dependency | Exit evidence |
 |---|---|---|

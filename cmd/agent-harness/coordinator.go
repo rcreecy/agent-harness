@@ -539,6 +539,17 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			}
 		}
 		if grant.CodexExecutable != "" && grant.WorkspaceWriters {
+			if grant.AllowWorkspaceCapture && grant.NativeSocket != "" {
+				server.LaunchFreshWriter = func(request, workspaceID, taskID string, version int) (map[string]any, error) {
+					if !workspaceIDPattern.MatchString(workspaceID) {
+						return nil, errors.New("fresh writer requires an exact workspace UUID")
+					}
+					return activation.LaunchFreshWriter(binding, grant, request, workspaceID, taskID, version,
+						func(m activation.Manifest, w store.Workspace) error {
+							return checkWorktreeProvisioningSource(m, grant.ArtifactGitExecutable, w)
+						})
+				}
+			}
 			server.AdoptUnassignedWriter = func(reservationID string) (store.NativeWorkerReservation, error) {
 				if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
 					return store.NativeWorkerReservation{}, err

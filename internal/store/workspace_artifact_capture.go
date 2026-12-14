@@ -366,6 +366,12 @@ func (s *Store) confirmWorkspaceArtifactCapture(w Workspace, c WorkspaceArtifact
 			payload["native_session_id"] = observed.Worker.NativeSessionID
 			payload["worker_reservation_id"] = observed.Worker.ID
 			payload["native_terminal_turn_id"] = observed.TurnID
+			// The snapshot and exact quiescence commit together. Settlement
+			// releases only the execution slot and retains writer custody.
+			if _, err := tx.Exec(`UPDATE fresh_writer_contexts SET settled_turn_id=COALESCE(settled_turn_id,?)
+				WHERE reservation_id=? AND generation=?`, observed.TurnID, observed.Worker.ID, c.Generation); err != nil {
+				return err
+			}
 		}
 		if err := insertMissionEvent(tx, w.MissionID, "COORDINATOR_WORKSPACE_ARTIFACT_PRESERVED", payload); err != nil {
 			return err

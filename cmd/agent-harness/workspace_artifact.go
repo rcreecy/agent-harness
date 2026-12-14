@@ -143,6 +143,29 @@ func replayCoordinatorWorkspaceCapture(db *store.Store, binding activation.Coord
 		if ref, err := workspaceCandidateRef(g, capture.Ref); err != nil || ref != capture.Revision {
 			return errors.New("recorded capture reference changed during replay")
 		}
+		settlementPending, err := db.FreshWriterSettlementPending(grant, capture)
+		if err != nil {
+			return err
+		}
+		if settlementPending {
+			source, err := db.CoordinatorWorkspaceCaptureSource(grant, w.ID, capture.TaskID, capture.TaskVersion)
+			if err != nil {
+				return err
+			}
+			if err := activation.ValidateManagedWriterRoute(binding.Manifest, w, grant.WritableCodexProfile); err != nil {
+				return err
+			}
+			observed, err := nativecontrol.InspectQuiescentManagedWriter(context.Background(), grant.NativeSocket, w.Directory,
+				grant.WritableCodexProfile, source.Worker.NativeSessionID)
+			if err != nil {
+				return err
+			}
+			if observed.State != nativecontrol.Observed || observed.Turn == nil {
+				return fmt.Errorf("fresh workspace capture replay requires exact native quiescence: %s", observed.Reason)
+			}
+			return db.ConfirmCoordinatorWorkspaceArtifactCapture(grant, w, capture,
+				&store.WorkspaceCaptureObservation{Worker: source.Worker, TurnID: observed.Turn.ID})
+		}
 		if capture.State == "PENDING" {
 			return db.ConfirmCoordinatorWorkspaceArtifactCapture(grant, w, capture, nil)
 		}

@@ -405,6 +405,14 @@ func (s *Server) coordinatorTools() []interface{} {
 				"request_id", "workspace_id", "task_id", "expected_version"),
 		})
 	}
+	if mission.MutationsAvailable && s.Coordinator.WorkspaceWriters && s.Coordinator.AllowWorkspaceCapture && s.LaunchFreshWriter != nil {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_launch_fresh_writer",
+			"description": "Reserve and launch one READY committed-artifact task with a pinned implementation profile in its prepared Git worktree. Creates a fresh native thread and submits the first task directive. Repeat the exact request for readback only.",
+			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "workspace_id": "string", "task_id": "string", "expected_version": "integer"},
+				"request_id", "workspace_id", "task_id", "expected_version"),
+		})
+	}
 	if s.AdoptUnassignedWriter != nil && mission.MutationsAvailable {
 		available = append(available, map[string]interface{}{
 			"name": "coordinator_adopt_unassigned_writer", "description": "Recover an idle, never-assigned managed writer from a prior grant on the exact same runtime. This verifies the workspace and native session before adopting its existing task binding.",
@@ -869,6 +877,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"capture_snapshot_delegated":           available && mission.State == core.MissionActive && s.PrepareCaptureSnapshot != nil,
 			"writable_worker_delegated":            available && mission.MutationsAvailable && grant.WritableCodexProfile != "" && grant.CodexExecutable != "" && s.ProvisionImplementation != nil,
 			"workspace_writer_delegated":           available && mission.MutationsAvailable && grant.WorkspaceWriters && s.ProvisionWorkspaceWriter != nil,
+			"fresh_writer_delegated":               available && mission.MutationsAvailable && grant.WorkspaceWriters && grant.AllowWorkspaceCapture && s.LaunchFreshWriter != nil,
 			"workspace_preparation_delegated":      available && mission.State == core.MissionActive && grant.WorkspacePrepareRoot != "" && s.PrepareWorkspace != nil,
 			"scratch_workspace_delegated":          available && mission.State == core.MissionActive && grant.AllowScratchWorkspace && s.PrepareWorkspace != nil,
 			"worker_status_available":              available && grant.NativeSocket != "" && s.InspectWorker != nil,
@@ -1462,10 +1471,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = workspace
-	case "coordinator_provision_workspace_writer":
-		if !grant.WorkspaceWriters || s.ProvisionWorkspaceWriter == nil {
-			return nil, errors.New("workspace writer provisioning is unavailable on this coordinator connection")
-		}
+	case "coordinator_provision_workspace_writer", "coordinator_launch_fresh_writer":
 		var args struct {
 			RequestID   string `json:"request_id"`
 			WorkspaceID string `json:"workspace_id"`
@@ -1474,6 +1480,20 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		}
 		if err := decoder.Decode(&args); err != nil || args.RequestID == "" || args.WorkspaceID == "" || args.TaskID == "" || args.Version < 1 {
 			return nil, errors.New("workspace writer provisioning requires request, workspace, task and current task version")
+		}
+		if name == "coordinator_launch_fresh_writer" {
+			if !grant.WorkspaceWriters || !grant.AllowWorkspaceCapture || s.LaunchFreshWriter == nil {
+				return nil, errors.New("fresh writer launch is unavailable on this coordinator connection")
+			}
+			outcome, err := s.LaunchFreshWriter(args.RequestID, args.WorkspaceID, args.TaskID, args.Version)
+			if err != nil {
+				return nil, err
+			}
+			result = outcome
+			break
+		}
+		if !grant.WorkspaceWriters || s.ProvisionWorkspaceWriter == nil {
+			return nil, errors.New("workspace writer provisioning is unavailable on this coordinator connection")
 		}
 		outcome, err := s.ProvisionWorkspaceWriter(args.RequestID, args.WorkspaceID, args.TaskID, args.Version)
 		if err != nil {

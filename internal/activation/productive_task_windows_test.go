@@ -45,6 +45,8 @@ const productiveTaskArtifactGit = "AGENT_HARNESS_PRODUCTIVE_MCP_ARTIFACT_GIT"
 const productiveTaskRecovery = "AGENT_HARNESS_PRODUCTIVE_MCP_RECOVERY"
 const productiveTaskWriter = "AGENT_HARNESS_PRODUCTIVE_MCP_WRITER"
 const snapshotReviewerPolicyProbe = "AGENT_HARNESS_SNAPSHOT_REVIEWER_POLICY_PROBE"
+const freshWriterProbe = "AGENT_HARNESS_MXC_FRESH_WRITER_PROBE"
+const productiveFreshWriter = "fresh-writer"
 
 // TestProductiveHarnessTask requires separate authorization for one reviewer
 // turn and trust for its one disposable generated project MCP registration.
@@ -73,6 +75,9 @@ func TestProductiveHarnessTask(t *testing.T) {
 	}
 	if os.Getenv(snapshotReviewerPolicyProbe) != "" && (preflight != "anonymous" || os.Getenv(productiveTaskRecovery) != "workspace-writers") {
 		t.Fatal("snapshot reviewer policy probe requires the isolated anonymous managed workspace fixture")
+	}
+	if os.Getenv(freshWriterProbe) != "" && (preflight != "anonymous" || os.Getenv(productiveTaskRecovery) != "workspace-writers") {
+		t.Fatal("fresh writer probe requires the isolated anonymous managed workspace fixture")
 	}
 	if writerTrial && (approvalTrial || preflight != "" || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("productive writer test requires a signed-in isolated profile and artifact Git")
@@ -125,6 +130,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			productiveTaskArtifactGit+"="+os.Getenv(productiveTaskArtifactGit),
 			productiveTaskRecovery+"="+os.Getenv(productiveTaskRecovery),
 			snapshotReviewerPolicyProbe+"="+os.Getenv(snapshotReviewerPolicyProbe),
+			freshWriterProbe+"="+os.Getenv(freshWriterProbe),
 			"AGENT_HARNESS_MXC_RETIREMENT_PROBE="+os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE"),
 			"AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE="+os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE"),
 			"AGENT_HARNESS_MXC_CAPTURE_REPLACEMENT_PROBE="+os.Getenv("AGENT_HARNESS_MXC_CAPTURE_REPLACEMENT_PROBE"),
@@ -396,6 +402,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		return
 	}
 	if os.Getenv(productiveTaskRecovery) == "workspace-writers" {
+		if os.Getenv(freshWriterProbe) == "1" {
+			checkNativeFreshWriter(t, ctx, binding, grant, control, true)
+			return
+		}
 		if os.Getenv(snapshotReviewerPolicyProbe) == "1" {
 			checkNativeSnapshotReviewerPolicy(t, ctx, harness, artifactGit, binding, grant, control, profile, artifactRevision)
 			return
@@ -416,6 +426,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		return
 	}
 	if productiveTaskWriterEnabled() {
+		if os.Getenv(productiveTaskWriter) == productiveFreshWriter {
+			checkNativeFreshWriter(t, ctx, binding, grant, control, false)
+			return
+		}
 		if os.Getenv(productiveTaskWriter) == productiveCaptureReview {
 			checkProductiveCaptureReview(t, ctx, binding, grant, control)
 			return

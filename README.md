@@ -1,6 +1,8 @@
 # Agent Harness
 
-Agent Harness is a local, Windows-first companion for native Codex. It provides durable mission, task, session, evidence, finding, hook-observation, recovery, and acceptance records without replacing Codex inference, permissions, approvals, compaction, Desktop, or iOS Remote.
+Agent Harness is a local, Windows-first engineering control plane for native Codex. The Director sets objectives and delegates authority through a coordinator. Harness retains missions, tasks, specialist profiles, workflow versions, workspaces and evidence across native conversations. Codex provides inference, permissions and approvals.
+
+The first task-first route starts a pinned implementation stage in its prepared worktree from the scoped coordinator MCP connection. See the [coordinator guide](docs/COORDINATOR.md) and [acceptance record](docs/development/CONTROL-PLANE-ACCEPTANCE.md#task-first-execution).
 
 The current implementation is suitable for local and disposable lab use. Guarded setup, pending self-enrollment, explicit approval, preflight, and pause are available; production enrollment, automatic dispatch, autostart, and live-agent integration remain disabled by default.
 

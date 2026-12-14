@@ -89,7 +89,7 @@ func (s *Store) directiveStatus(projectID string, a core.Assignment, outboxID st
 		result["queued_message_id"] = directive.QueuedMessageID
 	}
 	if task != nil {
-		context, contextErr := readDirectiveTaskContext(tx, a.TaskID)
+		context, contextErr := readWorkerDirectiveContext(tx, a, outboxID)
 		if contextErr != nil || context.RequiredGate == "" || (context.RequiredGate == CommittedArtifactGate && context.Artifact == nil) {
 			// Keep a valid receipt reachable even when old task metadata is
 			// unusable. No malformed or partial context is sent to the model.

@@ -4,7 +4,13 @@
 
 The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tracks the current completion goal and scenarios A–M. Earlier milestone entries below apply only to their recorded scope.
 
-## Current state
+## Profile-driven checkpoint
+
+2026-12-14. The [revised roadmap](../ROADMAP.md#profile-driven-delivery) governs new work. The first scoped coordinator launch reserves a pinned implementation task and starts a fresh native thread without an intake Goal. Existing gates govern capture, review and promotion. See the [task-first evidence](CONTROL-PLANE-ACCEPTANCE.md#task-first-execution).
+
+R1 remains partial. Windows Codex 0.177.4 confirmed allocation and queue replay in an anonymous lab. The productive probe stopped before launch because the environment had no dedicated signed-in lab profile. R2 has fixture evidence for reservation, replay, mode isolation and slot settlement. Native review at capacity one and unresolved launch disposition remain open. The new path uses existing managed worktree, capture and activation authority. No live project or scheduler was used.
+
+## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.
 - Host evidence: Windows 11 Pro build 26300, `CMDCNTR\\ryanc`, Git 2.52.0.windows.1, Codex CLI 0.173.0-alpha.4.1, Go 1.27.4 from `C:\dev\adguard-classifier\.tools\go\bin`, ripgrep 15.2.0. Go and SQLite CLI are not on PATH; the application uses the reviewed pure-Go `modernc.org/sqlite` v1.39.1 driver.

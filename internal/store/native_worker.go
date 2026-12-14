@@ -118,6 +118,7 @@ func unassignedBoundNativeWorkers(db interface {
 		AND `+noUnresolvedNativeGoalForRoute+`
 		AND `+noUnresolvedNativeInterruptForRoute+`
 		AND `+noWorkerDispatchHold+`
+		AND NOT EXISTS(SELECT 1 FROM fresh_writer_contexts f WHERE f.reservation_id=p.id)
 		AND `+fmt.Sprintf(noPriorRejectedReviewer, "?7")+`
 		AND (?7='' OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=?7 AND `+snapshotReviewerRoute+`))
 		AND (?7<>'' OR NOT EXISTS(SELECT 1 FROM workspace_native_reviewers sr WHERE sr.reservation_id=p.id))
@@ -210,8 +211,8 @@ func (s *Store) CoordinatorNativeWorkerWithContext(ctx context.Context, grant Co
 	return item, status, err
 }
 
-// CoordinatorNativeWorkerRequests recovers recent provisions from the current
-// grant's exact project and mission without authorizing another attempt.
+// CoordinatorNativeWorkerRequests prioritizes fresh pre-assignment obligations
+// over recent provisions. Readback never authorizes another attempt.
 func (s *Store) CoordinatorNativeWorkerRequests(grant CoordinatorGrant) ([]NativeWorkerReservation, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
@@ -223,8 +224,11 @@ func (s *Store) CoordinatorNativeWorkerRequests(grant CoordinatorGrant) ([]Nativ
 	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT `+nativeWorkerColumns+` FROM native_worker_provisions
-		WHERE project_id=? AND mission_id=? ORDER BY rtrim(created_at,'Z') DESC,id DESC LIMIT ?`,
+	rows, err := tx.QueryContext(ctx, `SELECT `+nativeWorkerColumns+` FROM native_worker_provisions p
+		WHERE project_id=? AND mission_id=? ORDER BY EXISTS(
+			SELECT 1 FROM fresh_writer_contexts f JOIN workspace_native_writers w ON w.reservation_id=f.reservation_id
+			WHERE f.reservation_id=p.id AND w.assignment_id IS NULL AND p.state<>'FAILED_DEFINITE'
+		) DESC,rtrim(created_at,'Z') DESC,id DESC LIMIT ?`,
 		grant.ProjectID, grant.MissionID, nativeWorkerReadbackLimit)
 	if err != nil {
 		return nil, err
@@ -275,7 +279,7 @@ func (s *Store) unresolvedNativeProvisionItems(projectID string) ([]NativeWorker
 // second native attempt. The actuator holds its dispatch lock across the first
 // reservation, native observation, and finish.
 func (s *Store) ReserveNativeWorker(grant CoordinatorGrant, requestID, role string) (NativeWorkerReservation, error) {
-	return s.reserveNativeWorker(grant, requestID, role, "", "", 0)
+	return s.reserveNativeWorker(grant, requestID, role, "", "", 0, false)
 }
 
 func (s *Store) ReserveWorkspaceWriter(grant CoordinatorGrant, requestID, workspaceID, taskID string, version int) (NativeWorkerReservation, error) {
@@ -283,7 +287,7 @@ func (s *Store) ReserveWorkspaceWriter(grant CoordinatorGrant, requestID, worksp
 		validateCoordinatorIdentifier("task", taskID) != nil || version < 1 {
 		return NativeWorkerReservation{}, errors.New("workspace writer requires explicit delegation, workspace, task and task version")
 	}
-	return s.reserveNativeWorker(grant, requestID, core.RoleImplementation, workspaceID, taskID, version)
+	return s.reserveNativeWorker(grant, requestID, core.RoleImplementation, workspaceID, taskID, version, false)
 }
 
 func (s *Store) ReserveSnapshotReviewer(grant CoordinatorGrant, requestID, workspaceID, taskID string, version int) (NativeWorkerReservation, error) {
@@ -291,10 +295,10 @@ func (s *Store) ReserveSnapshotReviewer(grant CoordinatorGrant, requestID, works
 		validateCoordinatorIdentifier("task", taskID) != nil || version < 1 {
 		return NativeWorkerReservation{}, errors.New("snapshot reviewer requires explicit delegation, workspace, task and task version")
 	}
-	return s.reserveNativeWorker(grant, requestID, core.RoleReviewer, workspaceID, taskID, version)
+	return s.reserveNativeWorker(grant, requestID, core.RoleReviewer, workspaceID, taskID, version, false)
 }
 
-func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, workspaceID, taskID string, version int) (NativeWorkerReservation, error) {
+func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, workspaceID, taskID string, version int, freshWriter bool) (NativeWorkerReservation, error) {
 	if err := validateCoordinatorIdentifier("request", requestID); err != nil {
 		return NativeWorkerReservation{}, err
 	}
@@ -316,6 +320,9 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 	previous, err := readNativeWorker(tx.QueryRow(`SELECT `+nativeWorkerColumns+` FROM native_worker_provisions
 		WHERE project_id=? AND mission_id=? AND request_id=?`, grant.ProjectID, grant.MissionID, requestID))
 	if err == nil {
+		if err := requireWriterRequestMode(tx, previous.ID, freshWriter); err != nil {
+			return NativeWorkerReservation{}, err
+		}
 		if previous.Role != role {
 			return NativeWorkerReservation{}, errors.New("native provisioning request is already bound to a different worker role")
 		}
@@ -415,6 +422,11 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 		}
 		reservation.WorkspaceID = workspaceID
 		reservation.ProvisionGrantVersion, reservation.ProvisionCoordinatorSessionID = grant.Version, grant.SessionID
+		if freshWriter {
+			if err := reserveFreshWriterContext(tx, grant, reservation.ID, workspaceID, taskID, version); err != nil {
+				return NativeWorkerReservation{}, err
+			}
+		}
 	} else if role == core.RoleImplementation && grant.WritableCodexProfile != "" {
 		if _, err := tx.Exec(`INSERT INTO writable_worker_fences(project_id,reservation_id) VALUES(?,?)`, grant.ProjectID, reservation.ID); err != nil {
 			return NativeWorkerReservation{}, err

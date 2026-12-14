@@ -1,5 +1,9 @@
 # Research and capability ledger
 
+## Task-first native route
+
+Windows Codex 0.177.4 advertises `codex queue --resume` against an explicitly selected local App Server. The anonymous fresh writer probe confirmed one queue receipt for a new native thread with no Goal. The noninteractive `codex exec --json` path offers structured output. The product proof still requires native approval visibility and exact handoff, so the initial adapter uses the existing queue receipt contract. See the [native evidence record](CONTROL-PLANE-ACCEPTANCE.md#task-first-execution).
+
 The full source-backed design review is in [RESEARCH-REVIEW.md](../RESEARCH-REVIEW.md). This ledger is for implementation-time findings. Each entry must identify actual source or observation, version, test scope, uncertainty and effect on requirements. Do not treat public documentation as evidence of a locally installed feature.
 
 | ID | Question / claim to validate | Status at baseline | Required evidence / bounded resolution |

@@ -1,5 +1,19 @@
 # Autonomous control plane acceptance ledger
 
+## Task-first execution
+
+| Gate | Disposition | Evidence and remaining work |
+|---|---|---|
+| R0 | Local design and migration direction recorded | Baseline `aff6162`, Windows Go 1.27.4 and Git 2.52.0. Baseline `go test ./... -count=1` passed. The [decision record](../decisions/009-task-first-execution.md) maps compatibility and rollback. Migration restore under mixed native load remains open. |
+| R1 / EX-01 | Partial, installed anonymous runtime | Codex CLI 0.177.4 and scoped coordinator MCP created fresh thread `01a275ee-7cef-7e30-bffb-f2ffb1ae173d` with no implementation worker available. Native readback confirmed no Goal. Queue `01a275ee-7def-7833-b601-6648f67d0874` and outbox `3ee30bbe-4047-4eb0-ae52-56c38afb5dcf` replayed with the exact same context digest `sha256:0f500ff65b2cb4efbc07ce9f432d793458c43ed38f9863925e58988be9a4220d`. Disposable activation prerequisites were fixtures. No model output or handoff was observed. |
+| R1 / signed-in | Blocked before launch | The productive lab rejected startup with “a direct local signed-in profile separate from the ordinary profile is required.” Supply a dedicated disposable profile signed in through native Codex and run the `fresh-writer` lab. Preserve any native approval decision and independently verify the preserved candidate. |
+| R2 / EX-02, EX-05, EX-08 | Partial, deterministic fixture | `TestFreshWriterReservationTransfersCapacityAndPinsContext` covers stale versions, restart with pending capacity, same-request replay, legacy pool isolation, immutable context, and release of the live slot only after exact capture and a fixture terminal observation. The handoff retains its exact assignment. A native reviewer at capacity one, observed lost-effect recovery and replacement authority remain open. |
+| R3–R6 | Open | Ordinary task pins, fresh reviewers and editors, software repair and writing missions, and connected Desktop supervision and sustained continuation require their own evidence. |
+
+The anonymous probe used `go test ./internal/activation -run '^TestProductiveHarnessTask$' -count=1 -v` with `AGENT_HARNESS_PRODUCTIVE_MCP_TEST=1`, `AGENT_HARNESS_PRODUCTIVE_MCP_PREFLIGHT=anonymous`, `AGENT_HARNESS_PRODUCTIVE_MCP_RECOVERY=workspace-writers`, and `AGENT_HARNESS_MXC_FRESH_WRITER_PROBE=1`. It used the built Harness, installed Codex and Git paths. The test disposed of the temporary repo and App Server. The signed-in attempt used `AGENT_HARNESS_PRODUCTIVE_MCP_WRITER=fresh-writer` instead of the anonymous settings. It made no model request. Resume the productive lab with `AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE` set to an authorized, disposable, natively signed-in Codex profile directory.
+
+Independent review found the MCP response envelope bypass and generation fallback. Both were corrected and focused tests passed. The remaining fresh unassigned thread and unknown queue outcomes require scoped disposition before replacement. Older pool-based R1 evidence does not satisfy EX-01.
+
 This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATION.md) defines the underlying AH and V gates. [STATE](STATE.md) preserves earlier observations and their scope. A passing fixture or a historical single native wake does not pass an operational scenario. Use PASS only when the complete operation sequence is observed and the evidence is available for review.
 
 ## Baseline

@@ -19,6 +19,7 @@ const unassignedManagedWriter = `
 	AND s.status='ENROLLED' AND t.state IN ('PENDING','READY','BLOCKED')
 	AND (t.required_gate<>'COMMITTED_ARTIFACT' OR ?5 OR NOT EXISTS(SELECT 1 FROM team_stage_tasks st WHERE st.task_id=t.id))
 	AND NOT EXISTS(SELECT 1 FROM assignments a WHERE a.session_id=s.id)
+	AND NOT EXISTS(SELECT 1 FROM fresh_writer_contexts f WHERE f.reservation_id=p.id)
 	AND NOT EXISTS(SELECT 1 FROM writable_worker_retirements r WHERE r.reservation_id=p.id)
 	AND ` + noUnresolvedNativeGoalForRoute + ` AND ` + noUnresolvedNativeInterruptForRoute
 

@@ -126,6 +126,10 @@ func (s *Store) NativeWriterWorkspace(grant CoordinatorGrant, session string) (W
 }
 
 func (s *Store) ReplayWorkspaceWriter(grant CoordinatorGrant, request, workspace, task string, version int) (NativeWorkerReservation, bool, error) {
+	return s.replayWorkspaceWriter(grant, request, workspace, task, version, false)
+}
+
+func (s *Store) replayWorkspaceWriter(grant CoordinatorGrant, request, workspace, task string, version int, freshWriter bool) (NativeWorkerReservation, bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return NativeWorkerReservation{}, false, err
@@ -145,6 +149,9 @@ func (s *Store) ReplayWorkspaceWriter(grant CoordinatorGrant, request, workspace
 	writer, found, err := readWorkspaceWriter(tx, item.ID)
 	if err != nil || !found || writer.Workspace.ID != workspace || writer.TaskID != task || writer.RequestedVersion != version {
 		return NativeWorkerReservation{}, false, errors.New("workspace writer request is already bound to different inputs")
+	}
+	if err := requireWriterRequestMode(tx, item.ID, freshWriter); err != nil {
+		return NativeWorkerReservation{}, false, err
 	}
 	item.WorkspaceID = workspace
 	return item, true, loadWorkerProvisionAuthority(tx, &item)

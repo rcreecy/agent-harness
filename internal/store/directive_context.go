@@ -8,17 +8,29 @@ import (
 )
 
 type DirectiveTaskContext struct {
-	SnapshotCapture   *DirectiveSnapshotCapture `json:"snapshot_capture,omitempty"`
-	WorkspaceStrategy string                    `json:"workspace_strategy,omitempty"`
-	DeliverablePath   string                    `json:"deliverable_path,omitempty"`
-	Objective         string                    `json:"objective"`
-	RequiredGate      string                    `json:"required_gate"`
-	AgentDefinition   *AgentDefinition          `json:"agent_definition,omitempty"`
-	SnapshotRevision  string                    `json:"snapshot_revision,omitempty"`
-	ReviewRepair      *ReviewRepairContext      `json:"review_repair,omitempty"`
-	Artifact          *committedArtifactPolicy  `json:"committed_artifact_policy,omitempty"`
-	Prerequisites     []DirectivePrerequisite   `json:"prerequisites,omitempty"`
-	PrereqsTruncated  bool                      `json:"prerequisites_truncated,omitempty"`
+	Execution         *DirectiveExecutionContext `json:"execution,omitempty"`
+	SnapshotCapture   *DirectiveSnapshotCapture  `json:"snapshot_capture,omitempty"`
+	WorkspaceStrategy string                     `json:"workspace_strategy,omitempty"`
+	DeliverablePath   string                     `json:"deliverable_path,omitempty"`
+	Objective         string                     `json:"objective"`
+	RequiredGate      string                     `json:"required_gate"`
+	AgentDefinition   *AgentDefinition           `json:"agent_definition,omitempty"`
+	SnapshotRevision  string                     `json:"snapshot_revision,omitempty"`
+	ReviewRepair      *ReviewRepairContext       `json:"review_repair,omitempty"`
+	Artifact          *committedArtifactPolicy   `json:"committed_artifact_policy,omitempty"`
+	Prerequisites     []DirectivePrerequisite    `json:"prerequisites,omitempty"`
+	PrereqsTruncated  bool                       `json:"prerequisites_truncated,omitempty"`
+}
+
+type DirectiveExecutionContext struct {
+	Version         int    `json:"version"`
+	Mission         string `json:"mission_objective"`
+	PolicyVersion   int    `json:"policy_version"`
+	Workflow        string `json:"workflow"`
+	WorkflowVersion int    `json:"workflow_version"`
+	WorkstreamID    string `json:"workstream_id,omitempty"`
+	Workspace       string `json:"workspace"`
+	BaseRevision    string `json:"base_revision"`
 }
 
 type DirectiveSnapshotCapture struct {
