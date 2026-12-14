@@ -12,6 +12,8 @@ R1 remains partial. Windows Codex 0.177.4 confirmed allocation and queue replay 
 
 Follow-up on December 14 switched fresh submissions from queue/resume to direct App Server first turns after the anonymous queue probes could not establish an actual turn. Fresh writer and read-only reviewer acknowledgements and replay passed on the installed runtime. The reviewer used a pinned ordinary task at capacity one. A real writer-to-review transition, native approval visibility and independent acceptance remain open. See [task-first evidence](CONTROL-PLANE-ACCEPTANCE.md#task-first-execution).
 
+The recovery follow-up persists the exact first directive digest before native submission. In the disposable 0.177.4 lab a replacement coordinator restored a missing start receipt from the original thread history, and the displaced grant was rejected. Separate gates for ambiguous native allocation, signed-in handoff, and productive Desktop continuation remain open.
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

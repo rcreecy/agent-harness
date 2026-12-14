@@ -8,6 +8,8 @@ The retry experiment allowed empty turn history or the runtime's exact unmateria
 
 The December 14 follow-up found that direct `turn/start` acknowledged a first turn on each fresh thread while queue/resume and the exact queue-start experiment did not establish a turn. The hosted upstream issue describes missing rollout data for zero-turn threads. The installed local result supports using direct first turns and preserving the legacy queue path for enrolled sessions. Signed-in behavior still needs its own observation. [App Server protocol](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md) · [Upstream zero-turn resume report](https://github.com/openai/codex/issues/42099)
 
+The installed 0.177.4 schema exposes bounded `thread/turns/list` and `thread/items/list` lookups, including the user input's client ID. The recovery lab read one exact original turn and input under a replacement grant after an injected loss of the local receipt. Recovery never uses the client ID to authorize a resend. A documented upstream report describes a duplicate turn from resending the same client ID. [App Server item history](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md) · [Upstream duplicate-start report](https://github.com/openai/codex/issues/59727)
+
 The full source-backed design review is in [RESEARCH-REVIEW.md](../RESEARCH-REVIEW.md). This ledger is for implementation-time findings. Each entry must identify actual source or observation, version, test scope, uncertainty and effect on requirements. Do not treat public documentation as evidence of a locally installed feature.
 
 | ID | Question / claim to validate | Status at baseline | Required evidence / bounded resolution |

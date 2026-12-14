@@ -5,8 +5,10 @@ package activation
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/json"
 	"fmt"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
@@ -213,4 +215,81 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 	}
 	t.Logf("capacity one: fresh reviewer %s received turn acknowledgement %s on the exact read-only revision %s",
 		reviewer, outcome.StartedTurn, revision)
+	if os.Getenv(freshWriterProbe) == "recovery" {
+		checkNativeLostFreshReceipt(t, ctx, harness, git, binding, grant, control, outcome.Reservation.ID, outcome.Delivery["outbox_id"], outcome.StartedTurn)
+	}
+}
+
+func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, reservation, outbox, turn string,
+) {
+	t.Helper()
+	// Rewind only the lab's receipt. Codex saw the original request and no
+	// native state is altered, duplicated or substituted for history evidence.
+	inject, err := sql.Open("sqlite", binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inject.Close()
+	tx, err := inject.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	for _, change := range []struct {
+		query string
+		id    string
+	}{
+		{`UPDATE fresh_writer_contexts SET started_turn_id=NULL WHERE reservation_id=? AND started_turn_id=?`, reservation},
+		{`UPDATE outbox SET state='UNKNOWN',payload=json_remove(payload,'$.queued_message_id','$.receipt_kind')
+			WHERE id=? AND state='SUBMITTED_UNKNOWN' AND json_extract(payload,'$.queued_message_id')=?`, outbox},
+	} {
+		result, err := tx.Exec(change.query, change.id, turn)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			t.Fatalf("fixture could not simulate missing receipt: changed %d, %v", n, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	replacement := replaceManagedCoordinatorFixture(t, ctx, harness, git, binding, grant, "", "",
+		"--snapshot-reviewer-profile", grant.SnapshotReviewerProfile)
+	args := map[string]string{"reservation_id": reservation}
+	const recoverTool = "coordinator_recover_fresh_execution"
+	if err := callProductiveCoordinator(ctx, control, recoverTool, args, nil); err == nil {
+		t.Fatal("displaced coordinator retained fresh recovery access")
+	}
+	current := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.SnapshotReviewerProfile,
+		binding.Workspace(replacement.Version), true)
+	deadline, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	for {
+		var observed map[string]any
+		if err := callProductiveCoordinator(deadline, current, recoverTool, args, &observed); err != nil {
+			t.Fatalf("native history recovery was unavailable: %v", err)
+		}
+		if observed["recovery"] == "OBSERVED" {
+			if observed["started_turn_id"] != turn {
+				t.Fatalf("native history recovered the wrong turn: %v", observed)
+			}
+			var replay map[string]any
+			if err := callProductiveCoordinator(deadline, current, recoverTool, args, &replay); err != nil ||
+				replay["recovery"] != "ALREADY_RECORDED" || replay["started_turn_id"] != turn {
+				t.Fatalf("lost-receipt recovery was not idempotent: %v, %v", replay, err)
+			}
+			t.Logf("replacement grant %d recovered exact native turn %s for outbox %s; displaced grant denied; no resend", replacement.Version, turn, outbox)
+			return
+		}
+		if observed["recovery"] != "UNCONFIRMED" || observed["delivery_state"] != "UNKNOWN" {
+			t.Fatalf("unexpected native history recovery result: %v", observed)
+		}
+		select {
+		case <-deadline.Done():
+			t.Fatalf("native history did not establish the original submission; outbox remains fenced: %v", observed)
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
 }

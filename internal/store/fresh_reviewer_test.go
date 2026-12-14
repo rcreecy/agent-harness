@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -117,8 +118,60 @@ func TestFreshSnapshotReviewerPinAndCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.reopen(t)
-	if err := f.db.RecordFreshExecutionStart(reservation.ID, outbox, fixtureInterruptTurn); err != nil {
-		t.Fatalf("previous fresh schema did not migrate: %v", err)
+	if _, err := f.db.FreshRecoveryTarget(grant, reservation.ID); err == nil {
+		t.Fatal("pre-digest launch was eligible for recovery")
+	}
+	if err := f.db.RecordFreshStartIntent(grant, reservation.ID, outbox, "exact source directive"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.RecordFreshStartIntent(grant, reservation.ID, outbox, "changed directive"); err == nil {
+		t.Fatal("fresh start intent could be overwritten")
+	}
+	pending, err := f.db.FreshRecoveryTarget(grant, reservation.ID)
+	if err != nil || pending.DeliveryState != "PENDING" {
+		t.Fatalf("initial recovered target: %+v, %v", pending, err)
+	}
+	if err := f.db.SetOutboxState(outbox, "UNKNOWN"); err != nil {
+		t.Fatal(err)
+	}
+	f.reopen(t)
+	if err := f.db.RecordRecoveredFreshStart(grant, pending, fixtureInterruptTurn); err == nil {
+		t.Fatal("stale pre-observation recovery target changed delivery state")
+	}
+	previousGrant := grant
+	grant.Version++
+	tx, err := f.db.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := writeCoordinatorGrant(tx, grant, "COORDINATOR_GRANT_ISSUED", "same reviewed runtime fixture"); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.FreshRecoveryTarget(previousGrant, reservation.ID); err == nil {
+		t.Fatal("displaced grant retained fresh recovery authority")
+	}
+	target, err := f.db.FreshRecoveryTarget(grant, reservation.ID)
+	if err != nil || target.Digest != freshExecutionDigest([]byte("exact source directive")) ||
+		target.Assignment.ID != assignment.ID || target.DeliveryState != "UNKNOWN" {
+		t.Fatalf("replacement grant did not load the original start intent: %+v, %v", target, err)
+	}
+	items, more, err := f.db.CoordinatorNativeAssignmentInventory(context.Background(), grant)
+	if err != nil || more || len(items) != 1 || !items[0].StartReceiptUnconfirmed || items[0].ReservationID != reservation.ID {
+		t.Fatalf("replacement coordinator could not discover the unresolved start: %+v, %v", items, err)
+	}
+	if err := f.db.RecordRecoveredFreshStart(grant, target, fixtureInterruptTurn); err != nil {
+		t.Fatalf("could not recover the exact migrated submission: %v", err)
+	}
+	if err := f.db.RecordRecoveredFreshStart(grant, target, workerFixtureUUID); err == nil {
+		t.Fatal("recovery overwrote the acknowledged turn")
+	}
+	items, more, err = f.db.CoordinatorNativeAssignmentInventory(context.Background(), grant)
+	if err != nil || more || len(items) != 1 || items[0].StartReceiptUnconfirmed || items[0].StartedTurnID != fixtureInterruptTurn {
+		t.Fatalf("inventory did not reflect the recovered receipt: %+v, %v", items, err)
 	}
 	delivery, err := f.db.DirectiveStatusForWorker(grant.ProjectID, assignment, outbox)
 	pinned, ok := delivery["task_context"].(DirectiveTaskContext)

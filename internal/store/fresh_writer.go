@@ -201,7 +201,7 @@ func (s *Store) RecordFreshExecutionStart(reservationID, outboxID, turnID string
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return errors.New("fresh native turn does not match the durable submission")
 	}
-	if err := recordOutboxSubmission(tx, outboxID, turnID, true); err != nil {
+	if err := recordOutboxSubmission(tx, outboxID, turnID, true, "PENDING"); err != nil {
 		return err
 	}
 	return tx.Commit()

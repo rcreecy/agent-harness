@@ -1041,6 +1041,7 @@ CREATE TABLE IF NOT EXISTS mission_dispatch_links (
 		{"writable_worker_retirements", "repair_attempt_id", "TEXT"},
 		{"evidence", "source", "TEXT NOT NULL DEFAULT 'LEGACY' CHECK(source IN ('LEGACY','WORKER','LOCAL'))"},
 		{"fresh_writer_contexts", "started_turn_id", "TEXT"},
+		{"fresh_writer_contexts", "start_directive_digest", "TEXT"},
 	} {
 		var count int
 		if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, column.table, column.name).Scan(&count); err != nil {
@@ -2093,19 +2094,19 @@ func (s *Store) SetOutboxSubmittedUnknown(id, queuedMessageID string) error {
 		return err
 	}
 	defer tx.Rollback()
-	if err := recordOutboxSubmission(tx, id, queuedMessageID, false); err != nil {
+	if err := recordOutboxSubmission(tx, id, queuedMessageID, false, "PENDING"); err != nil {
 		return err
 	}
 	return tx.Commit()
 }
 
-func recordOutboxSubmission(tx *sql.Tx, id, receipt string, nativeTurn bool) error {
+func recordOutboxSubmission(tx *sql.Tx, id, receipt string, nativeTurn bool, expectedState string) error {
 	var payload, state string
 	if err := tx.QueryRow(`SELECT payload,state FROM outbox WHERE id=?`, id).Scan(&payload, &state); err != nil {
 		return err
 	}
-	if state != "PENDING" {
-		return errors.New("outbox item was not pending")
+	if state != expectedState {
+		return fmt.Errorf("outbox item was not %s", strings.ToLower(expectedState))
 	}
 	var directive map[string]any
 	if err := json.Unmarshal([]byte(payload), &directive); err != nil {
@@ -2116,7 +2117,7 @@ func recordOutboxSubmission(tx *sql.Tx, id, receipt string, nativeTurn bool) err
 		directive["receipt_kind"] = "native_turn"
 	}
 	updated := Marshal(directive)
-	result, err := tx.Exec(`UPDATE outbox SET state='SUBMITTED_UNKNOWN',payload=? WHERE id=? AND state='PENDING'`, updated, id)
+	result, err := tx.Exec(`UPDATE outbox SET state='SUBMITTED_UNKNOWN',payload=? WHERE id=? AND state=?`, updated, id, expectedState)
 	if err != nil {
 		return err
 	}

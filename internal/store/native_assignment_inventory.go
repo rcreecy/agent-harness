@@ -25,6 +25,8 @@ type NativeAssignmentInventoryItem struct {
 	StartedTurnID         string `json:"started_turn_id,omitempty"`
 	PriorWriterSession    string `json:"-"`
 	PriorWorkspaceVersion int    `json:"-"`
+
+	StartReceiptUnconfirmed bool `json:"start_receipt_unconfirmed,omitempty"`
 }
 
 // CoordinatorNativeAssignmentInventory returns recorded, generation-bound
@@ -50,7 +52,9 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		CASE WHEN ?6 AND p.grant_version<?3 AND p.role='implementation' AND s.status='ENROLLED'
 			AND w.strategy='GIT_WORKTREE' AND w.state='READY' AND wr.socket_path=?7 AND wr.profile_path=?8
 			AND wr.provision_grant_version<=p.grant_version THEN p.native_session_id ELSE '' END,
-		COALESCE(w.version,0),f.reservation_id IS NOT NULL,COALESCE(f.started_turn_id,'')
+		COALESCE(w.version,0),f.reservation_id IS NOT NULL,COALESCE(f.started_turn_id,''),
+		f.start_directive_digest IS NOT NULL AND f.started_turn_id IS NULL AND count(d.id)=1
+			AND min(d.state) IN ('PENDING','UNKNOWN')
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
 		JOIN assignments a ON a.task_id=t.id AND a.generation=t.generation
 		JOIN native_worker_provisions p ON p.native_session_id=a.session_id AND p.project_id=m.project_id AND p.mission_id=m.id
@@ -80,7 +84,7 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		var item NativeAssignmentInventoryItem
 		if err := rows.Scan(&item.TaskID, &item.WorkstreamID, &item.AssignmentID, &item.Generation, &item.TaskState,
 			&item.AssignmentState, &item.AssignedAt, &item.DeliveryState, &item.ReservationID, &item.Role, &item.WorkspaceID, &item.CurrentGrant, &item.Enrollment,
-			&item.PriorWriterSession, &item.PriorWorkspaceVersion, &item.FreshExecution, &item.StartedTurnID); err != nil {
+			&item.PriorWriterSession, &item.PriorWorkspaceVersion, &item.FreshExecution, &item.StartedTurnID, &item.StartReceiptUnconfirmed); err != nil {
 			return nil, false, err
 		}
 		if _, err := time.Parse(time.RFC3339Nano, item.AssignedAt); err != nil {

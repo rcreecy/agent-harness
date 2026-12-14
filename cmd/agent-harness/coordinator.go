@@ -691,6 +691,14 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		}
 	}
 	if grant.NativeSocket != "" && !grant.WriterArchiveRecoveryOnly() {
+		if !grant.WorkspaceCleanupOnly() && (grant.WorkspaceWriters || grant.SnapshotReviewerProfile != "") {
+			server.RecoverFreshExecution = func(reservation string) (map[string]any, error) {
+				if !workspaceIDPattern.MatchString(reservation) {
+					return nil, errors.New("fresh recovery requires an exact reservation UUID")
+				}
+				return activation.RecoverFreshExecution(binding, grant, reservation)
+			}
+		}
 		if grant.SnapshotReviewerProfile != "" {
 			server.LaunchFreshSnapshotReviewer = func(request, workspace, task string, version int) (map[string]any, error) {
 				if !workspaceIDPattern.MatchString(workspace) {

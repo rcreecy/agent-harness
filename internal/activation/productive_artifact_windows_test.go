@@ -1064,7 +1064,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	}
 	if workspaceWriters {
 		args = append(args, "--workspace-writers")
-		if os.Getenv(snapshotReviewerPolicyProbe) != "" || os.Getenv(freshWriterProbe) == "review" || os.Getenv(productiveTaskWriter) == productiveCaptureReview {
+		if mode := os.Getenv(freshWriterProbe); os.Getenv(snapshotReviewerPolicyProbe) != "" || mode == "review" || mode == "recovery" || os.Getenv(productiveTaskWriter) == productiveCaptureReview {
 			args = append(args, "--snapshot-reviewer-profile", writerProfile)
 		}
 		if productiveWorktrees {

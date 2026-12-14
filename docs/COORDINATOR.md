@@ -8,6 +8,8 @@ Publish an implementation profile and pin its revision in a workflow stage with 
 
 Use the same inputs for readback after a lost reply. Check `coordinator_native_assignments` for actual execution or approval waits. A fresh turn receipt establishes native acknowledgement. When the exact handoff is available, use `coordinator_workspace_capture_artifact` to preserve its revision and record terminal activity. If a launch has no resolved delivery, keep its reservation and workspace until the original effect is reconciled.
 
+When the inventory shows `start_receipt_unconfirmed`, call `coordinator_recover_fresh_execution` with that reservation ID. It checks the original native first input and records a matching receipt. If history cannot confirm it, retain the assignment and surface the unresolved launch. A replacement coordinator can use the same operation under the original workspace and runtime delegation.
+
 ## Start a fresh independent review
 
 Admit a review task with `coordinator_task_admit`. Use role `reviewer`, gate `INDEPENDENT_REVIEW` and an `agent_definition` object containing the exact profile name and version. For a captured writer output, prepare its read-only snapshot with `coordinator_prepare_capture_snapshot`. Call `coordinator_launch_fresh_reviewer` with the task's READY version, snapshot ID and stable request ID. The runtime starts one read-only turn under the snapshot grant. The review disposition still requires the existing independent attestation and cleanup process.
@@ -125,6 +127,9 @@ When fresh launch is delegated, choose the pinned READY task and prepare its
 worktree or read-only snapshot. Use coordinator_launch_fresh_writer or
 coordinator_launch_fresh_reviewer for that exact task version. Prefer replay
 of its original request for readback. Keep uncertain reservations fenced.
+When coordinator_native_assignments shows start_receipt_unconfirmed, call
+coordinator_recover_fresh_execution on that reservation before planning a
+replacement. Preserve the original assignment on an UNCONFIRMED result.
 Recover any unfinished_dispatch_requests listed by coordinator_context using
 their original IDs. Report delivery uncertainty and preserve existing owners.
 For a submitted review awaiting attestation, discover its evidence reference

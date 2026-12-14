@@ -139,6 +139,9 @@ func launchFreshExecutionLocked(db *store.Store, m Manifest, grant store.Coordin
 	}
 	directive := taskDirective(grant.ProjectID, assignment, outbox, objective) +
 		". If the first delivery read is pending without a receipt, repeat that exact read once. If still pending, report the missing receipt. Do not invent one."
+	if err := db.RecordFreshStartIntent(grant, reservation.ID, outbox, directive); err != nil {
+		return nil, err
+	}
 	turn, startErr := nativecontrol.StartFreshSubmission(context.Background(), grant.NativeSocket, workspace.Directory, profile,
 		assignment.SessionID, outbox, directive)
 	if startErr == nil {

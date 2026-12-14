@@ -157,6 +157,12 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{}),
 		})
 	}
+	if s.RecoverFreshExecution != nil {
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_recover_fresh_execution", "description": "Check the original fresh thread for a lost start receipt. Record only a matching native turn on the exact reservation. Never start or resend work.",
+			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
+		})
+	}
 	if s.Coordinator.NativeSocket != "" && s.RetireReviewer != nil {
 		available = append(available, map[string]interface{}{
 			"name": "coordinator_retire_reviewer", "description": "Retire an idle reviewer with no current assignment or unresolved effects. A snapshot reviewer requires observed native archive. Replay the same reservation after an uncertain archive.",
@@ -500,6 +506,18 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = inventory
+	case "coordinator_recover_fresh_execution":
+		var args struct {
+			ReservationID string `json:"reservation_id"`
+		}
+		if s.RecoverFreshExecution == nil || decoder.Decode(&args) != nil || args.ReservationID == "" {
+			return nil, errors.New("fresh execution recovery requires a runtime grant and exact reservation ID")
+		}
+		recovery, err := s.RecoverFreshExecution(args.ReservationID)
+		if err != nil {
+			return nil, err
+		}
+		result = recovery
 	case "coordinator_review_continuation_status":
 		var args struct {
 			Evidence string `json:"evidence_id"`
