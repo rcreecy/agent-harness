@@ -213,6 +213,14 @@ func (s *Store) FinishSnapshotReviewerArchive(grant CoordinatorGrant, reservatio
 }
 
 func (s *Store) ReplaySnapshotReviewer(grant CoordinatorGrant, request, workspace, task string, version int) (NativeWorkerReservation, bool, error) {
+	return s.replaySnapshotReviewer(grant, request, workspace, task, version, false)
+}
+
+func (s *Store) ReplayFreshSnapshotReviewer(grant CoordinatorGrant, request, workspace, task string, version int) (NativeWorkerReservation, bool, error) {
+	return s.replaySnapshotReviewer(grant, request, workspace, task, version, true)
+}
+
+func (s *Store) replaySnapshotReviewer(grant CoordinatorGrant, request, workspace, task string, version int, fresh bool) (NativeWorkerReservation, bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return NativeWorkerReservation{}, false, err
@@ -227,6 +235,9 @@ func (s *Store) ReplaySnapshotReviewer(grant CoordinatorGrant, request, workspac
 		return NativeWorkerReservation{}, false, nil
 	}
 	if err != nil {
+		return NativeWorkerReservation{}, false, err
+	}
+	if err := requireExecutionRequestMode(tx, item.ID, fresh); err != nil {
 		return NativeWorkerReservation{}, false, err
 	}
 	reviewer, found, err := readSnapshotReviewer(tx, item.ID)

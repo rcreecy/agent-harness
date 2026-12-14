@@ -906,6 +906,10 @@ CREATE TABLE IF NOT EXISTS fresh_writer_contexts (
   generation INTEGER NOT NULL CHECK(generation>0), manifest TEXT NOT NULL, digest TEXT NOT NULL,
   outbox_id TEXT UNIQUE REFERENCES outbox(id), settled_turn_id TEXT
 );
+CREATE TABLE IF NOT EXISTS task_profile_pins (
+  task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id), project_id TEXT NOT NULL,
+  name TEXT NOT NULL, version INTEGER NOT NULL,
+  FOREIGN KEY(project_id,name,version) REFERENCES agent_definitions(project_id,name,version));
 CREATE TABLE IF NOT EXISTS workspace_native_reviewers (
   reservation_id TEXT PRIMARY KEY REFERENCES native_worker_provisions(id),
   workspace_id TEXT NOT NULL REFERENCES workspaces(id), task_id TEXT NOT NULL REFERENCES tasks(id),
@@ -1036,6 +1040,7 @@ CREATE TABLE IF NOT EXISTS mission_dispatch_links (
 		{"writable_worker_retirements", "repair_turn_id", "TEXT"},
 		{"writable_worker_retirements", "repair_attempt_id", "TEXT"},
 		{"evidence", "source", "TEXT NOT NULL DEFAULT 'LEGACY' CHECK(source IN ('LEGACY','WORKER','LOCAL'))"},
+		{"fresh_writer_contexts", "started_turn_id", "TEXT"},
 	} {
 		var count int
 		if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, column.table, column.name).Scan(&count); err != nil {
@@ -2088,6 +2093,13 @@ func (s *Store) SetOutboxSubmittedUnknown(id, queuedMessageID string) error {
 		return err
 	}
 	defer tx.Rollback()
+	if err := recordOutboxSubmission(tx, id, queuedMessageID, false); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func recordOutboxSubmission(tx *sql.Tx, id, receipt string, nativeTurn bool) error {
 	var payload, state string
 	if err := tx.QueryRow(`SELECT payload,state FROM outbox WHERE id=?`, id).Scan(&payload, &state); err != nil {
 		return err
@@ -2099,7 +2111,10 @@ func (s *Store) SetOutboxSubmittedUnknown(id, queuedMessageID string) error {
 	if err := json.Unmarshal([]byte(payload), &directive); err != nil {
 		return errors.New("outbox directive payload is invalid")
 	}
-	directive["queued_message_id"] = queuedMessageID
+	directive["queued_message_id"] = receipt
+	if nativeTurn {
+		directive["receipt_kind"] = "native_turn"
+	}
 	updated := Marshal(directive)
 	result, err := tx.Exec(`UPDATE outbox SET state='SUBMITTED_UNKNOWN',payload=? WHERE id=? AND state='PENDING'`, updated, id)
 	if err != nil {
@@ -2108,7 +2123,7 @@ func (s *Store) SetOutboxSubmittedUnknown(id, queuedMessageID string) error {
 	if count, err := result.RowsAffected(); err != nil || count != 1 {
 		return errors.New("outbox item was not pending")
 	}
-	return tx.Commit()
+	return nil
 }
 
 // AcknowledgeDirectiveDelivery records a cooperative native receipt for one
@@ -2556,7 +2571,7 @@ func (s *Store) claimAndQueueNativeExecution(taskID, sessionID, projectID string
 	if sessionRole != requiredRole {
 		return core.Assignment{}, "", "", fmt.Errorf("session role %q cannot claim task requiring %q", sessionRole, requiredRole)
 	}
-	if err := requireFreshWriterClaim(tx, projectID, sessionID, taskID, expectedVersion, generation+1, freshReservation); err != nil {
+	if err := requireFreshExecutionClaim(tx, projectID, sessionID, taskID, expectedVersion, generation+1, freshReservation); err != nil {
 		return core.Assignment{}, "", "", err
 	}
 	if nativeGrantVersion(grant) > 0 {

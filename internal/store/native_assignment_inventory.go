@@ -21,6 +21,8 @@ type NativeAssignmentInventoryItem struct {
 	WorkspaceID           string `json:"workspace_id,omitempty"`
 	CurrentGrant          bool   `json:"current_grant"`
 	Enrollment            string `json:"enrollment"`
+	FreshExecution        bool   `json:"fresh_execution,omitempty"`
+	StartedTurnID         string `json:"started_turn_id,omitempty"`
 	PriorWriterSession    string `json:"-"`
 	PriorWorkspaceVersion int    `json:"-"`
 }
@@ -48,7 +50,7 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		CASE WHEN ?6 AND p.grant_version<?3 AND p.role='implementation' AND s.status='ENROLLED'
 			AND w.strategy='GIT_WORKTREE' AND w.state='READY' AND wr.socket_path=?7 AND wr.profile_path=?8
 			AND wr.provision_grant_version<=p.grant_version THEN p.native_session_id ELSE '' END,
-		COALESCE(w.version,0)
+		COALESCE(w.version,0),f.reservation_id IS NOT NULL,COALESCE(f.started_turn_id,'')
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
 		JOIN assignments a ON a.task_id=t.id AND a.generation=t.generation
 		JOIN native_worker_provisions p ON p.native_session_id=a.session_id AND p.project_id=m.project_id AND p.mission_id=m.id
@@ -59,11 +61,12 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		LEFT JOIN workspace_native_reviewers sr ON sr.reservation_id=p.id
 		LEFT JOIN workspaces w ON w.id=COALESCE(ww.workspace_id,sr.workspace_id) AND w.project_id=p.project_id AND w.mission_id=p.mission_id
 		LEFT JOIN directive_bindings d ON d.assignment_id=a.id AND d.project_id=m.project_id AND d.mission_id=m.id
+		LEFT JOIN fresh_writer_contexts f ON f.reservation_id=p.id AND f.generation=a.generation
 		WHERE m.project_id=?1 AND m.id=?2 AND p.state='OBSERVED'
 		AND a.state IN ('CLAIMED','ACTIVE','HANDOFF')
 		AND (ww.reservation_id IS NULL OR (ww.assignment_id=a.id AND ww.task_id=t.id AND w.id IS NOT NULL))
 		AND (sr.reservation_id IS NULL OR (sr.assignment_id=a.id AND sr.task_id=t.id AND w.id IS NOT NULL))
-		GROUP BY a.id ORDER BY a.id LIMIT ?5`, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, instanceConcurrencyLimit+1,
+		GROUP BY a.id ORDER BY f.settled_turn_id IS NOT NULL,a.id LIMIT ?5`, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, instanceConcurrencyLimit+1,
 		grant.WorkspaceWriters && grant.WritableCodexProfile != "", grant.NativeSocket, grant.WritableCodexProfile)
 	if err != nil {
 		return nil, false, err
@@ -77,7 +80,7 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		var item NativeAssignmentInventoryItem
 		if err := rows.Scan(&item.TaskID, &item.WorkstreamID, &item.AssignmentID, &item.Generation, &item.TaskState,
 			&item.AssignmentState, &item.AssignedAt, &item.DeliveryState, &item.ReservationID, &item.Role, &item.WorkspaceID, &item.CurrentGrant, &item.Enrollment,
-			&item.PriorWriterSession, &item.PriorWorkspaceVersion); err != nil {
+			&item.PriorWriterSession, &item.PriorWorkspaceVersion, &item.FreshExecution, &item.StartedTurnID); err != nil {
 			return nil, false, err
 		}
 		if _, err := time.Parse(time.RFC3339Nano, item.AssignedAt); err != nil {

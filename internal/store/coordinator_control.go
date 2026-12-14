@@ -562,6 +562,12 @@ func (s *Store) CoordinatorAdmitTask(grant CoordinatorGrant, requestID, objectiv
 // the granted mission. An empty workstream preserves the ungrouped admission
 // and replay contract.
 func (s *Store) CoordinatorAdmitTaskInWorkstream(grant CoordinatorGrant, requestID, objective, requiredGate, role string, dependencies []string, workstreamID string) (core.Task, error) {
+	return s.CoordinatorAdmitTaskWithProfile(grant, requestID, objective, requiredGate, role, dependencies, workstreamID, nil)
+}
+
+// CoordinatorAdmitTaskWithProfile pins a project-local specialist at admission.
+// The profile supplies instructions under the existing task and grant policy.
+func (s *Store) CoordinatorAdmitTaskWithProfile(grant CoordinatorGrant, requestID, objective, requiredGate, role string, dependencies []string, workstreamID string, profile *AgentDefinitionRef) (core.Task, error) {
 	if err := validateCoordinatorIdentifier("request", requestID); err != nil {
 		return core.Task{}, err
 	}
@@ -587,6 +593,9 @@ func (s *Store) CoordinatorAdmitTaskInWorkstream(grant CoordinatorGrant, request
 		return core.Task{}, err
 	}
 	payload := map[string]any{"objective": objective, "required_gate": requiredGate, "role": role, "prerequisites": ordered}
+	if profile != nil {
+		payload["agent_definition"] = *profile
+	}
 	if workstreamID != "" {
 		if err := validateCoordinatorIdentifier("workstream", workstreamID); err != nil {
 			return core.Task{}, err
@@ -630,6 +639,15 @@ func (s *Store) CoordinatorAdmitTaskInWorkstream(grant CoordinatorGrant, request
 	if requiredGate == CommittedArtifactGate {
 		return core.Task{}, errCommittedArtifactPolicyRequired
 	}
+	if profile != nil {
+		definition, err := readAgentDefinition(tx, mission.ProjectID, *profile)
+		if err != nil {
+			return core.Task{}, err
+		}
+		if definition.Role != role {
+			return core.Task{}, errors.New("agent definition is incompatible with the task role")
+		}
+	}
 	if workstreamID != "" {
 		var bound bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workstreams WHERE id=? AND mission_id=?)`,
@@ -642,6 +660,12 @@ func (s *Store) CoordinatorAdmitTaskInWorkstream(grant CoordinatorGrant, request
 	}
 	if err := admitCoordinatorTask(tx, mission, grant, &task, workstreamID); err != nil {
 		return core.Task{}, err
+	}
+	if profile != nil {
+		if _, err := tx.Exec(`INSERT INTO task_profile_pins(task_id,project_id,name,version) VALUES(?,?,?,?)`,
+			task.ID, mission.ProjectID, profile.Name, profile.Version); err != nil {
+			return core.Task{}, err
+		}
 	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := tx.Exec(`INSERT INTO idempotency(scope,request_id,payload_hash,response,created_at) VALUES(?,?,?,?,?)`,

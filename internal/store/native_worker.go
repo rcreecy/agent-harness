@@ -226,8 +226,9 @@ func (s *Store) CoordinatorNativeWorkerRequests(grant CoordinatorGrant) ([]Nativ
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT `+nativeWorkerColumns+` FROM native_worker_provisions p
 		WHERE project_id=? AND mission_id=? ORDER BY EXISTS(
-			SELECT 1 FROM fresh_writer_contexts f JOIN workspace_native_writers w ON w.reservation_id=f.reservation_id
-			WHERE f.reservation_id=p.id AND w.assignment_id IS NULL AND p.state<>'FAILED_DEFINITE'
+			SELECT 1 FROM fresh_writer_contexts f WHERE f.reservation_id=p.id AND f.outbox_id IS NULL
+			AND p.state<>'FAILED_DEFINITE'
+			AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.reservation_id=p.id AND r.archived=1)
 		) DESC,rtrim(created_at,'Z') DESC,id DESC LIMIT ?`,
 		grant.ProjectID, grant.MissionID, nativeWorkerReadbackLimit)
 	if err != nil {
@@ -291,14 +292,22 @@ func (s *Store) ReserveWorkspaceWriter(grant CoordinatorGrant, requestID, worksp
 }
 
 func (s *Store) ReserveSnapshotReviewer(grant CoordinatorGrant, requestID, workspaceID, taskID string, version int) (NativeWorkerReservation, error) {
+	return s.reserveManagedSnapshotReviewer(grant, requestID, workspaceID, taskID, version, false)
+}
+
+func (s *Store) ReserveFreshSnapshotReviewer(grant CoordinatorGrant, requestID, workspaceID, taskID string, version int) (NativeWorkerReservation, error) {
+	return s.reserveManagedSnapshotReviewer(grant, requestID, workspaceID, taskID, version, true)
+}
+
+func (s *Store) reserveManagedSnapshotReviewer(grant CoordinatorGrant, requestID, workspaceID, taskID string, version int, fresh bool) (NativeWorkerReservation, error) {
 	if grant.SnapshotReviewerProfile == "" || validateCoordinatorIdentifier("workspace", workspaceID) != nil ||
 		validateCoordinatorIdentifier("task", taskID) != nil || version < 1 {
 		return NativeWorkerReservation{}, errors.New("snapshot reviewer requires explicit delegation, workspace, task and task version")
 	}
-	return s.reserveNativeWorker(grant, requestID, core.RoleReviewer, workspaceID, taskID, version, false)
+	return s.reserveNativeWorker(grant, requestID, core.RoleReviewer, workspaceID, taskID, version, fresh)
 }
 
-func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, workspaceID, taskID string, version int, freshWriter bool) (NativeWorkerReservation, error) {
+func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, workspaceID, taskID string, version int, fresh bool) (NativeWorkerReservation, error) {
 	if err := validateCoordinatorIdentifier("request", requestID); err != nil {
 		return NativeWorkerReservation{}, err
 	}
@@ -320,7 +329,7 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 	previous, err := readNativeWorker(tx.QueryRow(`SELECT `+nativeWorkerColumns+` FROM native_worker_provisions
 		WHERE project_id=? AND mission_id=? AND request_id=?`, grant.ProjectID, grant.MissionID, requestID))
 	if err == nil {
-		if err := requireWriterRequestMode(tx, previous.ID, freshWriter); err != nil {
+		if err := requireExecutionRequestMode(tx, previous.ID, fresh); err != nil {
 			return NativeWorkerReservation{}, err
 		}
 		if previous.Role != role {
@@ -422,13 +431,13 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 		}
 		reservation.WorkspaceID = workspaceID
 		reservation.ProvisionGrantVersion, reservation.ProvisionCoordinatorSessionID = grant.Version, grant.SessionID
-		if freshWriter {
-			if err := reserveFreshWriterContext(tx, grant, reservation.ID, workspaceID, taskID, version); err != nil {
-				return NativeWorkerReservation{}, err
-			}
-		}
 	} else if role == core.RoleImplementation && grant.WritableCodexProfile != "" {
 		if _, err := tx.Exec(`INSERT INTO writable_worker_fences(project_id,reservation_id) VALUES(?,?)`, grant.ProjectID, reservation.ID); err != nil {
+			return NativeWorkerReservation{}, err
+		}
+	}
+	if fresh {
+		if err := reserveFreshExecutionContext(tx, grant, reservation.ID, workspaceID, taskID, role, version); err != nil {
 			return NativeWorkerReservation{}, err
 		}
 	}

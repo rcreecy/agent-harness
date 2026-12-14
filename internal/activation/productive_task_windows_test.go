@@ -402,6 +402,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		return
 	}
 	if os.Getenv(productiveTaskRecovery) == "workspace-writers" {
+		if os.Getenv(freshWriterProbe) == "review" {
+			checkNativeFreshReviewer(t, ctx, harness, artifactGit, binding, db, grant, control, artifactRevision)
+			return
+		}
 		if os.Getenv(freshWriterProbe) == "1" {
 			checkNativeFreshWriter(t, ctx, binding, grant, control, true)
 			return

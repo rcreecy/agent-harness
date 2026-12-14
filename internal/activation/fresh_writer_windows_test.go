@@ -5,7 +5,9 @@ package activation
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -59,13 +61,15 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		Delivery    map[string]string
 		Digest      string `json:"context_digest"`
 		Generation  int
+		StartedTurn string `json:"started_turn_id"`
 		SettledTurn string `json:"settled_turn_id"`
+		Reason      string
 	}
 	var outcome launchResult
 	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", args, &outcome); err != nil ||
 		outcome.Reservation.State != store.NativeWorkerObserved ||
 		(outcome.Delivery["state"] != "SUBMITTED_UNKNOWN" && outcome.Delivery["state"] != "DELIVERED") ||
-		outcome.Delivery["queued_message_id"] == "" || outcome.Generation != 1 {
+		outcome.Delivery["queued_message_id"] == "" || outcome.Generation != 1 || outcome.StartedTurn == "" {
 		t.Fatalf("fresh launch did not bind a native thread and queue: %+v, %v", outcome, err)
 	}
 	worker := outcome.Reservation.NativeSessionID
@@ -75,21 +79,22 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	}
 	assignment := core.Assignment{ID: outcome.Delivery["assignment_id"], TaskID: stage.TaskID, SessionID: worker, Generation: outcome.Generation}
 	receipt, err := db.DirectiveStatusForWorker(grant.ProjectID, assignment, outcome.Delivery["outbox_id"])
-	context, ok := receipt["task_context"].(store.DirectiveTaskContext)
-	if err != nil || !ok || context.AgentDefinition == nil || *context.AgentDefinition != profile ||
-		context.Execution == nil || context.Execution.WorkflowVersion != workflow.Version {
+	pinned, ok := receipt["task_context"].(store.DirectiveTaskContext)
+	if err != nil || !ok || pinned.AgentDefinition == nil || *pinned.AgentDefinition != profile ||
+		pinned.Execution == nil || pinned.Execution.WorkflowVersion != workflow.Version {
 		t.Fatalf("fresh execution lost its pinned context: %+v, %v", receipt, err)
 	}
 	var replay launchResult
 	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", args, &replay); err != nil ||
 		replay.Reservation.ID != outcome.Reservation.ID || replay.Reservation.NativeSessionID != worker ||
-		replay.Digest != outcome.Digest || replay.Delivery["queued_message_id"] != outcome.Delivery["queued_message_id"] {
+		replay.Digest != outcome.Digest || replay.StartedTurn != outcome.StartedTurn ||
+		replay.Delivery["queued_message_id"] != outcome.Delivery["queued_message_id"] {
 		t.Fatalf("fresh replay changed the durable execution: %+v, %v", replay, err)
 	}
-	t.Logf("fresh thread %s, queue %s, outbox %s, pinned context %s, no Goal.", worker,
-		outcome.Delivery["queued_message_id"], outcome.Delivery["outbox_id"], outcome.Digest)
+	t.Logf("fresh thread %s, turn %s, outbox %s, pinned context %s, no Goal.", worker,
+		outcome.StartedTurn, outcome.Delivery["outbox_id"], outcome.Digest)
 	if anonymous {
-		t.Log("Anonymous runtime evidence covers allocation and queue submission.")
+		t.Log("Anonymous runtime evidence covers allocation and first-turn acknowledgement.")
 		return
 	}
 	var terminalTurn string
@@ -105,6 +110,9 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			t.Logf("observed native thread %s turn %s: %s", worker, observed.Turn.ID, observed.Turn.Status)
 			if observed.Turn.Status != "completed" {
 				t.Fatal("fresh writer did not complete its turn")
+			}
+			if observed.Turn.ID != outcome.StartedTurn {
+				t.Fatalf("observed terminal turn %s differs from the recorded launch %s", observed.Turn.ID, outcome.StartedTurn)
 			}
 			terminalTurn = observed.Turn.ID
 			break
@@ -130,4 +138,79 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", args, &replay); err != nil || replay.SettledTurn != terminalTurn {
 		t.Fatalf("capture did not settle the exact fresh execution: %+v, %v", replay, err)
 	}
+}
+
+func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
+	db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver, revision string,
+) {
+	t.Helper()
+	var limit map[string]int
+	if err := callProductiveCoordinator(ctx, control, "coordinator_set_concurrency",
+		map[string]int{"expected_version": 1, "limit": 1}, &limit); err != nil || limit["limit"] != 1 {
+		t.Fatalf("could not establish a single execution slot: %v, %v", limit, err)
+	}
+	profile, err := db.CoordinatorPublishAgentDefinition(grant, "fresh-reviewer", 0, store.AgentDefinitionInput{
+		Role: core.RoleReviewer, Description: "Reviewer of the preserved candidate", Instructions: "Review only the exact snapshot. Report evidence as an independent review.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var task struct {
+		ID      string `json:"task_id"`
+		Version int    `json:"admitted_version"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]any{
+		"request_id": "fresh-snapshot-review", "objective": "Review the exact disposable Git revision snapshot",
+		"required_gate": store.IndependentReviewGate, "role": core.RoleReviewer, "agent_definition": profile.AgentDefinitionRef,
+	}, &task); err != nil || task.ID == "" {
+		t.Fatalf("could not admit the pinned ad hoc review: %+v, %v", task, err)
+	}
+	var snapshot store.Workspace
+	cmd := exec.CommandContext(ctx, harness, "workspace", "prepare-snapshot", "--project-root", binding.Manifest.ProjectRoot,
+		"--git", git, "--workspace-root", grant.WorkspacePrepareRoot, "--mission", grant.MissionID,
+		"--base", revision, "--request-id", "fresh-review-snapshot", "--confirm")
+	if output, err := cmd.CombinedOutput(); err != nil || json.Unmarshal(output, &snapshot) != nil ||
+		snapshot.State != "READY" || snapshot.BaseRevision != revision {
+		t.Fatalf("could not prepare the exact revision snapshot: %s, %v", output, err)
+	}
+	args := map[string]any{"request_id": "fresh-native-review", "workspace_id": snapshot.ID, "task_id": task.ID, "expected_version": task.Version}
+	type launchResult struct {
+		Reservation store.NativeWorkerReservation
+		Delivery    map[string]string
+		Generation  int
+		StartedTurn string `json:"started_turn_id"`
+		Reason      string
+	}
+	var outcome launchResult
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", args, &outcome); err != nil ||
+		outcome.Reservation.State != store.NativeWorkerObserved || outcome.Delivery["queued_message_id"] == "" || outcome.Generation != 1 ||
+		outcome.StartedTurn == "" {
+		t.Fatalf("fresh review could not launch at capacity one: %+v, %v", outcome, err)
+	}
+	reviewer := outcome.Reservation.NativeSessionID
+	observed, err := nativecontrol.InspectWithTurn(ctx, grant.NativeSocket, snapshot.Directory, reviewer)
+	if err != nil || observed.State != nativecontrol.Observed || observed.Goal != nil {
+		t.Fatalf("fresh review thread and absent Goal not confirmed: %+v, %v", observed, err)
+	}
+	assignment := core.Assignment{ID: outcome.Delivery["assignment_id"], TaskID: task.ID, SessionID: reviewer, Generation: outcome.Generation}
+	receipt, err := db.DirectiveStatusForWorker(grant.ProjectID, assignment, outcome.Delivery["outbox_id"])
+	pinned, ok := receipt["task_context"].(store.DirectiveTaskContext)
+	if err != nil || !ok || pinned.AgentDefinition == nil || *pinned.AgentDefinition != profile ||
+		pinned.SnapshotRevision != revision || receipt["receipt_kind"] != "native_turn" || receipt["native_turn_id"] != outcome.StartedTurn {
+		t.Fatalf("fresh review did not receive its pinned profile and candidate: %+v, %v", receipt, err)
+	}
+	var replay launchResult
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", args, &replay); err != nil ||
+		replay.Reservation.ID != outcome.Reservation.ID || replay.Reservation.NativeSessionID != reviewer ||
+		replay.Delivery["queued_message_id"] != outcome.Delivery["queued_message_id"] || replay.StartedTurn != outcome.StartedTurn {
+		t.Fatalf("fresh review replay changed the execution: %+v, %v", replay, err)
+	}
+	var inventory NativeAssignmentInventory
+	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]string{}, &inventory); err != nil ||
+		len(inventory.Assignments) != 1 || inventory.Assignments[0].AssignmentID != assignment.ID ||
+		!inventory.Assignments[0].FreshExecution || inventory.Assignments[0].StartedTurnID != outcome.StartedTurn {
+		t.Fatalf("native assignment inventory lost its acknowledged turn: %+v, %v", inventory, err)
+	}
+	t.Logf("capacity one: fresh reviewer %s received turn acknowledgement %s on the exact read-only revision %s",
+		reviewer, outcome.StartedTurn, revision)
 }

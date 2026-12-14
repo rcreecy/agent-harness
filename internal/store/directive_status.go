@@ -87,6 +87,10 @@ func (s *Store) directiveStatus(projectID string, a core.Assignment, outboxID st
 	if (state == "SUBMITTED_UNKNOWN" || state == "DELIVERED_UNKNOWN" || state == "DELIVERED") &&
 		validateBoundedIdentifier("queued message", directive.QueuedMessageID) == nil {
 		result["queued_message_id"] = directive.QueuedMessageID
+		if directive.ReceiptKind == "native_turn" {
+			result["receipt_kind"] = directive.ReceiptKind
+			result["native_turn_id"] = directive.QueuedMessageID
+		}
 	}
 	if task != nil {
 		context, contextErr := readWorkerDirectiveContext(tx, a, outboxID)
@@ -108,6 +112,7 @@ type directiveBinding struct {
 	SessionID       string `json:"session_id"`
 	Generation      int    `json:"generation"`
 	QueuedMessageID string `json:"queued_message_id"`
+	ReceiptKind     string `json:"receipt_kind,omitempty"`
 }
 
 func (d directiveBinding) matches(projectID string, a core.Assignment) bool {

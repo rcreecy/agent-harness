@@ -6,6 +6,8 @@ Windows Codex 0.177.4 advertises `codex queue --resume` against an explicitly se
 
 The retry experiment allowed empty turn history or the runtime's exact unmaterialized-history response, then confirmed no queued or background activity. The subsequent `thread/resume` policy readback failed with `workspace_write_resume_unconfirmed`. The installed standard schema exposes effective permission fields on `ThreadResumeResponse`. The experiment found no equivalent on `ThreadReadResponse`. Retain the original attempt for reconciliation.
 
+The December 14 follow-up found that direct `turn/start` acknowledged a first turn on each fresh thread while queue/resume and the exact queue-start experiment did not establish a turn. The hosted upstream issue describes missing rollout data for zero-turn threads. The installed local result supports using direct first turns and preserving the legacy queue path for enrolled sessions. Signed-in behavior still needs its own observation. [App Server protocol](https://github.com/openai/codex/blob/main/codex-rs/app-server/README.md) · [Upstream zero-turn resume report](https://github.com/openai/codex/issues/42099)
+
 The full source-backed design review is in [RESEARCH-REVIEW.md](../RESEARCH-REVIEW.md). This ledger is for implementation-time findings. Each entry must identify actual source or observation, version, test scope, uncertainty and effect on requirements. Do not treat public documentation as evidence of a locally installed feature.
 
 | ID | Question / claim to validate | Status at baseline | Required evidence / bounded resolution |

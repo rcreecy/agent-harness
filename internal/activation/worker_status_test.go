@@ -41,6 +41,29 @@ func TestNativeAssignmentApprovalNeedsInProgressTurn(t *testing.T) {
 	}
 }
 
+func TestFreshAssignmentApprovalRequiresRecordedTurn(t *testing.T) {
+	const turn = "1a111111-1111-4111-8111-111111111111"
+	worker := WorkerStatus{
+		Provision:  store.NativeWorkerReservation{ID: "fixture", NativeSessionID: "2b222222-2222-4222-8222-222222222222"},
+		Enrollment: core.SessionEnrolled, Execution: "WAITING_ON_APPROVAL",
+		Observation: &nativecontrol.Inspection{State: nativecontrol.Observed, WaitConfirmed: true,
+			Turn: &nativecontrol.TurnState{ID: turn, Status: "inProgress"}},
+	}
+	for _, started := range []string{"", "3c333333-3333-4333-8333-333333333333", turn} {
+		status := NativeAssignmentStatus{NativeAssignmentInventoryItem: store.NativeAssignmentInventoryItem{
+			FreshExecution: true, StartedTurnID: started, CurrentGrant: true, ReservationID: "fixture",
+		}}
+		status.applyObservation(worker)
+		if started == turn {
+			if status.Execution != "WAITING_ON_APPROVAL" || status.OperatorAction == "" {
+				t.Fatalf("recorded fresh turn approval was not surfaced: %+v", status)
+			}
+		} else if status.Execution != "FRESH_TURN_UNCORRELATED" || status.OperatorAction != "" || status.TurnID != "" {
+			t.Fatalf("uncorrelated fresh turn was presented as the task's approval: %+v", status)
+		}
+	}
+}
+
 func TestNativeAssignmentGoalResourcesPreserveUnobservedAndAbsentStates(t *testing.T) {
 	budget := int64(100)
 	goal := &nativecontrol.GoalState{Status: "paused", TokenBudget: &budget}

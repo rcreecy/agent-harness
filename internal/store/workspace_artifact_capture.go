@@ -362,6 +362,15 @@ func (s *Store) confirmWorkspaceArtifactCapture(w Workspace, c WorkspaceArtifact
 			"disposition": "observed_existing_ref",
 		}
 		if observed != nil {
+			var mismatch bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM fresh_writer_contexts
+				WHERE reservation_id=? AND generation=? AND started_turn_id IS NOT NULL AND started_turn_id<>?)`,
+				observed.Worker.ID, c.Generation, observed.TurnID).Scan(&mismatch); err != nil {
+				return err
+			}
+			if mismatch {
+				return errors.New("observed terminal turn differs from the fresh writer launch")
+			}
 			payload["disposition"] = "observed_native_quiescence"
 			payload["native_session_id"] = observed.Worker.NativeSessionID
 			payload["worker_reservation_id"] = observed.Worker.ID

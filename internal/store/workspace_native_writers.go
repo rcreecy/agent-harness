@@ -150,7 +150,7 @@ func (s *Store) replayWorkspaceWriter(grant CoordinatorGrant, request, workspace
 	if err != nil || !found || writer.Workspace.ID != workspace || writer.TaskID != task || writer.RequestedVersion != version {
 		return NativeWorkerReservation{}, false, errors.New("workspace writer request is already bound to different inputs")
 	}
-	if err := requireWriterRequestMode(tx, item.ID, freshWriter); err != nil {
+	if err := requireExecutionRequestMode(tx, item.ID, freshWriter); err != nil {
 		return NativeWorkerReservation{}, false, err
 	}
 	item.WorkspaceID = workspace

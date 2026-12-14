@@ -692,6 +692,15 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 	}
 	if grant.NativeSocket != "" && !grant.WriterArchiveRecoveryOnly() {
 		if grant.SnapshotReviewerProfile != "" {
+			server.LaunchFreshSnapshotReviewer = func(request, workspace, task string, version int) (map[string]any, error) {
+				if !workspaceIDPattern.MatchString(workspace) {
+					return nil, errors.New("fresh reviewer requires an exact workspace UUID")
+				}
+				if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+					return nil, err
+				}
+				return activation.LaunchFreshSnapshotReviewer(binding, grant, request, workspace, task, version, verifySnapshot)
+			}
 			server.ProvisionSnapshotReviewer = func(request, workspace, task string, version int) (store.NativeWorkerReservation, error) {
 				if !workspaceIDPattern.MatchString(workspace) {
 					return store.NativeWorkerReservation{}, errors.New("reviewer provisioning requires an exact workspace UUID")

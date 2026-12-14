@@ -6,7 +6,11 @@ The Director sets mission outcomes, standards, priorities and budgets. Use the t
 
 Publish an implementation profile and pin its revision in a workflow stage with a committed-artifact policy. Instantiate the workflow, prepare the worktree in the task's workstream and read the current READY task version. Call `coordinator_launch_fresh_writer` with `request_id`, `workspace_id`, `task_id` and `expected_version`. The action uses the existing verified activation, private runtime, managed writer grant and capture delegation.
 
-Use the same inputs for readback after a lost reply. Check `coordinator_native_assignments` for actual execution or approval waits. A queue receipt establishes submission. When the exact handoff is available, use `coordinator_workspace_capture_artifact` to preserve its revision and record terminal activity. Apply the existing review, acceptance and cleanup gates. If a launch has no resolved delivery, keep its reservation and workspace until the original effect is reconciled.
+Use the same inputs for readback after a lost reply. Check `coordinator_native_assignments` for actual execution or approval waits. A fresh turn receipt establishes native acknowledgement. When the exact handoff is available, use `coordinator_workspace_capture_artifact` to preserve its revision and record terminal activity. If a launch has no resolved delivery, keep its reservation and workspace until the original effect is reconciled.
+
+## Start a fresh independent review
+
+Admit a review task with `coordinator_task_admit`. Use role `reviewer`, gate `INDEPENDENT_REVIEW` and an `agent_definition` object containing the exact profile name and version. For a captured writer output, prepare its read-only snapshot with `coordinator_prepare_capture_snapshot`. Call `coordinator_launch_fresh_reviewer` with the task's READY version, snapshot ID and stable request ID. The runtime starts one read-only turn under the snapshot grant. The review disposition still requires the existing independent attestation and cleanup process.
 
 ## One-time setup
 
@@ -117,6 +121,10 @@ Summarize eligible work, blocked prerequisites, unresolved execution and
 evidence. Use task_get for a specific task or prerequisite when needed. If
 the native runtime needs approval, surface the exact operation through the
 native approval flow. Confirm runtime outcomes separately from task state.
+When fresh launch is delegated, choose the pinned READY task and prepare its
+worktree or read-only snapshot. Use coordinator_launch_fresh_writer or
+coordinator_launch_fresh_reviewer for that exact task version. Prefer replay
+of its original request for readback. Keep uncertain reservations fenced.
 Recover any unfinished_dispatch_requests listed by coordinator_context using
 their original IDs. Report delivery uncertainty and preserve existing owners.
 For a submitted review awaiting attestation, discover its evidence reference

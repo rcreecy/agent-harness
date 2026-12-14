@@ -177,14 +177,34 @@ func validateStageAgent(tx *sql.Tx, projectID string, stage TeamStage) error {
 
 func readTaskAgentDefinition(tx *sql.Tx, taskID string) (*AgentDefinition, error) {
 	stage, projectID, err := readTaskTeamStage(tx, taskID)
-	if err != nil || stage == nil || stage.AgentDefinition == nil {
-		return nil, err
-	}
-	definition, err := readAgentDefinition(tx, projectID, *stage.AgentDefinition)
 	if err != nil {
 		return nil, err
 	}
-	if definition.Role != stage.Role {
+	var ref *AgentDefinitionRef
+	var role string
+	if stage != nil {
+		ref, role = stage.AgentDefinition, stage.Role
+	} else {
+		var pin AgentDefinitionRef
+		err := tx.QueryRow(`SELECT p.name,p.version,m.project_id,t.required_role FROM task_profile_pins p
+			JOIN tasks t ON t.id=p.task_id JOIN missions m ON m.id=t.mission_id AND m.project_id=p.project_id
+			WHERE p.task_id=?`, taskID).Scan(&pin.Name, &pin.Version, &projectID, &role)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		ref = &pin
+	}
+	if ref == nil {
+		return nil, nil
+	}
+	definition, err := readAgentDefinition(tx, projectID, *ref)
+	if err != nil {
+		return nil, err
+	}
+	if definition.Role != role {
 		return nil, errors.New("assignment agent definition does not match the task role")
 	}
 	return &definition, nil

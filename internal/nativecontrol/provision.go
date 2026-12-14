@@ -29,7 +29,7 @@ type ProvisionResult struct {
 // supplied local Codex socket. The caller must authorize and persist the intent
 // before calling. Uncertain results require reconciliation rather than a retry.
 func ProvisionPaused(ctx context.Context, socketPath, workspace string) (ProvisionResult, error) {
-	return provisionThread(ctx, socketPath, workspace, "", false)
+	return provisionThread(ctx, socketPath, workspace, "", false, false)
 }
 
 // ProvisionPausedWritable checks the operator-bound private profile and MXC
@@ -39,7 +39,7 @@ func ProvisionPausedWritable(ctx context.Context, socketPath, workspace, profile
 	if err := validateWritablePaths(socketPath, workspace, profile); err != nil {
 		return ProvisionResult{}, err
 	}
-	return provisionThread(ctx, socketPath, workspace, profile, false)
+	return provisionThread(ctx, socketPath, workspace, profile, true, false)
 }
 
 // PrepareFreshWriter creates a task-specific thread using the managed writer
@@ -48,10 +48,19 @@ func PrepareFreshWriter(ctx context.Context, socketPath, workspace, profile stri
 	if err := validateWritablePaths(socketPath, workspace, profile); err != nil {
 		return ProvisionResult{}, err
 	}
-	return provisionThread(ctx, socketPath, workspace, profile, true)
+	return provisionThread(ctx, socketPath, workspace, profile, true, true)
 }
 
-func provisionThread(ctx context.Context, socketPath, workspace, profile string, freshWriter bool) (ProvisionResult, error) {
+// PrepareFreshSnapshotReviewer observes a goal-free read-only thread on the
+// delegated MXC runtime before any review directive can be submitted.
+func PrepareFreshSnapshotReviewer(ctx context.Context, socketPath, workspace, profile string) (ProvisionResult, error) {
+	if err := validateWritablePaths(socketPath, workspace, profile); err != nil {
+		return ProvisionResult{}, err
+	}
+	return provisionThread(ctx, socketPath, workspace, profile, false, true)
+}
+
+func provisionThread(ctx context.Context, socketPath, workspace, profile string, writable, fresh bool) (ProvisionResult, error) {
 	if !cleanLocalPath(socketPath) || !cleanLocalPath(workspace) {
 		return ProvisionResult{}, errors.New("paused provisioning requires clean absolute local paths")
 	}
@@ -78,8 +87,8 @@ func provisionThread(ctx context.Context, socketPath, workspace, profile string,
 	}
 	defer conn.CloseNow()
 	client := newSocketRPC(ctx, conn)
-	if freshWriter {
-		return startThreadWithPolicy(ctx, client, workspace, profile, true, true, nil, nil), nil
+	if fresh {
+		return startThreadWithPolicy(ctx, client, workspace, profile, writable, true, nil, nil), nil
 	}
 	return provisionPausedThread(ctx, client, workspace, profile), nil
 }
@@ -114,7 +123,7 @@ func provisionPausedThreadWithPolicy(ctx context.Context, client *rpcClient, wor
 	return startThreadWithPolicy(ctx, client, workspace, profile, writable, false, recordIdentity, reserveGoal)
 }
 
-func startThreadWithPolicy(ctx context.Context, client *rpcClient, workspace, profile string, writable, freshWriter bool,
+func startThreadWithPolicy(ctx context.Context, client *rpcClient, workspace, profile string, writable, fresh bool,
 	recordIdentity, reserveGoal func(string) error,
 ) ProvisionResult {
 	home, err := client.initialize()
@@ -173,6 +182,10 @@ func startThreadWithPolicy(ctx context.Context, client *rpcClient, workspace, pr
 		result.State, result.Reason = Mismatch, "workspace_write_policy_mismatch"
 		return result
 	}
+	if fresh && !writable && len(started.Sandbox.WritableRoots) != 0 {
+		result.State, result.Reason = Mismatch, "snapshot_reviewer_writable_roots_present"
+		return result
+	}
 	if recordIdentity != nil && recordIdentity(result.ThreadID) != nil {
 		result.Reason = "native_thread_identity_checkpoint_unconfirmed"
 		return result
@@ -190,7 +203,7 @@ func startThreadWithPolicy(ctx context.Context, client *rpcClient, workspace, pr
 		result.State, result.Reason = Mismatch, "new_thread_already_has_goal"
 		return result
 	}
-	if freshWriter {
+	if fresh {
 		if !checkWorkspaceHandoffTools(client, result.ThreadID) {
 			result.State, result.Reason = Mismatch, "workspace_worker_handoff_tools_unconfirmed"
 			return result

@@ -87,10 +87,11 @@ func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, 
 	if task.WorkspaceStrategy == "ARTIFACT_DIRECTORY" {
 		task.DeliverablePath = DirectoryDeliverableName
 	}
-	err = tx.QueryRow(`SELECT w.base_revision FROM workspace_native_reviewers r
+	var snapshotWorkspaceID string
+	err = tx.QueryRow(`SELECT w.base_revision,w.id FROM workspace_native_reviewers r
 		JOIN workspaces w ON w.id=r.workspace_id JOIN assignments a ON a.id=r.assignment_id
 		WHERE a.task_id=? AND a.generation=? AND a.state IN ('CLAIMED','ACTIVE','HANDOFF')`,
-		taskID, generation).Scan(&task.SnapshotRevision)
+		taskID, generation).Scan(&task.SnapshotRevision, &snapshotWorkspaceID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return task, err
 	}
@@ -98,15 +99,8 @@ func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, 
 		return task, errors.New("assignment snapshot has an invalid revision")
 	}
 	if task.SnapshotRevision != "" {
-		var capture DirectiveSnapshotCapture
-		err := tx.QueryRow(`SELECT c.task_id,c.path,c.sha256 FROM workspace_native_reviewers r
-			JOIN assignments a ON a.id=r.assignment_id JOIN coordinator_capture_snapshot_requests s ON s.workspace_id=r.workspace_id AND s.review_task_id=a.task_id
-			JOIN workspace_artifact_captures c ON c.workspace_id=s.source_workspace_id
-			WHERE a.task_id=? AND a.generation=? AND a.state IN ('CLAIMED','ACTIVE','HANDOFF')`, taskID, generation).
-			Scan(&capture.SourceTaskID, &capture.Path, &capture.SHA256)
-		if err == nil {
-			task.SnapshotCapture = &capture
-		} else if !errors.Is(err, sql.ErrNoRows) {
+		task.SnapshotCapture, err = readDirectiveSnapshotCapture(tx, snapshotWorkspaceID, taskID)
+		if err != nil {
 			return task, err
 		}
 	}
@@ -193,6 +187,21 @@ func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, 
 		task.Prerequisites = append(task.Prerequisites, item)
 	}
 	return task, nil
+}
+
+func readDirectiveSnapshotCapture(tx *sql.Tx, workspaceID, taskID string) (*DirectiveSnapshotCapture, error) {
+	var capture DirectiveSnapshotCapture
+	err := tx.QueryRow(`SELECT c.task_id,c.path,c.sha256 FROM coordinator_capture_snapshot_requests s
+		JOIN workspace_artifact_captures c ON c.workspace_id=s.source_workspace_id
+		WHERE s.workspace_id=? AND s.review_task_id=?`, workspaceID, taskID).
+		Scan(&capture.SourceTaskID, &capture.Path, &capture.SHA256)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &capture, nil
 }
 
 func readDirectiveReviewArtifact(tx *sql.Tx, taskID string, acceptance taskAcceptance) (*directiveReviewArtifact, error) {

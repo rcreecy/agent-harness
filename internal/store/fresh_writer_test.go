@@ -106,7 +106,7 @@ func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
 	if _, _, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(grant, task.TaskID, workerFixtureUUID, task.Version, "legacy"); err == nil {
 		t.Fatal("legacy dispatch could claim a fresh-only worker")
 	}
-	assignment, outbox, _, err := f.db.ClaimFreshWriter(grant, observed, task.TaskID, task.Version)
+	assignment, outbox, _, err := f.db.ClaimFreshExecution(grant, observed, task.TaskID, task.Version)
 	if err != nil || assignment.Generation != 1 {
 		t.Fatalf("claim could not transfer its own prelaunch capacity: %+v, %v", assignment, err)
 	}
@@ -129,12 +129,11 @@ func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
 	if _, err := f.db.db.Exec(`UPDATE fresh_writer_contexts SET generation=1 WHERE reservation_id=?`, pending.ID); err != nil {
 		t.Fatal(err)
 	}
-	const queue = "fixture-queue"
-	if err := f.db.SetOutboxSubmittedUnknown(outbox, queue); err != nil {
+	if err := f.db.RecordFreshExecutionStart(observed.ID, outbox, fixtureInterruptTurn); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.db.CompleteNativeHandoff(NativeHandoff{
-		ProjectID: grant.ProjectID, Assignment: assignment, OutboxID: outbox, QueueID: queue,
+		ProjectID: grant.ProjectID, Assignment: assignment, OutboxID: outbox, QueueID: fixtureInterruptTurn,
 		Payload: "Fixture handoff", Kind: CommittedArtifactGate, Outcome: "PASS", Digest: "sha256:" + strings.Repeat("a", 64),
 	}); err != nil {
 		t.Fatal(err)
@@ -161,6 +160,11 @@ func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
 		t.Fatalf("preserved ref without native quiescence released live capacity: %v", err)
 	}
 	capture.State = "PRESERVED"
+	if err := f.db.ConfirmCoordinatorWorkspaceArtifactCapture(grant, workspace, capture, &WorkspaceCaptureObservation{
+		Worker: source.Worker, TurnID: workerFixtureUUID,
+	}); err == nil {
+		t.Fatal("a different observed turn settled the writer slot")
+	}
 	if err := f.db.ConfirmCoordinatorWorkspaceArtifactCapture(grant, workspace, capture, &WorkspaceCaptureObservation{
 		Worker: source.Worker, TurnID: fixtureInterruptTurn,
 	}); err != nil {

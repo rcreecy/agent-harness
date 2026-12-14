@@ -149,7 +149,7 @@ func assignmentCapacityExcept(tx *sql.Tx, projectID, reservation string) (active
 	if err != nil {
 		return 0, 0, err
 	}
-	if grant.Active && grant.WritableCodexProfile != "" {
+	if grant.Active && (grant.WritableCodexProfile != "" || grant.SnapshotReviewerProfile != "") {
 		policy.Limit = min(policy.Limit, grant.MaxConcurrency)
 	}
 	var total int
@@ -162,8 +162,8 @@ func assignmentCapacityExcept(tx *sql.Tx, projectID, reservation string) (active
 		UNION ALL
 		SELECT p.project_id FROM fresh_writer_contexts f
 		JOIN native_worker_provisions p ON p.id=f.reservation_id
-		JOIN workspace_native_writers w ON w.reservation_id=p.id
-		WHERE p.id<>? AND w.assignment_id IS NULL AND p.state<>'FAILED_DEFINITE'
+		WHERE p.id<>? AND f.outbox_id IS NULL AND p.state<>'FAILED_DEFINITE'
+		AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.reservation_id=p.id AND r.archived=1)
 	)`, projectID, reservation).Scan(&total, &active)
 	if err != nil {
 		return 0, 0, err

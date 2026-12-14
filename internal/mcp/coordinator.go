@@ -262,6 +262,8 @@ func (s *Server) coordinatorTools() []interface{} {
 	admitSchema["properties"].(map[string]interface{})["prerequisites"] = map[string]interface{}{
 		"type": "array", "items": map[string]string{"type": "string"}, "maxItems": 32,
 	}
+	admitSchema["properties"].(map[string]interface{})["agent_definition"] =
+		objectSchemaRequired(map[string]string{"name": "string", "version": "integer"}, "name", "version")
 	publishTeamSchema := objectSchemaRequired(map[string]string{"name": "string", "expected_version": "integer", "stages": "array"},
 		"name", "expected_version", "stages")
 	teamStageSchema := objectSchemaRequired(map[string]string{"id": "string", "objective": "string", "role": "string", "gate": "string"},
@@ -386,6 +388,14 @@ func (s *Server) coordinatorTools() []interface{} {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_provision_snapshot_reviewer",
 			"description": "Bind one read-only native reviewer to an exact prepared revision snapshot and review task version. Replay the same request ID after a lost reply.",
+			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "workspace_id": "string", "task_id": "string", "expected_version": "integer"},
+				"request_id", "workspace_id", "task_id", "expected_version"),
+		})
+	}
+	if mission.MutationsAvailable && s.Coordinator.SnapshotReviewerProfile != "" && s.LaunchFreshSnapshotReviewer != nil {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_launch_fresh_reviewer",
+			"description": "Reserve and launch one READY independent review task with a pinned reviewer profile on its exact prepared read-only snapshot. Repeat the exact request for readback only.",
 			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "workspace_id": "string", "task_id": "string", "expected_version": "integer"},
 				"request_id", "workspace_id", "task_id", "expected_version"),
 		})
@@ -874,6 +884,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"mission_dispatch_paused":              available && mission.State == core.MissionPaused,
 			"reviewer_provisioning_delegated":      available && mission.MutationsAvailable && grant.NativeSocket != "" && s.ProvisionReviewer != nil,
 			"snapshot_reviewer_delegated":          dispatchDelegated && grant.SnapshotReviewerProfile != "" && s.ProvisionSnapshotReviewer != nil,
+			"fresh_reviewer_delegated":             dispatchDelegated && grant.SnapshotReviewerProfile != "" && s.LaunchFreshSnapshotReviewer != nil,
 			"capture_snapshot_delegated":           available && mission.State == core.MissionActive && s.PrepareCaptureSnapshot != nil,
 			"writable_worker_delegated":            available && mission.MutationsAvailable && grant.WritableCodexProfile != "" && grant.CodexExecutable != "" && s.ProvisionImplementation != nil,
 			"workspace_writer_delegated":           available && mission.MutationsAvailable && grant.WorkspaceWriters && s.ProvisionWorkspaceWriter != nil,
@@ -1253,17 +1264,18 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		result = mission
 	case "coordinator_task_admit":
 		var args struct {
-			RequestID     string   `json:"request_id"`
-			Objective     string   `json:"objective"`
-			RequiredGate  string   `json:"required_gate"`
-			Role          string   `json:"role"`
-			Prerequisites []string `json:"prerequisites"`
-			WorkstreamID  string   `json:"workstream_id"`
+			RequestID       string                    `json:"request_id"`
+			Objective       string                    `json:"objective"`
+			RequiredGate    string                    `json:"required_gate"`
+			Role            string                    `json:"role"`
+			Prerequisites   []string                  `json:"prerequisites"`
+			WorkstreamID    string                    `json:"workstream_id"`
+			AgentDefinition *store.AgentDefinitionRef `json:"agent_definition"`
 		}
 		if err := decoder.Decode(&args); err != nil {
 			return nil, errors.New("invalid coordinator task arguments")
 		}
-		task, err := s.Store.CoordinatorAdmitTaskInWorkstream(grant, args.RequestID, args.Objective, args.RequiredGate, args.Role, args.Prerequisites, args.WorkstreamID)
+		task, err := s.Store.CoordinatorAdmitTaskWithProfile(grant, args.RequestID, args.Objective, args.RequiredGate, args.Role, args.Prerequisites, args.WorkstreamID, args.AgentDefinition)
 		if err != nil {
 			return nil, err
 		}
@@ -1274,6 +1286,9 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		}
 		if args.WorkstreamID != "" {
 			response["workstream_id"] = args.WorkstreamID
+		}
+		if args.AgentDefinition != nil {
+			response["agent_definition"] = args.AgentDefinition
 		}
 		result = response
 	case "coordinator_set_concurrency":
@@ -1512,8 +1527,8 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = worker
-	case "coordinator_provision_snapshot_reviewer":
-		if grant.SnapshotReviewerProfile == "" || s.ProvisionSnapshotReviewer == nil {
+	case "coordinator_provision_snapshot_reviewer", "coordinator_launch_fresh_reviewer":
+		if grant.SnapshotReviewerProfile == "" {
 			return nil, errors.New("snapshot reviewer provisioning is unavailable on this connection")
 		}
 		var args struct {
@@ -1524,6 +1539,20 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		}
 		if err := decoder.Decode(&args); err != nil || args.Request == "" || args.Workspace == "" || args.Task == "" || args.Version < 1 {
 			return nil, errors.New("snapshot reviewer provisioning requires a request ID, workspace ID, task ID and version")
+		}
+		if name == "coordinator_launch_fresh_reviewer" {
+			if s.LaunchFreshSnapshotReviewer == nil {
+				return nil, errors.New("fresh reviewer launch is unavailable on this coordinator connection")
+			}
+			outcome, err := s.LaunchFreshSnapshotReviewer(args.Request, args.Workspace, args.Task, args.Version)
+			if err != nil {
+				return nil, err
+			}
+			result = outcome
+			break
+		}
+		if s.ProvisionSnapshotReviewer == nil {
+			return nil, errors.New("snapshot reviewer provisioning is unavailable on this connection")
 		}
 		outcome, err := s.ProvisionSnapshotReviewer(args.Request, args.Workspace, args.Task, args.Version)
 		if err != nil {

@@ -1054,7 +1054,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if interrupt {
 		args = append(args, "--allow-reviewer-interruption")
 	}
-	if os.Getenv(snapshotReviewerPolicyProbe) == "capture" || os.Getenv(freshWriterProbe) == "1" || os.Getenv(productiveTaskWriter) == productiveFreshWriter {
+	if os.Getenv(snapshotReviewerPolicyProbe) == "capture" || os.Getenv(freshWriterProbe) != "" || os.Getenv(productiveTaskWriter) == productiveFreshWriter {
 		args = append(args, "--allow-team-artifact-admission")
 	}
 	writerProfile := ""
@@ -1064,7 +1064,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	}
 	if workspaceWriters {
 		args = append(args, "--workspace-writers")
-		if os.Getenv(snapshotReviewerPolicyProbe) != "" || os.Getenv(productiveTaskWriter) == productiveCaptureReview {
+		if os.Getenv(snapshotReviewerPolicyProbe) != "" || os.Getenv(freshWriterProbe) == "review" || os.Getenv(productiveTaskWriter) == productiveCaptureReview {
 			args = append(args, "--snapshot-reviewer-profile", writerProfile)
 		}
 		if productiveWorktrees {
@@ -1072,7 +1072,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		} else {
 			args = append(args, "--allow-managed-goal-pause")
 		}
-		if os.Getenv(freshWriterProbe) == "1" || os.Getenv(productiveTaskWriter) == productiveFreshWriter ||
+		if os.Getenv(freshWriterProbe) != "" || os.Getenv(productiveTaskWriter) == productiveFreshWriter ||
 			os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE") == "1" || os.Getenv(productiveTaskWriter) == productiveReviewSuccessor ||
 			os.Getenv(snapshotReviewerPolicyProbe) == "capture" || os.Getenv(productiveTaskWriter) == productiveCaptureReview ||
 			os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" || os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" {
@@ -1108,7 +1108,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		if os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE") == "1" || os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" {
 			args = append(args, "--allow-managed-writer-retirement")
 		}
-		if os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE") == "1" || os.Getenv(freshWriterProbe) == "1" {
+		if os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE") == "1" || os.Getenv(freshWriterProbe) != "" {
 			args = append(args, "--allow-workspace-capture")
 		}
 	}

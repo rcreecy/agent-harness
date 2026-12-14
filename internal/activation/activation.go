@@ -1307,9 +1307,7 @@ func reconcileWithQueueForMissionTask(m Manifest, missionID, selectedTaskID stri
 	return map[string]any{"project_id": m.ProjectID, "mission_id": missionID, "mode": m.DispatchMode, "limit": limit, "considered": len(tasks), "results": results}, nil
 }
 
-func submitTaskDirective(db *store.Store, projectID string, assignment core.Assignment, outboxID, objective, codexPath string,
-	queue func(context.Context, string, string, string) (nativequeue.Result, error),
-) (map[string]any, error) {
+func taskDirective(projectID string, assignment core.Assignment, outboxID, objective string) string {
 	safeObjective := strings.NewReplacer(";", " ", "\r", " ", "\n", " ").Replace(strings.TrimSpace(objective))
 	if len(safeObjective) > 500 {
 		end := 500
@@ -1318,7 +1316,13 @@ func submitTaskDirective(db *store.Store, projectID string, assignment core.Assi
 		}
 		safeObjective = safeObjective[:end]
 	}
-	directive := fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;task=%s;assignment=%s;generation=%d;session=%s;outbox=%s;objective=%s;next=read the matching queue receipt and task_context with task_delivery_status. Use its pinned objective, artifact policy and prerequisite references. Apply any agent definition only within this task and your authorized policies. Report evidence using required_gate. If task_context_status is UNAVAILABLE, preserve the receipt and report the missing context without guessing. If awaiting acknowledgement and task_complete_native_handoff is available, perform the bounded work and use that tool to record the receipt, checkpoint and claim together. Otherwise acknowledge with task_delivery_ack if needed and use task_checkpoint and evidence_submit after work. Do not dispatch additional work", projectID, assignment.TaskID, assignment.ID, assignment.Generation, assignment.SessionID, outboxID, safeObjective)
+	return fmt.Sprintf("AGENT-HARNESS v1;kind=TASK_DIRECTIVE;project=%s;task=%s;assignment=%s;generation=%d;session=%s;outbox=%s;objective=%s;next=read the matching queue receipt and task_context with task_delivery_status. Use its pinned objective, artifact policy and prerequisite references. Apply any agent definition only within this task and your authorized policies. Report evidence using required_gate. If task_context_status is UNAVAILABLE, preserve the receipt and report the missing context without guessing. If awaiting acknowledgement and task_complete_native_handoff is available, perform the bounded work and use that tool to record the receipt, checkpoint and claim together. Otherwise acknowledge with task_delivery_ack if needed and use task_checkpoint and evidence_submit after work. Do not dispatch additional work", projectID, assignment.TaskID, assignment.ID, assignment.Generation, assignment.SessionID, outboxID, safeObjective)
+}
+
+func submitTaskDirective(db *store.Store, projectID string, assignment core.Assignment, outboxID, objective, codexPath string,
+	queue func(context.Context, string, string, string) (nativequeue.Result, error),
+) (map[string]any, error) {
+	directive := taskDirective(projectID, assignment, outboxID, objective)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	queued, queueErr := queue(ctx, codexPath, assignment.SessionID, directive)

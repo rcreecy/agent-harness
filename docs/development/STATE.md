@@ -10,6 +10,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 R1 remains partial. Windows Codex 0.177.4 confirmed allocation and queue replay in an anonymous lab. The productive probe stopped before launch because the environment had no dedicated signed-in lab profile. R2 has fixture evidence for reservation, replay, mode isolation and slot settlement. Native review at capacity one and unresolved launch disposition remain open. The new path uses existing managed worktree, capture and activation authority. No live project or scheduler was used.
 
+Follow-up on December 14 switched fresh submissions from queue/resume to direct App Server first turns after the anonymous queue probes could not establish an actual turn. Fresh writer and read-only reviewer acknowledgements and replay passed on the installed runtime. The reviewer used a pinned ordinary task at capacity one. A real writer-to-review transition, native approval visibility and independent acceptance remain open. See [task-first evidence](CONTROL-PLANE-ACCEPTANCE.md#task-first-execution).
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

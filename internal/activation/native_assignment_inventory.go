@@ -146,6 +146,10 @@ func (status *NativeAssignmentStatus) applyObservation(worker WorkerStatus) {
 		}
 	}
 	if worker.Observation != nil && worker.Observation.Turn != nil {
+		if status.FreshExecution && status.StartedTurnID != worker.Observation.Turn.ID {
+			status.Execution = "FRESH_TURN_UNCORRELATED"
+			return
+		}
 		status.TurnID, status.TurnStatus = worker.Observation.Turn.ID, worker.Observation.Turn.Status
 	}
 	if status.Execution != "WAITING_ON_APPROVAL" && status.Execution != "WAITING_ON_USER_INPUT" {
