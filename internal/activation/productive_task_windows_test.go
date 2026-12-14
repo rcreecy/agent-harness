@@ -47,6 +47,7 @@ const productiveTaskWriter = "AGENT_HARNESS_PRODUCTIVE_MCP_WRITER"
 const snapshotReviewerPolicyProbe = "AGENT_HARNESS_SNAPSHOT_REVIEWER_POLICY_PROBE"
 const freshWriterProbe = "AGENT_HARNESS_MXC_FRESH_WRITER_PROBE"
 const productiveFreshWriter = "fresh-writer"
+const productiveFreshHandoff = "fresh-handoff"
 
 // TestProductiveHarnessTask requires separate authorization for one reviewer
 // turn and trust for its one disposable generated project MCP registration.
@@ -407,7 +408,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 			checkNativeFreshReviewer(t, ctx, harness, artifactGit, binding, db, grant, control, artifactRevision)
 			return
 		}
-		if os.Getenv(freshWriterProbe) == "1" {
+		if mode := os.Getenv(freshWriterProbe); mode == "1" || mode == "handoff" {
 			checkNativeFreshWriter(t, ctx, binding, grant, control, true)
 			return
 		}
@@ -431,7 +432,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		return
 	}
 	if productiveTaskWriterEnabled() {
-		if os.Getenv(productiveTaskWriter) == productiveFreshWriter {
+		if mode := os.Getenv(productiveTaskWriter); mode == productiveFreshWriter || mode == productiveFreshHandoff {
 			checkNativeFreshWriter(t, ctx, binding, grant, control, false)
 			return
 		}

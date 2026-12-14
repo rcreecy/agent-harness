@@ -40,7 +40,7 @@ func productiveTaskWriterEnabled() bool {
 
 func productiveWorktreeWriters() bool {
 	mode := os.Getenv(productiveTaskWriter)
-	return mode == "worktrees" || mode == "worktree-blocker" || mode == "worktree-interrupt" || mode == "worktree-repair" || mode == "worktree-coordinator-replacement" || mode == productiveThreeWorkstreams || mode == productiveReviewSuccessor || mode == productiveReplacementSuccessor || mode == productiveCaptureReview || mode == productiveFreshWriter
+	return mode == "worktrees" || mode == "worktree-blocker" || mode == "worktree-interrupt" || mode == "worktree-repair" || mode == "worktree-coordinator-replacement" || mode == productiveThreeWorkstreams || mode == productiveReviewSuccessor || mode == productiveReplacementSuccessor || mode == productiveCaptureReview || mode == productiveFreshWriter || mode == productiveFreshHandoff
 }
 
 func checkProductiveWriterHandoff(t *testing.T, ctx context.Context, socket, profile string, binding CoordinatorBinding,
@@ -185,7 +185,7 @@ func checkProductiveWriterFile(t *testing.T, path, contents string) {
 	if err != nil || string(raw) != contents {
 		t.Fatal("independent writer artifact bytes did not match the task")
 	}
-	t.Logf("independent readback verified the exact worker-produced file, sha256=%x", sha256.Sum256(raw))
+	t.Logf("independent readback verified the exact file bytes, sha256=%x", sha256.Sum256(raw))
 }
 
 func checkNativeCoordinatorWritableWorker(t *testing.T, ctx context.Context, binding CoordinatorBinding,
@@ -1054,7 +1054,9 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if interrupt {
 		args = append(args, "--allow-reviewer-interruption")
 	}
-	if os.Getenv(snapshotReviewerPolicyProbe) == "capture" || os.Getenv(freshWriterProbe) != "" || os.Getenv(productiveTaskWriter) == productiveFreshWriter {
+	writerMode := os.Getenv(productiveTaskWriter)
+	if os.Getenv(snapshotReviewerPolicyProbe) == "capture" || os.Getenv(freshWriterProbe) != "" ||
+		writerMode == productiveFreshWriter || writerMode == productiveFreshHandoff {
 		args = append(args, "--allow-team-artifact-admission")
 	}
 	writerProfile := ""
@@ -1064,7 +1066,8 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	}
 	if workspaceWriters {
 		args = append(args, "--workspace-writers")
-		if mode := os.Getenv(freshWriterProbe); os.Getenv(snapshotReviewerPolicyProbe) != "" || mode == "review" || mode == "recovery" || os.Getenv(productiveTaskWriter) == productiveCaptureReview {
+		if mode := os.Getenv(freshWriterProbe); os.Getenv(snapshotReviewerPolicyProbe) != "" || mode == "review" || mode == "recovery" ||
+			mode == "handoff" || writerMode == productiveCaptureReview || writerMode == productiveFreshHandoff {
 			args = append(args, "--snapshot-reviewer-profile", writerProfile)
 		}
 		if productiveWorktrees {
@@ -1072,7 +1075,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		} else {
 			args = append(args, "--allow-managed-goal-pause")
 		}
-		if os.Getenv(freshWriterProbe) != "" || os.Getenv(productiveTaskWriter) == productiveFreshWriter ||
+		if os.Getenv(freshWriterProbe) != "" || writerMode == productiveFreshWriter || writerMode == productiveFreshHandoff ||
 			os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE") == "1" || os.Getenv(productiveTaskWriter) == productiveReviewSuccessor ||
 			os.Getenv(snapshotReviewerPolicyProbe) == "capture" || os.Getenv(productiveTaskWriter) == productiveCaptureReview ||
 			os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" || os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" {
@@ -1112,7 +1115,6 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 			args = append(args, "--allow-workspace-capture")
 		}
 	}
-	writerMode := os.Getenv(productiveTaskWriter)
 	writerInterrupt := writerMode == "interrupt" || writerMode == "worktree-interrupt" || writerMode == "worktree-repair" || writerMode == productiveCaptureReview || os.Getenv(productiveTaskRecovery) == "workspace-writers"
 	if writerInterrupt {
 		args = append(args, "--allow-writer-interruption")

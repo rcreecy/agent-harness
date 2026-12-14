@@ -8,7 +8,7 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 2026-12-14. The [revised roadmap](../ROADMAP.md#profile-driven-delivery) governs new work. The first scoped coordinator launch reserves a pinned implementation task and starts a fresh native thread without an intake Goal. Existing gates govern capture, review and promotion. See the [task-first evidence](CONTROL-PLANE-ACCEPTANCE.md#task-first-execution).
 
-R1 remains partial. Windows Codex 0.177.4 confirmed allocation and queue replay in an anonymous lab. The productive probe stopped before launch because the environment had no dedicated signed-in lab profile. R2 has fixture evidence for reservation, replay, mode isolation and slot settlement. Native review at capacity one and unresolved launch disposition remain open. The new path uses existing managed worktree, capture and activation authority. No live project or scheduler was used.
+R1 remains partial. Windows Codex 0.177.4 confirmed allocation and queue replay in an anonymous lab. The productive probe stopped before launch because the environment had no dedicated signed-in lab profile. R2 has fixture evidence for reservation, replay, mode isolation and slot settlement. The new path uses existing managed worktree, capture and activation authority. No live project or scheduler was used.
 
 Follow-up on December 14 switched fresh submissions from queue/resume to direct App Server first turns after the anonymous queue probes could not establish an actual turn. Fresh writer and read-only reviewer acknowledgements and replay passed on the installed runtime. The reviewer used a pinned ordinary task at capacity one. A real writer-to-review transition, native approval visibility and independent acceptance remain open. See [task-first evidence](CONTROL-PLANE-ACCEPTANCE.md#task-first-execution).
 
@@ -17,6 +17,8 @@ The recovery follow-up persists the exact first directive digest before native s
 R3 is partial. Profile revisions can require exact provider, model and reasoning effort from the approved native configuration. Harness checks those values before allocation and persists the effective thread settings before delivery. Two anonymous fresh tasks pinned to v1 received distinct native threads. Incompatible v2 did not allocate. Independent review identified legacy task starvation, and the regression now covers filtering ordinary and workflow pins before route ranking. Next is a complete profile-driven artifact handoff and replacement execution with a dedicated signed-in lab profile. [Effective runtime evidence](CONTROL-PLANE-ACCEPTANCE.md#effective-runtime-requirements)
 
 Profile revisions now carry bounded capability and output guidance. Task readback returns the exact pin for ordinary and workflow tasks. The installed anonymous writer and reviewer obtained distinct guidance through native MCP, and later profile publication left the earlier task pin intact. [Profile readback evidence](CONTROL-PLANE-ACCEPTANCE.md#profile-output-and-task-pin-readback)
+
+R2 EX-08 now has installed runtime evidence with fixture content. At capacity one, exact native interruption and Git preservation settled a fresh writer's live slot without releasing custody. The coordinator launched a distinct pinned reviewer on the exact read-only revision. Writer acceptance remained gated on independent review. The dedicated signed-in profile remains unavailable for the productive version. [Handoff evidence](CONTROL-PLANE-ACCEPTANCE.md#capacity-one-capture-to-review)
 
 ## Historical current state
 

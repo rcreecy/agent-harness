@@ -26,6 +26,14 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		t.Fatal(err)
 	}
 	defer db.Close()
+	handoff := os.Getenv(freshWriterProbe) == "handoff" || os.Getenv(productiveTaskWriter) == productiveFreshHandoff
+	if handoff {
+		var limit map[string]int
+		if err := callProductiveCoordinator(ctx, control, "coordinator_set_concurrency",
+			map[string]int{"expected_version": 1, "limit": 1}, &limit); err != nil || limit["limit"] != 1 {
+			t.Fatalf("could not set handoff lab capacity to one: %+v, %v", limit, err)
+		}
+	}
 	profile, err := db.CoordinatorPublishAgentDefinition(grant, "fresh-engineer", 0, store.AgentDefinitionInput{
 		Role: core.RoleImplementation, Description: "Fixture engineer", Instructions: "Apply the exact task scope and output policy.",
 		Capabilities: "Git worktree implementation", Outputs: "Exact candidate file and verification handoff",
@@ -99,21 +107,31 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	if anonymous {
 		readNativeFreshTaskProfile(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, grant.ProjectID, assignment, outcome.Delivery["outbox_id"], profile)
 		t.Log("Anonymous runtime evidence covers allocation and first-turn acknowledgement.")
-		return
+		if !handoff {
+			return
+		}
+		var interrupted store.NativeInterruptAttempt
+		if err := callProductiveCoordinator(ctx, control, "coordinator_interrupt_writer", map[string]string{
+			"reservation_id": outcome.Reservation.ID, "turn_id": outcome.StartedTurn, "request_id": "stop-exact-anonymous-writer",
+		}, &interrupted); err != nil || interrupted.State != "OBSERVED" {
+			t.Fatalf("anonymous writer did not confirm the exact interruption: %+v, %v", interrupted, err)
+		}
 	}
 	var terminalTurn string
+	var latest nativecontrol.Inspection
 	for {
 		observed, err := nativecontrol.InspectWithTurn(ctx, grant.NativeSocket, workspace.Directory, worker)
 		if err != nil {
 			t.Fatal(err)
 		}
+		latest = observed
 		if observed.WaitConfirmed && observed.Turn != nil {
 			t.Fatalf("native approval is pending on fresh thread %s turn %s", worker, observed.Turn.ID)
 		}
 		if observed.State == nativecontrol.Observed && observed.Turn != nil && observed.Turn.Status != "inProgress" {
 			t.Logf("observed native thread %s turn %s: %s", worker, observed.Turn.ID, observed.Turn.Status)
-			if observed.Turn.Status != "completed" {
-				t.Fatal("fresh writer did not complete its turn")
+			if (!anonymous && observed.Turn.Status != "completed") || (anonymous && observed.Turn.Status != "interrupted") {
+				t.Fatalf("fresh writer recorded an unexpected terminal status %s", observed.Turn.Status)
 			}
 			if observed.Turn.ID != outcome.StartedTurn {
 				t.Fatalf("observed terminal turn %s differs from the recorded launch %s", observed.Turn.ID, outcome.StartedTurn)
@@ -123,8 +141,22 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatal("fresh writer terminal turn observation timed out")
+			t.Fatalf("fresh writer terminal turn observation timed out: state %s, reason %s, unavailable %t", latest.State, latest.Reason, latest.TurnUnavailable)
 		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	if anonymous {
+		// The anonymous model cannot produce work. Supply exact bytes only after
+		// observing the original terminal turn, and record a fixture claim.
+		if err := os.WriteFile(filepath.Join(workspace.Directory, path), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if claim, err := db.CompleteNativeHandoff(store.NativeHandoff{
+			ProjectID: grant.ProjectID, Assignment: assignment, OutboxID: outcome.Delivery["outbox_id"], QueueID: outcome.StartedTurn,
+			Payload: "Fixture bytes after the exact anonymous writer was interrupted. No model output or approval.",
+			Kind:    store.CommittedArtifactGate, Outcome: "UNKNOWN", Digest: "sha256:" + digest,
+		}); err != nil || claim["assurance"] != "CLAIM" {
+			t.Fatalf("anonymous fixture produced no bounded handoff claim: %+v, %v", claim, err)
 		}
 	}
 	checkProductiveWriterFile(t, filepath.Join(workspace.Directory, path), content)
@@ -142,6 +174,77 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", args, &replay); err != nil || replay.SettledTurn != terminalTurn {
 		t.Fatalf("capture did not settle the exact fresh execution: %+v, %v", replay, err)
 	}
+	if handoff {
+		checkFreshCapturedReview(t, ctx, db, grant, control, worker, capture, content, anonymous)
+	}
+}
+
+func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
+	writer string, capture store.WorkspaceArtifactCapture, content string, anonymous bool,
+) {
+	t.Helper()
+	var profile store.AgentDefinition
+	if err := callProductiveCoordinator(ctx, control, "coordinator_agent_publish", map[string]any{
+		"name": "capture-reviewer", "expected_version": 0, "role": core.RoleReviewer,
+		"description": "Review preserved candidate bytes", "instructions": "Check only the pinned revision in the read-only snapshot.",
+		"outputs": "Exact-revision observations, findings and verdict",
+	}, &profile); err != nil || profile.Name != "capture-reviewer" {
+		t.Fatalf("could not publish the independent reviewer: %+v, %v", profile, err)
+	}
+	var task struct {
+		ID      string `json:"task_id"`
+		Version int    `json:"admitted_version"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]any{
+		"request_id": "fresh-capture-review-task", "objective": "Independently review the exact preserved candidate and report exact-revision findings.",
+		"role": core.RoleReviewer, "required_gate": store.IndependentReviewGate, "agent_definition": profile.AgentDefinitionRef,
+	}, &task); err != nil || task.ID == "" {
+		t.Fatalf("could not admit the pinned capture review: %+v, %v", task, err)
+	}
+	var snapshot store.Workspace
+	if err := callProductiveCoordinator(ctx, control, "coordinator_prepare_capture_snapshot", map[string]string{
+		"request_id": "fresh-capture-review-snapshot", "source_workspace_id": capture.WorkspaceID, "review_task_id": task.ID,
+	}, &snapshot); err != nil || snapshot.BaseRevision != capture.Revision || snapshot.State != "READY" {
+		t.Fatalf("could not prepare the exact capture snapshot: %+v, %v", snapshot, err)
+	}
+	checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, capture.Path), content)
+	var review struct {
+		Reservation store.NativeWorkerReservation
+		Delivery    map[string]string
+		StartedTurn string `json:"started_turn_id"`
+		Generation  int
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", map[string]any{
+		"request_id": "launch-fresh-capture-review", "workspace_id": snapshot.ID, "task_id": task.ID, "expected_version": task.Version,
+	}, &review); err != nil || review.Reservation.State != store.NativeWorkerObserved ||
+		review.Reservation.NativeSessionID == writer || review.StartedTurn == "" {
+		t.Fatalf("one-slot handoff did not launch a distinct fresh reviewer: %+v, %v", review, err)
+	}
+	assignment := core.Assignment{ID: review.Delivery["assignment_id"], TaskID: task.ID,
+		SessionID: review.Reservation.NativeSessionID, Generation: review.Generation}
+	status, err := db.DirectiveStatusForWorker(grant.ProjectID, assignment, review.Delivery["outbox_id"])
+	context, ok := status["task_context"].(store.DirectiveTaskContext)
+	if err != nil || !ok || context.AgentDefinition == nil || *context.AgentDefinition != profile || context.SnapshotRevision != capture.Revision ||
+		context.SnapshotCapture == nil || context.SnapshotCapture.SourceTaskID != capture.TaskID ||
+		context.SnapshotCapture.SHA256 != capture.SHA256 || context.SnapshotCapture.Path != capture.Path {
+		t.Fatalf("fresh reviewer did not get the exact capture binding: %+v, %v", status, err)
+	}
+	var acceptance map[string]any
+	if err := callProductiveCoordinator(ctx, control, "coordinator_verify_artifact", map[string]any{
+		"task_id": capture.TaskID, "expected_version": capture.TaskVersion, "revision": capture.Revision,
+	}, &acceptance); err == nil {
+		t.Fatal("writer was accepted while the bound independent review remained outstanding")
+	}
+	source, err := db.CommittedArtifactTarget(grant.ProjectID, capture.TaskID)
+	if err != nil || source.Assignment.ID != capture.AssignmentID || source.Assignment.Generation != capture.Generation ||
+		source.Version != capture.TaskVersion || source.Assignment.SessionID != writer {
+		t.Fatalf("the new reviewer displaced the preserved writer handoff: %+v, %v", source, err)
+	}
+	if anonymous {
+		readNativeFreshTaskProfile(t, ctx, grant.NativeSocket, grant.SnapshotReviewerProfile, grant.ProjectID, assignment, review.Delivery["outbox_id"], profile)
+	}
+	t.Logf("capacity one handed off writer %s to fresh reviewer %s, turn %s, capture %s, sha256 %s",
+		writer, review.Reservation.NativeSessionID, review.StartedTurn, capture.Revision, capture.SHA256)
 }
 
 func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,

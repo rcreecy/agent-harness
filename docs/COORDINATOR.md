@@ -12,7 +12,7 @@ When the inventory shows `start_receipt_unconfirmed`, call `coordinator_recover_
 
 ## Start a fresh independent review
 
-Admit a review task with `coordinator_task_admit`. Use role `reviewer`, gate `INDEPENDENT_REVIEW` and an `agent_definition` object containing the exact profile name and version. For a captured writer output, prepare its read-only snapshot with `coordinator_prepare_capture_snapshot`. Call `coordinator_launch_fresh_reviewer` with the task's READY version, snapshot ID and stable request ID. The runtime starts one read-only turn under the snapshot grant. The review disposition still requires the existing independent attestation and cleanup process.
+Admit a review task with `coordinator_task_admit`. Use role `reviewer`, gate `INDEPENDENT_REVIEW` and an `agent_definition` object containing the exact profile name and version. For a captured writer output, place the reviewer in the writer's workstream and prepare its read-only snapshot with `coordinator_prepare_capture_snapshot`. Call `coordinator_launch_fresh_reviewer` with the task's READY version, snapshot ID and stable request ID. A preserved handoff with a confirmed settled writer turn releases the writer's live slot while retaining the candidate and assignment. The reviewer can then use that slot under the existing snapshot grant. Wait for the exact-revision review attestation before accepting the bound writer handoff.
 
 ## One-time setup
 
