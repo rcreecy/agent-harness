@@ -57,8 +57,16 @@ func recordReviewAttestation(tx *sql.Tx, projectID string, a core.Assignment, ev
 	if !reviewRevisionPattern.MatchString(attestation.Revision) {
 		return "", errors.New("review requires an exact lowercase 40- or 64-hex revision")
 	}
+	stage, _, err := readTaskTeamStage(tx, a.TaskID)
+	if err != nil {
+		return "", err
+	}
+	if stage != nil && ((stage.RequiredShare == "DELIVERABLE" && !attestation.ShareDeliverable) ||
+		(stage.RequiredShare == "REVIEW_REPORT" && !attestation.ShareWithDependents)) {
+		return "", errors.New("workflow approval must share its required output with dependents")
+	}
 	var snapshotRevision string
-	err := tx.QueryRow(`SELECT w.base_revision FROM workspace_native_reviewers r JOIN workspaces w ON w.id=r.workspace_id
+	err = tx.QueryRow(`SELECT w.base_revision FROM workspace_native_reviewers r JOIN workspaces w ON w.id=r.workspace_id
 		WHERE r.assignment_id=?`, a.ID).Scan(&snapshotRevision)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", err

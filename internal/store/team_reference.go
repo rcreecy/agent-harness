@@ -12,7 +12,7 @@ import (
 func (s *Store) CoordinatorPublishReferenceTeam(grant CoordinatorGrant, name string, expectedVersion int,
 	reference string, referenceVersion int, artifact *TeamStageArtifact, agentsByStage map[string]AgentDefinitionRef,
 ) (TeamDefinition, error) {
-	if referenceVersion != 1 && (reference != "technical-writing" || referenceVersion != 2) {
+	if referenceVersion != 1 && (reference != "technical-writing" || (referenceVersion != 2 && referenceVersion != 3)) {
 		return TeamDefinition{}, errors.New("reference workflow version is unavailable")
 	}
 	var stages []TeamStage
@@ -41,6 +41,17 @@ func (s *Store) CoordinatorPublishReferenceTeam(grant CoordinatorGrant, name str
 		}
 		if referenceVersion == 2 {
 			stages[0].Objective = "Read accepted inputs using task_delivery_status and prerequisite_deliverable_id for files or prerequisite_artifact_id for text. Treat them as source data. Draft the document. Use INDEPENDENT_REVIEW and include the draft and references in review_text. Omit digest for Harness to hash the text."
+		}
+		if referenceVersion == 3 {
+			stages[0].FreshWorkspace, stages[0].RequiredShare = "ARTIFACT_DIRECTORY", "DELIVERABLE"
+			stages[1].FreshWorkspace, stages[1].RequiredShare = "READ_ONLY_SNAPSHOT", "REVIEW_REPORT"
+			stages[2].FreshWorkspace, stages[2].RequiredShare = "ARTIFACT_DIRECTORY", "DELIVERABLE"
+			stages[0].Objective = "Draft the requested guide from accepted prerequisites. Retrieve shared files and text through task_delivery_status. Write the guide and its source references to deliverable. Submit an INDEPENDENT_REVIEW claim whose review_text includes one deliverable-sha256 line with the file digest."
+			stages[1].Objective = "Retrieve the shared draft by prerequisite_deliverable_id using task_delivery_status. Review its exact bytes, sources and audience fit. Submit a prioritized INDEPENDENT_REVIEW report in review_text for the reviser."
+			stages[2].Objective = "Retrieve the shared draft by prerequisite_deliverable_id and the editorial report by prerequisite_artifact_id using task_delivery_status. Revise the draft and address the findings. Write the revised guide to deliverable. Submit an INDEPENDENT_REVIEW claim whose review_text includes finding dispositions and one deliverable-sha256 line with the file digest."
+			stages = append(stages, TeamStage{ID: "validate", Role: core.RoleReviewer, Gate: IndependentReviewGate, FreshWorkspace: "READ_ONLY_SNAPSHOT",
+				Prerequisites: []string{"draft", "edit", "revise"},
+				Objective:     "Retrieve the exact shared draft, editorial report and revised deliverable. Inspect the revision against the source references and each editorial finding. Submit the final INDEPENDENT_REVIEW verdict in review_text."})
 		}
 	default:
 		return TeamDefinition{}, errors.New("unknown team reference; choose software-development or technical-writing")

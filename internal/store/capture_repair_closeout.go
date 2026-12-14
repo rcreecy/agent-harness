@@ -132,6 +132,20 @@ func (s *Store) CloseCaptureRepairWithLockHeld(grant CoordinatorGrant, input Cap
 			return result, err
 		}
 	}
+	if !archived {
+		// Closeout has just established quiescence of the accepted reviewer
+		// on its exact original turn. Keep that proof with the disposition.
+		settled, err := tx.Exec(`UPDATE fresh_writer_contexts SET settled_turn_id=?
+			WHERE reservation_id=? AND generation=? AND started_turn_id=? AND (settled_turn_id IS NULL OR settled_turn_id=?)`,
+			correctedReview.StartedTurnID, correctedReview.ReservationID, correctedReview.Assignment.Generation,
+			correctedReview.StartedTurnID, correctedReview.StartedTurnID)
+		if err != nil {
+			return result, err
+		}
+		if n, err := settled.RowsAffected(); err != nil || n != 1 {
+			return result, errors.New("corrected reviewer settlement changed before repair closeout")
+		}
+	}
 	observation, err := observe(workspace, corrected)
 	if err != nil {
 		return result, err

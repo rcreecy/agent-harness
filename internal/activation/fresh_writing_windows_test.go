@@ -1,0 +1,253 @@
+package activation
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"agent-harness/internal/core"
+	"agent-harness/internal/store"
+)
+
+func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, db *store.Store,
+	grant store.CoordinatorGrant, control *productiveTaskObserver, base string,
+) {
+	t.Helper()
+	root := binding.Manifest.ProjectRoot
+	call := func(tool string, args any, result any) {
+		t.Helper()
+		if err := callProductiveCoordinator(ctx, control, tool, args, result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(args ...string) []byte {
+		t.Helper()
+		out, err := exec.CommandContext(ctx, harness, args...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("fixture command %s: %s, %v", args[0], out, err)
+		}
+		return out
+	}
+	if grant.AllowWorkspaceCapture || !grant.AllowArtifactWorkspace {
+		t.Fatal("writing probe requires an artifact-directory grant without Git capture")
+	}
+	var limit map[string]int
+	call("coordinator_set_concurrency", map[string]int{"expected_version": 1, "limit": 1}, &limit)
+	publish := func(name, role, instructions string) store.AgentDefinitionRef {
+		var profile store.AgentDefinition
+		call("coordinator_agent_publish", map[string]any{"name": name, "expected_version": 0, "role": role,
+			"description": name, "instructions": instructions, "runtime": core.ProfileRuntime{Provider: "openai", ReasoningEffort: "low"}}, &profile)
+		return profile.AgentDefinitionRef
+	}
+	writer := publish("guide-writer", core.RoleImplementation, "Write the disposable operator guide from exact sources.")
+	editor := publish("guide-editor", core.RoleReviewer, "Review the exact shared text or file without making edits.")
+	pins := map[string]store.AgentDefinitionRef{"draft": writer, "edit": editor, "revise": writer, "validate": editor}
+	var definition store.TeamDefinition
+	call("coordinator_team_publish_reference", map[string]any{"name": "operator-guide", "reference": "technical-writing",
+		"expected_version": 0, "reference_version": 3, "agents_by_stage": pins}, &definition)
+	var team store.TeamInstance
+	call("coordinator_team_instantiate", map[string]any{"request_id": "operator-guide-fixture", "name": "operator-guide", "definition_name": definition.Name,
+		"definition_version": definition.Version, "objective": "Document the disposable calculator and verify its example."}, &team)
+	if limit["limit"] != 1 || len(team.Stages) != 4 {
+		t.Fatalf("writing fixture did not establish four stages at capacity one: %+v, %+v", limit, team)
+	}
+	var attester store.NativeWorkerReservation
+	call("coordinator_provision_reviewer", map[string]string{"request_id": "writing-fixture-attester"}, &attester)
+	if attester.State != store.NativeWorkerObserved {
+		t.Fatalf("fixture attester was unavailable: %+v", attester)
+	}
+	const draft = "# Calculator\n\nRun the example and observe the sum.\n"
+	const revision = "# Calculator\n\nAdd 1 and 2. The expected sum is 3.\n"
+	const finding = "The example needs explicit inputs and an expected result."
+	type document struct{ id, body string }
+	var drafted, revised document
+	var editorialReport string
+	sessions := make(map[string]bool)
+	for _, stage := range team.Stages {
+		status, err := db.StatusForProject(stage.TaskID, grant.ProjectID)
+		if err != nil || status["state"] != core.Ready {
+			t.Fatalf("writing stage %s not ready: %+v, %v", stage.StageID, status, err)
+		}
+		version, ok := status["version"].(int)
+		if !ok {
+			t.Fatalf("stage %s lost its task version", stage.StageID)
+		}
+		isWriter := pins[stage.StageID] == writer
+		var workspace store.Workspace
+		tool, interrupt := "coordinator_launch_fresh_reviewer", "coordinator_interrupt_reviewer"
+		if isWriter {
+			tool, interrupt = "coordinator_launch_fresh_writer", "coordinator_interrupt_writer"
+			call("coordinator_workspace_prepare", map[string]string{"request_id": stage.StageID, "strategy": "ARTIFACT_DIRECTORY"}, &workspace)
+		} else {
+			out := run("workspace", "prepare-snapshot", "--project-root", root, "--workspace-root", grant.WorkspacePrepareRoot,
+				"--mission", grant.MissionID, "--git", git, "--base", base, "--request-id", stage.StageID, "--confirm")
+			if err := json.Unmarshal(out, &workspace); err != nil {
+				t.Fatalf("could not prepare editorial snapshot: %s, %v", out, err)
+			}
+		}
+		args := map[string]any{"request_id": "write-guide-" + stage.StageID, "workspace_id": workspace.ID,
+			"task_id": stage.TaskID, "expected_version": version}
+		var launch struct {
+			Reservation store.NativeWorkerReservation
+			Turn        string `json:"started_turn_id"`
+			Settled     string `json:"settled_turn_id"`
+			Delivery    map[string]string
+			Generation  int
+		}
+		call(tool, args, &launch)
+		session, outbox := launch.Reservation.NativeSessionID, launch.Delivery["outbox_id"]
+		if launch.Turn == "" || launch.Reservation.State != store.NativeWorkerObserved || sessions[session] {
+			t.Fatalf("stage %s did not acknowledge its own fresh turn: %+v", stage.StageID, launch)
+		}
+		sessions[session] = true
+		assignment := core.Assignment{TaskID: stage.TaskID, ID: launch.Delivery["assignment_id"], SessionID: session, Generation: launch.Generation}
+		worker, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, grant.WritableCodexProfile, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = worker.conn.CloseNow() })
+		worker.threadID = session
+		receipt := map[string]string{"project_id": grant.ProjectID, "task_id": assignment.TaskID, "assignment_id": assignment.ID,
+			"session_id": session, "generation": fmt.Sprint(assignment.Generation), "outbox_id": outbox}
+		var delivery struct {
+			Context store.DirectiveTaskContext `json:"task_context"`
+			Turn    string                     `json:"native_turn_id"`
+		}
+		if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", receipt, &delivery); err != nil ||
+			delivery.Turn != launch.Turn || delivery.Context.AgentDefinition == nil ||
+			delivery.Context.AgentDefinition.AgentDefinitionRef != pins[stage.StageID] ||
+			(isWriter && delivery.Context.DeliverablePath != store.DirectoryDeliverableName) {
+			t.Fatalf("stage %s lost its launch context: %+v, %v", stage.StageID, delivery, err)
+		}
+		readDocument := func(expected document) {
+			t.Helper()
+			receipt["prerequisite_deliverable_id"] = expected.id
+			var shared store.SharedDirectoryDeliverable
+			err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", receipt, &shared)
+			delete(receipt, "prerequisite_deliverable_id")
+			if err != nil || shared.Base64 != base64.StdEncoding.EncodeToString([]byte(expected.body)) {
+				t.Fatalf("stage %s did not receive the exact accepted document: %+v, %v", stage.StageID, shared, err)
+			}
+		}
+		if stage.StageID != "draft" {
+			readDocument(drafted)
+		}
+		if stage.StageID == "revise" || stage.StageID == "validate" {
+			receipt["prerequisite_artifact_id"] = editorialReport
+			var editorial store.SharedReviewArtifact
+			if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", receipt, &editorial); err != nil || editorial.Text != finding {
+				t.Fatalf("stage %s lost immutable editorial findings: %+v, %v", stage.StageID, editorial, err)
+			}
+		}
+		if stage.StageID == "validate" {
+			delete(receipt, "prerequisite_artifact_id")
+			readDocument(revised)
+		}
+		body, reportText := draft, finding
+		if stage.StageID == "revise" {
+			body = revision
+		}
+		if stage.StageID == "validate" {
+			reportText = "Fixture validation. The revised example gives exact inputs and its expected sum."
+		}
+		digest := fmt.Sprintf("%x", sha256.Sum256([]byte(body)))
+		if isWriter {
+			if err := os.WriteFile(filepath.Join(workspace.Directory, store.DirectoryDeliverableName), []byte(body), 0600); err != nil {
+				t.Fatal(err)
+			}
+			reportText = "Fixture guide handoff.\ndeliverable-sha256: " + digest
+		}
+		claim, err := db.CompleteNativeHandoff(store.NativeHandoff{ProjectID: grant.ProjectID, Assignment: assignment, OutboxID: outbox,
+			QueueID: launch.Turn, Payload: "Disposable fixture handoff", Kind: store.IndependentReviewGate, Outcome: "PASS", ReviewText: reportText})
+		if err != nil {
+			t.Fatal(err)
+		}
+		evidence := claim["review_artifact_id"]
+		capture := map[string]any{"workspace_id": workspace.ID, "expected_version": workspace.Version, "sha256": digest}
+		const captureTool = "coordinator_capture_directory_deliverable"
+		var saved store.DirectoryDeliverable
+		if isWriter && callProductiveCoordinator(ctx, control, captureTool, capture, &saved) == nil {
+			t.Fatal("an active fresh writer's claim released capacity before exact quiescence")
+		}
+		stopCaptureFixtureTurn(t, ctx, grant, control, workspace, launch.Reservation.ID, session, launch.Turn, interrupt)
+		if isWriter {
+			call(captureTool, capture, &saved)
+			call(tool, args, &launch)
+			if saved.EvidenceID != evidence || saved.SHA256 != digest || launch.Settled != launch.Turn {
+				t.Fatalf("directory capture lost the exact handoff or turn settlement: %+v, %+v", saved, launch)
+			}
+			project, err := db.ProjectSnapshot(grant.ProjectID)
+			task, taskErr := db.StatusForProject(stage.TaskID, grant.ProjectID)
+			if err != nil || taskErr != nil || project.AssignmentCapacity["live_assignments"] != 0 || task["state"] != core.Verifying {
+				t.Fatalf("preservation did not release the slot while keeping the handoff: %+v, %+v, %v, %v",
+					project.AssignmentCapacity, task, err, taskErr)
+			}
+		}
+		report, err := db.CoordinatorNativeReviewArtifact(grant, stage.TaskID, evidence)
+		if err != nil {
+			t.Fatal(err)
+		}
+		approval := []string{"task", "approve-review", "--project-root", root, "--git", git, "--task", stage.TaskID, "--expected-version",
+			fmt.Sprint(report.Version), "--evidence", evidence, "--reviewer", attester.NativeSessionID, "--revision", base,
+			"--review-sha256", report.SHA256, "--submitted-artifact", "--explanation", "Independent fixture attestation", "--confirm"}
+		if isWriter || stage.StageID == "edit" {
+			if out, err := exec.CommandContext(ctx, harness, approval...).CombinedOutput(); err == nil ||
+				!strings.Contains(string(out), "workflow approval must share its required output") {
+				t.Fatalf("stage %s accepted without its required share: %s, %v", stage.StageID, out, err)
+			}
+		}
+		if isWriter {
+			approval = append(approval, "--share-deliverable-with-dependents")
+		} else if stage.StageID == "edit" {
+			approval = append(approval, "--share-with-dependents")
+			editorialReport = evidence
+		}
+		run(approval...)
+		if isWriter {
+			var retired WorkerStatus
+			call("coordinator_retire_completed_managed_writer", map[string]any{"reservation_id": launch.Reservation.ID, "cleanup_workspace": true}, &retired)
+			if retired.Execution != "OBSERVED_ARCHIVED" {
+				t.Fatalf("stage %s writer was not archived: %+v", stage.StageID, retired)
+			}
+			if _, err := os.Lstat(workspace.Directory); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("stage %s directory still exists: %v", stage.StageID, err)
+			}
+			if stage.StageID == "draft" {
+				drafted = document{workspace.ID, body}
+			} else {
+				revised = document{workspace.ID, body}
+			}
+		} else {
+			if snapshot, err := db.ProjectSnapshot(grant.ProjectID); err != nil || snapshot.AssignmentCapacity["live_assignments"] != 1 {
+				t.Fatalf("accepted editor released its slot without durable native disposition: %+v, %v", snapshot.AssignmentCapacity, err)
+			}
+			var inventory NativeAssignmentInventory
+			call("coordinator_native_assignments", map[string]string{}, &inventory)
+			if len(inventory.Assignments) != 1 || inventory.Assignments[0].ReservationID != launch.Reservation.ID ||
+				!inventory.Assignments[0].ArchiveRequired {
+				t.Fatalf("accepted editor's reserved slot is missing its archive obligation: %+v", inventory)
+			}
+			var retired WorkerStatus
+			call("coordinator_retire_reviewer", map[string]string{"reservation_id": launch.Reservation.ID}, &retired)
+			if retired.Execution != "OBSERVED_ARCHIVED" {
+				t.Fatalf("stage %s editor was not archived: %+v", stage.StageID, retired)
+			}
+			run("workspace", "retire", "--project-root", root, "--git", git, "--id", workspace.ID, "--confirm")
+		}
+		t.Logf("writing stage %s used thread %s turn %s handoff %s", stage.StageID, session, launch.Turn, evidence)
+	}
+	var retained struct{ Base64 string }
+	call("coordinator_read_directory_deliverable", map[string]string{"workspace_id": revised.id}, &retained)
+	if len(sessions) != 4 || retained.Base64 != base64.StdEncoding.EncodeToString([]byte(revision)) {
+		t.Fatalf("accepted guide was unavailable after directory removal: %+v", retained)
+	}
+	t.Logf("writing team %s completed four fresh turns and retained final guide from %s after cleanup", team.ID, revised.id)
+}

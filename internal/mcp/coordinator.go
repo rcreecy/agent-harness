@@ -313,7 +313,7 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": agentPublishSchema,
 		},
 		map[string]interface{}{
-			"name": "coordinator_team_publish_reference", "description": "Publish a project-local reference workflow. Use reference_version 1 for software-development and supply the approved artifact path and SHA-256. Technical-writing version 2 includes shared-file input guidance. Optionally pin agent versions by stage.",
+			"name": "coordinator_team_publish_reference", "description": "Publish a project-local reference workflow. Software-development version 1 requires an approved artifact path and SHA-256. Technical-writing version 3 requires profile pins for draft, edit, revise and validate, and requires shared file and report approvals.",
 			"inputSchema": referenceTeamSchema,
 		},
 		map[string]interface{}{
@@ -431,10 +431,10 @@ func (s *Server) coordinatorTools() []interface{} {
 				"request_id", "workspace_id", "task_id", "expected_version"),
 		})
 	}
-	if mission.MutationsAvailable && s.Coordinator.WorkspaceWriters && s.Coordinator.AllowWorkspaceCapture && s.LaunchFreshWriter != nil {
+	if mission.MutationsAvailable && s.Coordinator.FreshWriterDelegated() && s.LaunchFreshWriter != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_launch_fresh_writer",
-			"description": "Reserve and launch one READY committed-artifact task with a pinned implementation profile in its prepared Git worktree. Creates a fresh native thread and submits the first task directive. Repeat the exact request for readback only.",
+			"description": "Reserve and launch one READY task in its delegated Git worktree or artifact directory with a pinned implementation profile. Creates one fresh native thread and submits its first directive. Repeat the exact request for readback only.",
 			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "workspace_id": "string", "task_id": "string", "expected_version": "integer"},
 				"request_id", "workspace_id", "task_id", "expected_version"),
 		})
@@ -929,7 +929,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"capture_snapshot_delegated":           available && mission.State == core.MissionActive && s.PrepareCaptureSnapshot != nil,
 			"writable_worker_delegated":            available && mission.MutationsAvailable && grant.WritableCodexProfile != "" && grant.CodexExecutable != "" && s.ProvisionImplementation != nil,
 			"workspace_writer_delegated":           available && mission.MutationsAvailable && grant.WorkspaceWriters && s.ProvisionWorkspaceWriter != nil,
-			"fresh_writer_delegated":               available && mission.MutationsAvailable && grant.WorkspaceWriters && grant.AllowWorkspaceCapture && s.LaunchFreshWriter != nil,
+			"fresh_writer_delegated":               available && mission.MutationsAvailable && grant.FreshWriterDelegated() && s.LaunchFreshWriter != nil,
 			"workspace_preparation_delegated":      available && mission.State == core.MissionActive && grant.WorkspacePrepareRoot != "" && s.PrepareWorkspace != nil,
 			"scratch_workspace_delegated":          available && mission.State == core.MissionActive && grant.AllowScratchWorkspace && s.PrepareWorkspace != nil,
 			"worker_status_available":              available && grant.NativeSocket != "" && s.InspectWorker != nil,
@@ -1538,7 +1538,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, errors.New("workspace writer provisioning requires request, workspace, task and current task version")
 		}
 		if name == "coordinator_launch_fresh_writer" {
-			if !grant.WorkspaceWriters || !grant.AllowWorkspaceCapture || s.LaunchFreshWriter == nil {
+			if !grant.FreshWriterDelegated() || s.LaunchFreshWriter == nil {
 				return nil, errors.New("fresh writer launch is unavailable on this coordinator connection")
 			}
 			outcome, err := s.LaunchFreshWriter(args.RequestID, args.WorkspaceID, args.TaskID, args.Version)

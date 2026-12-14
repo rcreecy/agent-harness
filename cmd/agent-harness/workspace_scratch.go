@@ -15,6 +15,22 @@ import (
 	"agent-harness/internal/store"
 )
 
+func checkDirectoryWriterProvisioningSource(m activation.Manifest, grant store.CoordinatorGrant, w store.Workspace) error {
+	if filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot ||
+		checkCoordinatorWorktreePool(m, grant.WorkspacePrepareRoot, grant.WritableCodexProfile, grant.NativeSocket) != nil {
+		return errors.New("directory writer requires the current approved workspace pool")
+	}
+	root, err := os.OpenRoot(grant.WorkspacePrepareRoot)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if state, err := inspectScratchDirectory(w, root); err != nil || state != "ELIGIBLE" {
+		return errors.New("directory writer provisioning requires its empty owned directory")
+	}
+	return nil
+}
+
 func inspectScratchDirectory(w store.Workspace, root *os.Root) (string, error) {
 	if _, err := root.Lstat(w.ID); errors.Is(err, os.ErrNotExist) {
 		return "ABSENT_CONFIRMED", nil

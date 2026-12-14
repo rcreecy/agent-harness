@@ -62,11 +62,14 @@ func captureDirectoryDeliverable(db *store.Store, binding activation.Coordinator
 				if err != nil {
 					return err
 				}
-				readback, err := nativecontrol.InspectQuiescentManagedWorker(context.Background(), grant.NativeSocket, w.Directory, grant.WritableCodexProfile, worker)
+				readback, err := nativecontrol.InspectQuiescentManagedWorker(context.Background(), grant.NativeSocket, w.Directory, grant.WritableCodexProfile, worker.SessionID)
 				if err != nil || readback.State != nativecontrol.Observed {
 					return fmt.Errorf("artifact capture requires a confirmed quiescent native writer (%s)", readback.Reason)
 				}
-				result, err = db.PreserveDirectoryDeliverable(grant, w, digest, body)
+				if worker.TurnID != "" && (readback.Turn == nil || readback.Turn.ID != worker.TurnID || readback.Goal != nil) {
+					return errors.New("artifact capture requires the exact terminal fresh turn without a Goal")
+				}
+				result, err = db.PreserveDirectoryDeliverable(grant, w, digest, body, worker)
 				return err
 			})
 		})

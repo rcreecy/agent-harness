@@ -102,8 +102,9 @@ func readFreshRecoveryTarget(tx *sql.Tx, grant CoordinatorGrant, reservationID s
 	}
 	switch target.Role {
 	case core.RoleImplementation:
-		if !grant.WorkspaceWriters || target.Profile != grant.WritableCodexProfile || target.Workspace.Strategy != "GIT_WORKTREE" {
-			return target, errors.New("fresh writer recovery requires the original managed worktree runtime")
+		directory := target.Workspace.Strategy == "ARTIFACT_DIRECTORY" && directoryWorkspaceInGrant(grant, target.Workspace)
+		if !grant.WorkspaceWriters || target.Profile != grant.WritableCodexProfile || (target.Workspace.Strategy != "GIT_WORKTREE" && !directory) {
+			return target, errors.New("fresh writer recovery requires the original managed workspace runtime")
 		}
 	case core.RoleReviewer:
 		if grant.SnapshotReviewerProfile == "" || target.Profile != grant.SnapshotReviewerProfile || target.Workspace.Strategy != "READ_ONLY_SNAPSHOT" {

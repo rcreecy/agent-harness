@@ -41,6 +41,8 @@ type TeamStage struct {
 	Artifact         *TeamStageArtifact  `json:"artifact,omitempty"`
 	AgentDefinition  *AgentDefinitionRef `json:"agent_definition,omitempty"`
 	MaxReviewRepairs int                 `json:"max_review_repairs,omitempty"`
+	FreshWorkspace   string              `json:"fresh_workspace,omitempty"`
+	RequiredShare    string              `json:"required_share,omitempty"`
 }
 
 type TeamStageArtifact struct {
@@ -54,6 +56,26 @@ func validTeamArtifactAdmissionGrant(grant CoordinatorGrant) bool {
 }
 
 func (stage TeamStage) validateGate() error {
+	switch stage.FreshWorkspace {
+	case "":
+	case "ARTIFACT_DIRECTORY":
+		if stage.Role != core.RoleImplementation || stage.RequiredShare != "DELIVERABLE" {
+			return errors.New("a fresh artifact directory stage requires a writer and a shared deliverable")
+		}
+	case "READ_ONLY_SNAPSHOT":
+		if stage.Role != core.RoleReviewer {
+			return errors.New("a fresh snapshot stage requires a reviewer")
+		}
+	default:
+		return errors.New("unsupported fresh workflow workspace")
+	}
+	if stage.FreshWorkspace != "" && (stage.AgentDefinition == nil || stage.Gate != IndependentReviewGate || stage.MaxReviewRepairs != 0) {
+		return errors.New("a fresh writing stage requires a pinned profile and independent review")
+	}
+	if stage.RequiredShare != "" && !((stage.RequiredShare == "DELIVERABLE" && stage.FreshWorkspace == "ARTIFACT_DIRECTORY") ||
+		(stage.RequiredShare == "REVIEW_REPORT" && stage.FreshWorkspace == "READ_ONLY_SNAPSHOT")) {
+		return errors.New("workflow share requirement does not match the fresh workspace")
+	}
 	if stage.MaxReviewRepairs != 0 && (stage.MaxReviewRepairs != 1 || stage.Role != core.RoleReviewer || stage.Gate != IndependentReviewGate) {
 		return errors.New("one review repair may be enabled for an INDEPENDENT_REVIEW reviewer stage")
 	}

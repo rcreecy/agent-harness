@@ -13,8 +13,8 @@ import (
 func LaunchFreshWriter(binding CoordinatorBinding, grant store.CoordinatorGrant, request, workspaceID, taskID string, version int,
 	check func(Manifest, store.Workspace) error,
 ) (map[string]any, error) {
-	if !grant.WorkspaceWriters || !grant.AllowWorkspaceCapture {
-		return nil, errors.New("fresh writer requires managed workspace and capture delegation")
+	if !grant.FreshWriterDelegated() || check == nil {
+		return nil, errors.New("fresh writer requires managed artifact delegation and workspace verification")
 	}
 	return launchFreshExecution(binding, grant, request, workspaceID, taskID, version, check, false)
 }
@@ -82,6 +82,21 @@ func launchFreshExecutionLocked(db *store.Store, m Manifest, grant store.Coordin
 	if err != nil {
 		return nil, err
 	}
+	if workspace.Strategy == "ARTIFACT_DIRECTORY" {
+		var result map[string]any
+		err := nativecontrol.WithDirectoryIdentity(workspace.Directory, workspace.AdminID, func() error {
+			var err error
+			result, err = submitFreshExecution(db, m, grant, request, workspace, taskID, version, check, review)
+			return err
+		})
+		return result, err
+	}
+	return submitFreshExecution(db, m, grant, request, workspace, taskID, version, check, review)
+}
+
+func submitFreshExecution(db *store.Store, m Manifest, grant store.CoordinatorGrant, request string, workspace store.Workspace, taskID string, version int,
+	check func(Manifest, store.Workspace) error, review bool,
+) (map[string]any, error) {
 	profile, reserve, prepare := grant.WritableCodexProfile, db.ReserveFreshWriter, nativecontrol.PrepareFreshWriter
 	if review {
 		profile, reserve, prepare = grant.SnapshotReviewerProfile, db.ReserveFreshSnapshotReviewer, nativecontrol.PrepareFreshSnapshotReviewer
@@ -89,8 +104,9 @@ func launchFreshExecutionLocked(db *store.Store, m Manifest, grant store.Coordin
 			return nil, err
 		}
 	} else {
-		if workspace.Strategy != "GIT_WORKTREE" {
-			return nil, errors.New("fresh writer requires a prepared Git worktree")
+		if (workspace.Strategy != "GIT_WORKTREE" || !grant.AllowWorkspaceCapture) &&
+			(workspace.Strategy != "ARTIFACT_DIRECTORY" || !grant.AllowArtifactWorkspace) {
+			return nil, errors.New("fresh writer requires a delegated Git worktree or artifact directory")
 		}
 		if err := ValidateManagedWriterWorkspace(m, workspace, profile); err != nil {
 			return nil, err
@@ -99,7 +115,7 @@ func launchFreshExecutionLocked(db *store.Store, m Manifest, grant store.Coordin
 	if err := check(m, workspace); err != nil {
 		return nil, err
 	}
-	reservation, err := reserve(grant, request, workspaceID, taskID, version)
+	reservation, err := reserve(grant, request, workspace.ID, taskID, version)
 	if err != nil {
 		return nil, err
 	}

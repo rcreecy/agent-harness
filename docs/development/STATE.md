@@ -28,7 +28,7 @@ Protected closeout now records corrected capture acceptance, finding disposition
 
 R4 TM-05 has fixture evidence for promoting the exact combined revision of a previously reviewed repair and a pending peer. The coordinator retained the repair's evidence and accepted the peer on the combined revision. It refused target drift, rolled back on a mismatched closeout and reserved continuation on the newly accepted peer. The eligible dependent became ready. Productive evidence and connected concurrent development remain open. [Mixed integration evidence](CONTROL-PLANE-ACCEPTANCE.md#mixed-integration-after-repair-closeout)
 
-R4 TM-04 remains open. The technical-writing reference pins draft, edit and revise stages to independent-review handoffs. Fresh implementation currently requires a Git worktree and a committed-artifact gate. Existing artifact-directory custody and shared prerequisite readback are available to the legacy writing path. The next fresh writing slice needs to connect those existing gates to a reserved one-task native turn.
+R4 TM-04 has fixture evidence for technical-writing reference version 3. Fresh artifact-directory writers and read-only editors launched draft, edit, revise and final validation at capacity one. Protected approvals enforced exact shared files and findings. The accepted guide survived physical cleanup. Signed-in model output, source-based editorial judgment and connected Desktop approvals remain open. [Writing evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-technical-writing-workflow)
 
 ## Historical current state
 

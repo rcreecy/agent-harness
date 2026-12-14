@@ -539,13 +539,16 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			}
 		}
 		if grant.CodexExecutable != "" && grant.WorkspaceWriters {
-			if grant.AllowWorkspaceCapture && grant.NativeSocket != "" {
+			if grant.FreshWriterDelegated() {
 				server.LaunchFreshWriter = func(request, workspaceID, taskID string, version int) (map[string]any, error) {
 					if !workspaceIDPattern.MatchString(workspaceID) {
 						return nil, errors.New("fresh writer requires an exact workspace UUID")
 					}
 					return activation.LaunchFreshWriter(binding, grant, request, workspaceID, taskID, version,
 						func(m activation.Manifest, w store.Workspace) error {
+							if w.Strategy == "ARTIFACT_DIRECTORY" {
+								return checkDirectoryWriterProvisioningSource(m, grant, w)
+							}
 							if err := checkWorktreeProvisioningSource(m, grant.ArtifactGitExecutable, w); err != nil {
 								return err
 							}
@@ -580,19 +583,7 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 					result, provisionErr = activation.ProvisionDelegatedWorkspaceWriter(current, grant, request, workspaceID, taskID, version,
 						func(w store.Workspace) error {
 							if store.IsDirectoryWorkspace(w.Strategy) {
-								if filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot ||
-									checkCoordinatorWorktreePool(current.Manifest, grant.WorkspacePrepareRoot, grant.WritableCodexProfile, grant.NativeSocket) != nil {
-									return errors.New("scratch writer requires the current approved workspace pool")
-								}
-								root, err := os.OpenRoot(filepath.Dir(w.Directory))
-								if err != nil {
-									return err
-								}
-								defer root.Close()
-								if state, err := inspectScratchDirectory(w, root); err != nil || state != "ELIGIBLE" {
-									return errors.New("scratch writer provisioning requires its empty owned directory")
-								}
-								return nil
+								return checkDirectoryWriterProvisioningSource(current.Manifest, grant, w)
 							}
 							return checkWorktreeProvisioningSource(current.Manifest, grant.ArtifactGitExecutable, w)
 						})

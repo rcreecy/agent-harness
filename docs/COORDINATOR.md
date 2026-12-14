@@ -1,6 +1,6 @@
 # Coordinator chat quickstart
 
-The Director sets mission outcomes, standards, priorities and budgets. Use the task-first writer for a READY worktree task with a pinned implementation profile when the connection advertises it. The session-oriented commands below document compatibility and recovery. See the [current roadmap](ROADMAP.md#profile-driven-delivery) for fresh reviewer and workflow gates.
+The Director sets mission outcomes, standards, priorities and budgets. Use the task-first writer for a READY worktree or artifact-directory task with a pinned implementation profile when the connection advertises it. The session-oriented commands below document compatibility and recovery. See the [current roadmap](ROADMAP.md#profile-driven-delivery) for fresh reviewer and workflow gates.
 
 ## Start a fresh implementation task
 
@@ -238,6 +238,20 @@ role and pin it to `edit` in the writing reference. Use
 `coordinator_agent_definitions` to discover current versions and
 `coordinator_agent_definition` to recover an exact revision. A later publication
 affects a team only when a new team definition pins it and is instantiated.
+
+For fresh writing, publish `technical-writing` reference version 3. Pin the
+writer profiles to `draft` and `revise` and the reviewer profiles to `edit`
+and `validate`. Use delegated artifact directories for the writers and
+pinned read-only snapshots for the editors. Capture the sole `deliverable`
+after each writer's terminal handoff, then approve and share the file with
+dependents. Approve the editorial report with explicit text sharing.
+The reviser reads the accepted draft and report through worker MCP, and the
+final editor reads those inputs and the revised file. Archive an accepted
+fresh editor to release its slot once native quiescence is observed. Review
+approval alone leaves the slot occupied. Use `coordinator_native_assignments`
+to recover the reservation with `archive_required`. The revised guide remains accessible
+through its recorded artifact directory ID after cleanup.
+
 Agent guidance runs within the worker's existing role, scope and permissions.
 Use `capabilities` to describe when to select the profile and `outputs` to
 describe its deliverables and reporting expectations. For example, an

@@ -162,6 +162,13 @@ func assignmentCapacityExcept(tx *sql.Tx, projectID, reservation string) (active
 				UNION ALL SELECT reservation_id FROM workspace_native_reviewers WHERE assignment_id=a.id))
 		UNION ALL
 		SELECT p.project_id FROM fresh_writer_contexts f
+		JOIN workspace_native_reviewers sr ON sr.reservation_id=f.reservation_id
+		JOIN native_worker_provisions p ON p.id=f.reservation_id AND p.state='OBSERVED'
+		JOIN assignments a ON a.id=sr.assignment_id AND a.generation=f.generation
+		JOIN tasks t ON t.id=a.task_id AND t.generation=a.generation
+		WHERE `+freshAcceptedReviewerNeedsArchive+`
+		UNION ALL
+		SELECT p.project_id FROM fresh_writer_contexts f
 		JOIN native_worker_provisions p ON p.id=f.reservation_id
 		WHERE p.id<>? AND f.outbox_id IS NULL AND p.state<>'FAILED_DEFINITE'
 		AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.reservation_id=p.id AND r.archived=1)
@@ -171,6 +178,9 @@ func assignmentCapacityExcept(tx *sql.Tx, projectID, reservation string) (active
 	}
 	return active, min(policy.Limit, max(0, instanceConcurrencyLimit-(total-active))), nil
 }
+
+const freshAcceptedReviewerNeedsArchive = `a.state='RELEASED' AND t.state='ACCEPTED' AND sr.archived=0
+	AND f.started_turn_id IS NOT NULL AND f.settled_turn_id IS NULL`
 
 func requireAssignmentCapacity(tx *sql.Tx, projectID, sessionID string) error {
 	return requireAssignmentCapacityExcept(tx, projectID, sessionID, "")

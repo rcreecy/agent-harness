@@ -42,8 +42,18 @@ func RecoverFreshExecution(binding CoordinatorBinding, grant store.CoordinatorGr
 		if err != nil {
 			return err
 		}
-		turn, err := nativecontrol.InspectFreshSubmission(context.Background(), grant.NativeSocket, target.Workspace.Directory,
-			target.Profile, target.Assignment.SessionID, target.OutboxID, target.Digest)
+		var turn nativecontrol.TurnState
+		observe := func() error {
+			var err error
+			turn, err = nativecontrol.InspectFreshSubmission(context.Background(), grant.NativeSocket, target.Workspace.Directory,
+				target.Profile, target.Assignment.SessionID, target.OutboxID, target.Digest)
+			return err
+		}
+		if target.Workspace.Strategy == "ARTIFACT_DIRECTORY" {
+			err = nativecontrol.WithDirectoryIdentity(target.Workspace.Directory, target.Workspace.AdminID, observe)
+		} else {
+			err = observe()
+		}
 		if err != nil {
 			result["recovery"], result["reason"] = "UNCONFIRMED", err.Error()
 			return nil

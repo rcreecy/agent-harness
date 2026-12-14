@@ -43,7 +43,8 @@ const noRequiredFreshRuntime = `NOT EXISTS(
 	JOIN agent_definitions a ON a.project_id=i.project_id
 		AND a.name=json_extract(stage.value,'$.agent_definition.name')
 		AND a.version=json_extract(stage.value,'$.agent_definition.version')
-	WHERE st.task_id=t.id AND i.project_id=m.project_id AND i.mission_id=m.id AND a.runtime_requirements<>'{}'
+	WHERE st.task_id=t.id AND i.project_id=m.project_id AND i.mission_id=m.id
+	AND (a.runtime_requirements<>'{}' OR json_extract(stage.value,'$.fresh_workspace') IN ('ARTIFACT_DIRECTORY','READ_ONLY_SNAPSHOT'))
 )`
 
 func (input AgentDefinitionInput) validate() error {
@@ -72,7 +73,7 @@ func (input AgentDefinitionInput) validate() error {
 func (input AgentDefinitionInput) validateExecutionGate(gate string) error {
 	if input.Runtime == (core.ProfileRuntime{}) ||
 		(input.Role == core.RoleReviewer && gate == IndependentReviewGate) ||
-		(input.Role == core.RoleImplementation && gate == CommittedArtifactGate) {
+		(input.Role == core.RoleImplementation && (gate == CommittedArtifactGate || gate == IndependentReviewGate)) {
 		return nil
 	}
 	return errors.New("agent runtime requirements need a supported fresh execution gate")
@@ -220,7 +221,7 @@ func stageAgentRequiresFreshRuntime(tx *sql.Tx, projectID string, stage TeamStag
 	if definition.Role != stage.Role {
 		return false, errors.New("agent definition is incompatible with the workflow stage role")
 	}
-	requiresFresh := definition.Runtime != (core.ProfileRuntime{})
+	requiresFresh := stage.FreshWorkspace != "" || definition.Runtime != (core.ProfileRuntime{})
 	if requiresFresh && stage.MaxReviewRepairs != 0 {
 		return false, errors.New("agent runtime requirements are unavailable with snapshot review repair")
 	}

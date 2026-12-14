@@ -246,11 +246,27 @@ func TestRuntimeProfilePinsDoNotMaskLegacyReviewWork(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	input.Runtime = core.ProfileRuntime{}
+	unconstrained, err := f.db.CoordinatorPublishAgentDefinition(f.grant, "reviewer", profile.Version, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stages[0].AgentDefinition, stages[0].FreshWorkspace = &unconstrained.AgentDefinitionRef, "READ_ONLY_SNAPSHOT"
+	fresh, err := f.db.CoordinatorPublishTeamDefinition(f.grant, "snapshot-reviews", 0, stages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshotTeam, err := f.db.CoordinatorInstantiateTeam(f.grant, "snapshot-team-review", TeamInstanceInput{
+		Name: "snapshot-review", DefinitionName: fresh.Name, DefinitionVersion: fresh.Version, Objective: "Review the exact snapshot",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 	f.grant.CodexExecutable = executable
 	f.grant = issueNativeWorkerFixture(t, f.db, f.grant)
 	f.provision(t, "reviewer", reviewer, core.RoleReviewer)
 	peer := f.admitReview(t, "legacy-peer")
-	for _, task := range []string{direct.ID, team.Stages[0].TaskID} {
+	for _, task := range []string{direct.ID, team.Stages[0].TaskID, snapshotTeam.Stages[0].TaskID} {
 		var nativeRequired bool
 		if err := f.db.db.QueryRow(`SELECT native_required FROM tasks WHERE id=?`, task).Scan(&nativeRequired); err != nil || !nativeRequired {
 			t.Fatalf("planning-only admission did not preserve the task's future native route: %t, %v", nativeRequired, err)
@@ -259,7 +275,7 @@ func TestRuntimeProfilePinsDoNotMaskLegacyReviewWork(t *testing.T) {
 			t.Fatal(err)
 		}
 		if _, _, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(f.grant, task, reviewer, 2, "legacy-"+task); err == nil ||
-			!strings.Contains(err.Error(), "task profile requires a fresh execution") {
+			!strings.Contains(err.Error(), "requires a fresh execution") && !strings.Contains(err.Error(), "requires its pinned fresh workspace") {
 			t.Fatalf("legacy claim did not reject constrained task %s: %v", task, err)
 		}
 	}

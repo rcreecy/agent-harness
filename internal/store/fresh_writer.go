@@ -23,10 +23,14 @@ func (s *Store) ReplayFreshWriter(grant CoordinatorGrant, request, workspace, ta
 	return s.replayWorkspaceWriter(grant, request, workspace, task, version, true)
 }
 
+func (g CoordinatorGrant) FreshWriterDelegated() bool {
+	return validWorkspaceWriterGrant(g) && (g.AllowWorkspaceCapture || g.AllowArtifactWorkspace)
+}
+
 func (s *Store) ReserveFreshWriter(grant CoordinatorGrant, request, workspace, task string, version int) (NativeWorkerReservation, error) {
-	if !validWorkspaceWriterGrant(grant) || !grant.AllowWorkspaceCapture || version < 1 ||
+	if !grant.FreshWriterDelegated() || version < 1 ||
 		validateCoordinatorIdentifier("workspace", workspace) != nil || validateCoordinatorIdentifier("task", task) != nil {
-		return NativeWorkerReservation{}, errors.New("fresh writer requires managed workspace and capture delegation, task and version")
+		return NativeWorkerReservation{}, errors.New("fresh writer requires managed artifact delegation, task and version")
 	}
 	return s.reserveNativeWorker(grant, request, core.RoleImplementation, workspace, task, version, true)
 }
@@ -80,10 +84,43 @@ func reserveFreshExecutionContext(tx *sql.Tx, grant CoordinatorGrant, reservatio
 	if context.AgentDefinition == nil || context.AgentDefinition.Role != role || context.PrereqsTruncated {
 		return errors.New("fresh execution requires a compatible pinned profile and bounded prerequisites")
 	}
+	stage, _, err := readTaskTeamStage(tx, task)
+	if err != nil {
+		return err
+	}
+	if stage != nil && stage.FreshWorkspace != "" {
+		if stage.FreshWorkspace != strategy {
+			return errors.New("fresh execution workspace does not match the pinned workflow stage")
+		}
+		for _, input := range context.Prerequisites {
+			producer, _, err := readTaskTeamStage(tx, input.TaskID)
+			if err != nil {
+				return err
+			}
+			if producer == nil {
+				continue
+			}
+			if (producer.RequiredShare == "DELIVERABLE" && input.Deliverable == nil) ||
+				(producer.RequiredShare == "REVIEW_REPORT" && (input.Review == nil || !input.Review.Shared)) {
+				return errors.New("workflow prerequisite lacks its required shared output")
+			}
+		}
+	}
 	switch role {
 	case core.RoleImplementation:
-		if strategy != "GIT_WORKTREE" || context.RequiredGate != CommittedArtifactGate || context.Artifact == nil {
-			return errors.New("fresh writer requires an eligible Git worktree and committed artifact policy")
+		switch strategy {
+		case "GIT_WORKTREE":
+			if !grant.AllowWorkspaceCapture || context.RequiredGate != CommittedArtifactGate || context.Artifact == nil {
+				return errors.New("fresh Git writer requires capture delegation and a committed artifact policy")
+			}
+		case "ARTIFACT_DIRECTORY":
+			if !directoryWorkspaceInGrant(grant, Workspace{Strategy: strategy, Directory: execution.Workspace}) ||
+				context.RequiredGate != IndependentReviewGate || execution.BaseRevision != "" {
+				return errors.New("fresh directory writer requires the delegated artifact pool and independent review gate")
+			}
+			context.DeliverablePath = DirectoryDeliverableName
+		default:
+			return errors.New("fresh writer requires an eligible worktree or artifact directory")
 		}
 		if context.CaptureRepair != nil {
 			source, _, err := captureRepairSource(tx, grant, *context.CaptureRepair)
@@ -179,6 +216,13 @@ func requireLegacyRuntimeProfile(tx *sql.Tx, taskID string) error {
 	}
 	if repair {
 		return errors.New("capture repair requires a fresh execution")
+	}
+	stage, _, err := readTaskTeamStage(tx, taskID)
+	if err != nil {
+		return err
+	}
+	if stage != nil && stage.FreshWorkspace != "" {
+		return errors.New("workflow stage requires its pinned fresh workspace")
 	}
 	profile, err := readTaskAgentDefinition(tx, taskID)
 	if err != nil {
