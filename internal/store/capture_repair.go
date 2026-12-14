@@ -113,6 +113,9 @@ func (s *Store) AuthorizeCaptureRepairWithLockHeld(grant CoordinatorGrant, input
 	if err := requireCoordinatorDispatch(tx, grant, capture.TaskID); err != nil {
 		return result, err
 	}
+	if _, err := settledCaptureWriter(tx, grant, capture); err != nil {
+		return result, err
+	}
 	var spent bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM capture_repairs WHERE source_workspace_id=? OR task_id=?)`,
 		workspace.ID, source.TaskID).Scan(&spent); err != nil || spent {

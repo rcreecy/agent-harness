@@ -46,6 +46,17 @@ func missionCompletionBlockers(tx *sql.Tx, projectID, missionID string) (map[str
 		return nil, err
 	}
 	blockers := map[string]int{"unresolved_directives": directives, "blocking_findings": findings, "unresolved_worker_provisions": provisions}
+	var unconfirmedSupersession int
+	if err := tx.QueryRow(`SELECT count(*) FROM tasks t JOIN missions m ON m.id=t.mission_id
+		WHERE m.project_id=? AND m.id=? AND t.state='SUPERSEDED' AND NOT EXISTS(
+			SELECT 1 FROM capture_repair_closeouts c JOIN tasks repair ON repair.id=c.task_id AND repair.mission_id=t.mission_id
+			WHERE (c.source_task_id=t.id OR c.review_task_id=t.id) AND repair.state='ACCEPTED')`, projectID, missionID).
+		Scan(&unconfirmedSupersession); err != nil {
+		return nil, err
+	}
+	if unconfirmedSupersession != 0 {
+		blockers["unconfirmed_supersessions"] = unconfirmedSupersession
+	}
 	goal, err := unresolvedNativeGoalEffect(tx, projectID, missionID, "")
 	if err != nil {
 		return nil, err

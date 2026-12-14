@@ -345,7 +345,8 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 		if !found || current != c {
 			return IntegrationCandidate{}, errors.New("integration candidate changed before promotion")
 		}
-		for _, workspace := range []string{current.LeftWorkspace, current.RightWorkspace} {
+		for _, input := range [][2]string{{current.LeftWorkspace, current.LeftRevision}, {current.RightWorkspace, current.RightRevision}} {
+			workspace := input[0]
 			if workspace == "" {
 				continue
 			}
@@ -366,6 +367,22 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 				}
 			}
 			if found {
+				repair, err := readCaptureRepairContext(tx, capture.TaskID)
+				if err != nil {
+					return IntegrationCandidate{}, err
+				}
+				if repair != nil {
+					var closed bool
+					if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM capture_repair_closeouts z JOIN tasks t ON t.id=z.task_id
+						JOIN committed_artifact_verifications v ON v.task_id=z.task_id
+						WHERE z.task_id=? AND t.state='ACCEPTED' AND v.revision=?)`,
+						capture.TaskID, capture.Revision).Scan(&closed); err != nil {
+						return IntegrationCandidate{}, err
+					}
+					if !closed || input[1] != capture.Revision {
+						return IntegrationCandidate{}, errors.New("repair promotion requires protected closeout of its exact reviewed capture")
+					}
+				}
 				target := CommittedArtifactVerificationTarget{ProjectID: c.ProjectID, MissionID: c.MissionID, TaskID: capture.TaskID,
 					Assignment: core.Assignment{ID: capture.AssignmentID, Generation: capture.Generation}}
 				if err := requireCapturedArtifactReview(tx, target); err != nil {

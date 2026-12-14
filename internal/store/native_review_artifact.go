@@ -258,7 +258,10 @@ func readNativeReviewArtifactForDecision(tx *sql.Tx, project, mission, task, evi
 		WHERE m.project_id=? AND (?='' OR m.id=?) AND t.id=? AND e.id=? AND t.required_gate='INDEPENDENT_REVIEW'
 		AND e.kind=t.required_gate AND e.assurance='CLAIM' AND e.source='WORKER'
 		AND ((e.outcome='PASS' AND ((t.state='VERIFYING' AND a.state='HANDOFF') OR (t.state='ACCEPTED' AND a.state='RELEASED')))
-			OR (? AND e.outcome='FAIL' AND t.state='VERIFYING' AND a.state='HANDOFF'))`,
+			OR (? AND e.outcome='FAIL' AND ((t.state='VERIFYING' AND a.state='HANDOFF')
+				OR (t.state='SUPERSEDED' AND a.state='RELEASED' AND EXISTS(
+					SELECT 1 FROM events p WHERE p.kind='TASK_SUPERSEDED' AND p.task_id=t.id
+						AND p.assignment_id=a.id AND p.generation=a.generation)))))`,
 		project, mission, mission, task, evidence, includeFailed).Scan(&artifact.Version, &artifact.SHA256, &artifact.Text, &taskState,
 		&artifact.WorkerSessionID, &artifact.AssignmentID, &artifact.Generation, &artifact.ClaimOutcome, &attestedRevision)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -272,6 +275,9 @@ func readNativeReviewArtifactForDecision(tx *sql.Tx, project, mission, task, evi
 	}
 	if artifact.ClaimOutcome == "FAIL" {
 		artifact.DecisionState = "FAILED_REVIEW_CLAIM"
+		if taskState == "SUPERSEDED" {
+			artifact.DecisionState = "SUPERSEDED_REVIEW_CLAIM"
+		}
 		return artifact, nil
 	}
 	artifact.DecisionState = "AWAITING_OPERATOR_ATTESTATION"

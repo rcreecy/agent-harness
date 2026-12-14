@@ -916,6 +916,11 @@ CREATE TABLE IF NOT EXISTS capture_repairs (
   task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
   finding_id TEXT NOT NULL UNIQUE REFERENCES findings(id),
   request TEXT NOT NULL, context TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS capture_repair_closeouts (
+  task_id TEXT PRIMARY KEY REFERENCES capture_repairs(task_id),
+  source_task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+  review_task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+  request TEXT NOT NULL, response TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS workspace_native_reviewers (
   reservation_id TEXT PRIMARY KEY REFERENCES native_worker_provisions(id),
   workspace_id TEXT NOT NULL REFERENCES workspaces(id), task_id TEXT NOT NULL REFERENCES tasks(id),
@@ -1251,7 +1256,7 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 		result["action"], result["reason"] = "WAIT", errMissionPaused.Error()
 	}
 	if missionState == core.MissionActive || missionState == core.MissionBlocked {
-		var ready, heldReady, heldTeamReady, heldAnyReady, accepted, active, blocked, pending, unknown, total int
+		var ready, heldReady, heldTeamReady, heldAnyReady, accepted, superseded, active, blocked, pending, unknown, total int
 		rows, err := tx.Query(`SELECT t.state,count(*),
 			sum(CASE WHEN t.state='READY' AND NOT (`+noWorkstreamHold+`) THEN 1 ELSE 0 END),
 			sum(CASE WHEN t.state='READY' AND NOT (`+noTeamHold+`) THEN 1 ELSE 0 END),
@@ -1276,6 +1281,8 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 				heldAnyReady += heldAnyCount
 			case core.Accepted:
 				accepted += count
+			case core.Superseded:
+				superseded += count
 			case core.Assigned, core.Running, core.Verifying:
 				active += count
 			case core.Blocked:
@@ -1294,7 +1301,7 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 			return nil, err
 		}
 		result["task_counts"] = map[string]int{"total": total, "ready": ready, "ready_on_workstream_hold": heldReady,
-			"ready_on_team_hold": heldTeamReady, "accepted": accepted, "active": active, "blocked": blocked, "pending": pending, "unknown": unknown}
+			"ready_on_team_hold": heldTeamReady, "accepted": accepted, "superseded": superseded, "active": active, "blocked": blocked, "pending": pending, "unknown": unknown}
 		var occupied, capacity int
 		if ready > 0 {
 			occupied, capacity, err = assignmentCapacity(tx, projectID)
@@ -1410,6 +1417,9 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 			}
 			result["action"] = "COMPLETE"
 			result["reason"] = "all mission tasks are accepted"
+			if superseded > 0 {
+				result["reason"] = "all mission tasks are accepted or superseded by an accepted repair"
+			}
 			if _, err := tx.Exec(`UPDATE missions SET status='COMPLETED',version=version+1 WHERE id=? AND status=?`, missionID, missionState); err != nil {
 				return nil, err
 			}
@@ -2412,8 +2422,13 @@ func (s *Store) DispositionFinding(id, projectID string, expectedVersion int, cu
 		return nil, errors.New("invalid finding disposition")
 	}
 	var sourceRevision, taskID string
-	if err := s.db.QueryRow(`SELECT source_revision,task_id FROM findings WHERE id=? AND project_id=? AND status='OPEN' AND version=?`, id, projectID, expectedVersion).Scan(&sourceRevision, &taskID); err != nil {
+	var captureRepair bool
+	if err := s.db.QueryRow(`SELECT source_revision,task_id,EXISTS(SELECT 1 FROM capture_repairs WHERE finding_id=findings.id)
+		FROM findings WHERE id=? AND project_id=? AND status='OPEN' AND version=?`, id, projectID, expectedVersion).Scan(&sourceRevision, &taskID, &captureRepair); err != nil {
 		return nil, errors.New("stale or unknown finding")
+	}
+	if captureRepair {
+		return nil, errors.New("a capture repair finding requires protected repair closeout")
 	}
 	if !validFindingEvidence(sourceRevision, currentRevision, evidence) {
 		return nil, errors.New("evidence must include current revision, applicability revision, reference and assurance")
@@ -3398,6 +3413,15 @@ func (s *Store) taskStatus(taskID, configuredProject string) (map[string]any, er
 			return nil, err
 		}
 		result["acceptance"] = readback
+	}
+	if state == core.Superseded {
+		var repairTask string
+		if err := tx.QueryRow(`SELECT c.task_id FROM capture_repair_closeouts c JOIN tasks repair ON repair.id=c.task_id
+			WHERE (c.source_task_id=? OR c.review_task_id=?) AND repair.mission_id=? AND repair.state='ACCEPTED'`,
+			taskID, taskID, missionID).Scan(&repairTask); err != nil {
+			return nil, errors.New("superseded task has no accepted repair disposition")
+		}
+		result["superseded_by_task_id"] = repairTask
 	}
 	if observation, err := latestProjectObservation(tx, projectID); err == nil {
 		result["hook_observation"] = observation

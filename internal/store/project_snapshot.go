@@ -327,7 +327,7 @@ func readSnapshotPage[T any](ctx context.Context, tx *sql.Tx, query string, scan
 func projectSnapshotTaskStates(ctx context.Context, tx *sql.Tx, projectID string) (map[string]int, bool, error) {
 	rows, err := tx.QueryContext(ctx, `
 		SELECT CASE WHEN t.state IN ('PENDING','READY','ASSIGNED','RUNNING','VERIFYING','ACCEPTED','BLOCKED',
-			'WAITING','ESCALATED','CANCELLED') THEN t.state ELSE 'UNKNOWN' END AS bounded_state, count(*)
+			'WAITING','ESCALATED','CANCELLED','SUPERSEDED') THEN t.state ELSE 'UNKNOWN' END AS bounded_state, count(*)
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
 		WHERE m.project_id=? GROUP BY bounded_state`, projectID)
 	if err != nil {

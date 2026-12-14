@@ -125,6 +125,8 @@ func main() {
 			run = runReviewRepair
 		case "authorize-capture-repair":
 			run = runAuthorizeCaptureRepair
+		case "close-capture-repair":
+			run = runCloseCaptureRepair
 		case "admit-artifact":
 			run = runCommittedArtifactAdmission
 		case "verify-artifact":
@@ -303,7 +305,7 @@ func runOutbox(s *store.Store) {
 
 func runTask(s *store.Store) {
 	if len(os.Args) < 3 || (os.Args[2] != "admit" && os.Args[2] != "recover" && os.Args[2] != "writer-status" && os.Args[2] != "block" && os.Args[2] != "unblock" && os.Args[2] != "prioritize") {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness task admit|admit-artifact|verify-artifact|approve-review|repair-review|authorize-capture-repair|recover|archive-interrupted-writer|repair-native|writer-status|block|unblock|prioritize ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness task admit|admit-artifact|verify-artifact|approve-review|repair-review|authorize-capture-repair|close-capture-repair|recover|archive-interrupted-writer|repair-native|writer-status|block|unblock|prioritize ...")
 		os.Exit(2)
 	}
 	if os.Args[2] == "block" || os.Args[2] == "unblock" {

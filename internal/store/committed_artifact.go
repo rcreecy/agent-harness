@@ -599,6 +599,19 @@ func artifactCapacityAuthorized(tx *sql.Tx, grant CoordinatorGrant, request stri
 }
 
 func recordCommittedArtifactAcceptance(tx *sql.Tx, current CommittedArtifactVerificationTarget, observation CommittedArtifactObservation, grant *CoordinatorGrant) (string, error) {
+	repair, err := readCaptureRepairContext(tx, current.TaskID)
+	if err != nil {
+		return "", err
+	}
+	if repair != nil {
+		return "", errors.New("repair acceptance requires protected capture repair closeout")
+	}
+	return recordVerifiedCommittedArtifactAcceptance(tx, current, observation, grant)
+}
+
+func recordVerifiedCommittedArtifactAcceptance(tx *sql.Tx, current CommittedArtifactVerificationTarget,
+	observation CommittedArtifactObservation, grant *CoordinatorGrant,
+) (string, error) {
 	if !reviewRevisionPattern.MatchString(observation.Revision) || observation.Size < 0 || observation.Size > MaxArtifactBytes {
 		return "", errors.New("committed artifact requires a bounded exact Git observation")
 	}

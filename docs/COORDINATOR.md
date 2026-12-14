@@ -154,7 +154,12 @@ revision, report SHA-256, expected repaired file SHA-256, repair reason and
 recover `authorized_repair_task_id`, prepare a worktree in the original
 workstream and launch a fresh writer. After preserving the changed handoff,
 bind a new snapshot review and launch a fresh reviewer on that revision.
-Resolve the original finding and rejected handoffs separately.
+After the operator attests the changed review, use `task close-capture-repair`
+with the exact repair task version, capture workspace, corrected revision,
+finding version and `--confirm`. If pending tasks depend on the rejected writer
+or reviewer, include `--rebind-dependents` only after confirming those tasks
+should consume the accepted replacement. The closeout records finding
+verification and keeps the rejected handoffs visible as `SUPERSEDED`.
 Bring pending attestation
 to the operator with this provenance. A native tool approval and independent
 review attestation are separate decisions. Preserve the original review and

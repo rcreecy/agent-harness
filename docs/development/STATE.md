@@ -24,6 +24,8 @@ R4 TM-02 has fixture evidence for durable failed-review readback and slot settle
 
 The protected repair path now admits one fresh repair for a settled failed capture. The anonymous native lab exercised exact operator confirmation, one task and finding on replay, a fresh writer on the granted base, a mandatory new review gate and a distinct fresh reviewer on the changed capture. The change and report were fixtures. Productive execution, accepted re-review and historical finding and rejected-handoff closeout remain open. [Repair evidence](CONTROL-PLANE-ACCEPTANCE.md#protected-capture-repair)
 
+Protected closeout now records corrected capture acceptance, finding disposition and supersession as one transaction. The disposable anonymous lab verified that each bound reviewer must be quiescent and that dependents need explicit rebind approval. Productive evidence, archive-first cleanup of superseded work and mixed integration acceptance with separately accepted inputs remain open. Superseded snapshots still occupy the four-snapshot project budget until a protected cleanup path exists. [Closeout evidence](CONTROL-PLANE-ACCEPTANCE.md#protected-repair-closeout)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.
