@@ -27,6 +27,7 @@ type FreshWorkSnapshot struct {
 	SourceWorkspaceID string `json:"source_workspace_id"`
 	Revision          string `json:"revision"`
 	State             string `json:"state"`
+	PrepareRequestID  string `json:"prepare_request_id,omitempty"`
 	directory         string
 }
 
@@ -254,26 +255,34 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 
 func readFreshWorkSnapshot(ctx context.Context, tx *sql.Tx, grant CoordinatorGrant, task string) (*FreshWorkSnapshot, error) {
 	var slot FreshWorkSnapshot
-	err := tx.QueryRowContext(ctx, `SELECT r.workspace_id,r.source_workspace_id,w.base_revision,w.state,w.directory
+	var requestID, repository, workstream string
+	err := tx.QueryRowContext(ctx, `SELECT r.workspace_id,r.source_workspace_id,w.base_revision,w.state,w.directory,w.repository,COALESCE(w.workstream_id,''),
+		CASE WHEN length(CAST(r.request_id AS BLOB)) BETWEEN 1 AND 256 THEN r.request_id ELSE '' END
 		FROM coordinator_capture_snapshot_requests r JOIN workspaces w ON w.id=r.workspace_id
 		WHERE r.project_id=? AND r.mission_id=? AND r.review_task_id=? AND w.project_id=r.project_id AND w.mission_id=r.mission_id
+		AND w.strategy='READ_ONLY_SNAPSHOT'
 		ORDER BY (w.state='REMOVED'),r.workspace_id LIMIT 1`, grant.ProjectID, grant.MissionID, task).
-		Scan(&slot.WorkspaceID, &slot.SourceWorkspaceID, &slot.Revision, &slot.State, &slot.directory)
+		Scan(&slot.WorkspaceID, &slot.SourceWorkspaceID, &slot.Revision, &slot.State, &slot.directory, &repository, &workstream, &requestID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	if grant.WorkspacePrepareRoot == "" || filepath.Dir(slot.directory) != grant.WorkspacePrepareRoot {
+	if grant.WorkspacePrepareRoot == "" || slot.directory != filepath.Join(grant.WorkspacePrepareRoot, slot.WorkspaceID) {
 		slot.State = "POOL_UNCONFIRMED"
-	} else if slot.State == "READY" {
+	} else if slot.State == "READY" || slot.State == "RESERVED" || slot.State == "PROVISIONING" {
 		capture, err := readDirectiveSnapshotCapture(tx, slot.WorkspaceID, task)
 		if err != nil {
 			return nil, err
 		}
 		if capture == nil || capture.SourceWorkspaceID != slot.SourceWorkspaceID || !reviewRevisionPattern.MatchString(slot.Revision) {
 			slot.State = "CAPTURE_UNCONFIRMED"
+		} else if slot.State != "READY" && validateCoordinatorIdentifier("request", requestID) == nil {
+			source, preserved, err := captureSnapshotSource(tx, grant, slot.SourceWorkspaceID)
+			if err == nil && preserved.Revision == slot.Revision && source.Repository == repository && source.WorkstreamID == workstream {
+				slot.PrepareRequestID = requestID
+			}
 		}
 	}
 	return &slot, nil

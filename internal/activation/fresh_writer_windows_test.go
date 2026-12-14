@@ -367,9 +367,16 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 		t.Fatalf("could not admit the pinned capture review: %+v, %v", task, err)
 	}
 	var snapshot store.Workspace
-	if err := callProductiveCoordinator(ctx, control, "coordinator_prepare_capture_snapshot", map[string]string{
+	snapshotArgs := map[string]string{
 		"request_id": request + "-snapshot", "source_workspace_id": capture.WorkspaceID, "review_task_id": task.ID,
-	}, &snapshot); err != nil || snapshot.BaseRevision != capture.Revision || snapshot.State != "READY" {
+	}
+	var recovered store.Workspace
+	if os.Getenv(freshWriterProbe) == "replacement-handoff" {
+		grant, control, recovered = recoverFreshReviewSnapshot(t, ctx, db, grant, control, capture, task.Version, snapshotArgs)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_prepare_capture_snapshot", snapshotArgs, &snapshot); err != nil ||
+		snapshot.BaseRevision != capture.Revision || snapshot.State != "READY" ||
+		(recovered.ID != "" && (snapshot.ID != recovered.ID || snapshot.AdminID != recovered.AdminID)) {
 		t.Fatalf("could not prepare the exact capture snapshot: %+v, %v", snapshot, err)
 	}
 	checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, capture.Path), content)
@@ -437,6 +444,91 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 		writer, review.Reservation.NativeSessionID, review.StartedTurn, capture.Revision, capture.SHA256)
 	return captureReviewRun{Workspace: snapshot, Assignment: assignment, ReservationID: review.Reservation.ID,
 		OutboxID: review.Delivery["outbox_id"], TurnID: review.StartedTurn}
+}
+
+func recoverFreshReviewSnapshot(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, capture store.WorkspaceArtifactCapture, version int, args map[string]string,
+) (store.CoordinatorGrant, *productiveTaskObserver, store.Workspace) {
+	t.Helper()
+	// Stop after the same durable reservation the prepare tool records before
+	// creating files. Replacement must resume it using only context readback.
+	reserved, err := db.CoordinatorReserveCaptureSnapshot(grant, args["request_id"], capture.WorkspaceID, args["review_task_id"])
+	if err != nil || reserved.State != "RESERVED" || reserved.BaseRevision != capture.Revision {
+		t.Fatalf("could not reserve the exact snapshot before materialization: %+v, %v", reserved, err)
+	}
+	if _, err := os.Lstat(reserved.Directory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("snapshot reservation unexpectedly created files: %v", err)
+	}
+	binding, err := BindCoordinator(reserved.Repository)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture, err := sql.Open("sqlite", binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Close()
+	const prepare = "coordinator_prepare_capture_snapshot"
+	if _, err := fixture.Exec(`CREATE TRIGGER interrupt_review_snapshot BEFORE UPDATE OF state ON workspaces
+		WHEN OLD.strategy='READ_ONLY_SNAPSHOT' AND OLD.state='PROVISIONING' AND NEW.state='READY'
+		BEGIN SELECT RAISE(ABORT,'fixture snapshot finalization loss'); END`); err != nil {
+		t.Fatal(err)
+	}
+	var refused store.Workspace
+	if err := callProductiveCoordinator(ctx, control, prepare, args, &refused); err == nil {
+		t.Fatal("fixture snapshot finalized despite the injected interruption")
+	}
+	if _, err := fixture.Exec(`DROP TRIGGER interrupt_review_snapshot`); err != nil {
+		t.Fatal(err)
+	}
+	interrupted, err := db.Workspace(grant.ProjectID, reserved.ID)
+	if err != nil || interrupted.State != "PROVISIONING" || interrupted.AdminID == "" || interrupted.BaseRevision != capture.Revision {
+		t.Fatalf("snapshot interruption did not retain custody of the materialized directory: %+v, %v", interrupted, err)
+	}
+	replacement := replaceManagedCoordinatorFixture(t, ctx, os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"),
+		grant.ArtifactGitExecutable, binding, grant, grant.WorkspacePrepareRoot, grant.WorkspacePrepareBase,
+		"--allow-workspace-capture", "--snapshot-reviewer-profile", grant.SnapshotReviewerProfile)
+	if err := callProductiveCoordinator(ctx, control, prepare, args, &refused); err == nil {
+		t.Fatal("displaced grant could still prepare the reserved snapshot")
+	}
+	next := connectProductiveArtifactCoordinator(t, ctx, replacement.NativeSocket, replacement.WritableCodexProfile, binding.Workspace(replacement.Version), true)
+	var view struct {
+		Work store.FreshWork `json:"fresh_work"`
+	}
+	if err := callProductiveCoordinator(ctx, next, "coordinator_context", map[string]string{}, &view); err != nil ||
+		view.Work.State != "READY" || view.Work.Truncated || len(view.Work.Tasks) != 1 {
+		t.Fatalf("replacement could not discover the pending review: %+v, %v", view.Work, err)
+	}
+	choice := view.Work.Tasks[0]
+	want := store.FreshWorkSnapshot{WorkspaceID: reserved.ID, SourceWorkspaceID: capture.WorkspaceID, Revision: capture.Revision,
+		State: "PROVISIONING", PrepareRequestID: args["request_id"]}
+	if choice.TaskID != args["review_task_id"] || choice.ExpectedVersion != version || choice.CaptureSnapshot == nil || *choice.CaptureSnapshot != want {
+		t.Fatalf("replacement lost the exact preparation request: %+v, snapshot=%+v", choice, choice.CaptureSnapshot)
+	}
+	if _, err := fixture.Exec(`UPDATE missions SET status='BLOCKED' WHERE id=?`, replacement.MissionID); err != nil {
+		t.Fatal(err)
+	}
+	var blocked struct {
+		Work store.FreshWork `json:"fresh_work"`
+	}
+	if err := callProductiveCoordinator(ctx, next, "coordinator_context", map[string]string{}, &blocked); err != nil ||
+		len(blocked.Work.Tasks) != 1 || blocked.Work.Tasks[0].CaptureSnapshot == nil ||
+		blocked.Work.Tasks[0].CaptureSnapshot.State != "PROVISIONING" || blocked.Work.Tasks[0].CaptureSnapshot.PrepareRequestID != "" {
+		t.Fatalf("blocked mission advertised a snapshot preparation request: %+v, %v", blocked.Work, err)
+	}
+	if _, err := fixture.Exec(`UPDATE missions SET status='ACTIVE' WHERE id=?`, replacement.MissionID); err != nil {
+		t.Fatal(err)
+	}
+	if err := callProductiveCoordinator(ctx, next, prepare, map[string]string{
+		"request_id": "different-snapshot-request", "source_workspace_id": capture.WorkspaceID, "review_task_id": choice.TaskID,
+	}, &refused); err == nil {
+		t.Fatal("replacement could reserve a second snapshot for the same review")
+	}
+	args["request_id"], args["source_workspace_id"], args["review_task_id"] = choice.CaptureSnapshot.PrepareRequestID,
+		choice.CaptureSnapshot.SourceWorkspaceID, choice.TaskID
+	t.Logf("replacement grant %d recovered exact preparation request %s for interrupted snapshot %s at %s",
+		replacement.Version, choice.CaptureSnapshot.PrepareRequestID, reserved.ID, reserved.BaseRevision)
+	return replacement, next, interrupted
 }
 
 func checkFailedCaptureReviewReadback(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,

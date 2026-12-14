@@ -50,6 +50,8 @@ The distinct-title six-minute trial reproduced the productive file and native ha
 
 The replacement coordinator can now read the exact fresh Git handoff version and capture disposition alongside the retained assignment. The installed fixture reported an unreserved handoff, withheld a revision on route mismatch, recovered the pending revision after an injected interruption, and returned the preserved revision after replay. This is partial DR-02 and DR-04 evidence. Productive approval and connected Desktop operation remain open. [Capture readback evidence](CONTROL-PLANE-ACCEPTANCE.md#capture-disposition-in-replacement-context)
 
+An unfinished capture-bound review snapshot now exposes the original preparation request through fresh-work readback when current scope permits replay. Replacement recovered a materialized snapshot whose finalization was interrupted, confirmed the same directory identity and launched a reviewer. The blocked mission retained custody readback and withheld the replay ID. [Snapshot recovery evidence](CONTROL-PLANE-ACCEPTANCE.md#snapshot-preparation-replay-after-replacement)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

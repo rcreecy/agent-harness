@@ -291,6 +291,9 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 			replacementWorkspace := filepath.Join(manifest.StateRoot, "coordinator-4")
 			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, replacementWorkspace)
 		}
+		if os.Getenv(freshWriterProbe) == "replacement-handoff" {
+			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, filepath.Join(manifest.StateRoot, "coordinator-6"))
+		}
 		if os.Getenv(productiveTaskWriter) == productiveReviewSuccessor {
 			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, filepath.Join(manifest.StateRoot, "coordinator-3"))
 		}
