@@ -1051,7 +1051,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		"--mission", plan.MissionID, "--expected-version", fmt.Sprint(plan.Version), "--max-concurrency", ceiling, "--dispatch-codex", codex,
 		"--worker-socket", socket, "--artifact-git", git, "--confirm"}
 	interrupt := os.Getenv(productiveTaskRecovery) == "reviewer-interrupt" || os.Getenv(snapshotReviewerPolicyProbe) == "capture" ||
-		os.Getenv(freshWriterProbe) == "handoff"
+		os.Getenv(freshWriterProbe) == "handoff" || os.Getenv(freshWriterProbe) == "repair"
 	if interrupt {
 		args = append(args, "--allow-reviewer-interruption")
 	}
@@ -1068,7 +1068,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if workspaceWriters {
 		args = append(args, "--workspace-writers")
 		if mode := os.Getenv(freshWriterProbe); os.Getenv(snapshotReviewerPolicyProbe) != "" || mode == "review" || mode == "recovery" ||
-			mode == "handoff" || writerMode == productiveCaptureReview || writerMode == productiveFreshHandoff {
+			mode == "handoff" || mode == "repair" || writerMode == productiveCaptureReview || writerMode == productiveFreshHandoff {
 			args = append(args, "--snapshot-reviewer-profile", writerProfile)
 		}
 		if productiveWorktrees {

@@ -11,6 +11,10 @@ import (
 // Reserving a capture review makes that review an acceptance obligation for
 // the source assignment. The binding survives snapshot removal and replay.
 func requireCapturedArtifactReview(tx *sql.Tx, target CommittedArtifactVerificationTarget) error {
+	repair, err := readCaptureRepairContext(tx, target.TaskID)
+	if err != nil {
+		return err
+	}
 	rows, err := tx.Query(`SELECT r.review_task_id,t.generation,t.state,c.revision,
 		EXISTS(SELECT 1 FROM workspaces w JOIN workspace_native_reviewers n ON n.workspace_id=w.id
 			JOIN assignments a ON a.id=n.assignment_id
@@ -19,12 +23,14 @@ func requireCapturedArtifactReview(tx *sql.Tx, target CommittedArtifactVerificat
 			AND w.strategy='READ_ONLY_SNAPSHOT' AND w.base_revision=c.revision
 			AND n.task_id=t.id AND a.task_id=t.id AND p.project_id=r.project_id AND p.mission_id=r.mission_id
 			AND p.role='reviewer'
+			AND (?=0 OR EXISTS(SELECT 1 FROM fresh_writer_contexts f WHERE f.reservation_id=n.reservation_id
+				AND f.generation=a.generation AND f.started_turn_id IS NOT NULL))
 			AND a.generation=t.generation AND a.state='RELEASED')
 		FROM workspace_artifact_captures f JOIN workspace_candidates c ON c.workspace_id=f.workspace_id
 		JOIN coordinator_capture_snapshot_requests r ON r.source_workspace_id=f.workspace_id
 		JOIN tasks t ON t.id=r.review_task_id AND t.mission_id=r.mission_id
 		WHERE f.task_id=? AND f.assignment_id=? AND f.generation=? AND r.project_id=? AND r.mission_id=?`,
-		target.TaskID, target.Assignment.ID, target.Assignment.Generation, target.ProjectID, target.MissionID)
+		repair != nil, target.TaskID, target.Assignment.ID, target.Assignment.Generation, target.ProjectID, target.MissionID)
 	if err != nil {
 		return err
 	}
@@ -52,6 +58,9 @@ func requireCapturedArtifactReview(tx *sql.Tx, target CommittedArtifactVerificat
 	}
 	if err := rows.Err(); err != nil {
 		return err
+	}
+	if len(obligations) == 0 && repair != nil {
+		return errors.New("repaired artifact requires a new independent capture review")
 	}
 	for _, accepted := range obligations {
 		if !accepted {

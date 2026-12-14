@@ -29,9 +29,10 @@ type AgentDefinition struct {
 	AgentDefinitionInput
 }
 
-// Published runtime requirements use canonical JSON. Exclude both pin sources
-// before ranking legacy routes so a fresh-only task cannot mask a legacy peer.
+// Filter fresh-only work before ranking legacy routes so it cannot mask a peer.
 const noRequiredFreshRuntime = `NOT EXISTS(
+	SELECT 1 FROM capture_repairs repair WHERE repair.task_id=t.id
+) AND NOT EXISTS(
 	SELECT 1 FROM task_profile_pins p JOIN agent_definitions a
 		ON a.project_id=p.project_id AND a.name=p.name AND a.version=p.version
 	WHERE p.task_id=t.id AND p.project_id=m.project_id AND a.runtime_requirements<>'{}'

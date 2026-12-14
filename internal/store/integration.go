@@ -353,6 +353,18 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 			if err != nil {
 				return IntegrationCandidate{}, err
 			}
+			if !found {
+				var repair bool
+				if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspace_native_writers writer
+					JOIN capture_repairs repair ON repair.task_id=writer.task_id
+					JOIN workspaces w ON w.id=writer.workspace_id AND w.project_id=? AND w.mission_id=?
+					WHERE w.id=?)`, c.ProjectID, c.MissionID, workspace).Scan(&repair); err != nil {
+					return IntegrationCandidate{}, err
+				}
+				if repair {
+					return IntegrationCandidate{}, errors.New("repair promotion requires an exact capture and fresh independent review")
+				}
+			}
 			if found {
 				target := CommittedArtifactVerificationTarget{ProjectID: c.ProjectID, MissionID: c.MissionID, TaskID: capture.TaskID,
 					Assignment: core.Assignment{ID: capture.AssignmentID, Generation: capture.Generation}}

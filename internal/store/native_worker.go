@@ -412,6 +412,11 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 			return NativeWorkerReservation{}, errors.New("retire an idle general reviewer before allocating another in this grant")
 		}
 	}
+	if workspaceID != "" && !fresh {
+		if err := requireLegacyRuntimeProfile(tx, taskID); err != nil {
+			return NativeWorkerReservation{}, err
+		}
+	}
 	reservation := NativeWorkerReservation{ID: core.NewID(), ProjectID: grant.ProjectID, MissionID: grant.MissionID,
 		GrantVersion: grant.Version, CoordinatorSessionID: grant.SessionID, RequestID: requestID, Role: role,
 		State: NativeWorkerPending, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
@@ -421,7 +426,7 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 		return NativeWorkerReservation{}, err
 	}
 	if workspaceID != "" && role == core.RoleReviewer {
-		if err := reserveSnapshotReviewer(tx, grant, reservation.ID, workspaceID, taskID, version); err != nil {
+		if err := reserveSnapshotReviewer(tx, grant, reservation.ID, workspaceID, taskID, version, fresh); err != nil {
 			return NativeWorkerReservation{}, err
 		}
 		reservation.WorkspaceID = workspaceID

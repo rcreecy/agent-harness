@@ -910,6 +910,12 @@ CREATE TABLE IF NOT EXISTS task_profile_pins (
   task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id), project_id TEXT NOT NULL,
   name TEXT NOT NULL, version INTEGER NOT NULL,
   FOREIGN KEY(project_id,name,version) REFERENCES agent_definitions(project_id,name,version));
+CREATE TABLE IF NOT EXISTS capture_repairs (
+  source_workspace_id TEXT PRIMARY KEY REFERENCES workspace_artifact_captures(workspace_id),
+  evidence_id TEXT NOT NULL UNIQUE REFERENCES native_review_artifacts(evidence_id),
+  task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+  finding_id TEXT NOT NULL UNIQUE REFERENCES findings(id),
+  request TEXT NOT NULL, context TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS workspace_native_reviewers (
   reservation_id TEXT PRIMARY KEY REFERENCES native_worker_provisions(id),
   workspace_id TEXT NOT NULL REFERENCES workspaces(id), task_id TEXT NOT NULL REFERENCES tasks(id),
@@ -3336,6 +3342,11 @@ func (s *Store) taskStatus(taskID, configuredProject string) (map[string]any, er
 		result["agent_definition_status"] = "UNAVAILABLE"
 	case definition != nil:
 		result["agent_definition"] = definition.AgentDefinitionRef
+	}
+	if repair, err := readCaptureRepairContext(tx, taskID); err != nil {
+		result["capture_repair_status"] = "UNAVAILABLE"
+	} else if repair != nil {
+		result["capture_repair"] = repair
 	}
 	if workstreamID.Valid {
 		result["workstream_id"] = workstreamID.String

@@ -408,7 +408,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 			checkNativeFreshReviewer(t, ctx, harness, artifactGit, binding, db, grant, control, artifactRevision)
 			return
 		}
-		if mode := os.Getenv(freshWriterProbe); mode == "1" || mode == "handoff" {
+		if mode := os.Getenv(freshWriterProbe); mode == "1" || mode == "handoff" || mode == "repair" {
 			checkNativeFreshWriter(t, ctx, binding, grant, control, true)
 			return
 		}

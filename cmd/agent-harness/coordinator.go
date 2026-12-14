@@ -546,7 +546,17 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 					}
 					return activation.LaunchFreshWriter(binding, grant, request, workspaceID, taskID, version,
 						func(m activation.Manifest, w store.Workspace) error {
-							return checkWorktreeProvisioningSource(m, grant.ArtifactGitExecutable, w)
+							if err := checkWorktreeProvisioningSource(m, grant.ArtifactGitExecutable, w); err != nil {
+								return err
+							}
+							origin, capture, found, err := db.CaptureRepairSource(grant, taskID)
+							if err != nil || !found {
+								return err
+							}
+							if w.BaseRevision != origin.BaseRevision || filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot {
+								return errors.New("capture repair requires a worktree at the rejected candidate's approved base and pool")
+							}
+							return verifyCaptureRepairSource(grant.ArtifactGitExecutable, m.ProjectRoot, origin, capture)
 						})
 				}
 			}

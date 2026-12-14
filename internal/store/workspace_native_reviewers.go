@@ -278,7 +278,7 @@ func (s *Store) NativeReviewerWorkspace(grant CoordinatorGrant, session string) 
 	return readSnapshotReviewer(s.db, reservation)
 }
 
-func reserveSnapshotReviewer(tx *sql.Tx, grant CoordinatorGrant, reservation, workspace, task string, version int) error {
+func reserveSnapshotReviewer(tx *sql.Tx, grant CoordinatorGrant, reservation, workspace, task string, version int, fresh bool) error {
 	if err := requireTeamNativeDispatch(tx, task); err != nil {
 		return err
 	}
@@ -291,6 +291,17 @@ func reserveSnapshotReviewer(tx *sql.Tx, grant CoordinatorGrant, reservation, wo
 	}
 	if stage != nil && stage.MaxReviewRepairs != 0 {
 		return errors.New("snapshot reviewer route is unavailable for stages that require native review repair")
+	}
+	if !fresh {
+		var repair bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM coordinator_capture_snapshot_requests r
+			JOIN workspace_artifact_captures c ON c.workspace_id=r.source_workspace_id JOIN capture_repairs repair ON repair.task_id=c.task_id
+			WHERE r.workspace_id=? AND r.review_task_id=?)`, workspace, task).Scan(&repair); err != nil {
+			return err
+		}
+		if repair {
+			return errors.New("a repaired capture requires a fresh snapshot reviewer")
+		}
 	}
 	result, err := tx.Exec(`INSERT INTO workspace_native_reviewers(reservation_id,workspace_id,task_id,requested_version,task_version,socket_path,profile_path)
 		SELECT ?,w.id,t.id,t.version,t.version,?,? FROM workspaces w

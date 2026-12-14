@@ -17,6 +17,7 @@ type DirectiveTaskContext struct {
 	AgentDefinition   *AgentDefinition           `json:"agent_definition,omitempty"`
 	SnapshotRevision  string                     `json:"snapshot_revision,omitempty"`
 	ReviewRepair      *ReviewRepairContext       `json:"review_repair,omitempty"`
+	CaptureRepair     *CaptureRepairContext      `json:"capture_repair,omitempty"`
 	Artifact          *committedArtifactPolicy   `json:"committed_artifact_policy,omitempty"`
 	Prerequisites     []DirectivePrerequisite    `json:"prerequisites,omitempty"`
 	PrereqsTruncated  bool                       `json:"prerequisites_truncated,omitempty"`
@@ -79,6 +80,10 @@ func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, 
 		return task, err
 	}
 	task.AgentDefinition = definition
+	task.CaptureRepair, err = readCaptureRepairContext(tx, taskID)
+	if err != nil {
+		return task, err
+	}
 	err = tx.QueryRow(`SELECT w.strategy FROM workspace_native_writers ww JOIN workspaces w ON w.id=ww.workspace_id
 		JOIN assignments a ON a.id=ww.assignment_id WHERE a.task_id=? AND a.generation=? AND a.state IN ('CLAIMED','ACTIVE','HANDOFF')`,
 		taskID, generation).Scan(&task.WorkspaceStrategy)

@@ -145,6 +145,16 @@ evidence ID. The live slot becomes available after exact terminal readback.
 The report and review obligations remain pending. For a passing artifact
 directory, check directory_preservation and capture the file when required and
 delegated. Treat VERIFIED preservation as evidence for the pending decision.
+
+For a settled failed capture review, the Director can confirm one bounded
+repair using `task authorize-capture-repair` with the installed project root,
+reviewer reservation, evidence ID, current review task version, rejected
+revision, report SHA-256, expected repaired file SHA-256, repair reason and
+`--confirm`. Ask the coordinator to resume from the failed report. It can
+recover `authorized_repair_task_id`, prepare a worktree in the original
+workstream and launch a fresh writer. After preserving the changed handoff,
+bind a new snapshot review and launch a fresh reviewer on that revision.
+Resolve the original finding and rejected handoffs separately.
 Bring pending attestation
 to the operator with this provenance. A native tool approval and independent
 review attestation are separate decisions. Preserve the original review and

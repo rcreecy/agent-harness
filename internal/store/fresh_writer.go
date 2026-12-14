@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"path/filepath"
 
 	"agent-harness/internal/core"
 	"agent-harness/internal/nativequeue"
@@ -83,6 +84,15 @@ func reserveFreshExecutionContext(tx *sql.Tx, grant CoordinatorGrant, reservatio
 	case core.RoleImplementation:
 		if strategy != "GIT_WORKTREE" || context.RequiredGate != CommittedArtifactGate || context.Artifact == nil {
 			return errors.New("fresh writer requires an eligible Git worktree and committed artifact policy")
+		}
+		if context.CaptureRepair != nil {
+			source, _, err := captureRepairSource(tx, grant, *context.CaptureRepair)
+			if err != nil {
+				return err
+			}
+			if execution.BaseRevision != source.BaseRevision || filepath.Dir(execution.Workspace) != grant.WorkspacePrepareRoot {
+				return errors.New("capture repair requires a worktree at the rejected candidate's approved base and pool")
+			}
 		}
 	case core.RoleReviewer:
 		if strategy != "READ_ONLY_SNAPSHOT" || context.RequiredGate != IndependentReviewGate || !reviewRevisionPattern.MatchString(execution.BaseRevision) {
@@ -163,6 +173,13 @@ func requireFreshExecutionClaim(tx *sql.Tx, project, session, task string, versi
 }
 
 func requireLegacyRuntimeProfile(tx *sql.Tx, taskID string) error {
+	var repair bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM capture_repairs WHERE task_id=?)`, taskID).Scan(&repair); err != nil {
+		return err
+	}
+	if repair {
+		return errors.New("capture repair requires a fresh execution")
+	}
 	profile, err := readTaskAgentDefinition(tx, taskID)
 	if err != nil {
 		return err

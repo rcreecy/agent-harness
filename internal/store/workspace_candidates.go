@@ -31,6 +31,8 @@ func (s *Store) ReserveWorkspaceCandidate(w Workspace, revision string) (Workspa
 	ref := "refs/agent-harness/candidates/" + w.ID
 	_, err := s.db.Exec(`INSERT INTO workspace_candidates(workspace_id,revision,git_ref,state,created_at)
 		SELECT id,?,?,'PENDING',? FROM workspaces WHERE id=? AND project_id=? AND version=? AND state IN ('READY','QUARANTINED')
+		AND NOT EXISTS(SELECT 1 FROM workspace_native_writers writer JOIN capture_repairs repair ON repair.task_id=writer.task_id
+			WHERE writer.workspace_id=workspaces.id)
 		ON CONFLICT(workspace_id) DO NOTHING`, revision, ref, time.Now().UTC().Format(time.RFC3339Nano), w.ID, w.ProjectID, w.Version)
 	if err != nil {
 		return WorkspaceCandidate{}, err
@@ -55,7 +57,9 @@ func (s *Store) ConfirmWorkspaceCandidate(w Workspace, candidate WorkspaceCandid
 	result, err := tx.Exec(`UPDATE workspace_candidates SET state='PRESERVED',verified_at=COALESCE(verified_at,?)
 		WHERE workspace_id=? AND revision=? AND git_ref=? AND state IN ('PENDING','PRESERVED')
 		AND EXISTS(SELECT 1 FROM workspaces WHERE id=? AND project_id=? AND version=?)
-		AND NOT EXISTS(SELECT 1 FROM workspace_artifact_captures a WHERE a.workspace_id=workspace_candidates.workspace_id)`,
+		AND NOT EXISTS(SELECT 1 FROM workspace_artifact_captures a WHERE a.workspace_id=workspace_candidates.workspace_id)
+		AND NOT EXISTS(SELECT 1 FROM workspace_native_writers writer JOIN capture_repairs repair ON repair.task_id=writer.task_id
+			WHERE writer.workspace_id=workspace_candidates.workspace_id)`,
 		now, w.ID, candidate.Revision, candidate.Ref, w.ID, w.ProjectID, w.Version)
 	if err != nil {
 		return WorkspaceCandidate{}, err

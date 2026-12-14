@@ -45,6 +45,7 @@ type NativeReviewArtifact struct {
 	SHA256                string                     `json:"sha256"`
 	Text                  string                     `json:"text"`
 	ClaimOutcome          string                     `json:"claim_outcome"`
+	AuthorizedRepairTask  string                     `json:"authorized_repair_task_id,omitempty"`
 	DecisionState         string                     `json:"decision_state"`
 	WorkerSessionID       string                     `json:"worker_session_id"`
 	SnapshotWorkspaceID   string                     `json:"snapshot_workspace_id,omitempty"`
@@ -133,6 +134,19 @@ func (s *Store) CoordinatorNativeReviewArtifact(grant CoordinatorGrant, task, ev
 	artifact, err := readNativeReviewArtifactForDecision(tx, grant.ProjectID, grant.MissionID, task, evidence, true)
 	if err != nil {
 		return NativeReviewArtifact{}, err
+	}
+	if artifact.ClaimOutcome == "FAIL" {
+		var installed bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE name='capture_repairs' AND type='table')`).Scan(&installed); err != nil {
+			return NativeReviewArtifact{}, err
+		}
+		if installed {
+			err := tx.QueryRow(`SELECT r.task_id FROM capture_repairs r JOIN tasks t ON t.id=r.task_id
+				WHERE r.evidence_id=? AND t.mission_id=?`, evidence, grant.MissionID).Scan(&artifact.AuthorizedRepairTask)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return NativeReviewArtifact{}, err
+			}
+		}
 	}
 	var hasDirectoryDeliverables bool
 	if artifact.DecisionState == "AWAITING_OPERATOR_ATTESTATION" {

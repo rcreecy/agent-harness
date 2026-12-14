@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -26,7 +27,8 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		t.Fatal(err)
 	}
 	defer db.Close()
-	handoff := os.Getenv(freshWriterProbe) == "handoff" || os.Getenv(productiveTaskWriter) == productiveFreshHandoff
+	mode := os.Getenv(freshWriterProbe)
+	handoff := mode == "handoff" || mode == "repair" || os.Getenv(productiveTaskWriter) == productiveFreshHandoff
 	if handoff {
 		var limit map[string]int
 		if err := callProductiveCoordinator(ctx, control, "coordinator_set_concurrency",
@@ -175,12 +177,12 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		t.Fatalf("capture did not settle the exact fresh execution: %+v, %v", replay, err)
 	}
 	if handoff {
-		checkFreshCapturedReview(t, ctx, db, grant, control, worker, capture, content, anonymous)
+		checkFreshCapturedReview(t, ctx, db, grant, control, worker, capture, content, "fresh-capture-review", anonymous, anonymous)
 	}
 }
 
 func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
-	writer string, capture store.WorkspaceArtifactCapture, content string, anonymous bool,
+	writer string, capture store.WorkspaceArtifactCapture, content, request string, anonymous, failedFixture bool,
 ) {
 	t.Helper()
 	var profile store.AgentDefinition
@@ -196,14 +198,14 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 		Version int    `json:"admitted_version"`
 	}
 	if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]any{
-		"request_id": "fresh-capture-review-task", "objective": "Independently review the exact preserved candidate and report exact-revision findings.",
+		"request_id": request + "-task", "objective": "Independently review the exact preserved candidate and report exact-revision findings.",
 		"role": core.RoleReviewer, "required_gate": store.IndependentReviewGate, "agent_definition": profile.AgentDefinitionRef,
 	}, &task); err != nil || task.ID == "" {
 		t.Fatalf("could not admit the pinned capture review: %+v, %v", task, err)
 	}
 	var snapshot store.Workspace
 	if err := callProductiveCoordinator(ctx, control, "coordinator_prepare_capture_snapshot", map[string]string{
-		"request_id": "fresh-capture-review-snapshot", "source_workspace_id": capture.WorkspaceID, "review_task_id": task.ID,
+		"request_id": request + "-snapshot", "source_workspace_id": capture.WorkspaceID, "review_task_id": task.ID,
 	}, &snapshot); err != nil || snapshot.BaseRevision != capture.Revision || snapshot.State != "READY" {
 		t.Fatalf("could not prepare the exact capture snapshot: %+v, %v", snapshot, err)
 	}
@@ -214,8 +216,16 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 		StartedTurn string `json:"started_turn_id"`
 		Generation  int
 	}
+	if request == "repaired-capture-review" {
+		var legacy store.NativeWorkerReservation
+		if err := callProductiveCoordinator(ctx, control, "coordinator_provision_snapshot_reviewer", map[string]any{
+			"request_id": "legacy-repair-review", "workspace_id": snapshot.ID, "task_id": task.ID, "expected_version": task.Version,
+		}, &legacy); err == nil {
+			t.Fatalf("legacy reviewer provisioned against a repaired capture: %+v", legacy)
+		}
+	}
 	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", map[string]any{
-		"request_id": "launch-fresh-capture-review", "workspace_id": snapshot.ID, "task_id": task.ID, "expected_version": task.Version,
+		"request_id": "launch-" + request, "workspace_id": snapshot.ID, "task_id": task.ID, "expected_version": task.Version,
 	}, &review); err != nil || review.Reservation.State != store.NativeWorkerObserved ||
 		review.Reservation.NativeSessionID == writer || review.StartedTurn == "" {
 		t.Fatalf("one-slot handoff did not launch a distinct fresh reviewer: %+v, %v", review, err)
@@ -242,6 +252,8 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 	}
 	if anonymous {
 		readNativeFreshTaskProfile(t, ctx, grant.NativeSocket, grant.SnapshotReviewerProfile, grant.ProjectID, assignment, review.Delivery["outbox_id"], profile)
+	}
+	if failedFixture {
 		checkFailedCaptureReviewReadback(t, ctx, db, grant, control, assignment, review.Reservation.ID,
 			review.Delivery["outbox_id"], review.StartedTurn, capture)
 	}
@@ -324,11 +336,14 @@ func checkFailedCaptureReviewReadback(t *testing.T, ctx context.Context, db *sto
 		settlement["settlement"] != "ALREADY_RECORDED" || settlement["settled_turn_id"] != turn {
 		t.Fatalf("settlement did not replay exactly: %+v, %v", settlement, err)
 	}
-	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", peer, &launch); err != nil ||
+	if os.Getenv(freshWriterProbe) == "repair" {
+		checkAuthorizedCaptureRepair(t, ctx, db, grant, control, reservation, report, capture)
+	} else if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", peer, &launch); err != nil ||
 		launch.Reservation.State != store.NativeWorkerObserved || launch.Reservation.NativeSessionID == assignment.SessionID || launch.Turn == "" {
 		t.Fatalf("a ready peer did not get the released slot: %+v, %v", launch, err)
+	} else {
+		t.Logf("capacity one started peer writer %s turn %s after exact failed-review settlement", launch.Reservation.NativeSessionID, launch.Turn)
 	}
-	t.Logf("capacity one started peer writer %s turn %s after exact failed-review settlement", launch.Reservation.NativeSessionID, launch.Turn)
 	var inventory NativeAssignmentInventory
 	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]string{}, &inventory); err != nil {
 		t.Fatal(err)
@@ -340,6 +355,168 @@ func checkFailedCaptureReviewReadback(t *testing.T, ctx context.Context, db *sto
 		}
 	}
 	t.Fatalf("failed review did not retain its settled handoff: %+v", inventory)
+}
+
+func checkAuthorizedCaptureRepair(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, reservation string, report store.NativeReviewArtifact, capture store.WorkspaceArtifactCapture,
+) {
+	t.Helper()
+	source, err := db.Workspace(grant.ProjectID, capture.WorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const corrected = "package calculator\n\n// Add returns the sum of a and b.\nfunc Add(a, b int) int { return a + b }\n"
+	sha := fmt.Sprintf("%x", sha256.Sum256([]byte(corrected)))
+	const reason = "Add a documentation comment to the exported addition function."
+	harness := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS")
+	args := []string{"task", "authorize-capture-repair", "--project-root", source.Repository,
+		"--reservation", reservation, "--evidence", report.EvidenceID, "--expected-version", fmt.Sprint(report.Version),
+		"--revision", report.SnapshotRevision, "--review-sha256", report.SHA256, "--repaired-sha256", sha}
+	authorize := func(reason string, confirmed bool) (store.CaptureRepair, error) {
+		call := append(append([]string{}, args...), "--reason", reason)
+		if confirmed {
+			call = append(call, "--confirm")
+		}
+		var result store.CaptureRepair
+		output, err := exec.CommandContext(ctx, harness, call...).CombinedOutput()
+		if err != nil {
+			return result, fmt.Errorf("capture repair CLI: %w: %s", err, output)
+		}
+		err = json.Unmarshal(output, &result)
+		return result, err
+	}
+	if _, err := authorize(reason, false); err == nil {
+		t.Fatal("unconfirmed operator command admitted a repair")
+	}
+	repair, err := authorize(reason, true)
+	if err != nil || repair.TaskID == "" || repair.Rejected.EvidenceID != report.EvidenceID || repair.Profile.Name != "fresh-engineer" {
+		t.Fatalf("could not authorize the exact capture repair: %+v, %v", repair, err)
+	}
+	if again, err := authorize(reason, true); err != nil || again != repair {
+		t.Fatalf("operator repair replay changed the task or finding: %+v, %v", again, err)
+	}
+	if _, err := authorize("Replace the entire file.", true); err == nil {
+		t.Fatal("changed operator instructions reused the repair authorization")
+	}
+	var updatedReport store.NativeReviewArtifact
+	if err := callProductiveCoordinator(ctx, control, "coordinator_review_artifact", map[string]string{
+		"task_id": report.TaskID, "evidence_id": report.EvidenceID,
+	}, &updatedReport); err != nil || updatedReport.AuthorizedRepairTask != repair.TaskID || updatedReport.ClaimOutcome != "FAIL" {
+		t.Fatalf("coordinator could not recover the authorized repair from its failed report: %+v, %v", updatedReport, err)
+	}
+	if finding, err := db.Finding(repair.Rejected.FindingID, grant.ProjectID); err != nil ||
+		finding["source_revision"] != capture.Revision || finding["task_id"] != capture.TaskID || finding["status"] != "OPEN" {
+		t.Fatalf("repair finding lost its original candidate binding: %+v, %v", finding, err)
+	}
+	var w store.Workspace
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", map[string]string{"request_id": "capture-repair-worktree"}, &w); err != nil ||
+		w.State != "READY" || w.ID == source.ID || w.BaseRevision != source.BaseRevision {
+		t.Fatalf("could not prepare the isolated repair worktree: %+v, %v", w, err)
+	}
+	binding, err := BindCoordinator(source.Repository)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture, err := sql.Open("sqlite", binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Close()
+	if _, err := fixture.Exec(`UPDATE workspaces SET base_revision=? WHERE id=?`, capture.Revision, w.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ReserveFreshWriter(grant, "wrong-repair-base", w.ID, repair.TaskID, 1); err == nil ||
+		!strings.Contains(err.Error(), "approved base and pool") {
+		t.Fatalf("durable repair reservation did not enforce its approved base: %v", err)
+	}
+	if _, err := fixture.Exec(`UPDATE workspaces SET base_revision=? WHERE id=?`, w.BaseRevision, w.ID); err != nil {
+		t.Fatal(err)
+	}
+	var legacy store.NativeWorkerReservation
+	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_workspace_writer", map[string]any{
+		"request_id": "legacy-capture-repair", "workspace_id": w.ID, "task_id": repair.TaskID, "expected_version": 1,
+	}, &legacy); err == nil {
+		t.Fatalf("legacy provisioning reserved the fresh-only repair task: %+v", legacy)
+	}
+	var launch struct {
+		Reservation store.NativeWorkerReservation
+		Turn        string `json:"started_turn_id"`
+		Delivery    map[string]string
+		Generation  int
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", map[string]any{
+		"request_id": "launch-capture-repair", "workspace_id": w.ID, "task_id": repair.TaskID, "expected_version": 1,
+	}, &launch); err != nil || launch.Reservation.State != store.NativeWorkerObserved || launch.Turn == "" {
+		t.Fatalf("fresh repair did not start: %+v, %v", launch, err)
+	}
+	a := core.Assignment{ID: launch.Delivery["assignment_id"], TaskID: repair.TaskID,
+		SessionID: launch.Reservation.NativeSessionID, Generation: launch.Generation}
+	if _, err := db.ReserveWorkspaceCandidate(w, capture.Revision); err == nil {
+		t.Fatal("generic preservation reserved a bound repair worktree without its exact capture")
+	}
+	receipt, err := db.DirectiveStatusForWorker(grant.ProjectID, a, launch.Delivery["outbox_id"])
+	directive, ok := receipt["task_context"].(store.DirectiveTaskContext)
+	if err != nil || !ok || directive.CaptureRepair == nil || *directive.CaptureRepair != repair.Rejected ||
+		directive.AgentDefinition == nil || directive.AgentDefinition.AgentDefinitionRef != repair.Profile ||
+		directive.Artifact == nil || directive.Artifact.ExpectedSHA256 != sha || directive.Artifact.Path != capture.Path {
+		t.Fatalf("fresh repair lost its exact finding, rejected candidate, profile or output policy: %+v, %v", receipt, err)
+	}
+	t.Logf("protected repair task %s finding %s rejected %s and started fresh session %s turn %s",
+		repair.TaskID, repair.Rejected.FindingID, capture.Revision, a.SessionID, launch.Turn)
+	deadline, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	for {
+		observed, err := nativecontrol.InspectWithTurn(deadline, grant.NativeSocket, w.Directory, a.SessionID)
+		if err == nil && observed.State == nativecontrol.Observed && observed.Turn != nil && observed.Turn.ID == launch.Turn {
+			if observed.Turn.Status != "inProgress" {
+				break
+			}
+			if observed.Thread.Status == "active" {
+				var interrupted store.NativeInterruptAttempt
+				err := callProductiveCoordinator(ctx, control, "coordinator_interrupt_writer", map[string]string{
+					"reservation_id": launch.Reservation.ID, "turn_id": launch.Turn, "request_id": "stop-fixture-repair",
+				}, &interrupted)
+				if err == nil && interrupted.State == "OBSERVED" {
+					break
+				}
+				t.Fatalf("could not verify repair fixture quiescence: %+v, %v", interrupted, err)
+			}
+		}
+		select {
+		case <-deadline.Done():
+			t.Fatal("exact repair fixture turn did not become observable")
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	if err := os.WriteFile(filepath.Join(w.Directory, capture.Path), []byte(corrected), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CompleteNativeHandoff(store.NativeHandoff{
+		ProjectID: grant.ProjectID, Assignment: a, OutboxID: launch.Delivery["outbox_id"], QueueID: launch.Turn,
+		Payload: "Fixture repaired bytes after confirmed interruption. No model output or decision.",
+		Kind:    store.CommittedArtifactGate, Outcome: "UNKNOWN", Digest: "sha256:" + sha,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	target, err := db.CommittedArtifactTarget(grant.ProjectID, a.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var revised store.WorkspaceArtifactCapture
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_capture_artifact", map[string]any{
+		"workspace_id": w.ID, "task_id": a.TaskID, "expected_version": target.Version,
+	}, &revised); err != nil || revised.State != "PRESERVED" || revised.Revision == capture.Revision || revised.SHA256 != sha {
+		t.Fatalf("could not preserve the changed repair candidate: %+v, %v", revised, err)
+	}
+	if _, err := db.CoordinatorAcceptCommittedArtifact(grant, target, store.CommittedArtifactObservation{
+		Path: capture.Path, Revision: revised.Revision, SHA256: sha, Size: int64(len(corrected)),
+	}, func() error {
+		t.Fatal("unreviewed repair reached final Git confirmation")
+		return nil
+	}); err == nil || err.Error() != "repaired artifact requires a new independent capture review" {
+		t.Fatalf("repair acceptance did not enforce the new capture review: %v", err)
+	}
+	checkFreshCapturedReview(t, ctx, db, grant, control, a.SessionID, revised, corrected, "repaired-capture-review", true, false)
 }
 
 func prepareSettlementPeer(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
