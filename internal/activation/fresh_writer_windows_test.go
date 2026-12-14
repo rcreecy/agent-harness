@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -19,9 +20,13 @@ import (
 	"agent-harness/internal/core"
 	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/store"
+
+	"golang.org/x/sys/windows"
 )
 
-func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant, control *productiveTaskObserver, anonymous bool) {
+func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, lab, appData string, anonymous bool,
+) {
 	t.Helper()
 	db, err := store.Open(binding.Database)
 	if err != nil {
@@ -121,6 +126,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		}
 	}
 	var terminalTurn string
+	var approvalTerminal windows.Handle
 	var latest nativecontrol.Inspection
 	for {
 		observed, err := nativecontrol.InspectWithTurn(ctx, grant.NativeSocket, workspace.Directory, worker)
@@ -129,7 +135,23 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		}
 		latest = observed
 		if observed.WaitConfirmed && observed.Turn != nil {
-			t.Fatalf("native approval is pending on fresh thread %s turn %s", worker, observed.Turn.ID)
+			if observed.Thread == nil || !slices.Contains(observed.Thread.ActiveFlags, "waitingOnApproval") {
+				t.Fatalf("fresh thread %s turn %s is waiting for user input", worker, observed.Turn.ID)
+			}
+			if os.Getenv(productiveTaskApprovalTrial) != "direct" || observed.Turn.ID != outcome.StartedTurn {
+				t.Fatalf("native approval is pending on fresh thread %s turn %s", worker, observed.Turn.ID)
+			}
+			if approvalTerminal == 0 {
+				fmt.Printf("HARNESS_FRESH_WRITER_APPROVAL_WAIT thread=%s turn=%s\n", worker, outcome.StartedTurn)
+				terminal, closeTerminal := openDirectWorkerTerminal(t, ctx, grant.CodexExecutable, grant.NativeSocket,
+					workspace.Directory, grant.WritableCodexProfile, appData, lab, worker, "175000",
+					"Review the disposable fresh writer's native request. Use the native prompt if you authorize it. Leave the chat input empty.")
+				defer closeTerminal()
+				approvalTerminal = terminal
+			}
+			if state, err := windows.WaitForSingleObject(approvalTerminal, 0); err != nil || state != uint32(windows.WAIT_TIMEOUT) {
+				t.Fatal("the official terminal exited while the fresh writer's approval was pending")
+			}
 		}
 		if observed.State == nativecontrol.Observed && observed.Turn != nil && observed.Turn.Status != "inProgress" {
 			t.Logf("observed native thread %s turn %s: %s", worker, observed.Turn.ID, observed.Turn.Status)

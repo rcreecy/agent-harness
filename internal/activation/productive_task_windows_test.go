@@ -80,7 +80,8 @@ func TestProductiveHarnessTask(t *testing.T) {
 	if os.Getenv(freshWriterProbe) != "" && (preflight != "anonymous" || os.Getenv(productiveTaskRecovery) != "workspace-writers") {
 		t.Fatal("fresh writer probe requires the isolated anonymous managed workspace fixture")
 	}
-	if writerTrial && (approvalTrial || preflight != "" || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) == "") {
+	freshWriterApproval := trialSetting == "direct" && os.Getenv(productiveTaskWriter) == productiveFreshWriter
+	if writerTrial && ((approvalTrial && !freshWriterApproval) || preflight != "" || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("productive writer test requires a signed-in isolated profile and artifact Git")
 	}
 	if os.Getenv(productiveTaskArtifactGit) != "" && !directTrial && preflight != "anonymous" && preflight != "native-budget" && !writerTrial {
@@ -393,7 +394,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		grant = prepareProductiveArtifactGrant(t, ctx, harness, codex, socket, artifactGit, fixture, plan, artifactRevision)
 		control = connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), productiveTaskAnonymous(preflight))
 		t.Logf("native MCP caller %s accessed the workspace delegated to coordinator %s", control.threadID, grant.SessionID)
-		if approvalTrial {
+		if approvalTrial && os.Getenv(productiveTaskWriter) != productiveFreshWriter {
 			statusControl = connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), false)
 		}
 	}
@@ -418,7 +419,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 			return
 		}
 		if mode := os.Getenv(freshWriterProbe); mode == "1" || mode == "handoff" || mode == "repair" || mode == "replacement-handoff" {
-			checkNativeFreshWriter(t, ctx, binding, grant, control, true)
+			checkNativeFreshWriter(t, ctx, binding, grant, control, lab, appData, true)
 			return
 		}
 		if os.Getenv(snapshotReviewerPolicyProbe) == "1" {
@@ -442,7 +443,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	}
 	if productiveTaskWriterEnabled() {
 		if mode := os.Getenv(productiveTaskWriter); mode == productiveFreshWriter || mode == productiveFreshHandoff {
-			checkNativeFreshWriter(t, ctx, binding, grant, control, false)
+			checkNativeFreshWriter(t, ctx, binding, grant, control, lab, appData, false)
 			return
 		}
 		if os.Getenv(productiveTaskWriter) == productiveCaptureReview {

@@ -97,18 +97,23 @@ func probeDirectReviewerTerminal(t *testing.T, ctx context.Context, codex, socke
 
 func openDirectReviewerTerminal(t *testing.T, ctx context.Context, codex, socket, workspace, profile, appData, lab, reviewer string, productive bool) (windows.Handle, func()) {
 	t.Helper()
-	terminal, err := exec.LookPath("wt.exe")
-	if err != nil {
-		t.Fatal("Windows Terminal is unavailable")
-	}
-	powershell := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	script := filepath.Join(lab, "open-reviewer.ps1")
 	limit := "43000"
 	message := "Opening the disposable reviewer for readiness only. Please do not send a message."
 	if productive {
 		limit = "175000"
 		message = "Choose Leave paused, then confirm readiness in the main chat. Please leave the reviewer input empty."
 	}
+	return openDirectWorkerTerminal(t, ctx, codex, socket, workspace, profile, appData, lab, reviewer, limit, message)
+}
+
+func openDirectWorkerTerminal(t *testing.T, ctx context.Context, codex, socket, workspace, profile, appData, lab, thread, limit, message string) (windows.Handle, func()) {
+	t.Helper()
+	terminal, err := exec.LookPath("wt.exe")
+	if err != nil {
+		t.Fatal("Windows Terminal is unavailable")
+	}
+	powershell := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	script := filepath.Join(lab, "open-reviewer.ps1")
 	const launch = `param([string]$Codex,[string]$Socket,[string]$Workspace,[string]$Profile,[string]$AppData,[string]$Lab,[string]$Reviewer,[int]$Limit,[string]$Message)
 $ErrorActionPreference = 'Stop'
 Get-ChildItem Env: | Where-Object { $_.Name -notin @('SystemRoot','WINDIR','COMSPEC','PATH','PATHEXT','WT_SESSION') } | ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) }
@@ -148,7 +153,7 @@ exit $exitCode
 	// Windows Terminal requires exact quoting for its child command line.
 	args := []string{terminal, "-w", "new", "new-tab", "--title", "Agent Harness native readiness",
 		"--suppressApplicationTitle", "-d", workspace, powershell, "-NoLogo", "-NoProfile", "-File", script,
-		codex, socket, workspace, profile, appData, lab, reviewer, limit, message}
+		codex, socket, workspace, profile, appData, lab, thread, limit, message}
 	cmd := exec.CommandContext(startCtx, args[0], args[1:]...)
 	if err := cmd.Run(); err != nil {
 		t.Fatal("could not open Windows Terminal for the native readiness trial")
@@ -179,7 +184,7 @@ exit $exitCode
 					_ = windows.CloseHandle(handle)
 					t.Fatal("could not correlate the visible official native process")
 				}
-				fmt.Printf("HARNESS_DIRECT_TERMINAL_STARTED reviewer=%s\n", reviewer)
+				fmt.Printf("HARNESS_DIRECT_TERMINAL_STARTED thread=%s\n", thread)
 				return handle, func() {
 					defer windows.CloseHandle(handle)
 					if state, _ := windows.WaitForSingleObject(handle, 0); state == uint32(windows.WAIT_TIMEOUT) {

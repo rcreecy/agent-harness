@@ -8,7 +8,7 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 2026-12-14. The [revised roadmap](../ROADMAP.md#profile-driven-delivery) governs new work. The first scoped coordinator launch reserves a pinned implementation task and starts a fresh native thread without an intake Goal. Existing gates govern capture, review and promotion. See the [task-first evidence](CONTROL-PLANE-ACCEPTANCE.md#task-first-execution).
 
-R1 remains partial. Windows Codex 0.177.4 confirmed allocation and queue replay in an anonymous lab. The productive probe stopped before launch because the environment had no dedicated signed-in lab profile. R2 has fixture evidence for reservation, replay, mode isolation and slot settlement. The new path uses existing managed worktree, capture and activation authority. No live project or scheduler was used.
+R1 remains partial. Windows Codex 0.177.4 confirmed allocation and queue replay in an anonymous lab. The initial productive probe stopped before launch because it did not have the dedicated signed-in profile path. R2 has fixture evidence for reservation, replay, mode isolation and slot settlement. The new path uses existing managed worktree, capture and activation authority. No live project or scheduler was used.
 
 Follow-up on December 14 switched fresh submissions from queue/resume to direct App Server first turns after the anonymous queue probes could not establish an actual turn. Fresh writer and read-only reviewer acknowledgements and replay passed on the installed runtime. The reviewer used a pinned ordinary task at capacity one. A real writer-to-review transition, native approval visibility and independent acceptance remain open. See [task-first evidence](CONTROL-PLANE-ACCEPTANCE.md#task-first-execution).
 
@@ -18,7 +18,7 @@ R3 is partial. Profile revisions can require exact provider, model and reasoning
 
 Profile revisions now carry bounded capability and output guidance. Task readback returns the exact pin for ordinary and workflow tasks. The installed anonymous writer and reviewer obtained distinct guidance through native MCP, and later profile publication left the earlier task pin intact. [Profile readback evidence](CONTROL-PLANE-ACCEPTANCE.md#profile-output-and-task-pin-readback)
 
-R2 EX-08 now has installed runtime evidence with fixture content. At capacity one, exact native interruption and Git preservation settled a fresh writer's live slot without releasing custody. The coordinator launched a distinct pinned reviewer on the exact read-only revision. Writer acceptance remained gated on independent review. The dedicated signed-in profile remains unavailable for the productive version. [Handoff evidence](CONTROL-PLANE-ACCEPTANCE.md#capacity-one-capture-to-review)
+R2 EX-08 has installed runtime evidence with fixture content. At capacity one, exact native interruption and Git preservation settled a fresh writer's live slot without releasing custody. The coordinator launched a distinct pinned reviewer on the exact read-only revision. Writer acceptance remained gated on independent review. The productive capacity-one handoff remains open. [Handoff evidence](CONTROL-PLANE-ACCEPTANCE.md#capacity-one-capture-to-review)
 
 R4 TM-02 has fixture evidence for durable failed-review readback and slot settlement. The scoped coordinator can discover the FAIL report, verify its digest and recover the exact captured candidate. At capacity one, exact native settlement allowed an independent writer to start while reviewer custody and the failed claim remained pending. [Failed-review evidence](CONTROL-PLANE-ACCEPTANCE.md#failed-capture-review-readback)
 
@@ -37,6 +37,8 @@ R5 planning readback now surfaces priority-ordered fresh tasks with exact versio
 R2 EX-08 and R5 DR-02 now have an installed anonymous fixture that continues across coordinator replacement. The replacement recovered the original turn receipt, preserved the Git candidate after an interrupted finalization and launched a fresh reviewer at capacity one. The fixture verified that the displaced grant and a mismatched route could not capture and that the slot stayed occupied until exact settlement. Signed-in output, actual review judgment and connected Desktop approval continuity remain open. [Replacement handoff evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-handoff-after-replacement)
 
 R4 cleanup and R5 recovery have fixture evidence for retiring an accepted fresh Git writer after replacement. The retirement rejected missing settlement and a different turn. It archived the original turn, removed its exact worktree once and retained the candidate ref. Superseded cleanup also passed in the same trial. [Accepted cleanup evidence](CONTROL-PLANE-ACCEPTANCE.md#accepted-writer-cleanup-after-replacement)
+
+The previously authorized disposable profile is still signed in. A bounded signed-in probe reached a native wait on the actual fresh writer turn without an intake Goal or legacy worker. The opt-in direct probe can attach the official native terminal to that exact waiting thread. R1 still requires observed output and disposition. Connected Desktop approval continuity remains open. [Signed-in boundary evidence](CONTROL-PLANE-ACCEPTANCE.md#signed-in-fresh-writer-wait)
 
 ## Historical current state
 
