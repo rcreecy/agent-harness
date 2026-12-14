@@ -66,6 +66,8 @@ R5 DR-02 has installed fixture evidence for recovering a delegated worktree prep
 
 R5 DR-02 now has installed fixture evidence for selecting an unused worktree across coordinator replacement. Planning excluded the retained integration peer worktree and suggested the original open worktree to the highest priority successor. The writer launched in that worktree. The steering fixture assigned distinct artifact-directory suggestions to its two ready writers. Signed-in continuation remains open. [Prepared workspace evidence](CONTROL-PLANE-ACCEPTANCE.md#prepared-workspace-selection-for-fresh-writers)
 
+R4 TM-06 and R5 DR-02 now have installed fixture evidence for three overlapping fresh Git writers in distinct workstreams. The fourth waited at capacity. After replacement, the original two peer turns remained active while capture released the first writer's slot and the coordinator started the fourth. Replacement interruption of a prior writer stayed fenced. Inventory now uses a matching observed in-progress fresh turn when the thread summary reports idle. Signed-in edits and connected approval remain open. [Parallel Git evidence](CONTROL-PLANE-ACCEPTANCE.md#parallel-fresh-git-workstreams-and-slot-release)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

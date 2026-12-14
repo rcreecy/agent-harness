@@ -171,6 +171,14 @@ func (status *NativeAssignmentStatus) applyObservation(worker WorkerStatus) {
 			return
 		}
 		status.TurnID, status.TurnStatus = worker.Observation.Turn.ID, worker.Observation.Turn.Status
+		// Thread-level idle can lag the first turn. An exact fresh receipt
+		// and observed in-progress turn establish this assignment's activity.
+		if status.Execution == "OBSERVED_IDLE" && status.FreshExecution && status.ExecutionSlot == "HELD" &&
+			status.TurnStatus == "inProgress" && nativequeue.ValidThreadID(status.TurnID) &&
+			worker.Observation.State == nativecontrol.Observed && !worker.Observation.TurnUnavailable &&
+			status.ReservationID == worker.Provision.ID && worker.Enrollment == core.SessionEnrolled {
+			status.Execution = "OBSERVED_ACTIVE"
+		}
 	}
 	if status.Execution != "WAITING_ON_APPROVAL" && status.Execution != "WAITING_ON_USER_INPUT" {
 		return

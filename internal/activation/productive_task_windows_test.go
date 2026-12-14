@@ -46,6 +46,7 @@ const productiveTaskRecovery = "AGENT_HARNESS_PRODUCTIVE_MCP_RECOVERY"
 const productiveTaskWriter = "AGENT_HARNESS_PRODUCTIVE_MCP_WRITER"
 const snapshotReviewerPolicyProbe = "AGENT_HARNESS_SNAPSHOT_REVIEWER_POLICY_PROBE"
 const freshWriterProbe = "AGENT_HARNESS_MXC_FRESH_WRITER_PROBE"
+const freshParallelGit = "parallel-git"
 const productiveFreshWriter = "fresh-writer"
 const productiveFreshHandoff = "fresh-handoff"
 const productiveFreshApprovalTimeout = 6 * time.Minute
@@ -287,7 +288,8 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		if mode := os.Getenv(productiveTaskRecovery); mode == "coordinator-replacement" || mode == "writer-archive-recovery" ||
 			os.Getenv(productiveTaskWriter) == "worktree-coordinator-replacement" || os.Getenv(productiveTaskWriter) == productiveReplacementSuccessor ||
 			os.Getenv(freshWriterProbe) == "recovery" || os.Getenv(freshWriterProbe) == "repair" ||
-			os.Getenv(freshWriterProbe) == "steering" || os.Getenv(freshWriterProbe) == "replacement-handoff" {
+			os.Getenv(freshWriterProbe) == "steering" || os.Getenv(freshWriterProbe) == "replacement-handoff" ||
+			os.Getenv(freshWriterProbe) == freshParallelGit {
 			replacementWorkspace := filepath.Join(manifest.StateRoot, "coordinator-4")
 			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, replacementWorkspace)
 		}
@@ -416,6 +418,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		return
 	}
 	if os.Getenv(productiveTaskRecovery) == "workspace-writers" {
+		if os.Getenv(freshWriterProbe) == freshParallelGit {
+			checkFreshParallelGit(t, ctx, harness, artifactGit, binding, db, grant, control)
+			return
+		}
 		if os.Getenv(freshWriterProbe) == "steering" {
 			checkFreshWorkstreamSteering(t, ctx, harness, artifactGit, binding, db, grant, control, artifactRevision)
 			return

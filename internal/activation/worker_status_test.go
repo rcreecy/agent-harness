@@ -64,6 +64,33 @@ func TestFreshAssignmentApprovalRequiresRecordedTurn(t *testing.T) {
 	}
 }
 
+func TestFreshAssignmentUsesExactTurnWhenThreadStatusLags(t *testing.T) {
+	const turn = "1a111111-1111-4111-8111-111111111111"
+	for _, tc := range []struct {
+		name, recorded, observed, slot, want string
+		fresh                                bool
+	}{
+		{"exact active turn", turn, "inProgress", "HELD", "OBSERVED_ACTIVE", true},
+		{"different turn", "3c333333-3333-4333-8333-333333333333", "inProgress", "HELD", "FRESH_TURN_UNCORRELATED", true},
+		{"terminal turn", turn, "completed", "HELD", "OBSERVED_IDLE", true},
+		{"settled slot", turn, "inProgress", "RELEASED", "OBSERVED_IDLE", true},
+		{"legacy assignment", "", "inProgress", "HELD", "OBSERVED_IDLE", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := NativeAssignmentStatus{NativeAssignmentInventoryItem: store.NativeAssignmentInventoryItem{
+				FreshExecution: tc.fresh, StartedTurnID: tc.recorded, ExecutionSlot: tc.slot, ReservationID: "fixture",
+			}}
+			status.applyObservation(WorkerStatus{Provision: store.NativeWorkerReservation{ID: "fixture"},
+				Enrollment: core.SessionEnrolled, Execution: "OBSERVED_IDLE",
+				Observation: &nativecontrol.Inspection{State: nativecontrol.Observed,
+					Turn: &nativecontrol.TurnState{ID: turn, Status: tc.observed}}})
+			if status.Execution != tc.want {
+				t.Fatalf("assignment execution = %q, want %q", status.Execution, tc.want)
+			}
+		})
+	}
+}
+
 func TestNativeAssignmentGoalResourcesPreserveUnobservedAndAbsentStates(t *testing.T) {
 	budget := int64(100)
 	goal := &nativecontrol.GoalState{Status: "paused", TokenBudget: &budget}
