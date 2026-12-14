@@ -995,11 +995,12 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" {
 		checkMixedRepairIntegration(t, ctx, db, grant, control, root, revised, result)
 	}
-	checkCaptureCleanupAfterReplacement(t, ctx, db, grant, control, root, rejected, revised, reservations)
+	checkCaptureCleanupAfterReplacement(t, ctx, db, grant, control, root, rejected, revised, report, review.TurnID, reservations)
 }
 
 func checkCaptureCleanupAfterReplacement(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
-	root string, rejected store.NativeReviewArtifact, accepted store.WorkspaceArtifactCapture, reservations map[string]string,
+	root string, rejected store.NativeReviewArtifact, accepted store.WorkspaceArtifactCapture, acceptedReport store.NativeReviewArtifact,
+	reviewTurn string, reservations map[string]string,
 ) {
 	t.Helper()
 	type cleanupItem struct {
@@ -1144,6 +1145,71 @@ func checkCaptureCleanupAfterReplacement(t *testing.T, ctx context.Context, db *
 	}
 	t.Logf("replacement grant %d archived accepted fresh turn %s, removed worktree %s once and retained revision %s",
 		grant.Version, originalTurn, writer.ID, accepted.Revision)
+
+	reviewer := reservations[acceptedReport.TaskID]
+	reviewArgs := map[string]string{"reservation_id": reviewer}
+	if _, err := fixture.Exec(`UPDATE fresh_writer_contexts SET settled_turn_id=? WHERE reservation_id=?`, writer.ID, reviewer); err != nil {
+		t.Fatal(err)
+	}
+	var wrongReview WorkerStatus
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", reviewArgs, &wrongReview); err == nil ||
+		!strings.Contains(err.Error(), "settled snapshot reviewer archive requires its original delivered native turn") {
+		t.Fatalf("replacement did not reject a mismatched review settlement: %+v, %v", wrongReview, err)
+	}
+	if _, err := fixture.Exec(`UPDATE fresh_writer_contexts SET settled_turn_id=? WHERE reservation_id=?`, reviewTurn, reviewer); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.Exec(`CREATE TRIGGER interrupt_accepted_snapshot_archive BEFORE UPDATE OF archived ON workspace_native_reviewers
+		WHEN NEW.archived=1 BEGIN SELECT RAISE(ABORT,'fixture snapshot archive finalization loss'); END`); err != nil {
+		t.Fatal(err)
+	}
+	var archived, replay WorkerStatus
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", reviewArgs, &archived); err == nil ||
+		!strings.Contains(err.Error(), "fixture snapshot archive finalization loss") {
+		t.Fatalf("accepted snapshot archive did not reach the injected finalization loss: %v", err)
+	}
+	var pending bool
+	if err := fixture.QueryRow(`SELECT r.archived=0 AND EXISTS(
+		SELECT 1 FROM snapshot_reviewer_archive_attempts attempt WHERE attempt.reservation_id=r.reservation_id)
+		FROM workspace_native_reviewers r WHERE r.reservation_id=?`, reviewer).Scan(&pending); err != nil || !pending {
+		t.Fatalf("interrupted snapshot archive lost its one-shot attempt: %t, %v", pending, err)
+	}
+	if _, err := fixture.Exec(`DROP TRIGGER interrupt_accepted_snapshot_archive`); err != nil {
+		t.Fatal(err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", reviewArgs, &archived); err != nil ||
+		archived.Execution != "OBSERVED_ARCHIVED" || archived.Observation == nil || archived.Observation.Turn == nil ||
+		archived.Observation.Turn.ID != reviewTurn {
+		t.Fatalf("replacement did not archive the exact settled reviewer: %+v, %v", archived, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", reviewArgs, &replay); err != nil ||
+		replay.Execution != "OBSERVED_ARCHIVED" || replay.Observation != nil || replay.Provision.ID != reviewer {
+		t.Fatalf("archive replay lost its durable result: %+v, %v", replay, err)
+	}
+	acceptedSnapshot, err := db.Workspace(grant.ProjectID, acceptedReport.SnapshotWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var removed struct {
+		ID       string `json:"workspace_id"`
+		State    string
+		Attempts int `json:"cleanup_attempts"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup", map[string]any{
+		"workspace_id": acceptedSnapshot.ID, "expected_version": acceptedSnapshot.Version,
+	}, &removed); err != nil || removed.ID != acceptedSnapshot.ID || removed.State != "REMOVED" || removed.Attempts != 1 {
+		t.Fatalf("could not remove the archived accepted snapshot: %+v, %v", removed, err)
+	}
+	if _, err := os.Lstat(acceptedSnapshot.Directory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("accepted review snapshot remained after cleanup: %v", err)
+	}
+	retained, err := db.CoordinatorNativeReviewArtifact(grant, acceptedReport.TaskID, acceptedReport.EvidenceID)
+	if err != nil || retained.DecisionState != "ACCEPTANCE_RECORDED" || retained.SHA256 != acceptedReport.SHA256 ||
+		retained.AttestedRevision != accepted.Revision || retained.Text != acceptedReport.Text {
+		t.Fatalf("accepted review lost its exact report after cleanup: %+v, %v", retained, err)
+	}
+	t.Logf("replacement grant %d archived settled reviewer turn %s, removed snapshot %s and retained accepted report %s",
+		grant.Version, reviewTurn, acceptedSnapshot.ID, retained.EvidenceID)
 }
 
 func prepareFreshFixturePeer(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,

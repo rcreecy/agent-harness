@@ -19,6 +19,7 @@ type SnapshotReviewer struct {
 	Archived         bool
 	GoalCheckpoint   bool
 	GoalAttempted    bool
+	ArchiveTurnID    string
 }
 
 // RecordSnapshotReviewerNativeIdentity records the confirmed thread/start
@@ -139,7 +140,37 @@ func snapshotReviewerForArchive(tx *sql.Tx, grant CoordinatorGrant, reservation 
 	if err != nil || goal {
 		return item, route, errors.New("settle the snapshot reviewer's native Goal before archive")
 	}
+	if !route.Archived {
+		route.ArchiveTurnID, err = settledSnapshotArchiveTurn(tx, item)
+		if err != nil {
+			return item, route, err
+		}
+	}
 	return item, route, nil
+}
+
+func settledSnapshotArchiveTurn(tx *sql.Tx, worker NativeWorkerReservation) (string, error) {
+	assignment := core.Assignment{SessionID: worker.NativeSessionID}
+	var started, settled, outbox string
+	err := tx.QueryRow(`SELECT COALESCE(f.started_turn_id,''),f.settled_turn_id,COALESCE(f.outbox_id,''),
+		COALESCE(a.id,''),COALESCE(a.task_id,''),COALESCE(a.generation,0)
+		FROM fresh_writer_contexts f JOIN workspace_native_reviewers r ON r.reservation_id=f.reservation_id
+		LEFT JOIN assignments a ON a.id=r.assignment_id AND a.task_id=r.task_id AND a.session_id=? AND a.generation=f.generation
+		WHERE f.reservation_id=? AND f.settled_turn_id IS NOT NULL`, worker.NativeSessionID, worker.ID).
+		Scan(&started, &settled, &outbox, &assignment.ID, &assignment.TaskID, &assignment.Generation)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	directive, state, err := readDirectiveBinding(tx, outbox)
+	if err != nil || assignment.ID == "" || !nativequeue.ValidThreadID(started) || settled != started ||
+		!directive.matches(worker.ProjectID, assignment) || directive.ReceiptKind != "native_turn" ||
+		directive.QueuedMessageID != started || state != "DELIVERED" {
+		return "", errors.New("settled snapshot reviewer archive requires its original delivered native turn")
+	}
+	return started, nil
 }
 
 func (s *Store) ReserveSnapshotReviewerArchive(grant CoordinatorGrant, reservation string, alreadyArchived bool) (bool, error) {

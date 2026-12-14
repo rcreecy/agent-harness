@@ -54,6 +54,8 @@ An unfinished capture-bound review snapshot now exposes the original preparation
 
 Fresh PASS and FAIL capture review claims can now settle their execution slot after exact terminal readback. In the anonymous fixture, a peer started at capacity one while a PASS report awaited protected attestation. The writer's independent review gate still blocked acceptance. An accepted settled reviewer remained visible for archive without holding a slot. [PASS settlement evidence](CONTROL-PLANE-ACCEPTANCE.md#pass-review-settlement-before-protected-attestation)
 
+A replacement coordinator now archives a settled snapshot reviewer on its original delivered native turn. The installed fixture rejected a mismatched settlement, recovered an archive interrupted before finalization, and removed the accepted snapshot while preserving the attested report. The legacy paused-Goal archive route passed regression. [Accepted snapshot archive evidence](CONTROL-PLANE-ACCEPTANCE.md#accepted-snapshot-archive-after-replacement)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

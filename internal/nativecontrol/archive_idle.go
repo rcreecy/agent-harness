@@ -41,10 +41,11 @@ func ArchiveInterruptedManagedWriter(ctx context.Context, socket, workspace, pro
 
 // ArchiveSnapshotReviewer retires a quiescent snapshot reviewer. Empty and
 // terminal turn histories are supported. The durable callback fences resend.
-func ArchiveSnapshotReviewer(ctx context.Context, socket, workspace, profile, threadID string,
+func ArchiveSnapshotReviewer(ctx context.Context, socket, workspace, profile, threadID, settledTurn string,
 	reserve func(alreadyArchived bool) (bool, error), beforeHistory func() (bool, error), goalAttempted bool,
 ) (Inspection, error) {
-	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, false, archiveTurnConstraint{}, &snapshotArchiveGoal{beforeHistory, goalAttempted})
+	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, false,
+		archiveTurnConstraint{id: settledTurn}, &snapshotArchiveGoal{beforeHistory, goalAttempted})
 }
 
 type snapshotArchiveGoal struct {
