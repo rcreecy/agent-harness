@@ -207,7 +207,9 @@ func checkCaptureSnapshotReview(t *testing.T, ctx context.Context, harness, git 
 	delivery, err := db.DirectiveStatusForWorker(grant.ProjectID, assignment, outbox)
 	observed, _ := delivery["task_context"].(store.DirectiveTaskContext)
 	if err != nil || observed.SnapshotRevision != capture.Revision || observed.SnapshotCapture == nil ||
-		*observed.SnapshotCapture != (store.DirectiveSnapshotCapture{SourceTaskID: capture.TaskID, Path: capture.Path, SHA256: capture.SHA256}) {
+		*observed.SnapshotCapture != (store.DirectiveSnapshotCapture{
+			SourceWorkspaceID: capture.WorkspaceID, SourceTaskID: capture.TaskID, Path: capture.Path, SHA256: capture.SHA256,
+		}) {
 		t.Fatalf("exact capture provenance missing from reviewer context: %+v, %v", observed, err)
 	}
 	t.Logf("coordinator used preserved writer fixture capture %s to prepare snapshot %s and queue reviewer %s to %s. Observed exact SHA-256 %s in the snapshot and assignment context.", capture.Revision, snapshot.ID, reviewer.NativeSessionID, queue, capture.SHA256)

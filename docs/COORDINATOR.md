@@ -85,7 +85,7 @@ Admit the snapshot review in the writer's workstream. If the review must finish 
 
 After the task and native effects are settled, ask “Archive the snapshot reviewer and show its cleanup obligation.” `coordinator_retire_reviewer` records archive only after native readback. A replacement grant needs the original private socket and profile. After an interrupted provision, find the reservation in `coordinator_context.recent_worker_requests`. If it contains a confirmed native ID, use that reservation with the same retirement tool. A current checkpoint can authorize one fixed paused Goal solely to make the exact idle, never-enrolled thread archivable. Give Harness exclusive custody of the private runtime for that operation. If the Goal write is unconfirmed, replay reads it back and leaves custody in place unless the exact expected state is confirmed. If the ID is absent, retain the workspace and reservation. Codex history can omit a newly started thread before the paused Goal exists. The route excludes repair-enabled review stages.
 
-With explicit `--allow-workspace-cleanup --allow-snapshot-cleanup` on an initialized mission and exclusive custody of the approved pool, ask “Preview and clean up the accepted review snapshot. Confirm removal and report any remaining obligation.” The coordinator path requires an archived reviewer, the accepted submitted report and the preserved writer revision. It spends one physical attempt and can reconcile confirmed absence after an interrupted update. Use `workspace retire --confirm` for operator-scoped recovery or unused snapshots.
+With explicit `--allow-workspace-cleanup --allow-snapshot-cleanup` on an initialized mission and exclusive custody of the approved pool, ask “Preview and clean up the review snapshot. Confirm removal and report any remaining obligation.” The coordinator path requires an archived reviewer, the preserved writer revision, and an accepted submitted report or a failed report bound to verified repair closeout. It spends one physical attempt and can reconcile confirmed absence after an interrupted update. Use `workspace retire --confirm` for operator-scoped recovery or unused snapshots.
 
 A private runtime grant with native dispatch can hold or release future Harness assignments to a provisioned reviewer or to its isolated implementation worker. `coordinator_worker_dispatch_hold` supplies the current hold version. `coordinator_set_worker_dispatch_hold` requires that version. Read back the policy after a lost response. Running turns, pending native approvals and Goal state are controlled separately by Codex.
 
@@ -160,6 +160,11 @@ finding version and `--confirm`. If pending tasks depend on the rejected writer
 or reviewer, include `--rebind-dependents` only after confirming those tasks
 should consume the accepted replacement. The closeout records finding
 verification and keeps the rejected handoffs visible as `SUPERSEDED`.
+With archive and cleanup delegated, ask the coordinator to archive each
+original reservation and run a bounded cleanup pass. A replacement grant
+needs the original private runtime and approved pool. The pass verifies
+the repair closeout and retains the original Git candidate and failed report.
+
 Bring pending attestation
 to the operator with this provenance. A native tool approval and independent
 review attestation are separate decisions. Preserve the original review and

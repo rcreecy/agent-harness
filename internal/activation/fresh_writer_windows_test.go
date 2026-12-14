@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -544,6 +545,14 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 ) {
 	t.Helper()
 	harness := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS")
+	inventory, truncated, err := db.CoordinatorNativeAssignmentInventory(ctx, grant)
+	if err != nil || truncated {
+		t.Fatalf("cannot identify exact original reservations: %+v, %v", inventory, err)
+	}
+	reservations := make(map[string]string)
+	for _, item := range inventory {
+		reservations[item.TaskID] = item.ReservationID
+	}
 	dependent, err := db.CoordinatorAdmitTask(grant, "closeout-dependent", "Consume the approved candidate and review",
 		"TEST", core.RoleImplementation, []string{repair.Rejected.SourceTaskID, rejected.TaskID})
 	if err != nil || dependent.State != core.Pending {
@@ -643,6 +652,97 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 	}
 	t.Logf("fixture repair accepted exact capture %s with evidence %s; superseded tasks %s and %s; disposed finding %s",
 		result.Revision, result.EvidenceID, result.SourceTaskID, result.ReviewTaskID, result.FindingID)
+	checkSupersededCaptureCleanup(t, ctx, db, grant, control, root, rejected, reservations)
+}
+
+func checkSupersededCaptureCleanup(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
+	root string, rejected store.NativeReviewArtifact, reservations map[string]string,
+) {
+	t.Helper()
+	type cleanupItem struct {
+		ID    string `json:"workspace_id"`
+		State string
+	}
+	cleanupPass := func(id string) []cleanupItem {
+		t.Helper()
+		var result struct{ Workspaces []cleanupItem }
+		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup_pass", map[string]any{"request_id": id, "limit": 2}, &result); err != nil {
+			t.Fatal(err)
+		}
+		return result.Workspaces
+	}
+	if items := cleanupPass("superseded-before-archive"); len(items) != 0 {
+		t.Fatalf("cleanup selected work before exact native archive: %+v", items)
+	}
+	binding, err := BindCoordinator(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := replaceManagedCoordinatorFixture(t, ctx, os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"), grant.ArtifactGitExecutable,
+		binding, grant, grant.WorkspacePrepareRoot, grant.WorkspacePrepareBase, "--allow-workspace-cleanup",
+		"--allow-managed-writer-retirement", "--allow-snapshot-cleanup", "--snapshot-reviewer-profile", grant.SnapshotReviewerProfile)
+	var displaced WorkerStatus
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_completed_managed_writer",
+		map[string]string{"reservation_id": reservations[rejected.SnapshotCapture.SourceTaskID]}, &displaced); err == nil {
+		t.Fatal("displaced coordinator retained writer archive authority")
+	}
+	grant = replacement
+	control = connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
+	var view struct{ Available bool }
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &view); err != nil || !view.Available {
+		t.Fatalf("replacement coordinator not available: %+v, %v", view, err)
+	}
+	archive := func(task, tool string) {
+		t.Helper()
+		if reservations[task] == "" {
+			t.Fatalf("missing original reservation for %s", task)
+		}
+		var result WorkerStatus
+		err := callProductiveCoordinator(ctx, control, tool, map[string]string{"reservation_id": reservations[task]}, &result)
+		if err != nil || result.Execution != "OBSERVED_ARCHIVED" {
+			t.Fatalf("superseded archive failed for %s: %+v, %v", task, result, err)
+		}
+	}
+	archive(rejected.TaskID, "coordinator_retire_reviewer")
+	archive(rejected.SnapshotCapture.SourceTaskID, "coordinator_retire_completed_managed_writer")
+	snapshot, err := db.Workspace(grant.ProjectID, rejected.SnapshotWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	source, err := db.Workspace(grant.ProjectID, rejected.SnapshotCapture.SourceWorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const request = "superseded-repair-cleanup"
+	for _, items := range [][]cleanupItem{cleanupPass(request), cleanupPass(request)} {
+		states := make(map[string]string)
+		for _, item := range items {
+			states[item.ID] = item.State
+		}
+		if len(items) != 2 || states[snapshot.ID] != "REMOVED" || states[source.ID] != "REMOVED" {
+			t.Fatalf("cleanup pass lost the original workspace pair: %+v", items)
+		}
+	}
+	for _, workspace := range []store.Workspace{snapshot, source} {
+		if _, err := os.Lstat(workspace.Directory); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("superseded workspace remains at %s: %v", workspace.ID, err)
+		}
+		current, err := db.Workspace(grant.ProjectID, workspace.ID)
+		if err != nil || current.State != "REMOVED" || current.Attempts != 1 {
+			t.Fatalf("cleanup replay lost the exact removal: %+v, %v", current, err)
+		}
+	}
+	ref := "refs/agent-harness/candidates/" + source.ID
+	revision, err := exec.CommandContext(ctx, grant.ArtifactGitExecutable, "-C", root, "rev-parse", "--verify", ref).Output()
+	if err != nil || strings.TrimSpace(string(revision)) != rejected.SnapshotRevision {
+		t.Fatalf("original candidate ref was lost: %s, %v", revision, err)
+	}
+	original, err := db.CoordinatorNativeReviewArtifact(grant, rejected.TaskID, rejected.EvidenceID)
+	if err != nil || original.DecisionState != "SUPERSEDED_REVIEW_CLAIM" || original.SHA256 != rejected.SHA256 {
+		t.Fatalf("original failed report was lost: %+v, %v", original, err)
+	}
+	t.Logf("replacement grant %d removed superseded snapshot %s and writer worktree %s after exact archives; retained ref %s and failed report %s",
+		grant.Version, snapshot.ID, source.ID, ref, original.EvidenceID)
 }
 
 func prepareSettlementPeer(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,

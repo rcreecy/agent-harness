@@ -119,8 +119,8 @@ func RetireCompletedManagedWriter(binding CoordinatorBinding, grant store.Coordi
 		}
 		worker, enrollment, currentErr := db.CoordinatorNativeWorker(grant, reservationID)
 		recovery := currentErr != nil || grant.WriterArchiveRecoveryOnly()
-		if recovery && grant.AllowArtifactWorkspace {
-			if prior, err := db.PriorDirectoryWriterForArchive(grant, reservationID); err == nil {
+		if recovery && !grant.WriterArchiveRecoveryOnly() {
+			if prior, err := db.PriorManagedWriterForArchive(grant, reservationID); err == nil {
 				worker, enrollment, recovery = prior, core.SessionEnrolled, false
 			}
 		}

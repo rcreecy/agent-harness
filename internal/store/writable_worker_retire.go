@@ -199,7 +199,7 @@ func readRecoverableWriterRetirement(tx *sql.Tx, grant CoordinatorGrant, reserva
 			return worker, finished, err
 		}
 		if !finished {
-			if err := requireAcceptedManagedWriter(tx, worker); err != nil {
+			if err := requireDisposedManagedWriter(tx, worker, false); err != nil {
 				return NativeWorkerReservation{}, false, err
 			}
 		}

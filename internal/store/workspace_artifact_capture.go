@@ -7,7 +7,7 @@ import (
 	"time"
 )
 
-var errPreservedCleanupRequiresEvidence = errors.New("used worktree cleanup requires a preserved artifact, independent acceptance and exact managed writer archive")
+var errPreservedCleanupRequiresEvidence = errors.New("used worktree cleanup requires exact preservation, acceptance or repair closeout, and managed writer archive")
 
 // WorkspaceArtifactCapture is a custody-attested capture of the pinned bytes
 // for an exact handoff. It establishes neither native ownership nor acceptance.
@@ -102,7 +102,7 @@ func preservedWorkspaceCleanup(tx *sql.Tx, w Workspace) (WorkspaceArtifactCaptur
 	if err != nil {
 		return WorkspaceArtifactCapture{}, err
 	}
-	var retired bool
+	var retired, superseded bool
 	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspace_native_writers ww
 		JOIN native_worker_provisions p ON p.id=ww.reservation_id
 		JOIN writable_worker_retirements r ON r.reservation_id=p.id
@@ -112,12 +112,15 @@ func preservedWorkspaceCleanup(tx *sql.Tx, w Workspace) (WorkspaceArtifactCaptur
 		AND p.project_id=?5 AND p.mission_id=?6 AND p.role='implementation' AND p.state='OBSERVED'
 		AND r.finished_at IS NOT NULL AND s.status='RETIRED' AND s.role=p.role
 		AND NOT EXISTS(SELECT 1 FROM assignments active WHERE active.session_id=s.id AND active.state IN ('CLAIMED','ACTIVE','HANDOFF'))
-		AND `+noUnresolvedNativeGoalForRoute+` AND `+noUnresolvedNativeInterruptForRoute+`)`,
-		w.ID, c.TaskID, c.AssignmentID, c.Generation, w.ProjectID, w.MissionID).Scan(&retired)
+		AND `+noUnresolvedNativeGoalForRoute+` AND `+noUnresolvedNativeInterruptForRoute+`),
+		EXISTS(SELECT 1 FROM workspaces w JOIN workspace_native_writers ww ON ww.workspace_id=w.id
+			JOIN assignments a ON a.id=ww.assignment_id JOIN tasks t ON t.id=a.task_id
+			WHERE w.id=?1 AND w.project_id=?5 AND w.mission_id=?6 AND a.state='RELEASED' AND `+supersededCaptureWriterProof+`)`,
+		w.ID, c.TaskID, c.AssignmentID, c.Generation, w.ProjectID, w.MissionID).Scan(&retired, &superseded)
 	if err != nil {
 		return WorkspaceArtifactCapture{}, err
 	}
-	if !accepted || !retired {
+	if (!accepted && !superseded) || !retired {
 		return WorkspaceArtifactCapture{}, errPreservedCleanupRequiresEvidence
 	}
 	return c, nil

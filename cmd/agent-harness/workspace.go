@@ -457,11 +457,28 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 		}
 		return action()
 	}
+	withPreservedRef := func(action func() error) error {
+		if capture.Revision == "" {
+			return action()
+		}
+		return holdVerifiedGitRefs(g, []string{capture.Ref}, capture.Revision, func(check func() error) error {
+			if err := check(); err != nil {
+				return err
+			}
+			return action()
+		})
+	}
 	transition := func(state, reason string) (store.Workspace, error) {
 		result := w
 		err := perform(func() error {
 			var err error
-			if capture.Revision != "" && (state == "CLEANUP_PENDING" || state == "REMOVED") {
+			if state == "REMOVED" && capture.Revision != "" {
+				return withPreservedRef(func() error {
+					result, err = db.TransitionPreservedWorkspaceCleanup(w, state, reason, capture)
+					return err
+				})
+			}
+			if capture.Revision != "" && state == "CLEANUP_PENDING" {
 				result, err = db.TransitionPreservedWorkspaceCleanup(w, state, reason, capture)
 			} else {
 				result, err = db.TransitionWorkspace(w, state, w.AdminID, reason)
@@ -470,11 +487,17 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 		})
 		return result, err
 	}
-	gitEffect := func(args ...string) (attempted bool, err error) {
+	gitEffect := func(preserveRef bool, args ...string) (attempted bool, err error) {
 		err = perform(func() error {
-			attempted = true
-			_, err := g.workspaceGit(4096, args...)
-			return err
+			action := func() error {
+				attempted = true
+				_, err := g.workspaceGit(4096, args...)
+				return err
+			}
+			if preserveRef {
+				return withPreservedRef(action)
+			}
+			return action()
 		})
 		return attempted, err
 	}
@@ -517,7 +540,7 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 		return w, errors.New("could not confirm registration before exact removal")
 	}
 	if reg.Lock == workspaceLock(w) {
-		if attempted, err := gitEffect("worktree", "unlock", "--", w.Directory); err != nil {
+		if attempted, err := gitEffect(false, "worktree", "unlock", "--", w.Directory); err != nil {
 			if !attempted {
 				return w, err
 			}
@@ -542,7 +565,7 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 		// inventory just proved every file against the base or preserved tree.
 		remove = append(remove, "--force")
 	}
-	if attempted, err := gitEffect(append(remove, "--", w.Directory)...); err != nil {
+	if attempted, err := gitEffect(true, append(remove, "--", w.Directory)...); err != nil {
 		if !attempted {
 			return w, err
 		}

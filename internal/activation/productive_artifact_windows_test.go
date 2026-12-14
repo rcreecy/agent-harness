@@ -1091,7 +1091,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 			if os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" {
 				args = append(args, "--allow-artifact-workspace")
 			}
-			if os.Getenv(snapshotReviewerPolicyProbe) == "capture" {
+			if os.Getenv(snapshotReviewerPolicyProbe) == "capture" || os.Getenv(freshWriterProbe) == "repair" {
 				args = append(args, "--allow-snapshot-cleanup")
 			}
 		}
@@ -1109,7 +1109,8 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		if os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE") == "provision-budget" {
 			args = append(args, "--max-provision-attempts", "6")
 		}
-		if os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE") == "1" || os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" {
+		if os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE") == "1" || os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" ||
+			os.Getenv(freshWriterProbe) == "repair" {
 			args = append(args, "--allow-managed-writer-retirement")
 		}
 		if os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE") == "1" || os.Getenv(freshWriterProbe) != "" {
@@ -1180,7 +1181,7 @@ func callProductiveMCP(ctx context.Context, control *productiveTaskObserver, ser
 	if err != nil {
 		return fmt.Errorf("native MCP %s: %w", tool, err)
 	}
-	if frame.Error != nil && os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" {
+	if frame.Error != nil && (os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" || os.Getenv(freshWriterProbe) == "repair") {
 		return fmt.Errorf("native MCP %s: %.500s", tool, frame.Error)
 	}
 	if frame.Error != nil || json.Unmarshal(frame.Result, &result) != nil {

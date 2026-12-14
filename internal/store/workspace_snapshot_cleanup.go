@@ -14,9 +14,9 @@ func (s *Store) SnapshotHasCapturedReview(w Workspace) (bool, error) {
 	return found, err
 }
 
-// The outer workspace alias is w. A durable independent decision and the
-// preserved submitted report must describe the same released native review.
-const snapshotCleanupProofRows = `
+// The outer workspace alias is w. Both proof paths require the archived,
+// released native review and its original preserved source.
+const snapshotCleanupRouteRows = `
 	JOIN coordinator_capture_snapshot_requests request ON request.workspace_id=w.id
 	JOIN workspace_artifact_captures source ON source.workspace_id=request.source_workspace_id
 	JOIN workspace_candidates candidate ON candidate.workspace_id=source.workspace_id AND candidate.state='PRESERVED' AND candidate.revision=w.base_revision
@@ -26,22 +26,45 @@ const snapshotCleanupProofRows = `
 	JOIN native_worker_provisions p ON p.id=r.reservation_id AND p.project_id=w.project_id AND p.mission_id=w.mission_id AND p.role='reviewer' AND p.state='OBSERVED'
 	JOIN sessions s ON s.id=p.native_session_id AND s.project_id=w.project_id AND s.role=p.role AND s.status='RETIRED'
 	JOIN assignments a ON a.id=r.assignment_id AND a.task_id=r.task_id AND a.session_id=s.id AND a.state='RELEASED'
-	JOIN tasks t ON t.id=a.task_id AND t.generation=a.generation AND t.mission_id=w.mission_id AND t.state='ACCEPTED' AND t.required_gate='INDEPENDENT_REVIEW'
-	JOIN events accepted ON accepted.kind='TASK_ACCEPTED' AND accepted.task_id=t.id AND accepted.assignment_id=a.id AND accepted.generation=a.generation
-	JOIN evidence e ON e.id=json_extract(accepted.payload,'$.evidence_id') AND e.task_id=t.id AND e.assignment_id=a.id AND e.generation=a.generation
-	JOIN native_review_artifacts artifact ON artifact.evidence_id=e.id AND e.digest='sha256:'||artifact.sha256
-	JOIN events review ON review.kind='REVIEW_ATTESTED' AND review.task_id=t.id AND review.assignment_id=a.id AND review.generation=a.generation
-	WHERE request.workspace_id=w.id AND request.project_id=w.project_id AND request.mission_id=w.mission_id
-	AND json_extract(review.payload,'$.project_id')=w.project_id AND json_extract(review.payload,'$.mission_id')=w.mission_id
-	AND json_extract(review.payload,'$.revision')=w.base_revision AND json_extract(review.payload,'$.submitted_artifact')=1
-	AND json_extract(review.payload,'$.evidence_id')=e.id AND json_extract(review.payload,'$.artifact_id')=e.id
-	AND json_extract(review.payload,'$.artifact_sha256')=artifact.sha256 AND json_extract(review.payload,'$.assurance')='OPERATOR_ATTESTED'
+	JOIN tasks t ON t.id=a.task_id AND t.generation=a.generation AND t.mission_id=w.mission_id AND t.required_gate='INDEPENDENT_REVIEW'`
+
+const snapshotCleanupGuard = `
+	AND request.workspace_id=w.id AND request.project_id=w.project_id AND request.mission_id=w.mission_id
 	AND NOT EXISTS(SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=w.id)
 	AND NOT (` + snapshotCleanupObligation + `)
 	AND NOT EXISTS(SELECT 1 FROM assignments active WHERE active.session_id=s.id AND active.state IN ('CLAIMED','ACTIVE','HANDOFF'))
 	AND NOT EXISTS(SELECT 1 FROM directive_bindings d JOIN assignments owner ON owner.id=d.assignment_id WHERE owner.session_id=s.id
 		AND d.state IN ('PENDING','SUBMITTED_UNKNOWN','DELIVERED_UNKNOWN','UNKNOWN'))
 	AND ` + noUnresolvedNativeGoalForRoute + ` AND ` + noUnresolvedNativeInterruptForRoute
+
+const snapshotCleanupProofRows = snapshotCleanupRouteRows + `
+	JOIN events accepted ON accepted.kind='TASK_ACCEPTED' AND accepted.task_id=t.id AND accepted.assignment_id=a.id AND accepted.generation=a.generation
+	JOIN evidence e ON e.id=json_extract(accepted.payload,'$.evidence_id') AND e.task_id=t.id AND e.assignment_id=a.id AND e.generation=a.generation
+	JOIN native_review_artifacts artifact ON artifact.evidence_id=e.id AND e.digest='sha256:'||artifact.sha256
+	JOIN events review ON review.kind='REVIEW_ATTESTED' AND review.task_id=t.id AND review.assignment_id=a.id AND review.generation=a.generation
+	WHERE t.state='ACCEPTED'
+	AND json_extract(review.payload,'$.project_id')=w.project_id AND json_extract(review.payload,'$.mission_id')=w.mission_id
+	AND json_extract(review.payload,'$.revision')=w.base_revision AND json_extract(review.payload,'$.submitted_artifact')=1
+	AND json_extract(review.payload,'$.evidence_id')=e.id AND json_extract(review.payload,'$.artifact_id')=e.id
+	AND json_extract(review.payload,'$.artifact_sha256')=artifact.sha256 AND json_extract(review.payload,'$.assurance')='OPERATOR_ATTESTED'` + snapshotCleanupGuard
+
+const supersededSnapshotCleanupProofRows = snapshotCleanupRouteRows + `
+	JOIN capture_repair_closeouts closed ON closed.review_task_id=t.id AND closed.source_task_id=source.task_id
+	JOIN capture_repairs repair ON repair.task_id=closed.task_id AND repair.source_workspace_id=source.workspace_id
+	JOIN tasks repaired ON repaired.id=closed.task_id AND repaired.mission_id=w.mission_id AND repaired.state='ACCEPTED'
+	JOIN committed_artifact_verifications proof ON proof.task_id=repaired.id
+		AND proof.revision=json_extract(closed.response,'$.revision')
+		AND proof.evidence_id=json_extract(closed.response,'$.acceptance_evidence_id')
+	JOIN events disposition ON disposition.kind='TASK_SUPERSEDED' AND disposition.task_id=t.id
+		AND disposition.assignment_id=a.id AND disposition.generation=a.generation AND disposition.payload=closed.response
+	JOIN evidence e ON e.id=repair.evidence_id AND e.task_id=t.id AND e.assignment_id=a.id AND e.generation=a.generation
+		AND e.kind='INDEPENDENT_REVIEW' AND e.assurance='CLAIM' AND e.source='WORKER' AND e.outcome='FAIL'
+	JOIN native_review_artifacts artifact ON artifact.evidence_id=e.id AND e.digest='sha256:'||artifact.sha256
+	JOIN fresh_writer_contexts f ON f.reservation_id=r.reservation_id AND f.generation=a.generation
+		AND f.outbox_id=artifact.outbox_id AND f.settled_turn_id=f.started_turn_id
+	JOIN directive_bindings delivered ON delivered.id=f.outbox_id AND delivered.assignment_id=a.id
+		AND delivered.generation=a.generation AND delivered.state='DELIVERED'
+	WHERE t.state='SUPERSEDED'` + snapshotCleanupGuard
 
 type SnapshotCleanupSource struct {
 	Workspace Workspace
@@ -66,16 +89,24 @@ func (s *Store) CoordinatorSnapshotCleanupSource(grant CoordinatorGrant, snapsho
 		return SnapshotCleanupSource{}, err
 	}
 	var origin, task, evidence string
+	var superseded bool
 	var proof SnapshotCleanupSource
-	err = tx.QueryRow(nativeDirectiveBindings+` SELECT request.source_workspace_id,t.id,e.id,r.socket_path,r.profile_path
+	err = tx.QueryRow(nativeDirectiveBindings+` SELECT request.source_workspace_id,t.id,e.id,r.socket_path,r.profile_path,0
 		FROM workspaces w `+snapshotCleanupProofRows+`
-		AND w.id=? AND w.project_id=? AND w.mission_id=? AND w.version=?`,
-		snapshot.ID, snapshot.ProjectID, snapshot.MissionID, snapshot.Version).Scan(&origin, &task, &evidence, &proof.Socket, &proof.Profile)
+		AND w.id=?1 AND w.project_id=?2 AND w.mission_id=?3 AND w.version=?4
+		UNION ALL SELECT request.source_workspace_id,t.id,e.id,r.socket_path,r.profile_path,1
+		FROM workspaces w `+supersededSnapshotCleanupProofRows+`
+		AND w.id=?1 AND w.project_id=?2 AND w.mission_id=?3 AND w.version=?4`,
+		snapshot.ID, snapshot.ProjectID, snapshot.MissionID, snapshot.Version).Scan(&origin, &task, &evidence, &proof.Socket, &proof.Profile, &superseded)
 	if err != nil {
-		return SnapshotCleanupSource{}, errors.New("snapshot cleanup requires its archived reviewer and exact accepted submitted report")
+		return SnapshotCleanupSource{}, errors.New("snapshot cleanup requires its archived reviewer and exact accepted report or verified repair closeout")
 	}
-	if _, err := readNativeReviewArtifact(tx, grant.ProjectID, grant.MissionID, task, evidence); err != nil {
+	report, err := readNativeReviewArtifactForDecision(tx, grant.ProjectID, grant.MissionID, task, evidence, superseded)
+	if err != nil {
 		return SnapshotCleanupSource{}, err
+	}
+	if superseded && report.DecisionState != "SUPERSEDED_REVIEW_CLAIM" {
+		return SnapshotCleanupSource{}, errors.New("snapshot cleanup requires the retained superseded review claim")
 	}
 	w, err := readScopedWorkspace(tx, workspaceColumns, grant, origin)
 	if err != nil {

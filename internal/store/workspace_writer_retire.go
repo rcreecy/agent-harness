@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"path/filepath"
 	"time"
 
 	"agent-harness/internal/core"
@@ -70,7 +71,7 @@ func (s *Store) ReserveManagedWriterRetirementWithLockHeld(grant CoordinatorGran
 			return false, err
 		}
 		if worker.GrantVersion != grant.Version {
-			if err := recordDirectoryArchiveActor(tx, grant, worker, "NATIVE_DIRECTORY_WRITER_ARCHIVE_DELEGATED"); err != nil {
+			if err := recordPriorWriterArchiveActor(tx, grant, worker, "DELEGATED"); err != nil {
 				return false, err
 			}
 		}
@@ -100,7 +101,7 @@ func (s *Store) FinishManagedWriterRetirementWithLockHeld(grant CoordinatorGrant
 	} else if err := requireCompletedManagedWriter(tx, grant, worker); err != nil {
 		return err
 	}
-	if err := requireAcceptedManagedWriter(tx, worker); err != nil {
+	if err := requireDisposedManagedWriter(tx, worker, false); err != nil {
 		return err
 	}
 	if err := finishManagedWriterRetirement(tx, worker, grant.NativeSocket, grant.WritableCodexProfile); err != nil {
@@ -119,14 +120,22 @@ func (s *Store) FinishManagedWriterRetirementWithLockHeld(grant CoordinatorGrant
 		}
 	}
 	if !recovery && worker.GrantVersion != grant.Version {
-		if err := recordDirectoryArchiveActor(tx, grant, worker, "NATIVE_DIRECTORY_WRITER_ARCHIVE_CONFIRMED"); err != nil {
+		if err := recordPriorWriterArchiveActor(tx, grant, worker, "CONFIRMED"); err != nil {
 			return err
 		}
 	}
 	return tx.Commit()
 }
 
-func recordDirectoryArchiveActor(tx *sql.Tx, grant CoordinatorGrant, worker NativeWorkerReservation, kind string) error {
+func recordPriorWriterArchiveActor(tx *sql.Tx, grant CoordinatorGrant, worker NativeWorkerReservation, disposition string) error {
+	var strategy string
+	if err := tx.QueryRow("SELECT strategy FROM workspaces WHERE id=?", worker.WorkspaceID).Scan(&strategy); err != nil {
+		return err
+	}
+	kind := "NATIVE_CAPTURE_WRITER_ARCHIVE_" + disposition
+	if strategy == "ARTIFACT_DIRECTORY" {
+		kind = "NATIVE_DIRECTORY_WRITER_ARCHIVE_" + disposition
+	}
 	return insertMissionEvent(tx, grant.MissionID, kind, map[string]any{
 		"project_id": grant.ProjectID, "reservation_id": worker.ID, "workspace_id": worker.WorkspaceID,
 		"original_grant_version": worker.GrantVersion, "original_coordinator_session_id": worker.CoordinatorSessionID,
@@ -165,18 +174,18 @@ func requireCompletedManagedWriter(tx *sql.Tx, grant CoordinatorGrant, worker Na
 		return errors.New("managed writer retirement requires the exact current managed allocation")
 	}
 	if worker.GrantVersion != grant.Version || worker.CoordinatorSessionID != grant.SessionID {
-		if prior, err := readPriorDirectoryWriterForArchive(tx, grant, worker.ID); err != nil {
+		if prior, err := readPriorManagedWriterForArchive(tx, grant, worker.ID); err != nil {
 			return err
 		} else if prior != worker {
-			return errors.New("prior directory archive does not match the recorded writer")
+			return errors.New("prior archive does not match the recorded writer")
 		}
 	}
-	return requireAcceptedManagedWriter(tx, worker)
+	return requireDisposedManagedWriter(tx, worker, false)
 }
 
-// The replacement can retire only the original writer of an already accepted
-// artifact directory, with its exact captured report and private runtime.
-func (s *Store) PriorDirectoryWriterForArchive(grant CoordinatorGrant, id string) (NativeWorkerReservation, error) {
+// PriorManagedWriterForArchive binds replacement archive authority to the
+// original accepted directory or superseded capture and its private runtime.
+func (s *Store) PriorManagedWriterForArchive(grant CoordinatorGrant, id string) (NativeWorkerReservation, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return NativeWorkerReservation{}, err
@@ -185,12 +194,12 @@ func (s *Store) PriorDirectoryWriterForArchive(grant CoordinatorGrant, id string
 	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
 		return NativeWorkerReservation{}, err
 	}
-	return readPriorDirectoryWriterForArchive(tx, grant, id)
+	return readPriorManagedWriterForArchive(tx, grant, id)
 }
 
-func readPriorDirectoryWriterForArchive(tx *sql.Tx, grant CoordinatorGrant, id string) (NativeWorkerReservation, error) {
-	if !grant.AllowArtifactWorkspace || !grant.AllowManagedRetirement {
-		return NativeWorkerReservation{}, errors.New("prior directory archive requires explicit artifact and retirement delegation")
+func readPriorManagedWriterForArchive(tx *sql.Tx, grant CoordinatorGrant, id string) (NativeWorkerReservation, error) {
+	if !validWorkspaceWriterGrant(grant) || !grant.AllowManagedRetirement || grant.WorkspacePrepareRoot == "" {
+		return NativeWorkerReservation{}, errors.New("prior writer archive requires explicit retirement delegation and workspace pool")
 	}
 	item, err := readNativeWorker(tx.QueryRow("SELECT "+nativeWorkerColumns+` FROM native_worker_provisions p WHERE p.id=? AND p.project_id=? AND p.mission_id=?
 		AND p.grant_version<? AND EXISTS(SELECT 1 FROM workspace_writer_runtime_routes r WHERE r.reservation_id=p.id
@@ -199,14 +208,20 @@ func readPriorDirectoryWriterForArchive(tx *sql.Tx, grant CoordinatorGrant, id s
 		return NativeWorkerReservation{}, err
 	}
 	writer, found, err := readWorkspaceWriter(tx, id)
-	if err != nil || !found || writer.Workspace.Strategy != "ARTIFACT_DIRECTORY" || !directoryWorkspaceInGrant(grant, writer.Workspace) {
-		return NativeWorkerReservation{}, errors.New("prior directory archive requires the original workspace and pool")
+	if err != nil || !found || filepath.Dir(writer.Workspace.Directory) != grant.WorkspacePrepareRoot {
+		return NativeWorkerReservation{}, errors.New("prior writer archive requires the original workspace and pool")
 	}
 	item.WorkspaceID = writer.Workspace.ID
 	if err := loadWorkerProvisionAuthority(tx, &item); err != nil {
 		return NativeWorkerReservation{}, err
 	}
-	if err := requireAcceptedManagedWriter(tx, item); err != nil {
+	if writer.Workspace.Strategy == "GIT_WORKTREE" {
+		return item, requireDisposedManagedWriter(tx, item, true)
+	}
+	if writer.Workspace.Strategy != "ARTIFACT_DIRECTORY" || !directoryWorkspaceInGrant(grant, writer.Workspace) {
+		return NativeWorkerReservation{}, errors.New("prior directory archive requires explicit artifact delegation")
+	}
+	if err := requireDisposedManagedWriter(tx, item, false); err != nil {
 		return NativeWorkerReservation{}, err
 	}
 	deliverable, err := readDirectoryDeliverable(tx, writer.Workspace.ID)
@@ -220,7 +235,7 @@ func readPriorDirectoryWriterForArchive(tx *sql.Tx, grant CoordinatorGrant, id s
 	return item, nil
 }
 
-func requireAcceptedManagedWriter(tx *sql.Tx, worker NativeWorkerReservation) error {
+func requireDisposedManagedWriter(tx *sql.Tx, worker NativeWorkerReservation, supersededOnly bool) error {
 	var taskID, assignmentID string
 	err := tx.QueryRow(`SELECT t.id,a.id FROM native_worker_provisions p
 		JOIN sessions s ON s.id=p.native_session_id AND s.project_id=p.project_id AND s.role=p.role
@@ -230,13 +245,13 @@ func requireAcceptedManagedWriter(tx *sql.Tx, worker NativeWorkerReservation) er
 		WHERE p.id=?1 AND p.project_id=?2 AND p.mission_id=?3 AND p.grant_version=?4 AND p.coordinator_session_id=?5
 		AND s.id=?6 AND w.id=?7 AND w.project_id=p.project_id AND w.mission_id=p.mission_id AND w.state='READY'
 		AND p.state='OBSERVED' AND p.role='implementation' AND s.status='ENROLLED'
-		AND t.state='ACCEPTED' AND a.state='RELEASED'
+		AND ((NOT ?8 AND t.state='ACCEPTED') OR `+supersededCaptureWriterProof+`) AND a.state='RELEASED'
 		AND NOT EXISTS(SELECT 1 FROM assignments other WHERE other.session_id=s.id AND other.id<>a.id)
 		AND `+noUnresolvedNativeGoalForRoute+` AND `+noUnresolvedNativeInterruptForRoute,
-		worker.ID, worker.ProjectID, worker.MissionID, worker.GrantVersion, worker.CoordinatorSessionID, worker.NativeSessionID, worker.WorkspaceID).
+		worker.ID, worker.ProjectID, worker.MissionID, worker.GrantVersion, worker.CoordinatorSessionID, worker.NativeSessionID, worker.WorkspaceID, supersededOnly).
 		Scan(&taskID, &assignmentID)
 	if errors.Is(err, sql.ErrNoRows) {
-		return errors.New("managed writer retirement requires an accepted, released assignment with reconciled native effects")
+		return errors.New("managed writer retirement requires an accepted or superseded, released assignment with reconciled native effects")
 	}
 	if err != nil {
 		return err
@@ -254,3 +269,23 @@ func requireAcceptedManagedWriter(tx *sql.Tx, worker NativeWorkerReservation) er
 	}
 	return nil
 }
+
+// The outer aliases bind the exact workspace, task, assignment, and native
+// writer. Supersession is terminal custody evidence, not artifact acceptance.
+const supersededCaptureWriterProof = `EXISTS(
+	SELECT 1 FROM workspace_artifact_captures c
+	JOIN workspace_candidates candidate ON candidate.workspace_id=c.workspace_id AND candidate.state='PRESERVED'
+	JOIN capture_repairs repair ON repair.source_workspace_id=c.workspace_id
+	JOIN capture_repair_closeouts closed ON closed.task_id=repair.task_id AND closed.source_task_id=c.task_id
+	JOIN tasks repaired ON repaired.id=closed.task_id AND repaired.mission_id=w.mission_id AND repaired.state='ACCEPTED'
+	JOIN committed_artifact_verifications verification ON verification.task_id=repaired.id
+		AND verification.revision=json_extract(closed.response,'$.revision')
+		AND verification.evidence_id=json_extract(closed.response,'$.acceptance_evidence_id')
+	JOIN events disposition ON disposition.kind='TASK_SUPERSEDED' AND disposition.task_id=t.id
+		AND disposition.assignment_id=a.id AND disposition.generation=a.generation AND disposition.payload=closed.response
+	JOIN fresh_writer_contexts fresh ON fresh.reservation_id=ww.reservation_id AND fresh.generation=a.generation
+		AND fresh.settled_turn_id=fresh.started_turn_id
+	WHERE w.strategy='GIT_WORKTREE' AND t.state='SUPERSEDED' AND c.workspace_id=w.id AND c.task_id=t.id
+	AND c.assignment_id=a.id AND c.generation=a.generation AND t.version=c.task_version+1
+	AND candidate.revision=json_extract(repair.context,'$.rejected_revision')
+)`

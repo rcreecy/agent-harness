@@ -173,10 +173,15 @@ func (s *Store) ReservePreservedCleanupPass(grant CoordinatorGrant, request stri
 		JOIN workspace_candidates candidate ON candidate.workspace_id=w.id AND candidate.state='PRESERVED'
 		JOIN workspace_native_writers ww ON ww.workspace_id=w.id AND ww.assignment_id=c.assignment_id AND ww.task_id=c.task_id
 		JOIN writable_worker_retirements r ON r.reservation_id=ww.reservation_id AND r.finished_at IS NOT NULL
-		JOIN tasks t ON t.id=c.task_id AND t.mission_id=w.mission_id AND t.state='ACCEPTED' AND t.version=c.task_version+1
+		JOIN tasks t ON t.id=c.task_id AND t.mission_id=w.mission_id AND t.version=c.task_version+1
+		JOIN assignments a ON a.id=c.assignment_id AND a.task_id=t.id AND a.generation=c.generation AND a.state='RELEASED'
 		WHERE w.project_id=?1 AND w.mission_id=?2 AND w.strategy='GIT_WORKTREE' AND w.state IN ('READY','CLEANUP_PENDING','CLEANUP_RETRY') AND w.id>?3
 		AND NOT EXISTS(SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=w.id)
+		AND (t.state='ACCEPTED' OR `+supersededCaptureWriterProof+`)
 		UNION SELECT w.id,w.version FROM workspaces w `+snapshotCleanupProofRows+`
+		AND w.project_id=?1 AND w.mission_id=?2 AND w.strategy='READ_ONLY_SNAPSHOT'
+		AND w.state IN ('READY','CLEANUP_PENDING','CLEANUP_RETRY') AND w.id>?3 AND ?5
+		UNION SELECT w.id,w.version FROM workspaces w `+supersededSnapshotCleanupProofRows+`
 		AND w.project_id=?1 AND w.mission_id=?2 AND w.strategy='READ_ONLY_SNAPSHOT'
 		AND w.state IN ('READY','CLEANUP_PENDING','CLEANUP_RETRY') AND w.id>?3 AND ?5
 		UNION SELECT w.id,w.version FROM workspaces w

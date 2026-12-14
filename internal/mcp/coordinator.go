@@ -130,7 +130,7 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"workspace_id": "string", "expected_version": "integer"}, "workspace_id", "expected_version"),
 		})
 		available = append(available, map[string]interface{}{
-			"name": "coordinator_workspace_cleanup_pass", "description": "Run a bounded cleanup pass over eligible preserved worktrees, delegated capture snapshots, and delegated scratch or artifact directories with accepted preserved handoffs. Reuses exact workspace custody and version checks. Retained and still-active work are left alone. An uncertain earlier removal can be observed without resending it.",
+			"name": "coordinator_workspace_cleanup_pass", "description": "Run a bounded cleanup pass over eligible preserved worktrees, delegated capture snapshots, and delegated scratch or artifact directories. Supports exact accepted handoffs and captures superseded by verified repair closeout. Reuses exact workspace custody and version checks. Retained and still-active work are left alone. An uncertain earlier removal can be observed without resending it.",
 			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "limit": "integer", "after_workspace_id": "string"}, "request_id", "limit"),
 		})
 		available = append(available, map[string]interface{}{
@@ -188,7 +188,7 @@ func (s *Server) coordinatorTools() []interface{} {
 			fields["cleanup_workspace"] = "boolean"
 		}
 		available = append(available, map[string]interface{}{
-			"name": "coordinator_retire_completed_managed_writer", "description": "Archive an exact managed writer with independently accepted work and idle native readback. If separately delegated, request cleanup_workspace to check and clean its exact workspace after archive. Archive and cleanup results are reported separately. Replay the reservation to recover an uncertain result.",
+			"name": "coordinator_retire_completed_managed_writer", "description": "Archive an exact idle managed writer after independent acceptance or verified capture repair closeout. If separately delegated, request cleanup_workspace to check and clean its exact workspace after archive. Archive and cleanup results are reported separately. Replay the reservation to recover an uncertain result.",
 			"inputSchema": objectSchemaRequired(fields, "reservation_id"),
 		})
 	}
