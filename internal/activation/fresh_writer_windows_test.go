@@ -315,7 +315,7 @@ func checkFailedCaptureReviewReadback(t *testing.T, ctx context.Context, db *sto
 		t.Fatalf("failed review did not remain a claim awaiting disposition: %+v, %v", status, err)
 	}
 	t.Logf("fixture review evidence %s digest %s remains FAIL/CLAIM on candidate %s", report.EvidenceID, report.SHA256, report.SnapshotRevision)
-	peer := prepareSettlementPeer(t, ctx, db, grant, control, capture)
+	peer := prepareFreshFixturePeer(t, ctx, db, grant, control, "settlement-peer", capture)
 	settle := map[string]string{"reservation_id": reservation, "evidence_id": report.EvidenceID}
 	var settlement map[string]string
 	if err := callProductiveCoordinator(ctx, control, "coordinator_settle_failed_capture_review", settle, &settlement); err == nil {
@@ -652,6 +652,9 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 	}
 	t.Logf("fixture repair accepted exact capture %s with evidence %s; superseded tasks %s and %s; disposed finding %s",
 		result.Revision, result.EvidenceID, result.SourceTaskID, result.ReviewTaskID, result.FindingID)
+	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" {
+		checkMixedRepairIntegration(t, ctx, db, grant, control, root, revised, result)
+	}
 	checkSupersededCaptureCleanup(t, ctx, db, grant, control, root, rejected, reservations)
 }
 
@@ -745,11 +748,11 @@ func checkSupersededCaptureCleanup(t *testing.T, ctx context.Context, db *store.
 		grant.Version, snapshot.ID, source.ID, ref, original.EvidenceID)
 }
 
-func prepareSettlementPeer(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
-	capture store.WorkspaceArtifactCapture,
+func prepareFreshFixturePeer(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
+	name string, capture store.WorkspaceArtifactCapture,
 ) map[string]any {
 	t.Helper()
-	definition, err := db.CoordinatorPublishTeamDefinition(grant, "settlement-peer", 0, []store.TeamStage{{
+	definition, err := db.CoordinatorPublishTeamDefinition(grant, name, 0, []store.TeamStage{{
 		ID: "implement", Objective: "Exercise the released slot in an independent worktree", Role: core.RoleImplementation, Gate: store.CommittedArtifactGate,
 		AgentDefinition: &store.AgentDefinitionRef{Name: "fresh-engineer", Version: 1},
 		Artifact:        &store.TeamStageArtifact{Path: capture.Path, ExpectedSHA256: capture.SHA256},
@@ -757,18 +760,18 @@ func prepareSettlementPeer(t *testing.T, ctx context.Context, db *store.Store, g
 	if err != nil {
 		t.Fatal(err)
 	}
-	team, err := db.CoordinatorInstantiateTeam(grant, "settlement-peer", store.TeamInstanceInput{
-		Name: "settlement-peer", DefinitionName: definition.Name, DefinitionVersion: definition.Version, Objective: "Verify independent peer capacity",
+	team, err := db.CoordinatorInstantiateTeam(grant, name, store.TeamInstanceInput{
+		Name: name, DefinitionName: definition.Name, DefinitionVersion: definition.Version, Objective: "Verify independent peer capacity",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	var workspace store.Workspace
-	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", map[string]string{"request_id": "settlement-peer-worktree"}, &workspace); err != nil ||
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", map[string]string{"request_id": name + "-worktree"}, &workspace); err != nil ||
 		workspace.State != "READY" || workspace.ID == capture.WorkspaceID {
 		t.Fatalf("could not prepare the independent peer worktree: %+v, %v", workspace, err)
 	}
-	return map[string]any{"request_id": "launch-settlement-peer", "workspace_id": workspace.ID,
+	return map[string]any{"request_id": "launch-" + name, "workspace_id": workspace.ID,
 		"task_id": team.Stages[0].TaskID, "expected_version": team.Stages[0].Version}
 }
 

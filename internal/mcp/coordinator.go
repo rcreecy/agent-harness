@@ -102,12 +102,12 @@ func (s *Server) coordinatorTools() []interface{} {
 	}
 	if s.Coordinator.AllowIntegrationAccept && s.AcceptIntegration != nil {
 		available = append(available, map[string]interface{}{
-			"name": "coordinator_integration_accept", "description": "Verify the pinned handoff files in the exact operator-promoted revision, accept the matching tasks together, and release eligible dependents. Can replay an existing acceptance after mission completion.",
+			"name": "coordinator_integration_accept", "description": "Verify exact files in the operator-promoted revision, accept pending captured handoffs, retain any exact protected repair acceptance, and release eligible dependents. Can replay an existing acceptance after mission completion.",
 			"inputSchema": objectSchemaRequired(map[string]string{"candidate_id": "string", "candidate_revision": "string"}, "candidate_id", "candidate_revision"),
 		})
 		if s.Coordinator.WorkspaceWriters && s.FillAcceptedCapacity != nil {
 			available = append(available, map[string]interface{}{
-				"name": "coordinator_integration_accept_and_continue", "description": "Accept one or two captured artifacts after exact operator promotion and fill eligible managed native capacity. Replay the same inputs to recover an unfinished continuation.",
+				"name": "coordinator_integration_accept_and_continue", "description": "Verify the operator-promoted captures and bind a capacity reservation to a newly accepted handoff. Replay the exact candidate to recover an unfinished continuation.",
 				"inputSchema": objectSchemaRequired(map[string]string{"candidate_id": "string", "candidate_revision": "string"}, "candidate_id", "candidate_revision"),
 			})
 		}

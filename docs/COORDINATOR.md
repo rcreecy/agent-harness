@@ -314,12 +314,14 @@ When integration_check_delegated is available, use coordinator_integration_check
 with the exact candidate ID and revision. Report the observed evidence and
 any remaining approval or reconciliation before promotion.
 After operator promotion, use coordinator_integration_accept if acceptance
-is delegated and every input has a captured handoff. Report the acceptance
-evidence for each input and any eligible dependents.
+is delegated and at least one captured handoff is pending. A second input may
+reuse an exact protected repair closeout. Report each input's acceptance
+evidence, the combined verification and any eligible dependents.
 Use coordinator_integration_accept_and_continue when the operator wants
 eligible native successors dispatched in the same operation and managed
-continuation is delegated. Report the recorded queue state separately from
-the accepted work.
+continuation is delegated. The continuation belongs to the newly accepted
+input when the other input reuses repair evidence. Report the recorded
+queue state separately from the accepted work.
 Begin with a concise status and continue only through supported, authorized
 operations. If a necessary operation is unavailable, report which action
 requires intervention and what evidence would resolve the gap.

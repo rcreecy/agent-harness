@@ -16,6 +16,142 @@ import (
 	"agent-harness/internal/store"
 )
 
+func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
+	root string, revised store.WorkspaceArtifactCapture, closed store.CaptureRepairCloseout,
+) {
+	t.Helper()
+	const path = "integration-peer.txt"
+	const contents = "Independent integration fixture.\n"
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(contents)))
+	args := prepareFreshFixturePeer(t, ctx, db, grant, control, "mixed-integration-peer", store.WorkspaceArtifactCapture{
+		Path: path, SHA256: digest,
+	})
+	workspace, err := db.Workspace(grant.ProjectID, args["workspace_id"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var launch struct {
+		Reservation store.NativeWorkerReservation
+		Turn        string `json:"started_turn_id"`
+		Delivery    map[string]string
+		Generation  int
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", args, &launch); err != nil ||
+		launch.Turn == "" || launch.Reservation.State != store.NativeWorkerObserved {
+		t.Fatalf("integration peer did not start a fresh turn: %+v, %v", launch, err)
+	}
+	assignment := core.Assignment{ID: launch.Delivery["assignment_id"], TaskID: args["task_id"].(string),
+		SessionID: launch.Reservation.NativeSessionID, Generation: launch.Generation}
+	stopCaptureFixtureTurn(t, ctx, grant, control, workspace, launch.Reservation.ID, assignment.SessionID, launch.Turn, "coordinator_interrupt_writer")
+	if err := os.WriteFile(filepath.Join(workspace.Directory, path), []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CompleteNativeHandoff(store.NativeHandoff{ProjectID: grant.ProjectID, Assignment: assignment,
+		OutboxID: launch.Delivery["outbox_id"], QueueID: launch.Turn, Payload: "Fixture file after confirmed interruption",
+		Kind: store.CommittedArtifactGate, Outcome: "UNKNOWN", Digest: "sha256:" + digest}); err != nil {
+		t.Fatal(err)
+	}
+	target, err := db.CommittedArtifactTarget(grant.ProjectID, assignment.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var peer store.WorkspaceArtifactCapture
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_capture_artifact", map[string]any{
+		"workspace_id": workspace.ID, "task_id": target.TaskID, "expected_version": target.Version,
+	}, &peer); err != nil || peer.State != "PRESERVED" {
+		t.Fatalf("integration peer capture failed: %+v, %v", peer, err)
+	}
+	dependent, err := db.CoordinatorAdmitTask(grant, "mixed-integration-consumer", "Consume both integrated fixture outputs", "TEST",
+		core.RoleReviewer, []string{revised.TaskID, peer.TaskID})
+	if err != nil || dependent.State != core.Pending {
+		t.Fatalf("integration dependent did not wait for pending peer: %+v, %v", dependent, err)
+	}
+	run := func(exe string, arguments ...string) {
+		t.Helper()
+		if output, err := exec.CommandContext(ctx, exe, arguments...).CombinedOutput(); err != nil {
+			t.Fatalf("disposable command %s: %s, %v", arguments[0], output, err)
+		}
+	}
+	git, harness, base := grant.ArtifactGitExecutable, os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"), workspace.BaseRevision
+	run(git, "-C", root, "update-ref", grant.IntegrationTarget, base)
+	var prepared struct{ Candidate store.IntegrationCandidate }
+	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_prepare", map[string]string{
+		"request_id": "prepare-mixed-repair", "left_workspace_id": peer.WorkspaceID, "right_workspace_id": revised.WorkspaceID, "target_revision": base,
+	}, &prepared); err != nil || prepared.Candidate.State != "READY" {
+		t.Fatalf("mixed integration preparation failed: %+v, %v", prepared, err)
+	}
+	candidate := prepared.Candidate
+	run(harness, "integration", "verify", "--project-root", root, "--git", git, "--id", candidate.ID, "--revision", candidate.Revision,
+		"--evidence", "fixture-combined-artifact-check", "--pass", "--confirm")
+	run(harness, "integration", "promote", "--project-root", root, "--git", git, "--id", candidate.ID, "--revision", candidate.Revision,
+		"--target", grant.IntegrationTarget, "--base", base, "--confirm-exclusive-git-custody", "--confirm")
+	const operation = "coordinator_integration_accept_and_continue"
+	request := map[string]string{"candidate_id": candidate.ID, "candidate_revision": candidate.Revision}
+	var result struct {
+		Acceptance store.IntegrationAcceptance
+		Request    string `json:"continuation_request_id"`
+	}
+	run(git, "-C", root, "update-ref", grant.IntegrationTarget, base, candidate.Revision)
+	if err := callProductiveCoordinator(ctx, control, operation, request, &result); err == nil {
+		t.Fatal("moved target did not fence mixed integration acceptance")
+	}
+	if state, err := db.StatusForProject(peer.TaskID, grant.ProjectID); err != nil || state["state"] != core.Verifying {
+		t.Fatalf("target drift lost the pending peer handoff: %+v, %v", state, err)
+	}
+	run(git, "-C", root, "update-ref", grant.IntegrationTarget, candidate.Revision, base)
+	binding, err := BindCoordinator(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixtureDB, err := sql.Open("sqlite", binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixtureDB.Close()
+	if _, err := fixtureDB.Exec(`UPDATE capture_repair_closeouts SET response=json_set(response,'$.revision',?) WHERE task_id=?`,
+		candidate.Revision, revised.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	if err := callProductiveCoordinator(ctx, control, operation, request, &result); err == nil {
+		t.Fatal("integration substituted the combined revision for protected repair evidence")
+	}
+	if state, err := db.StatusForProject(peer.TaskID, grant.ProjectID); err != nil || state["state"] != core.Verifying || state["acceptance"] != nil {
+		t.Fatalf("invalid repair evidence did not roll back peer acceptance: %+v, %v", state, err)
+	}
+	if _, err := fixtureDB.Exec(`UPDATE capture_repair_closeouts SET response=? WHERE task_id=?`, store.Marshal(closed), revised.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	if err := callProductiveCoordinator(ctx, control, operation, request, &result); err != nil ||
+		result.Acceptance.RightEvidence != closed.EvidenceID || result.Acceptance.LeftEvidence == "" ||
+		result.Acceptance.ContinuationEvidence() != result.Acceptance.LeftEvidence ||
+		result.Request != store.ArtifactCapacityRequestID(result.Acceptance.LeftEvidence) {
+		t.Fatalf("mixed integration lost the original repair or peer continuation evidence: %+v, %v", result, err)
+	}
+	if capacity, status, err := db.CoordinatorIntegrationContinuation(grant, candidate.ID, candidate.Revision); err != nil || capacity != grant.MaxConcurrency || status != "" {
+		t.Fatalf("mixed integration did not reserve capacity on its newly accepted peer: %d %s, %v", capacity, status, err)
+	}
+	var replay store.IntegrationAcceptance
+	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_accept", request, &replay); err != nil || replay != result.Acceptance {
+		t.Fatalf("mixed integration replay changed evidence: %+v, %v", replay, err)
+	}
+	state, err := db.StatusForProject(dependent.ID, grant.ProjectID)
+	if err != nil || state["state"] != core.Ready {
+		t.Fatalf("mixed integration did not release the downstream task: %+v, %v", state, err)
+	}
+	var repair struct {
+		Acceptance struct {
+			Revision   string
+			EvidenceID string `json:"evidence_id"`
+		}
+	}
+	if err := callProductiveCoordinator(ctx, control, "task_get", map[string]string{"project_id": grant.ProjectID, "task_id": revised.TaskID}, &repair); err != nil ||
+		repair.Acceptance.Revision != revised.Revision || repair.Acceptance.EvidenceID != closed.EvidenceID {
+		t.Fatalf("combined acceptance overwrote the repair's reviewed revision: %+v, %v", repair, err)
+	}
+	t.Logf("mixed candidate %s at %s retained repair evidence %s on %s and accepted peer under %s, releasing dependent %s",
+		candidate.ID, candidate.Revision, closed.EvidenceID, revised.Revision, result.Acceptance.LeftEvidence, dependent.ID)
+}
+
 func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
 	grant store.CoordinatorGrant, control *productiveTaskObserver, base string) {
 	t.Helper()
@@ -216,6 +352,31 @@ func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harne
 		json.Unmarshal([]byte(reply.Result.Content[0].Text), &result) != nil || result.Acceptance != accepted ||
 		result.Status != "CONTINUATION_BOUND_TO_PRIOR_GRANT" || len(result.Batch.Results) != 0 {
 		t.Fatalf("replacement grant gained continuation authority or lost recorded acceptance: %s, %v", output, err)
+	}
+	if _, err := inject.Exec(`ALTER TABLE integration_acceptances DROP COLUMN right_repair_evidence;
+		ALTER TABLE agent_definitions RENAME COLUMN outputs TO OUTPUTS`); err != nil {
+		t.Fatal(err)
+	}
+	if failed, err := store.Open(binding.Database); err == nil {
+		failed.Close()
+		t.Fatal("injected subsequent duplicate-column migration unexpectedly succeeded")
+	} else if !strings.Contains(err.Error(), "duplicate column name: outputs") {
+		t.Fatalf("migration failure did not reach injected step: %v", err)
+	}
+	var columns int
+	if err := inject.QueryRow(`SELECT count(*) FROM pragma_table_info('integration_acceptances') WHERE name='right_repair_evidence'`).Scan(&columns); err != nil || columns != 0 {
+		t.Fatalf("failed integration migration left a partial column: %d, %v", columns, err)
+	}
+	if _, err := inject.Exec(`ALTER TABLE agent_definitions RENAME COLUMN OUTPUTS TO outputs`); err != nil {
+		t.Fatal(err)
+	}
+	migrated, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer migrated.Close()
+	if _, replay, err := migrated.CoordinatorIntegrationAcceptance(replacement.Grant, c.ID, c.Revision); err != nil || replay != accepted {
+		t.Fatalf("migration changed legacy integration acceptance: %+v, %v", replay, err)
 	}
 	t.Logf("integration %s with %d input(s) preserved acceptance %s and one successor queue %s across interrupted bookkeeping", c.ID, len(inputs), evidence, queue)
 }

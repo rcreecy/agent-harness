@@ -5,17 +5,23 @@ import (
 	"database/sql"
 	"errors"
 	"time"
+
+	"agent-harness/internal/core"
 )
 
 type IntegrationAcceptance struct {
-	CandidateID          string `json:"candidate_id"`
-	Revision             string `json:"candidate_revision"`
-	LeftEvidence         string `json:"left_evidence_id"`
-	RightEvidence        string `json:"right_evidence_id,omitempty"`
-	VerificationEvidence string `json:"integration_verification_evidence"`
+	CandidateID            string `json:"candidate_id"`
+	Revision               string `json:"candidate_revision"`
+	LeftEvidence           string `json:"left_evidence_id"`
+	RightEvidence          string `json:"right_evidence_id,omitempty"`
+	VerificationEvidence   string `json:"integration_verification_evidence"`
+	ContinuationEvidenceID string `json:"continuation_evidence_id,omitempty"`
 }
 
 func (a IntegrationAcceptance) ContinuationEvidence() string {
+	if a.ContinuationEvidenceID != "" {
+		return a.ContinuationEvidenceID
+	}
 	if a.RightEvidence != "" {
 		return a.RightEvidence
 	}
@@ -64,8 +70,10 @@ func (s *Store) CoordinatorIntegrationContinuation(grant CoordinatorGrant, id, r
 
 func readIntegrationAcceptance(tx *sql.Tx, c IntegrationCandidate) (IntegrationAcceptance, error) {
 	result := IntegrationAcceptance{CandidateID: c.ID, Revision: c.Revision}
-	err := tx.QueryRow(`SELECT left_evidence,right_evidence,verification_evidence FROM integration_acceptances WHERE candidate_id=?`, c.ID).
-		Scan(&result.LeftEvidence, &result.RightEvidence, &result.VerificationEvidence)
+	err := tx.QueryRow(`SELECT left_evidence,COALESCE(right_repair_evidence,right_evidence),verification_evidence,
+		CASE WHEN right_repair_evidence IS NOT NULL THEN right_evidence ELSE '' END
+		FROM integration_acceptances WHERE candidate_id=?`, c.ID).
+		Scan(&result.LeftEvidence, &result.RightEvidence, &result.VerificationEvidence, &result.ContinuationEvidenceID)
 	if err == nil && c.RightWorkspace == "" {
 		if result.LeftEvidence != result.RightEvidence {
 			return IntegrationAcceptance{}, errors.New("single-workspace acceptance has inconsistent stored evidence")
@@ -73,6 +81,40 @@ func readIntegrationAcceptance(tx *sql.Tx, c IntegrationCandidate) (IntegrationA
 		result.RightEvidence = ""
 	}
 	return result, err
+}
+
+// A repair keeps its protected acceptance on the separately reviewed
+// capture. The promoted candidate supplies a new observation of those bytes.
+func readIntegrationRepairAcceptance(tx *sql.Tx, c IntegrationCandidate, capture WorkspaceArtifactCapture, size int64) (string, error) {
+	var evidenceID string
+	err := tx.QueryRow(`SELECT v.evidence_id FROM capture_repair_closeouts z
+		JOIN tasks t ON t.id=z.task_id AND t.mission_id=?1 AND t.state='ACCEPTED' AND t.version=?2+1
+		JOIN assignments a ON a.task_id=t.id AND a.generation=t.generation AND a.state='RELEASED'
+		JOIN committed_artifact_verifications v ON v.task_id=t.id AND v.revision=?3 AND v.blob_sha256=?4 AND v.blob_size=?5
+		WHERE z.task_id=?6 AND a.id=?7 AND a.generation=?8
+		AND json_extract(z.response,'$.workspace_id')=?9 AND json_extract(z.response,'$.expected_version')=?2
+		AND json_extract(z.response,'$.revision')=v.revision AND json_extract(z.response,'$.acceptance_evidence_id')=v.evidence_id`,
+		c.MissionID, capture.TaskVersion, capture.Revision, capture.SHA256, size,
+		capture.TaskID, capture.AssignmentID, capture.Generation, capture.WorkspaceID).Scan(&evidenceID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	accepted, err := readTaskAcceptance(tx, capture.TaskID, capture.Generation, CommittedArtifactGate)
+	if err != nil {
+		return "", err
+	}
+	if accepted.Status != "RECORDED" || accepted.EvidenceID != evidenceID || accepted.Revision != capture.Revision {
+		return "", errors.New("integration repair acceptance does not match the protected closeout")
+	}
+	target := CommittedArtifactVerificationTarget{ProjectID: c.ProjectID, MissionID: c.MissionID, TaskID: capture.TaskID,
+		Assignment: core.Assignment{ID: capture.AssignmentID, Generation: capture.Generation}}
+	if err := requireCapturedArtifactReview(tx, target); err != nil {
+		return "", err
+	}
+	return evidenceID, nil
 }
 
 func integrationAcceptanceCandidate(tx *sql.Tx, grant CoordinatorGrant, id, revision string) (IntegrationCandidate, error) {
@@ -185,10 +227,18 @@ func (s *Store) AcceptCoordinatorIntegratedArtifacts(grant CoordinatorGrant, c I
 		return IntegrationAcceptance{}, err
 	}
 	var evidence [2]string
+	latest := -1
 	for i, input := range inputs {
 		observation := observations[i]
 		if observation.Revision != c.Revision || observation.Path != input.Path || observation.SHA256 != input.SHA256 {
 			return IntegrationAcceptance{}, errors.New("combined revision does not contain the exact preserved artifact bytes")
+		}
+		evidence[i], err = readIntegrationRepairAcceptance(tx, c, input, observation.Size)
+		if err != nil {
+			return IntegrationAcceptance{}, err
+		}
+		if evidence[i] != "" {
+			continue
 		}
 		target, err := readCommittedArtifactTarget(tx, c.ProjectID, c.MissionID, input.TaskID)
 		if err != nil || target.Version != input.TaskVersion || target.Assignment.ID != input.AssignmentID || target.Assignment.Generation != input.Generation {
@@ -198,22 +248,34 @@ func (s *Store) AcceptCoordinatorIntegratedArtifacts(grant CoordinatorGrant, c I
 		if err != nil {
 			return IntegrationAcceptance{}, err
 		}
+		latest = i
 	}
-	result := IntegrationAcceptance{c.ID, c.Revision, evidence[0], evidence[1], c.Evidence}
-	// Keep the legacy right-evidence index as the continuation lookup for
-	// either arity. The single-input row references its one real evidence.
-	if _, err := tx.Exec(`INSERT INTO integration_acceptances(candidate_id,left_evidence,right_evidence,verification_evidence,created_at)
-		VALUES(?,?,?,?,?)`, c.ID, evidence[0], result.ContinuationEvidence(), c.Evidence, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+	if latest < 0 {
+		return IntegrationAcceptance{}, errors.New("integration acceptance requires at least one pending captured handoff")
+	}
+	result := IntegrationAcceptance{CandidateID: c.ID, Revision: c.Revision, LeftEvidence: evidence[0], RightEvidence: evidence[1], VerificationEvidence: c.Evidence}
+	var rightRepairEvidence string
+	if result.ContinuationEvidence() != evidence[latest] {
+		result.ContinuationEvidenceID = evidence[latest]
+		rightRepairEvidence = result.RightEvidence
+	}
+	// right_evidence is the established index for the newly accepted input
+	// that owns continuation. Keep that index even when the right input
+	// already has repair evidence, which is stored separately.
+	if _, err := tx.Exec(`INSERT INTO integration_acceptances(candidate_id,left_evidence,right_evidence,verification_evidence,created_at,right_repair_evidence)
+		VALUES(?,?,?,?,?,NULLIF(?,''))`, c.ID, evidence[0], evidence[latest], c.Evidence,
+		time.Now().UTC().Format(time.RFC3339Nano), rightRepairEvidence); err != nil {
 		return IntegrationAcceptance{}, err
 	}
 	if continueAfter {
-		if err := recordArtifactContinuation(tx, grant, inputs[len(inputs)-1].TaskID, result.ContinuationEvidence()); err != nil {
+		if err := recordArtifactContinuation(tx, grant, inputs[latest].TaskID, result.ContinuationEvidence()); err != nil {
 			return IntegrationAcceptance{}, err
 		}
 	}
 	if err := insertMissionEvent(tx, c.MissionID, "INTEGRATION_ARTIFACTS_ACCEPTED", map[string]any{
 		"project_id": c.ProjectID, "candidate_id": c.ID, "candidate_revision": c.Revision, "verification_evidence": c.Evidence,
 		"left_evidence_id": evidence[0], "right_evidence_id": evidence[1], "grant_version": grant.Version, "coordinator_session_id": grant.SessionID,
+		"continuation_evidence_id": result.ContinuationEvidence(),
 	}); err != nil {
 		return IntegrationAcceptance{}, err
 	}
