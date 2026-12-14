@@ -1050,7 +1050,8 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	args := []string{"coordinator", "enable", "--project-root", manifest.ProjectRoot,
 		"--mission", plan.MissionID, "--expected-version", fmt.Sprint(plan.Version), "--max-concurrency", ceiling, "--dispatch-codex", codex,
 		"--worker-socket", socket, "--artifact-git", git, "--confirm"}
-	interrupt := os.Getenv(productiveTaskRecovery) == "reviewer-interrupt" || os.Getenv(snapshotReviewerPolicyProbe) == "capture"
+	interrupt := os.Getenv(productiveTaskRecovery) == "reviewer-interrupt" || os.Getenv(snapshotReviewerPolicyProbe) == "capture" ||
+		os.Getenv(freshWriterProbe) == "handoff"
 	if interrupt {
 		args = append(args, "--allow-reviewer-interruption")
 	}

@@ -163,3 +163,91 @@ func (s *Store) RecordRecoveredFreshStart(grant CoordinatorGrant, expected Fresh
 	}
 	return tx.Commit()
 }
+
+type FailedCaptureReviewSettlement struct {
+	FreshRecoveryTarget
+	Capture       DirectiveSnapshotCapture
+	EvidenceID    string
+	ReportSHA256  string
+	SettledTurnID string
+}
+
+func (s *Store) FailedCaptureReviewSettlementTarget(grant CoordinatorGrant, reservation, evidence string) (FailedCaptureReviewSettlement, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return FailedCaptureReviewSettlement{}, err
+	}
+	defer tx.Rollback()
+	return readFailedCaptureReviewSettlement(tx, grant, reservation, evidence)
+}
+
+func readFailedCaptureReviewSettlement(tx *sql.Tx, grant CoordinatorGrant, reservation, evidence string) (FailedCaptureReviewSettlement, error) {
+	var result FailedCaptureReviewSettlement
+	if validateBoundedIdentifier("review evidence", evidence) != nil {
+		return result, errors.New("review settlement requires exact failed review evidence")
+	}
+	target, err := readFreshRecoveryTarget(tx, grant, reservation)
+	if err != nil {
+		return result, err
+	}
+	if target.Role != core.RoleReviewer || target.Assignment.State != "HANDOFF" || target.DeliveryState != "DELIVERED" ||
+		!nativequeue.ValidThreadID(target.StartedTurnID) || target.Workspace.State != "READY" {
+		return result, errors.New("review settlement requires a handed-off fresh snapshot review with an exact start receipt")
+	}
+	report, err := readNativeReviewArtifactForDecision(tx, grant.ProjectID, grant.MissionID, target.Assignment.TaskID, evidence, true)
+	if err != nil || report.ClaimOutcome != "FAIL" || report.AssignmentID != target.Assignment.ID || report.Generation != target.Assignment.Generation {
+		return result, errors.New("review settlement requires the exact failed handoff report")
+	}
+	capture, err := readDirectiveSnapshotCapture(tx, target.Workspace.ID, target.Assignment.TaskID)
+	if err != nil || capture == nil {
+		return result, errors.New("review settlement requires a snapshot bound to a preserved capture")
+	}
+	var controlsPending bool
+	if err := tx.QueryRow(`SELECT COALESCE(f.settled_turn_id,''),EXISTS(
+		SELECT 1 FROM native_turn_interrupts i WHERE i.project_id=? AND i.session_id=? AND `+openNativeInterrupts+`)
+		FROM fresh_writer_contexts f JOIN native_review_artifacts ar ON ar.outbox_id=f.outbox_id
+		WHERE f.reservation_id=? AND ar.evidence_id=?`,
+		grant.ProjectID, target.Assignment.SessionID, reservation, evidence).Scan(&result.SettledTurnID, &controlsPending); err != nil {
+		return result, err
+	}
+	goalPending, err := unresolvedNativeGoalEffect(tx, grant.ProjectID, grant.MissionID, target.Assignment.SessionID)
+	if err != nil || goalPending || controlsPending || (result.SettledTurnID != "" && result.SettledTurnID != target.StartedTurnID) {
+		return result, errors.New("review settlement requires resolved native controls and the original turn")
+	}
+	result.FreshRecoveryTarget, result.Capture, result.EvidenceID, result.ReportSHA256 = target, *capture, evidence, report.SHA256
+	return result, nil
+}
+
+// RecordFailedCaptureReviewSettlement releases capacity only. The handoff,
+// assignment, report, workspace, and acceptance obligations remain owned.
+func (s *Store) RecordFailedCaptureReviewSettlement(grant CoordinatorGrant, expected FailedCaptureReviewSettlement, turn string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	current, err := readFailedCaptureReviewSettlement(tx, grant, expected.ReservationID, expected.EvidenceID)
+	if err != nil {
+		return err
+	}
+	if current != expected || turn != current.StartedTurnID || current.SettledTurnID != "" {
+		return errors.New("review settlement target changed or does not match the observed terminal turn")
+	}
+	updated, err := tx.Exec(`UPDATE fresh_writer_contexts SET settled_turn_id=?
+		WHERE reservation_id=? AND started_turn_id=? AND settled_turn_id IS NULL`, turn, current.ReservationID, turn)
+	if err != nil {
+		return err
+	}
+	if count, err := updated.RowsAffected(); err != nil || count != 1 {
+		return errors.New("review settlement lost its exact execution")
+	}
+	if err := insertMissionEvent(tx, grant.MissionID, "FAILED_CAPTURE_REVIEW_SETTLED", map[string]any{
+		"project_id": grant.ProjectID, "grant_version": grant.Version, "reservation_id": current.ReservationID,
+		"assignment_id": current.Assignment.ID, "generation": current.Assignment.Generation,
+		"workspace_id": current.Workspace.ID, "reviewed_revision": current.Workspace.BaseRevision,
+		"evidence_id": current.EvidenceID, "report_sha256": current.ReportSHA256, "native_turn_id": turn,
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

@@ -19,15 +19,9 @@ func RecoverFreshExecution(binding CoordinatorBinding, grant store.CoordinatorGr
 	defer db.Close()
 	var result map[string]any
 	err = db.WithDispatchLock(func() error {
-		current, err := BindCoordinator(binding.Manifest.ProjectRoot)
-		if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID {
-			return errors.New("coordinator database binding changed")
-		}
-		if err := current.CheckWorkspace(grant.Version); err != nil {
+		current, err := checkFreshCoordinatorBinding(binding, grant)
+		if err != nil {
 			return err
-		}
-		if session, err := current.ApprovedSession(); err != nil || session != grant.SessionID {
-			return errors.New("fresh recovery requires the current installed coordinator")
 		}
 		target, err := db.FreshRecoveryTarget(grant, reservationID)
 		if err != nil {
@@ -59,6 +53,66 @@ func RecoverFreshExecution(binding CoordinatorBinding, grant store.CoordinatorGr
 		}
 		result["recovery"], result["started_turn_id"] = "OBSERVED", turn.ID
 		result["delivery_state"], result["turn_status"] = "SUBMITTED_UNKNOWN", turn.Status
+		return nil
+	})
+	return result, err
+}
+
+func checkFreshCoordinatorBinding(binding CoordinatorBinding, grant store.CoordinatorGrant) (CoordinatorBinding, error) {
+	current, err := BindCoordinator(binding.Manifest.ProjectRoot)
+	if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID {
+		return current, errors.New("coordinator database binding changed")
+	}
+	if err := current.CheckWorkspace(grant.Version); err != nil {
+		return current, err
+	}
+	if session, err := current.ApprovedSession(); err != nil || session != grant.SessionID {
+		return current, errors.New("fresh execution requires the current installed coordinator")
+	}
+	return current, nil
+}
+
+func SettleFailedCaptureReview(binding CoordinatorBinding, grant store.CoordinatorGrant, reservation, evidence string) (map[string]any, error) {
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		return nil, err
+	}
+	defer db.Close()
+	var result map[string]any
+	err = db.WithDispatchLock(func() error {
+		current, err := checkFreshCoordinatorBinding(binding, grant)
+		if err != nil {
+			return err
+		}
+		target, err := db.FailedCaptureReviewSettlementTarget(grant, reservation, evidence)
+		if err != nil {
+			return err
+		}
+		result = map[string]any{"reservation_id": reservation, "assignment_id": target.Assignment.ID,
+			"evidence_id": evidence, "reviewed_revision": target.Workspace.BaseRevision, "started_turn_id": target.StartedTurnID}
+		if target.SettledTurnID != "" {
+			result["settlement"], result["settled_turn_id"] = "ALREADY_RECORDED", target.SettledTurnID
+			return nil
+		}
+		if err := ValidateSnapshotReviewerRoute(current.Manifest, target.Workspace, target.Profile); err != nil {
+			return err
+		}
+		observed, err := nativecontrol.InspectQuiescentManagedWorker(context.Background(), grant.NativeSocket,
+			target.Workspace.Directory, target.Profile, target.Assignment.SessionID)
+		if err != nil {
+			return err
+		}
+		if observed.State != nativecontrol.Observed || observed.Goal != nil || observed.Turn == nil ||
+			observed.Turn.Status == "inProgress" || observed.Turn.ID != target.StartedTurnID {
+			return errors.New("failed review settlement requires quiescence on the original goal-free turn")
+		}
+		if _, err := checkFreshCoordinatorBinding(binding, grant); err != nil {
+			return err
+		}
+		if err := db.RecordFailedCaptureReviewSettlement(grant, target, observed.Turn.ID); err != nil {
+			return err
+		}
+		result["settlement"], result["settled_turn_id"] = "OBSERVED", observed.Turn.ID
 		return nil
 	})
 	return result, err

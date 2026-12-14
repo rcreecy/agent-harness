@@ -62,7 +62,7 @@ func captureDirectoryDeliverable(db *store.Store, binding activation.Coordinator
 				if err != nil {
 					return err
 				}
-				readback, err := nativecontrol.InspectQuiescentManagedWriter(context.Background(), grant.NativeSocket, w.Directory, grant.WritableCodexProfile, worker)
+				readback, err := nativecontrol.InspectQuiescentManagedWorker(context.Background(), grant.NativeSocket, w.Directory, grant.WritableCodexProfile, worker)
 				if err != nil || readback.State != nativecontrol.Observed {
 					return fmt.Errorf("artifact capture requires a confirmed quiescent native writer (%s)", readback.Reason)
 				}

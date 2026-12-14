@@ -20,7 +20,7 @@ Profile revisions now carry bounded capability and output guidance. Task readbac
 
 R2 EX-08 now has installed runtime evidence with fixture content. At capacity one, exact native interruption and Git preservation settled a fresh writer's live slot without releasing custody. The coordinator launched a distinct pinned reviewer on the exact read-only revision. Writer acceptance remained gated on independent review. The dedicated signed-in profile remains unavailable for the productive version. [Handoff evidence](CONTROL-PLANE-ACCEPTANCE.md#capacity-one-capture-to-review)
 
-R4 TM-02 has fixture evidence for durable failed-review readback. The scoped coordinator can discover the FAIL report, verify its digest and recover the exact captured candidate. The worker report remains a claim. Independent finding disposition, safe reviewer settlement, fresh repair and review of the changed candidate remain open. [Failed-review evidence](CONTROL-PLANE-ACCEPTANCE.md#failed-capture-review-readback)
+R4 TM-02 has fixture evidence for durable failed-review readback and slot settlement. The scoped coordinator can discover the FAIL report, verify its digest and recover the exact captured candidate. At capacity one, exact native settlement allowed an independent writer to start while reviewer custody and the failed claim remained pending. Independent finding disposition, fresh repair and review of the changed candidate remain open. [Failed-review evidence](CONTROL-PLANE-ACCEPTANCE.md#failed-capture-review-readback)
 
 ## Historical current state
 

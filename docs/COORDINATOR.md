@@ -138,7 +138,11 @@ Call coordinator_review_artifact to recover the exact assignment generation,
 claim_outcome, digest, submitting worker and any pinned snapshot revision.
 If decision_state is FAILED_REVIEW_CLAIM, present the exact report and
 candidate to the Director for disposition. The worker claim supplies no
-authority to approve the candidate or launch repair. For a passing artifact
+authority to approve the candidate or launch repair. When the failed capture
+review is quiescent, use coordinator_settle_failed_capture_review with the
+reviewer's reservation ID from coordinator_native_assignments and the report's
+evidence ID. The live slot becomes available after exact terminal readback.
+The report and review obligations remain pending. For a passing artifact
 directory, check directory_preservation and capture the file when required and
 delegated. Treat VERIFIED preservation as evidence for the pending decision.
 Bring pending attestation

@@ -242,14 +242,15 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 	}
 	if anonymous {
 		readNativeFreshTaskProfile(t, ctx, grant.NativeSocket, grant.SnapshotReviewerProfile, grant.ProjectID, assignment, review.Delivery["outbox_id"], profile)
-		checkFailedCaptureReviewReadback(t, ctx, db, grant, control, assignment, review.Delivery["outbox_id"], review.StartedTurn, capture)
+		checkFailedCaptureReviewReadback(t, ctx, db, grant, control, assignment, review.Reservation.ID,
+			review.Delivery["outbox_id"], review.StartedTurn, capture)
 	}
 	t.Logf("capacity one handed off writer %s to fresh reviewer %s, turn %s, capture %s, sha256 %s",
 		writer, review.Reservation.NativeSessionID, review.StartedTurn, capture.Revision, capture.SHA256)
 }
 
 func checkFailedCaptureReviewReadback(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
-	control *productiveTaskObserver, assignment core.Assignment, outbox, turn string, capture store.WorkspaceArtifactCapture,
+	control *productiveTaskObserver, assignment core.Assignment, reservation, outbox, turn string, capture store.WorkspaceArtifactCapture,
 ) {
 	t.Helper()
 	worker, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, grant.SnapshotReviewerProfile, true)
@@ -291,6 +292,81 @@ func checkFailedCaptureReviewReadback(t *testing.T, ctx context.Context, db *sto
 		t.Fatalf("failed review did not remain a claim awaiting disposition: %+v, %v", status, err)
 	}
 	t.Logf("fixture review evidence %s digest %s remains FAIL/CLAIM on candidate %s", report.EvidenceID, report.SHA256, report.SnapshotRevision)
+	peer := prepareSettlementPeer(t, ctx, db, grant, control, capture)
+	settle := map[string]string{"reservation_id": reservation, "evidence_id": report.EvidenceID}
+	var settlement map[string]string
+	if err := callProductiveCoordinator(ctx, control, "coordinator_settle_failed_capture_review", settle, &settlement); err == nil {
+		t.Fatalf("settlement released a reviewer still executing: %+v", settlement)
+	}
+	var interrupted store.NativeInterruptAttempt
+	if err := callProductiveCoordinator(ctx, control, "coordinator_interrupt_reviewer", map[string]string{
+		"reservation_id": reservation, "turn_id": turn, "request_id": "stop-exact-anonymous-reviewer",
+	}, &interrupted); err != nil || interrupted.State != "OBSERVED" {
+		t.Fatalf("could not observe the exact reviewer interruption: %+v, %v", interrupted, err)
+	}
+	var launch struct {
+		Reservation store.NativeWorkerReservation
+		Turn        string `json:"started_turn_id"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", peer, &launch); err == nil {
+		t.Fatalf("native interruption alone released an unsettled review slot: %+v", launch)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_settle_failed_capture_review", map[string]string{
+		"reservation_id": reservation, "evidence_id": core.NewID(),
+	}, &settlement); err == nil {
+		t.Fatal("unrelated evidence settled the original reviewer")
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_settle_failed_capture_review", settle, &settlement); err != nil ||
+		settlement["settlement"] != "OBSERVED" || settlement["settled_turn_id"] != turn || settlement["assignment_id"] != assignment.ID {
+		t.Fatalf("settlement lost the original reviewer binding: %+v, %v", settlement, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_settle_failed_capture_review", settle, &settlement); err != nil ||
+		settlement["settlement"] != "ALREADY_RECORDED" || settlement["settled_turn_id"] != turn {
+		t.Fatalf("settlement did not replay exactly: %+v, %v", settlement, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", peer, &launch); err != nil ||
+		launch.Reservation.State != store.NativeWorkerObserved || launch.Reservation.NativeSessionID == assignment.SessionID || launch.Turn == "" {
+		t.Fatalf("a ready peer did not get the released slot: %+v, %v", launch, err)
+	}
+	t.Logf("capacity one started peer writer %s turn %s after exact failed-review settlement", launch.Reservation.NativeSessionID, launch.Turn)
+	var inventory NativeAssignmentInventory
+	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]string{}, &inventory); err != nil {
+		t.Fatal(err)
+	}
+	for _, item := range inventory.Assignments {
+		if item.AssignmentID == assignment.ID && item.TaskState == core.Verifying && item.AssignmentState == "HANDOFF" && item.SettledTurnID == turn {
+			t.Logf("failed review %s settled original turn %s while retaining assignment %s and snapshot custody", report.EvidenceID, turn, assignment.ID)
+			return
+		}
+	}
+	t.Fatalf("failed review did not retain its settled handoff: %+v", inventory)
+}
+
+func prepareSettlementPeer(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
+	capture store.WorkspaceArtifactCapture,
+) map[string]any {
+	t.Helper()
+	definition, err := db.CoordinatorPublishTeamDefinition(grant, "settlement-peer", 0, []store.TeamStage{{
+		ID: "implement", Objective: "Exercise the released slot in an independent worktree", Role: core.RoleImplementation, Gate: store.CommittedArtifactGate,
+		AgentDefinition: &store.AgentDefinitionRef{Name: "fresh-engineer", Version: 1},
+		Artifact:        &store.TeamStageArtifact{Path: capture.Path, ExpectedSHA256: capture.SHA256},
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	team, err := db.CoordinatorInstantiateTeam(grant, "settlement-peer", store.TeamInstanceInput{
+		Name: "settlement-peer", DefinitionName: definition.Name, DefinitionVersion: definition.Version, Objective: "Verify independent peer capacity",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var workspace store.Workspace
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", map[string]string{"request_id": "settlement-peer-worktree"}, &workspace); err != nil ||
+		workspace.State != "READY" || workspace.ID == capture.WorkspaceID {
+		t.Fatalf("could not prepare the independent peer worktree: %+v, %v", workspace, err)
+	}
+	return map[string]any{"request_id": "launch-settlement-peer", "workspace_id": workspace.ID,
+		"task_id": team.Stages[0].TaskID, "expected_version": team.Stages[0].Version}
 }
 
 func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,

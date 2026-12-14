@@ -64,7 +64,7 @@ func prepareCoordinatorWorkspaceArtifact(db *store.Store, binding activation.Coo
 				return err
 			}
 			observe := func() (*nativecontrol.TurnState, error) {
-				inspection, err := nativecontrol.InspectQuiescentManagedWriter(context.Background(), grant.NativeSocket, source.Workspace.Directory,
+				inspection, err := nativecontrol.InspectQuiescentManagedWorker(context.Background(), grant.NativeSocket, source.Workspace.Directory,
 					grant.WritableCodexProfile, source.Worker.NativeSessionID)
 				if err != nil {
 					return nil, fmt.Errorf("managed writer quiescence is unconfirmed: %w", err)
@@ -155,7 +155,7 @@ func replayCoordinatorWorkspaceCapture(db *store.Store, binding activation.Coord
 			if err := activation.ValidateManagedWriterRoute(binding.Manifest, w, grant.WritableCodexProfile); err != nil {
 				return err
 			}
-			observed, err := nativecontrol.InspectQuiescentManagedWriter(context.Background(), grant.NativeSocket, w.Directory,
+			observed, err := nativecontrol.InspectQuiescentManagedWorker(context.Background(), grant.NativeSocket, w.Directory,
 				grant.WritableCodexProfile, source.Worker.NativeSessionID)
 			if err != nil {
 				return err

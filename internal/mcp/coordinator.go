@@ -163,6 +163,12 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
 		})
 	}
+	if s.SettleFailedCaptureReview != nil {
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_settle_failed_capture_review", "description": "Release a fresh capture review's live slot after Codex confirms quiescence on its original turn. Requires the exact failed report. Assignment, custody and review obligations remain in effect.",
+			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string", "evidence_id": "string"}, "reservation_id", "evidence_id"),
+		})
+	}
 	if s.Coordinator.NativeSocket != "" && s.RetireReviewer != nil {
 		available = append(available, map[string]interface{}{
 			"name": "coordinator_retire_reviewer", "description": "Retire an idle reviewer with no current assignment or unresolved effects. A snapshot reviewer requires observed native archive. Replay the same reservation after an uncertain archive.",
@@ -522,6 +528,19 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = recovery
+	case "coordinator_settle_failed_capture_review":
+		var args struct {
+			ReservationID string `json:"reservation_id"`
+			EvidenceID    string `json:"evidence_id"`
+		}
+		if s.SettleFailedCaptureReview == nil || decoder.Decode(&args) != nil || args.ReservationID == "" || args.EvidenceID == "" {
+			return nil, errors.New("failed capture review settlement requires a runtime grant and exact reservation and evidence IDs")
+		}
+		settlement, err := s.SettleFailedCaptureReview(args.ReservationID, args.EvidenceID)
+		if err != nil {
+			return nil, err
+		}
+		result = settlement
 	case "coordinator_review_continuation_status":
 		var args struct {
 			Evidence string `json:"evidence_id"`

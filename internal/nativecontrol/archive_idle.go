@@ -52,14 +52,14 @@ type snapshotArchiveGoal struct {
 	attempted bool
 }
 
-// InspectQuiescentManagedWriter observes native writer custody without loading
+// InspectQuiescentManagedWorker observes native worker custody without loading
 // or changing the thread. The caller must separately fence new work.
-func InspectQuiescentManagedWriter(ctx context.Context, socket, workspace, profile, threadID string) (Inspection, error) {
+func InspectQuiescentManagedWorker(ctx context.Context, socket, workspace, profile, threadID string) (Inspection, error) {
 	if err := validateWritablePaths(socket, workspace, profile); err != nil {
 		return Inspection{}, err
 	}
 	if !validTurnIdentifier(threadID) {
-		return Inspection{}, errors.New("managed writer inspection requires an exact native thread UUID")
+		return Inspection{}, errors.New("managed worker inspection requires an exact native thread UUID")
 	}
 	if err := ValidateControlSocket(socket); err != nil {
 		return Inspection{}, err

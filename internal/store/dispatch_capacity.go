@@ -157,8 +157,9 @@ func assignmentCapacityExcept(tx *sql.Tx, projectID, reservation string) (active
 		SELECT m.project_id
 		FROM assignments a LEFT JOIN tasks t ON t.id=a.task_id LEFT JOIN missions m ON m.id=t.mission_id
 		WHERE a.state IN ('CLAIMED','ACTIVE','HANDOFF') AND NOT EXISTS(
-			SELECT 1 FROM workspace_native_writers w JOIN fresh_writer_contexts f ON f.reservation_id=w.reservation_id
-			WHERE w.assignment_id=a.id AND f.settled_turn_id IS NOT NULL)
+			SELECT 1 FROM fresh_writer_contexts f WHERE f.settled_turn_id IS NOT NULL AND f.reservation_id IN (
+				SELECT reservation_id FROM workspace_native_writers WHERE assignment_id=a.id
+				UNION ALL SELECT reservation_id FROM workspace_native_reviewers WHERE assignment_id=a.id))
 		UNION ALL
 		SELECT p.project_id FROM fresh_writer_contexts f
 		JOIN native_worker_provisions p ON p.id=f.reservation_id
