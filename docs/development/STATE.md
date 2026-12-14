@@ -16,6 +16,8 @@ The recovery follow-up persists the exact first directive digest before native s
 
 R3 is partial. Profile revisions can require exact provider, model and reasoning effort from the approved native configuration. Harness checks those values before allocation and persists the effective thread settings before delivery. Two anonymous fresh tasks pinned to v1 received distinct native threads. Incompatible v2 did not allocate. Independent review identified legacy task starvation, and the regression now covers filtering ordinary and workflow pins before route ranking. Next is a complete profile-driven artifact handoff and replacement execution with a dedicated signed-in lab profile. [Effective runtime evidence](CONTROL-PLANE-ACCEPTANCE.md#effective-runtime-requirements)
 
+Profile revisions now carry bounded capability and output guidance. Task readback returns the exact pin for ordinary and workflow tasks. The installed anonymous writer and reviewer obtained distinct guidance through native MCP, and later profile publication left the earlier task pin intact. [Profile readback evidence](CONTROL-PLANE-ACCEPTANCE.md#profile-output-and-task-pin-readback)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

@@ -20,6 +20,8 @@ type AgentDefinitionInput struct {
 	Instructions string              `json:"instructions"`
 	Role         string              `json:"role"`
 	Runtime      core.ProfileRuntime `json:"runtime,omitzero"`
+	Capabilities string              `json:"capabilities,omitempty"`
+	Outputs      string              `json:"outputs,omitempty"`
 }
 
 type AgentDefinition struct {
@@ -53,6 +55,16 @@ func (input AgentDefinitionInput) validate() error {
 	if !input.Runtime.Valid() {
 		return errors.New("agent runtime requirements must be bounded provider, model, or reasoning identifiers")
 	}
+	if input.Capabilities != "" {
+		if err := validateBlockerText("agent capabilities", input.Capabilities, 240); err != nil {
+			return err
+		}
+	}
+	if input.Outputs != "" {
+		if err := validateBlockerText("agent outputs", input.Outputs, 640); err != nil {
+			return err
+		}
+	}
 	return validateBlockerText("agent instructions", input.Instructions, 1600)
 }
 
@@ -73,9 +85,11 @@ func readAgentDefinition(tx *sql.Tx, projectID string, ref AgentDefinitionRef) (
 	var runtime string
 	err := tx.QueryRow(`SELECT role,CASE WHEN length(CAST(description AS BLOB))<=240 THEN description END,
 		CASE WHEN length(CAST(instructions AS BLOB))<=1600 THEN instructions END,
-		CASE WHEN length(CAST(runtime_requirements AS BLOB))<=512 THEN runtime_requirements END
+		CASE WHEN length(CAST(runtime_requirements AS BLOB))<=512 THEN runtime_requirements END,
+		CASE WHEN length(CAST(capabilities AS BLOB))<=240 THEN capabilities END,
+		CASE WHEN length(CAST(outputs AS BLOB))<=640 THEN outputs END
 		FROM agent_definitions WHERE project_id=? AND name=? AND version=?`, projectID, ref.Name, ref.Version).
-		Scan(&definition.Role, &definition.Description, &definition.Instructions, &runtime)
+		Scan(&definition.Role, &definition.Description, &definition.Instructions, &runtime, &definition.Capabilities, &definition.Outputs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AgentDefinition{}, errors.New("agent definition version is not registered in this project")
 	}
@@ -121,8 +135,9 @@ func (s *Store) CoordinatorPublishAgentDefinition(grant CoordinatorGrant, name s
 	if latest != expectedVersion {
 		return AgentDefinition{}, core.ErrStaleVersion
 	}
-	if _, err := tx.Exec(`INSERT INTO agent_definitions(project_id,name,version,description,instructions,role,runtime_requirements)
-		VALUES(?,?,?,?,?,?,?)`, mission.ProjectID, ref.Name, ref.Version, input.Description, input.Instructions, input.Role, Marshal(input.Runtime)); err != nil {
+	if _, err := tx.Exec(`INSERT INTO agent_definitions(project_id,name,version,description,instructions,role,runtime_requirements,capabilities,outputs)
+		VALUES(?,?,?,?,?,?,?,?,?)`, mission.ProjectID, ref.Name, ref.Version, input.Description, input.Instructions, input.Role,
+		Marshal(input.Runtime), input.Capabilities, input.Outputs); err != nil {
 		return AgentDefinition{}, err
 	}
 	if err := insertMissionEvent(tx, mission.MissionID, "AGENT_DEFINITION_PUBLISHED", map[string]any{

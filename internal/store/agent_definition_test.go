@@ -12,6 +12,8 @@ import (
 func TestAgentDefinitionPinsExactWorkerContext(t *testing.T) {
 	s, grant, _ := sessionAuthorityFixture(t)
 	input := AgentDefinitionInput{Role: core.RoleImplementation, Description: "Technical writer", Instructions: "Cite the accepted source revision."}
+	input.Capabilities = "Source-based documentation and editorial revision"
+	input.Outputs = "Draft with exact source references and a list of unresolved questions"
 	first, err := s.CoordinatorPublishAgentDefinition(grant, "writer", 0, input)
 	if err != nil {
 		t.Fatal(err)
@@ -30,6 +32,7 @@ func TestAgentDefinitionPinsExactWorkerContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	input.Instructions = "Record which sources changed."
+	input.Outputs = "Revised draft with source changes and finding dispositions"
 	if _, err := s.CoordinatorPublishAgentDefinition(grant, "writer", 0, input); !errors.Is(err, core.ErrStaleVersion) {
 		t.Fatalf("conflicting publication replay: %v", err)
 	}
@@ -65,6 +68,13 @@ func TestAgentDefinitionPinsExactWorkerContext(t *testing.T) {
 	if !ok || ctx.AgentDefinition == nil || *ctx.AgentDefinition != first || ctx.RequiredGate != IndependentReviewGate {
 		t.Fatalf("worker lost its pinned definition or gate after reopen: %+v", view)
 	}
+	status, err := reopened.StatusForProject(stage.TaskID, grant.ProjectID)
+	if err != nil || status["agent_definition"] != first.AgentDefinitionRef {
+		t.Fatalf("task status lost the historical profile pin: %+v, %v", status, err)
+	}
+	if _, err := reopened.StatusForProject(stage.TaskID, "foreign"); err == nil {
+		t.Fatal("foreign project read the task profile pin")
+	}
 	inventory, err := reopened.CoordinatorAgentDefinitions(grant, "")
 	if err != nil || len(inventory.Definitions) != 1 || inventory.Definitions[0] != second.AgentDefinitionRef {
 		t.Fatalf("inventory did not show the latest version: %+v, %v", inventory, err)
@@ -93,6 +103,41 @@ func TestAgentDefinitionPinsExactWorkerContext(t *testing.T) {
 	ctx, ok = view["task_context"].(DirectiveTaskContext)
 	if err != nil || !ok || ctx.AgentDefinition == nil || *ctx.AgentDefinition != first {
 		t.Fatalf("restore lost the assignment pin: %+v, %v", view, err)
+	}
+}
+
+func TestAgentDefinitionMetadataMigrationAndValidation(t *testing.T) {
+	s, grant, _ := sessionAuthorityFixture(t)
+	input := AgentDefinitionInput{Role: core.RoleReviewer, Description: "Reviewer", Instructions: "Review the exact document."}
+	first, err := s.CoordinatorPublishAgentDefinition(grant, "editor", 0, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{
+		`ALTER TABLE agent_definitions DROP COLUMN capabilities`,
+		`ALTER TABLE agent_definitions DROP COLUMN outputs`,
+	} {
+		if _, err := s.db.Exec(query); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reopened, err := Open(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	if actual, err := reopened.CoordinatorPublishAgentDefinition(grant, first.Name, 0, input); err != nil || actual != first {
+		t.Fatalf("migration changed historical publication replay: %+v, %v", actual, err)
+	}
+	input.Capabilities = "editorial verification"
+	input.Outputs = strings.Repeat("é", 321)
+	if _, err := reopened.CoordinatorPublishAgentDefinition(grant, first.Name, first.Version, input); err == nil {
+		t.Fatal("accepted an oversized output contract")
+	}
+	input.Capabilities = "editorial\tverification"
+	input.Outputs = "Exact-document findings and verdict"
+	if _, err := reopened.CoordinatorPublishAgentDefinition(grant, first.Name, first.Version, input); err == nil {
+		t.Fatal("accepted control characters in capability metadata")
 	}
 }
 

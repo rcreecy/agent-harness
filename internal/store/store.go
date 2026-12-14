@@ -1044,6 +1044,8 @@ CREATE TABLE IF NOT EXISTS mission_dispatch_links (
 		{"fresh_writer_contexts", "start_directive_digest", "TEXT"},
 		{"fresh_writer_contexts", "observed_runtime", "TEXT"},
 		{"agent_definitions", "runtime_requirements", "TEXT NOT NULL DEFAULT '{}'"},
+		{"agent_definitions", "capabilities", "TEXT NOT NULL DEFAULT ''"},
+		{"agent_definitions", "outputs", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		var count int
 		if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, column.table, column.name).Scan(&count); err != nil {
@@ -3328,6 +3330,13 @@ func (s *Store) taskStatus(taskID, configuredProject string) (map[string]any, er
 		return nil, err
 	}
 	result := map[string]any{"task_id": taskID, "mission_id": missionID, "objective": objective, "state": state, "version": version, "generation": gen, "required_role": role, "priority": priority, "native_required": nativeRequired}
+	definition, err := readTaskAgentDefinition(tx, taskID)
+	switch {
+	case err != nil:
+		result["agent_definition_status"] = "UNAVAILABLE"
+	case definition != nil:
+		result["agent_definition"] = definition.AgentDefinitionRef
+	}
 	if workstreamID.Valid {
 		result["workstream_id"] = workstreamID.String
 	}

@@ -304,7 +304,7 @@ func decodeFreshExecutionManifest(body, digest string) (freshExecutionManifest, 
 	var manifest freshExecutionManifest
 	if len(body) > 32*1024 || freshExecutionDigest([]byte(body)) != digest ||
 		json.Unmarshal([]byte(body), &manifest) != nil || manifest.Context.Execution == nil || manifest.Context.Execution.Version != 1 ||
-		manifest.Context.AgentDefinition == nil || !manifest.Context.AgentDefinition.Runtime.Valid() {
+		manifest.Context.AgentDefinition == nil || manifest.Context.AgentDefinition.AgentDefinitionInput.validate() != nil {
 		return manifest, errors.New("fresh execution context failed integrity or profile validation")
 	}
 	return manifest, nil

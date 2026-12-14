@@ -212,6 +212,14 @@ role and pin it to `edit` in the writing reference. Use
 `coordinator_agent_definition` to recover an exact revision. A later publication
 affects a team only when a new team definition pins it and is instantiated.
 Agent guidance runs within the worker's existing role, scope and permissions.
+Use `capabilities` to describe when to select the profile and `outputs` to
+describe its deliverables and reporting expectations. For example, an
+implementation engineer can expect a candidate and verification handoff, a code
+reviewer an exact-revision verdict and findings, a technical writer a draft with
+sources, and an editor a document-bound review report. The output guidance
+supplements the existing task gate. Use `task_get` to recover an ordinary or
+workflow task's exact profile pin, then `coordinator_agent_definition` to read
+that revision.
 For a fresh implementation or review stage, an agent profile can require exact
 `runtime.provider`, `runtime.model` or `runtime.reasoning_effort` values from the
 operator's delegated Codex configuration. Omit a field to inherit it. If the

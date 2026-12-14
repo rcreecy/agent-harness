@@ -28,6 +28,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	defer db.Close()
 	profile, err := db.CoordinatorPublishAgentDefinition(grant, "fresh-engineer", 0, store.AgentDefinitionInput{
 		Role: core.RoleImplementation, Description: "Fixture engineer", Instructions: "Apply the exact task scope and output policy.",
+		Capabilities: "Git worktree implementation", Outputs: "Exact candidate file and verification handoff",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -96,6 +97,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	t.Logf("fresh thread %s, turn %s, outbox %s, pinned context %s, no Goal.", worker,
 		outcome.StartedTurn, outcome.Delivery["outbox_id"], outcome.Digest)
 	if anonymous {
+		readNativeFreshTaskProfile(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, grant.ProjectID, assignment, outcome.Delivery["outbox_id"], profile)
 		t.Log("Anonymous runtime evidence covers allocation and first-turn acknowledgement.")
 		return
 	}
@@ -156,12 +158,13 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 		t.Fatalf("could not establish %d execution slots: %v, %v", capacity, limit, err)
 	}
 	required := core.ProfileRuntime{Provider: "openai", ReasoningEffort: "low"}
+	const outputs = "Exact snapshot revision, verification observations and independent findings"
 	var profile store.AgentDefinition
 	if err := callProductiveCoordinator(ctx, control, "coordinator_agent_publish", map[string]any{
 		"name": "fresh-reviewer", "expected_version": 0, "role": core.RoleReviewer,
 		"description": "Reviewer of the preserved candidate", "instructions": "Review only the exact snapshot. Report evidence as an independent review.",
-		"runtime": required,
-	}, &profile); err != nil || profile.Runtime != required {
+		"runtime": required, "capabilities": "Exact-revision code review", "outputs": outputs,
+	}, &profile); err != nil || profile.Runtime != required || profile.Outputs != outputs || profile.Capabilities != "Exact-revision code review" {
 		t.Fatalf("could not publish the reviewer with its runtime requirements: %+v, %v", profile, err)
 	}
 	type reviewTask struct {
@@ -215,6 +218,7 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 		pinned.SnapshotRevision != revision || receipt["receipt_kind"] != "native_turn" || receipt["native_turn_id"] != outcome.StartedTurn {
 		t.Fatalf("fresh review did not receive its pinned profile and candidate: %+v, %v", receipt, err)
 	}
+	readNativeFreshTaskProfile(t, ctx, grant.NativeSocket, grant.SnapshotReviewerProfile, grant.ProjectID, assignment, outcome.Delivery["outbox_id"], profile)
 	var replay launchResult
 	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", args, &replay); err != nil ||
 		replay.Reservation.ID != outcome.Reservation.ID || replay.Reservation.NativeSessionID != reviewer ||
@@ -241,9 +245,16 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 	var updated store.AgentDefinition
 	if err := callProductiveCoordinator(ctx, control, "coordinator_agent_publish", map[string]any{
 		"name": profile.Name, "expected_version": profile.Version, "role": core.RoleReviewer,
-		"description": profile.Description, "instructions": profile.Instructions, "runtime": incompatible,
+		"description": profile.Description, "instructions": profile.Instructions, "runtime": incompatible, "outputs": "Changed revision guidance",
 	}, &updated); err != nil || updated.Version != profile.Version+1 || updated.Runtime != incompatible {
 		t.Fatalf("could not publish the incompatible fixture revision: %+v, %v", updated, err)
+	}
+	var status struct {
+		Pin store.AgentDefinitionRef `json:"agent_definition"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "task_get", map[string]string{"project_id": grant.ProjectID, "task_id": task.ID}, &status); err != nil ||
+		status.Pin != profile.AgentDefinitionRef {
+		t.Fatalf("task status did not preserve the earlier profile pin after publication: %+v, %v", status, err)
 	}
 	_, _, badArgs := prepare("fresh-incompatible-review", updated.AgentDefinitionRef)
 	var declined launchResult
@@ -269,6 +280,26 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 	}
 	t.Logf("profile %s v%d launched distinct reviewer %s with turn %s; incompatible v%d failed before allocation",
 		profile.Name, profile.Version, second.Reservation.NativeSessionID, second.StartedTurn, updated.Version)
+}
+
+func readNativeFreshTaskProfile(t *testing.T, ctx context.Context, socket, home, project string, assignment core.Assignment, outbox string, profile store.AgentDefinition) {
+	t.Helper()
+	worker, err := connectProductiveTaskObserver(ctx, socket, home, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.conn.CloseNow()
+	worker.threadID = assignment.SessionID
+	var delivery struct {
+		Context store.DirectiveTaskContext `json:"task_context"`
+	}
+	if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", map[string]string{
+		"project_id": project, "task_id": assignment.TaskID, "assignment_id": assignment.ID,
+		"session_id": assignment.SessionID, "generation": fmt.Sprint(assignment.Generation), "outbox_id": outbox,
+	}, &delivery); err != nil || delivery.Context.AgentDefinition == nil || *delivery.Context.AgentDefinition != profile {
+		t.Fatalf("native delivery did not expose the exact specialist guidance: %+v, %v", delivery, err)
+	}
+	t.Logf("native task delivery returned %s v%d with outputs %q", profile.Name, profile.Version, profile.Outputs)
 }
 
 func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, grant store.CoordinatorGrant,

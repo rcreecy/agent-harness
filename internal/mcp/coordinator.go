@@ -297,12 +297,13 @@ func (s *Server) coordinatorTools() []interface{} {
 		"type": "array", "items": map[string]string{"type": "string"}, "maxItems": 16,
 	}
 	agentPublishSchema := objectSchemaRequired(map[string]string{"name": "string", "expected_version": "integer",
-		"description": "string", "instructions": "string", "role": "string"}, "name", "expected_version", "description", "instructions", "role")
+		"description": "string", "instructions": "string", "role": "string", "capabilities": "string", "outputs": "string"},
+		"name", "expected_version", "description", "instructions", "role")
 	agentPublishSchema["properties"].(map[string]interface{})["runtime"] =
 		objectSchemaRequired(map[string]string{"provider": "string", "model": "string", "reasoning_effort": "string"})
 	available = append(available,
 		map[string]interface{}{
-			"name": "coordinator_agent_publish", "description": "Publish immutable guidance and optional requirements for the delegated Codex provider, model and reasoning effort. Expected version zero creates a definition. The requirements are checked before fresh dispatch and do not change native configuration or authority.",
+			"name": "coordinator_agent_publish", "description": "Publish immutable specialist guidance, optional capability and output summaries, and optional requirements for the delegated Codex runtime. Expected version zero creates a definition. Task gates and native authority still apply.",
 			"inputSchema": agentPublishSchema,
 		},
 		map[string]interface{}{
