@@ -12,6 +12,8 @@ Use the same inputs for readback after a lost reply. Check `coordinator_native_a
 
 When the inventory shows `start_receipt_unconfirmed`, call `coordinator_recover_fresh_execution` with that reservation ID. It checks the original native first input and records a matching receipt. If history cannot confirm it, retain the assignment and surface the unresolved launch. A replacement coordinator can use the same operation under the original workspace and runtime delegation.
 
+After replacement, use the original worktree and handoff version to capture the evidence. The replacement grant must authorize capture under the same pool, base and runtime. If capture is interrupted after ref publication, retry the same request. Only preservation with exact terminal turn readback releases the writer's execution slot for a fresh reviewer.
+
 ## Start a fresh independent review
 
 Admit a review task with `coordinator_task_admit`. Use role `reviewer`, gate `INDEPENDENT_REVIEW` and an `agent_definition` object containing the exact profile name and version. For a captured writer output, place the reviewer in the writer's workstream and prepare its read-only snapshot with `coordinator_prepare_capture_snapshot`. Call `coordinator_launch_fresh_reviewer` with the task's READY version, snapshot ID and stable request ID. A preserved handoff with a confirmed settled writer turn releases the writer's live slot while retaining the candidate and assignment. The reviewer can then use that slot under the existing snapshot grant. Wait for the exact-revision review attestation before accepting the bound writer handoff.

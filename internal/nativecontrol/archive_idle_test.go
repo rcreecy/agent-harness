@@ -64,3 +64,23 @@ func TestManagedWriterArchiveRejectsReportedOutstandingActivity(t *testing.T) {
 		})
 	}
 }
+
+func TestManagedWriterQuiescenceRejectsGoalAddedBetweenReads(t *testing.T) {
+	workspace := t.TempDir()
+	thread := func(id int) string {
+		return strings.Replace(threadReply(testThread, workspace, `"idle"`, "[]"), `"id":2`, fmt.Sprintf(`"id":%d`, id), 1)
+	}
+	turn := func(id int) string {
+		return fmt.Sprintf(`{"id":%d,"result":{"data":[{"id":%q,"status":"completed","items":[]}]}}`, id, testTurn)
+	}
+	replies := []string{thread(1), `{"id":2,"result":{"goal":null}}`, turn(3)}
+	for id := 4; id <= 7; id++ {
+		replies = append(replies, fmt.Sprintf(`{"id":%d,"result":{"data":[]}}`, id))
+	}
+	replies = append(replies, thread(8), provisionGoalReply(9), turn(10))
+	var sent bytes.Buffer
+	client := newRPCClient(strings.NewReader(strings.Join(replies, "\n")+"\n"), &sent)
+	if got := inspectQuiescentWorker(client, workspace, testThread); got.State != Unknown || got.Reason != "managed_writer_changed_during_quiescence_readback" {
+		t.Fatalf("Goal changed during quiescence readback: %+v, calls: %s", got, &sent)
+	}
+}

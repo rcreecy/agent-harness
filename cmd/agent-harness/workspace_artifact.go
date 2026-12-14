@@ -72,6 +72,9 @@ func prepareCoordinatorWorkspaceArtifact(db *store.Store, binding activation.Coo
 				if inspection.State != nativecontrol.Observed || inspection.Turn == nil {
 					return nil, fmt.Errorf("managed writer quiescence is unconfirmed: %s", inspection.Reason)
 				}
+				if err := verifyFreshCaptureTurn(source, inspection); err != nil {
+					return nil, err
+				}
 				return inspection.Turn, nil
 			}
 			var baseline *nativecontrol.TurnState
@@ -147,6 +150,7 @@ func replayCoordinatorWorkspaceCapture(db *store.Store, binding activation.Coord
 		if err != nil {
 			return err
 		}
+		var observation *store.WorkspaceCaptureObservation
 		if settlementPending {
 			source, err := db.CoordinatorWorkspaceCaptureSource(grant, w.ID, capture.TaskID, capture.TaskVersion)
 			if err != nil {
@@ -163,11 +167,18 @@ func replayCoordinatorWorkspaceCapture(db *store.Store, binding activation.Coord
 			if observed.State != nativecontrol.Observed || observed.Turn == nil {
 				return fmt.Errorf("fresh workspace capture replay requires exact native quiescence: %s", observed.Reason)
 			}
-			return db.ConfirmCoordinatorWorkspaceArtifactCapture(grant, w, capture,
-				&store.WorkspaceCaptureObservation{Worker: source.Worker, TurnID: observed.Turn.ID})
+			if err := verifyFreshCaptureTurn(source, observed); err != nil {
+				return err
+			}
+			observation = &store.WorkspaceCaptureObservation{Worker: source.Worker, TurnID: observed.Turn.ID}
 		}
-		if capture.State == "PENDING" {
-			return db.ConfirmCoordinatorWorkspaceArtifactCapture(grant, w, capture, nil)
+		if capture.State == "PENDING" || observation != nil {
+			return holdVerifiedGitRefs(g, []string{capture.Ref}, capture.Revision, func(stillHeld func() error) error {
+				if err := stillHeld(); err != nil {
+					return err
+				}
+				return db.ConfirmCoordinatorWorkspaceArtifactCapture(grant, w, capture, observation)
+			})
 		}
 		if current, recorded, found, err := db.CoordinatorWorkspaceCaptureReplay(grant, w.ID, capture.TaskID, capture.TaskVersion); err != nil || !found || current != w || recorded != capture {
 			return errors.New("recorded workspace capture changed during replay")
@@ -175,6 +186,14 @@ func replayCoordinatorWorkspaceCapture(db *store.Store, binding activation.Coord
 		return nil
 	})
 	return err == nil, err
+}
+
+func verifyFreshCaptureTurn(source store.WorkspaceCaptureSource, observed nativecontrol.Inspection) error {
+	if source.FreshTurnID != "" && (observed.Goal != nil || observed.Turn == nil ||
+		observed.Turn.ID != source.FreshTurnID || observed.Turn.Status == "inProgress") {
+		return errors.New("fresh artifact capture requires the exact terminal turn without a Goal")
+	}
+	return nil
 }
 
 func captureWorkspaceArtifact(db *store.Store, m activation.Manifest, git, id, task string, version int, base string,
@@ -311,7 +330,14 @@ func captureWorkspaceArtifact(db *store.Store, m activation.Manifest, git, id, t
 	if observed != capture.Revision {
 		return store.WorkspaceArtifactCapture{}, errors.New("artifact capture reference could not be confirmed")
 	}
-	if err := authority.effect(func() error { return authority.confirm(w, capture) }); err != nil {
+	if err := authority.effect(func() error {
+		return holdVerifiedGitRefs(g, []string{ref}, capture.Revision, func(stillHeld func() error) error {
+			if err := stillHeld(); err != nil {
+				return err
+			}
+			return authority.confirm(w, capture)
+		})
+	}); err != nil {
 		return store.WorkspaceArtifactCapture{}, err
 	}
 	capture.State = "PRESERVED"

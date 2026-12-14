@@ -153,13 +153,16 @@ func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.db.ConfirmCoordinatorWorkspaceArtifactCapture(grant, workspace, capture, nil); err != nil {
-		t.Fatal(err)
+	if err := f.db.ConfirmCoordinatorWorkspaceArtifactCapture(grant, workspace, capture, nil); err == nil {
+		t.Fatal("fresh capture finalized without its native turn")
+	}
+	observation := CommittedArtifactObservation{Revision: capture.Revision, Path: capture.Path, SHA256: capture.SHA256, Size: 1}
+	if _, err := f.db.CoordinatorAcceptCommittedArtifact(grant, target, observation, func() error { return nil }); err == nil {
+		t.Fatal("fresh artifact accepted before capture settlement")
 	}
 	if _, err := f.db.ReserveFreshWriter(grant, "peer", peerWorkspace.ID, peer.TaskID, peer.Version); !errors.Is(err, errAssignmentCapacity) {
 		t.Fatalf("preserved ref without native quiescence released live capacity: %v", err)
 	}
-	capture.State = "PRESERVED"
 	if err := f.db.ConfirmCoordinatorWorkspaceArtifactCapture(grant, workspace, capture, &WorkspaceCaptureObservation{
 		Worker: source.Worker, TurnID: workerFixtureUUID,
 	}); err == nil {
@@ -187,5 +190,28 @@ func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
 	}
 	if _, err := f.db.ReserveFreshWriter(grant, "new-request", peerWorkspace.ID, peer.TaskID, peer.Version); err == nil {
 		t.Fatal("unknown launch allowed a second writer reservation")
+	}
+	if _, err := f.db.CoordinatorAcceptCommittedArtifact(grant, target, observation, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an accepted capture preserved by the historical replay path.
+	if _, err := f.db.db.Exec(`UPDATE fresh_writer_contexts SET settled_turn_id=NULL WHERE reservation_id=?`, pending.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.db.Exec(`UPDATE workspace_candidates SET state='PENDING',verified_at=NULL WHERE workspace_id=?`, workspace.ID); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := f.db.FreshWriterSettlementPending(grant, capture); err != nil || pending {
+		t.Fatalf("historical acceptance requires native observation on replay: %v, %v", pending, err)
+	}
+	if err := f.db.ConfirmCoordinatorWorkspaceArtifactCapture(grant, workspace, capture, nil); err != nil {
+		t.Fatal(err)
+	}
+	var unsettled bool
+	if err := f.db.db.QueryRow(`SELECT settled_turn_id IS NULL FROM fresh_writer_contexts WHERE reservation_id=?`, pending.ID).Scan(&unsettled); err != nil || !unsettled {
+		t.Fatalf("historical replay fabricated settlement: %v, %v", unsettled, err)
+	}
+	if _, recorded, found, err := f.db.CoordinatorWorkspaceCaptureReplay(grant, workspace.ID, task.TaskID, target.Version); err != nil || !found || recorded.State != "PRESERVED" {
+		t.Fatalf("historical accepted capture replay: %+v, %v, %v", recorded, found, err)
 	}
 }

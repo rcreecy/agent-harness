@@ -126,6 +126,12 @@ Store checks verified pause, stale-grant denial, rank and truncation, readback w
 
 Independent review found the MCP response envelope bypass and generation fallback. Both were corrected and focused tests passed. Full `go test ./... -count=1`, `go vet ./...` and Windows `go build -trimpath -o .\bin\agent-harness.exe .\cmd\agent-harness` passed at `96d8b87`. The subsequent concurrent reservation fixture passed ten runs on Windows. The Go race detector was unavailable with CGO disabled and no GCC or Clang visible on PATH. The remaining fresh unassigned thread and unknown queue outcomes require scoped disposition before replacement. Older pool-based R1 evidence applies to the legacy route.
 
+### Fresh handoff after replacement
+
+On Windows Codex 0.177.4, Go 1.27.4 and Git 2.52.0.windows.1, the anonymous `TestProductiveHarnessTask` probe `AGENT_HARNESS_MXC_FRESH_WRITER_PROBE=replacement-handoff` used capacity one. Replacement grant 4 recovered native turn `01a27688-b811-71e0-932e-40e67b6125fe` for outbox `4af4c6e2-689f-488a-b3f1-6e947fa541e3` from native history, without another send. The displaced grant and a mismatched stored route could not capture. After injected failure left the published candidate `3fb21f60503046cdc8582a94372f10f7176e84b5` pending, the writer still occupied the slot. Exact replay preserved the candidate and settled the writer on its original terminal turn. The coordinator selected snapshot `04f578ce-ec36-4109-9d60-c32c821ae342` and launched distinct reviewer turn `01a27688-d84b-70a3-8984-f5a2e5f1ecc0` on that revision.
+
+Independent source review and focused tests checked exact Git ref locking, Goal changes between inspections, the acceptance fence before settlement, and preservation of a historical accepted pending capture without recording a native settlement. The legacy existing-ref and mixed repair integration probes passed. The labs disposed of their App Servers and repositories. This is partial R2 EX-08 and R5 DR-02 evidence. The file and handoff were fixtures. Model output, independent review judgment and connected Desktop approvals remain open.
+
 This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATION.md) defines the underlying AH and V gates. [STATE](STATE.md) preserves earlier observations and their scope. A passing fixture or a historical single native wake does not pass an operational scenario. Use PASS only when the complete operation sequence is observed and the evidence is available for review.
 
 ## Baseline

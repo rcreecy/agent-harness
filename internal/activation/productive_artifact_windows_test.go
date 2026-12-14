@@ -1070,7 +1070,8 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if workspaceWriters {
 		args = append(args, "--workspace-writers")
 		if mode := os.Getenv(freshWriterProbe); os.Getenv(snapshotReviewerPolicyProbe) != "" || mode == "review" || mode == "recovery" ||
-			mode == "handoff" || mode == "repair" || freshWriting || freshSteering || writerMode == productiveCaptureReview || writerMode == productiveFreshHandoff {
+			mode == "handoff" || mode == "repair" || mode == "replacement-handoff" || freshWriting || freshSteering ||
+			writerMode == productiveCaptureReview || writerMode == productiveFreshHandoff {
 			args = append(args, "--snapshot-reviewer-profile", writerProfile)
 		}
 		if productiveWorktrees {
@@ -1193,7 +1194,7 @@ func callProductiveMCP(ctx context.Context, control *productiveTaskObserver, ser
 		return fmt.Errorf("native MCP %s: %w", tool, err)
 	}
 	if frame.Error != nil && (os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" || os.Getenv(freshWriterProbe) == "repair" ||
-		os.Getenv(freshWriterProbe) == "writing" || os.Getenv(freshWriterProbe) == "steering") {
+		os.Getenv(freshWriterProbe) == "writing" || os.Getenv(freshWriterProbe) == "steering" || os.Getenv(freshWriterProbe) == "replacement-handoff") {
 		return fmt.Errorf("native MCP %s: %.500s", tool, frame.Error)
 	}
 	if frame.Error != nil || json.Unmarshal(frame.Result, &result) != nil {

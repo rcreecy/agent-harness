@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"path/filepath"
 	"strings"
 	"time"
 )
@@ -155,9 +156,10 @@ func validateWorkspaceCapture(tx *sql.Tx, w Workspace, target CommittedArtifactV
 }
 
 type WorkspaceCaptureSource struct {
-	Workspace Workspace
-	Worker    NativeWorkerReservation
-	Target    CommittedArtifactVerificationTarget
+	Workspace   Workspace
+	Worker      NativeWorkerReservation
+	Target      CommittedArtifactVerificationTarget
+	FreshTurnID string
 }
 
 func (s *Store) CoordinatorWorkspaceCaptureSource(grant CoordinatorGrant, workspace, task string, version int) (WorkspaceCaptureSource, error) {
@@ -224,23 +226,36 @@ func coordinatorWorkspaceCaptureSource(tx *sql.Tx, grant CoordinatorGrant, works
 	}
 	w, err := scanWorkspace(tx.QueryRow(`SELECT `+workspaceColumns+` FROM workspaces WHERE id=? AND project_id=? AND mission_id=? AND state='READY'`,
 		workspace, grant.ProjectID, grant.MissionID))
-	if err != nil {
+	if err != nil || w.Strategy != "GIT_WORKTREE" {
 		return WorkspaceCaptureSource{}, errors.New("workspace capture requires a ready managed worktree in this mission")
 	}
 	if err := validateWorkspaceCapture(tx, w, target); err != nil {
 		return WorkspaceCaptureSource{}, err
 	}
-	var reservation string
-	err = tx.QueryRow(`SELECT p.id FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
+	var reservation, start, outbox string
+	var fresh bool
+	priorScope := grant.WorkspacePrepareRoot != "" && validWorkspacePreparationGrant(grant) &&
+		filepath.Dir(w.Directory) == grant.WorkspacePrepareRoot && w.BaseRevision == grant.WorkspacePrepareBase
+	err = tx.QueryRow(`SELECT p.id,COALESCE(f.started_turn_id,''),COALESCE(f.outbox_id,''),f.reservation_id IS NOT NULL
+		FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
 		JOIN sessions s ON s.id=p.native_session_id AND s.project_id=p.project_id AND s.role=p.role
+		JOIN workspace_writer_runtime_routes r ON r.reservation_id=p.id
+		LEFT JOIN fresh_writer_contexts f ON f.reservation_id=p.id
 		WHERE ww.workspace_id=? AND ww.task_id=? AND ww.assignment_id=? AND s.id=? AND s.status='ENROLLED'
-		AND p.project_id=? AND p.mission_id=? AND p.grant_version=? AND p.coordinator_session_id=? AND p.state='OBSERVED' AND p.role='implementation'
+		AND p.project_id=? AND p.mission_id=? AND p.state='OBSERVED' AND p.role='implementation'
+		AND r.socket_path=? AND r.profile_path=?
+		AND (f.reservation_id IS NULL OR f.generation=?)
+		AND ((p.grant_version=? AND p.coordinator_session_id=?) OR
+			(? AND p.grant_version<? AND f.started_turn_id IS NOT NULL AND r.provision_grant_version=p.grant_version
+				AND r.provision_coordinator_session_id=p.coordinator_session_id))
 	AND NOT EXISTS(SELECT 1 FROM assignments a WHERE a.session_id=s.id AND a.id<>ww.assignment_id AND a.state IN ('CLAIMED','ACTIVE','HANDOFF'))
 		AND NOT EXISTS(SELECT 1 FROM writable_worker_retirements r WHERE r.reservation_id=p.id)
 		AND `+noUnresolvedNativeGoalForRoute+` AND `+noUnresolvedNativeInterruptForRoute,
-		w.ID, task, target.Assignment.ID, target.Assignment.SessionID, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID).Scan(&reservation)
+		w.ID, task, target.Assignment.ID, target.Assignment.SessionID, grant.ProjectID, grant.MissionID,
+		grant.NativeSocket, grant.WritableCodexProfile, target.Assignment.Generation, grant.Version, grant.SessionID,
+		priorScope, grant.Version).Scan(&reservation, &start, &outbox, &fresh)
 	if errors.Is(err, sql.ErrNoRows) {
-		return WorkspaceCaptureSource{}, errors.New("workspace capture requires the exact current managed writer without unresolved native effects")
+		return WorkspaceCaptureSource{}, errors.New("workspace capture requires the exact delegated writer without unresolved native effects")
 	}
 	if err != nil {
 		return WorkspaceCaptureSource{}, err
@@ -253,12 +268,19 @@ func coordinatorWorkspaceCaptureSource(tx *sql.Tx, grant CoordinatorGrant, works
 	if err != nil || deliveries != 1 || delivered != 1 {
 		return WorkspaceCaptureSource{}, errors.New("workspace capture requires the exact combined native handoff and settled delivery")
 	}
+	if fresh {
+		directive, state, err := readDirectiveBinding(tx, outbox)
+		if err != nil || !directive.matches(grant.ProjectID, target.Assignment) || state != "DELIVERED" ||
+			start == "" || directive.ReceiptKind != "native_turn" || directive.QueuedMessageID != start {
+			return WorkspaceCaptureSource{}, errors.New("workspace capture requires the exact delivered fresh turn receipt")
+		}
+	}
 	worker, err := readNativeWorker(tx.QueryRow(`SELECT `+nativeWorkerColumns+` FROM native_worker_provisions WHERE id=?`, reservation))
 	if err != nil {
 		return WorkspaceCaptureSource{}, err
 	}
 	worker.WorkspaceID = w.ID
-	return WorkspaceCaptureSource{Workspace: w, Worker: worker, Target: target}, nil
+	return WorkspaceCaptureSource{Workspace: w, Worker: worker, Target: target, FreshTurnID: start}, nil
 }
 
 func (s *Store) ReserveWorkspaceArtifactCapture(w Workspace, target CommittedArtifactVerificationTarget, revision string) (WorkspaceArtifactCapture, error) {
@@ -286,6 +308,15 @@ func (s *Store) reserveWorkspaceArtifactCapture(w Workspace, target CommittedArt
 	}
 	if err := validateWorkspaceCapture(tx, w, target); err != nil {
 		return WorkspaceArtifactCapture{}, err
+	}
+	if grant == nil {
+		pending, err := freshCaptureNeedsSettlement(tx, w.ProjectID, w.MissionID, w.ID, target.Assignment.ID, target.Assignment.Generation, false)
+		if err != nil {
+			return WorkspaceArtifactCapture{}, err
+		}
+		if pending {
+			return WorkspaceArtifactCapture{}, errors.New("unsettled fresh capture requires the delegated coordinator and native turn readback")
+		}
 	}
 	c := WorkspaceArtifactCapture{
 		WorkspaceCandidate: WorkspaceCandidate{WorkspaceID: w.ID, Revision: revision, Ref: "refs/agent-harness/candidates/" + w.ID, State: "PENDING"},
@@ -329,21 +360,31 @@ func (s *Store) confirmWorkspaceArtifactCapture(w Workspace, c WorkspaceArtifact
 		}
 		if observed != nil {
 			source, err := coordinatorWorkspaceCaptureSource(tx, *grant, w.ID, c.TaskID, c.TaskVersion)
-			if err != nil || source.Worker != observed.Worker || validateCoordinatorIdentifier("terminal turn", observed.TurnID) != nil {
+			if err != nil || source.Worker != observed.Worker || validateCoordinatorIdentifier("terminal turn", observed.TurnID) != nil ||
+				(source.FreshTurnID != "" && source.FreshTurnID != observed.TurnID) {
 				return errors.New("workspace capture lost its exact managed writer observation")
 			}
 		}
 	}
 	active := CommittedArtifactVerificationTarget{ProjectID: w.ProjectID, MissionID: w.MissionID, TaskID: c.TaskID,
 		Version: c.TaskVersion, Path: c.Path, ExpectedSHA256: c.SHA256}
-	current, err := readCommittedArtifactTarget(tx, w.ProjectID, w.MissionID, c.TaskID)
-	if err == nil {
+	current, targetErr := readCommittedArtifactTarget(tx, w.ProjectID, w.MissionID, c.TaskID)
+	if targetErr == nil {
 		active.Assignment = current.Assignment
 		if active != current || active.Assignment.ID != c.AssignmentID || active.Assignment.Generation != c.Generation {
 			return errors.New("workspace artifact handoff changed before confirmation")
 		}
 	} else if historical, err := acceptedWorkspaceArtifact(tx, w, c); err != nil || !historical {
 		return errors.New("workspace artifact confirmation requires the matching handoff")
+	}
+	pending, err := freshCaptureNeedsSettlement(tx, w.ProjectID, w.MissionID, w.ID, c.AssignmentID, c.Generation, false)
+	if err != nil {
+		return err
+	}
+	// Older binaries could accept the exact artifact before capture finalized.
+	// Reconcile that existing ref without creating a native settlement marker.
+	if pending && observed == nil && targetErr == nil {
+		return errors.New("fresh capture must confirm its original terminal turn before preservation")
 	}
 	result, err := tx.Exec(`UPDATE workspace_candidates SET state='PRESERVED',verified_at=COALESCE(verified_at,?)
 		WHERE workspace_id=? AND revision=? AND git_ref=?
@@ -365,24 +406,22 @@ func (s *Store) confirmWorkspaceArtifactCapture(w Workspace, c WorkspaceArtifact
 			"disposition": "observed_existing_ref",
 		}
 		if observed != nil {
-			var mismatch bool
-			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM fresh_writer_contexts
-				WHERE reservation_id=? AND generation=? AND started_turn_id IS NOT NULL AND started_turn_id<>?)`,
-				observed.Worker.ID, c.Generation, observed.TurnID).Scan(&mismatch); err != nil {
-				return err
-			}
-			if mismatch {
-				return errors.New("observed terminal turn differs from the fresh writer launch")
-			}
 			payload["disposition"] = "observed_native_quiescence"
 			payload["native_session_id"] = observed.Worker.NativeSessionID
 			payload["worker_reservation_id"] = observed.Worker.ID
 			payload["native_terminal_turn_id"] = observed.TurnID
 			// The snapshot and exact quiescence commit together. Settlement
 			// releases only the execution slot and retains writer custody.
-			if _, err := tx.Exec(`UPDATE fresh_writer_contexts SET settled_turn_id=COALESCE(settled_turn_id,?)
-				WHERE reservation_id=? AND generation=?`, observed.TurnID, observed.Worker.ID, c.Generation); err != nil {
-				return err
+			if pending {
+				update, err := tx.Exec(`UPDATE fresh_writer_contexts SET settled_turn_id=?
+					WHERE reservation_id=? AND generation=? AND started_turn_id=? AND settled_turn_id IS NULL`,
+					observed.TurnID, observed.Worker.ID, c.Generation, observed.TurnID)
+				if err != nil {
+					return err
+				}
+				if n, err := update.RowsAffected(); err != nil || n != 1 {
+					return errors.New("fresh writer settlement changed before capture confirmation")
+				}
 			}
 		}
 		if err := insertMissionEvent(tx, w.MissionID, "COORDINATOR_WORKSPACE_ARTIFACT_PRESERVED", payload); err != nil {

@@ -34,6 +34,8 @@ R4 TM-03 and TM-06 have installed anonymous evidence for workstream hold, team p
 
 R5 planning readback now surfaces priority-ordered fresh tasks with exact versions, profile pins and workspace requirements in `coordinator_context`. The native steering probe selected the highest eligible task after reprioritization. The handoff probe recovered a bound review snapshot and launched its reviewer at capacity one. Store tests checked bounded output, oversize input blockers and stale grants. Connected approval and productive continuation evidence remain open. [Fresh work evidence](CONTROL-PLANE-ACCEPTANCE.md#prioritized-fresh-work-readback)
 
+R2 EX-08 and R5 DR-02 now have an installed anonymous fixture that continues across coordinator replacement. The replacement recovered the original turn receipt, preserved the Git candidate after an interrupted finalization and launched a fresh reviewer at capacity one. The fixture verified that the displaced grant and a mismatched route could not capture and that the slot stayed occupied until exact settlement. Signed-in output, actual review judgment and connected Desktop approval continuity remain open. [Replacement handoff evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-handoff-after-replacement)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

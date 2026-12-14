@@ -339,18 +339,30 @@ func (s *Store) RecordFreshExecutionStart(reservationID, outboxID, turnID string
 	return tx.Commit()
 }
 
-// FreshWriterSettlementPending identifies replayable settlement on the
-// original grant. Capture replay still verifies the ref and native custody.
+// FreshWriterSettlementPending reports whether capture replay may settle a
+// live handoff. The actuator must verify current capture authority.
 func (s *Store) FreshWriterSettlementPending(grant CoordinatorGrant, capture WorkspaceArtifactCapture) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+		return false, err
+	}
+	return freshCaptureNeedsSettlement(tx, grant.ProjectID, grant.MissionID, capture.WorkspaceID, capture.AssignmentID, capture.Generation, true)
+}
+
+func freshCaptureNeedsSettlement(tx *sql.Tx, project, mission, workspace, assignment string, generation int, handoffOnly bool) (bool, error) {
 	var pending bool
-	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM fresh_writer_contexts f
+	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM fresh_writer_contexts f
 		JOIN native_worker_provisions p ON p.id=f.reservation_id
 		JOIN workspace_native_writers w ON w.reservation_id=p.id
 		JOIN assignments a ON a.id=w.assignment_id
-		WHERE w.workspace_id=? AND a.id=? AND a.generation=? AND a.state='HANDOFF'
-		AND p.project_id=? AND p.mission_id=? AND p.grant_version=? AND p.coordinator_session_id=?
-		AND f.settled_turn_id IS NULL)`, capture.WorkspaceID, capture.AssignmentID, capture.Generation,
-		grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID).Scan(&pending)
+		WHERE w.workspace_id=? AND a.id=? AND a.generation=? AND p.project_id=? AND p.mission_id=?
+		AND (?=0 OR a.state='HANDOFF')
+		AND (f.generation<>a.generation OR f.started_turn_id IS NULL OR f.settled_turn_id IS NOT f.started_turn_id))`,
+		workspace, assignment, generation, project, mission, handoffOnly).Scan(&pending)
 	return pending, err
 }
 

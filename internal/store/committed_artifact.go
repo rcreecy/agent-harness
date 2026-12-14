@@ -618,6 +618,9 @@ func recordVerifiedCommittedArtifactAcceptance(tx *sql.Tx, current CommittedArti
 	if current.Path != observation.Path || current.ExpectedSHA256 != observation.SHA256 {
 		return "", errors.New("observed Git blob does not match the committed artifact policy")
 	}
+	if err := requireFreshCaptureForAcceptance(tx, current); err != nil {
+		return "", err
+	}
 	if err := requireCapturedArtifactReview(tx, current); err != nil {
 		return "", err
 	}
@@ -642,6 +645,27 @@ func recordVerifiedCommittedArtifactAcceptance(tx *sql.Tx, current CommittedArti
 		return "", err
 	}
 	return evidenceID, nil
+}
+
+func requireFreshCaptureForAcceptance(tx *sql.Tx, target CommittedArtifactVerificationTarget) error {
+	var unsettled bool
+	err := tx.QueryRow(`SELECT EXISTS(
+		SELECT 1 FROM workspace_native_writers w
+		JOIN fresh_writer_contexts f ON f.reservation_id=w.reservation_id
+		WHERE w.assignment_id=? AND w.task_id=?
+		AND NOT EXISTS (SELECT 1 FROM workspace_artifact_captures c
+			JOIN workspace_candidates g ON g.workspace_id=c.workspace_id
+			WHERE c.workspace_id=w.workspace_id AND c.task_id=w.task_id AND c.assignment_id=w.assignment_id
+			AND c.generation=? AND f.generation=c.generation AND c.path=? AND c.sha256=?
+			AND g.state='PRESERVED' AND f.started_turn_id IS NOT NULL AND f.settled_turn_id=f.started_turn_id))`,
+		target.Assignment.ID, target.TaskID, target.Assignment.Generation, target.Path, target.ExpectedSHA256).Scan(&unsettled)
+	if err != nil {
+		return err
+	}
+	if unsettled {
+		return errors.New("fresh committed artifact acceptance requires a preserved capture settled on its exact native turn")
+	}
+	return nil
 }
 
 func requireCoordinatorArtifactVerification(tx *sql.Tx, grant CoordinatorGrant) error {

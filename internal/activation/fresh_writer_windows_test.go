@@ -29,7 +29,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	}
 	defer db.Close()
 	mode := os.Getenv(freshWriterProbe)
-	handoff := mode == "handoff" || mode == "repair" || os.Getenv(productiveTaskWriter) == productiveFreshHandoff
+	handoff := mode == "handoff" || mode == "repair" || mode == "replacement-handoff" || os.Getenv(productiveTaskWriter) == productiveFreshHandoff
 	if handoff {
 		var limit map[string]int
 		if err := callProductiveCoordinator(ctx, control, "coordinator_set_concurrency",
@@ -148,6 +148,15 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
+	if mode == "replacement-handoff" {
+		rewindFreshReceiptFixture(t, binding.Database, outcome.Reservation.ID, outcome.Delivery["outbox_id"], terminalTurn)
+		previous := control
+		grant = replaceManagedCoordinatorFixture(t, ctx, os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"), grant.ArtifactGitExecutable,
+			binding, grant, grant.WorkspacePrepareRoot, grant.WorkspacePrepareBase, "--allow-workspace-capture",
+			"--snapshot-reviewer-profile", grant.SnapshotReviewerProfile)
+		control = connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
+		confirmNativeFreshReceiptRecovery(t, ctx, previous, control, grant.Version, outcome.Reservation.ID, outcome.Delivery["outbox_id"], terminalTurn)
+	}
 	if anonymous {
 		// The anonymous model cannot produce work. Supply exact bytes only after
 		// observing the original terminal turn, and record a fixture claim.
@@ -168,9 +177,14 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		t.Fatalf("fresh output lacks its native handoff: %v", err)
 	}
 	var capture store.WorkspaceArtifactCapture
-	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_capture_artifact", map[string]any{
+	captureArgs := map[string]any{
 		"workspace_id": workspace.ID, "task_id": stage.TaskID, "expected_version": target.Version,
-	}, &capture); err != nil || capture.State != "PRESERVED" || capture.SHA256 != digest || capture.AssignmentID != assignment.ID {
+	}
+	if mode == "replacement-handoff" {
+		checkPriorFreshCaptureRecovery(t, ctx, db, binding, grant, control, workspace, outcome.Reservation.ID, captureArgs)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_capture_artifact", captureArgs, &capture); err != nil ||
+		capture.State != "PRESERVED" || capture.SHA256 != digest || capture.AssignmentID != assignment.ID {
 		t.Fatalf("could not preserve observed fresh output: %+v, %v", capture, err)
 	}
 	t.Logf("preserved exact fresh handoff %s at %s. Independent acceptance remains a separate gate.", capture.AssignmentID, capture.Revision)
@@ -178,7 +192,8 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		t.Fatalf("capture did not settle the exact fresh execution: %+v, %v", replay, err)
 	}
 	if handoff {
-		checkFreshCapturedReview(t, ctx, db, grant, control, worker, capture, content, "fresh-capture-review", anonymous, anonymous)
+		checkFreshCapturedReview(t, ctx, db, grant, control, worker, capture, content, "fresh-capture-review", anonymous,
+			anonymous && mode != "replacement-handoff")
 	}
 }
 
@@ -219,7 +234,7 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 		t.Fatalf("could not prepare the exact capture snapshot: %+v, %v", snapshot, err)
 	}
 	checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, capture.Path), content)
-	if os.Getenv(freshWriterProbe) == "handoff" {
+	if mode := os.Getenv(freshWriterProbe); mode == "handoff" || mode == "replacement-handoff" {
 		var view struct {
 			Work store.FreshWork `json:"fresh_work"`
 		}
@@ -950,9 +965,19 @@ func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git
 	control *productiveTaskObserver, reservation, outbox, turn string,
 ) {
 	t.Helper()
+	rewindFreshReceiptFixture(t, binding.Database, reservation, outbox, turn)
+	replacement := replaceManagedCoordinatorFixture(t, ctx, harness, git, binding, grant, "", "",
+		"--snapshot-reviewer-profile", grant.SnapshotReviewerProfile)
+	current := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.SnapshotReviewerProfile,
+		binding.Workspace(replacement.Version), true)
+	confirmNativeFreshReceiptRecovery(t, ctx, control, current, replacement.Version, reservation, outbox, turn)
+}
+
+func rewindFreshReceiptFixture(t *testing.T, database, reservation, outbox, turn string) {
+	t.Helper()
 	// Rewind only the lab's receipt. Codex saw the original request and no
 	// native state is altered, duplicated or substituted for history evidence.
-	inject, err := sql.Open("sqlite", binding.Database)
+	inject, err := sql.Open("sqlite", database)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -981,15 +1006,18 @@ func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git
 	if err := tx.Commit(); err != nil {
 		t.Fatal(err)
 	}
-	replacement := replaceManagedCoordinatorFixture(t, ctx, harness, git, binding, grant, "", "",
-		"--snapshot-reviewer-profile", grant.SnapshotReviewerProfile)
+}
+
+func confirmNativeFreshReceiptRecovery(t *testing.T, ctx context.Context, previous, current *productiveTaskObserver,
+	grantVersion int, reservation, outbox, turn string,
+) {
+	t.Helper()
 	args := map[string]string{"reservation_id": reservation}
 	const recoverTool = "coordinator_recover_fresh_execution"
-	if err := callProductiveCoordinator(ctx, control, recoverTool, args, nil); err == nil {
+	var denied map[string]any
+	if err := callProductiveCoordinator(ctx, previous, recoverTool, args, &denied); err == nil {
 		t.Fatal("displaced coordinator retained fresh recovery access")
 	}
-	current := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.SnapshotReviewerProfile,
-		binding.Workspace(replacement.Version), true)
 	deadline, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	for {
@@ -1006,7 +1034,7 @@ func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git
 				replay["recovery"] != "ALREADY_RECORDED" || replay["started_turn_id"] != turn {
 				t.Fatalf("lost-receipt recovery was not idempotent: %v, %v", replay, err)
 			}
-			t.Logf("replacement grant %d recovered exact native turn %s for outbox %s; displaced grant denied; no resend", replacement.Version, turn, outbox)
+			t.Logf("replacement grant %d recovered exact native turn %s for outbox %s; displaced grant denied; no resend", grantVersion, turn, outbox)
 			return
 		}
 		if observed["recovery"] != "UNCONFIRMED" || observed["delivery_state"] != "UNKNOWN" {
@@ -1018,4 +1046,53 @@ func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git
 		case <-time.After(300 * time.Millisecond):
 		}
 	}
+}
+
+func checkPriorFreshCaptureRecovery(t *testing.T, ctx context.Context, db *store.Store, binding CoordinatorBinding, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, workspace store.Workspace, reservation string, captureArgs map[string]any,
+) {
+	t.Helper()
+	fixture, err := sql.Open("sqlite", binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Close()
+	const captureTool = "coordinator_workspace_capture_artifact"
+	var failed store.WorkspaceArtifactCapture
+	if _, err := fixture.Exec(`UPDATE workspace_writer_runtime_routes SET profile_path=? WHERE reservation_id=?`,
+		grant.WritableCodexProfile+"-fixture-mismatch", reservation); err != nil {
+		t.Fatal(err)
+	}
+	if err := callProductiveCoordinator(ctx, control, captureTool, captureArgs, &failed); err == nil {
+		t.Fatal("replacement capture accepted a changed original writer route")
+	}
+	if _, found, err := db.WorkspaceArtifactCapture(workspace); err != nil || found {
+		t.Fatalf("wrong route reserved a prior writer capture: %v, %v", found, err)
+	}
+	if _, err := fixture.Exec(`UPDATE workspace_writer_runtime_routes SET profile_path=? WHERE reservation_id=?`,
+		grant.WritableCodexProfile, reservation); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.Exec(`CREATE TRIGGER interrupt_prior_capture BEFORE UPDATE OF state ON workspace_candidates
+		WHEN NEW.state='PRESERVED' BEGIN SELECT RAISE(ABORT,'fixture capture loss'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := callProductiveCoordinator(ctx, control, captureTool, captureArgs, &failed); err == nil {
+		t.Fatal("interrupted capture unexpectedly finalized")
+	}
+	pending, found, err := db.WorkspaceArtifactCapture(workspace)
+	if err != nil || !found || pending.State != "PENDING" {
+		t.Fatalf("replacement capture lost the durable intent: %+v, %v", pending, err)
+	}
+	ref, err := exec.CommandContext(ctx, grant.ArtifactGitExecutable, "-C", workspace.Repository, "rev-parse", "--verify", pending.Ref).Output()
+	if err != nil || strings.TrimSpace(string(ref)) != pending.Revision {
+		t.Fatalf("interrupted capture lost the preserved ref: %q, %v", ref, err)
+	}
+	if project, err := db.ProjectSnapshot(grant.ProjectID); err != nil || project.AssignmentCapacity["live_assignments"] != 1 {
+		t.Fatalf("interrupted capture released the original slot: %+v, %v", project.AssignmentCapacity, err)
+	}
+	if _, err := fixture.Exec(`DROP TRIGGER interrupt_prior_capture`); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("replacement reserved the exact writer candidate %s and retained its slot after published-ref finalization was interrupted", pending.Revision)
 }

@@ -253,7 +253,8 @@ func inspectQuiescentWorkerHistory(client *rpcClient, workspace, threadID string
 	if observed := noRelatedArchiveThreads(client, threadID); observed.State != Observed {
 		return observed
 	}
-	if after := read(); after.State != Observed || (after.Turn == nil) != (before.Turn == nil) ||
+	if after := read(); after.State != Observed || (after.Goal == nil) != (before.Goal == nil) ||
+		(after.Turn == nil) != (before.Turn == nil) ||
 		(after.Turn != nil && *after.Turn != *before.Turn) {
 		return Inspection{State: Unknown, Reason: "managed_writer_changed_during_quiescence_readback"}
 	}
