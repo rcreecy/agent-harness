@@ -46,6 +46,8 @@ R5 DR-04 now has coordinator MCP evidence for frozen profile and slot readback. 
 
 The attended signed-in retry reproduced the exact file and pending handoff request. The original turn remained nonterminal at the 180-second deadline. The operator's screenshot confirmed prompt presentation in both expired trials and showed that Terminal's relaunch could not find the cleaned-up worktree. The direct writer probe now uses a unique window title and a six-minute deadline. [Attended handoff evidence](CONTROL-PLANE-ACCEPTANCE.md#productive-fresh-writer-at-the-handoff-gate)
 
+The distinct-title six-minute trial reproduced the productive file and native handoff wait. The exact turn remained nonterminal at its deadline. Approval and Git capture remain open. The expired window cannot resume this lab. [Signed-in trial evidence](CONTROL-PLANE-ACCEPTANCE.md#productive-fresh-writer-at-the-handoff-gate)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.
