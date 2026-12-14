@@ -291,6 +291,13 @@ func (s *Server) coordinatorTools() []interface{} {
 		map[string]string{"path": "string", "expected_sha256": "string"}, "path", "expected_sha256")
 	agentReferenceSchema := objectSchemaRequired(map[string]string{"name": "string", "version": "integer"}, "name", "version")
 	teamStageSchema["properties"].(map[string]interface{})["agent_definition"] = agentReferenceSchema
+	teamStageSchema["properties"].(map[string]interface{})["fresh_workspace"] = map[string]any{
+		"type": "string", "enum": []string{"GIT_WORKTREE", "ARTIFACT_DIRECTORY", "READ_ONLY_SNAPSHOT"},
+	}
+	teamStageSchema["properties"].(map[string]interface{})["required_share"] = map[string]any{
+		"type": "string", "enum": []string{"DELIVERABLE", "REVIEW_REPORT"},
+	}
+	teamStageSchema["properties"].(map[string]interface{})["accepted_artifact_from"] = map[string]string{"type": "string"}
 	teamStageSchema["properties"].(map[string]interface{})["max_review_repairs"] = map[string]any{"type": "integer", "minimum": 0, "maximum": 1}
 	publishTeamSchema["properties"].(map[string]interface{})["stages"] = map[string]interface{}{
 		"type": "array", "minItems": 1, "maxItems": 12, "items": teamStageSchema,

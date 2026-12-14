@@ -210,12 +210,25 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 				item.BaseRevision = source.BaseRevision
 			}
 		case "READ_ONLY_SNAPSHOT":
+			revision, _, _, err := freshReviewArtifactRevision(tx, item.TaskID, stage)
+			if errors.Is(err, errFreshReviewArtifactUnavailable) {
+				block(item.TaskID, "ACCEPTED_ARTIFACT_REVISION_UNAVAILABLE")
+				continue
+			}
+			if err != nil {
+				return FreshWork{}, err
+			}
+			item.BaseRevision = revision
 			snapshot, err := readFreshWorkSnapshot(ctx, tx, grant, item.TaskID)
 			if err != nil {
 				return FreshWork{}, err
 			}
 			item.CaptureSnapshot = snapshot
 			if snapshot != nil {
+				if revision != "" && revision != snapshot.Revision {
+					block(item.TaskID, "SNAPSHOT_ACCEPTANCE_REVISION_MISMATCH")
+					continue
+				}
 				context.SnapshotRevision = snapshot.Revision
 				context.SnapshotCapture, err = readDirectiveSnapshotCapture(tx, snapshot.WorkspaceID, item.TaskID)
 				if err != nil {

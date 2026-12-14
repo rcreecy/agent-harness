@@ -8,8 +8,8 @@ import (
 	"agent-harness/internal/core"
 )
 
-// Reserving a capture review makes that review an acceptance obligation for
-// the source assignment. The binding survives snapshot removal and replay.
+// A pre-acceptance capture review is an obligation for the source assignment.
+// The binding survives snapshot removal and replay.
 func requireCapturedArtifactReview(tx *sql.Tx, target CommittedArtifactVerificationTarget) error {
 	repair, err := readCaptureRepairContext(tx, target.TaskID)
 	if err != nil {
@@ -44,6 +44,13 @@ func requireCapturedArtifactReview(tx *sql.Tx, target CommittedArtifactVerificat
 		var bound bool
 		if err := rows.Scan(&task, &generation, &state, &revision, &bound); err != nil {
 			return err
+		}
+		stage, _, err := readTaskTeamStage(tx, task)
+		if err != nil {
+			return err
+		}
+		if stage != nil && stage.AcceptedArtifactFrom != "" {
+			continue
 		}
 		obligations[task] = obligations[task] || (bound && state == core.Accepted)
 		if bound && state == core.Accepted {
@@ -145,16 +152,6 @@ func (s *Store) CoordinatorReserveCaptureSnapshot(grant CoordinatorGrant, reques
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Workspace{}, err
 	}
-	var promotionStarted bool
-	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM integration_candidates
-		WHERE project_id=? AND mission_id=? AND state IN ('PROMOTING','PROMOTED')
-		AND ((left_workspace=? AND left_revision=?) OR (right_workspace=? AND right_revision=?)))`,
-		grant.ProjectID, grant.MissionID, source.ID, capture.Revision, source.ID, capture.Revision).Scan(&promotionStarted); err != nil {
-		return Workspace{}, err
-	}
-	if promotionStarted {
-		return Workspace{}, errors.New("capture review must be bound before integration promotion begins")
-	}
 	var scoped bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks t LEFT JOIN task_workstreams tw ON tw.task_id=t.id
 		WHERE t.id=? AND t.mission_id=? AND COALESCE(tw.workstream_id,'')=? AND t.required_role='reviewer'
@@ -176,8 +173,27 @@ func (s *Store) CoordinatorReserveCaptureSnapshot(grant CoordinatorGrant, reques
 	if err != nil || stage != nil && stage.MaxReviewRepairs != 0 {
 		return Workspace{}, errors.New("capture snapshot requires a stage compatible with the exact snapshot reviewer route")
 	}
-	var cycle bool
-	err = tx.QueryRow(`WITH RECURSIVE dependencies(id) AS (
+	revision, sourceTask, sourceGeneration, err := freshReviewArtifactRevision(tx, reviewTaskID, stage)
+	if err != nil {
+		return Workspace{}, err
+	}
+	if revision != "" && (revision != capture.Revision || sourceTask != capture.TaskID || sourceGeneration != capture.Generation) {
+		return Workspace{}, errors.New("capture snapshot must match the accepted artifact revision and task generation")
+	}
+	// An exact post-acceptance validator adds no obligation to the source.
+	if revision == "" {
+		var promotionStarted bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM integration_candidates
+		WHERE project_id=? AND mission_id=? AND state IN ('PROMOTING','PROMOTED')
+		AND ((left_workspace=? AND left_revision=?) OR (right_workspace=? AND right_revision=?)))`,
+			grant.ProjectID, grant.MissionID, source.ID, capture.Revision, source.ID, capture.Revision).Scan(&promotionStarted); err != nil {
+			return Workspace{}, err
+		}
+		if promotionStarted {
+			return Workspace{}, errors.New("capture review must be bound before integration promotion begins")
+		}
+		var cycle bool
+		err = tx.QueryRow(`WITH RECURSIVE dependencies(id) AS (
 		SELECT ?1
 		UNION SELECT d.prerequisite_id FROM task_dependencies d JOIN dependencies p ON p.id=d.task_id
 		UNION SELECT r.review_task_id FROM coordinator_capture_snapshot_requests r
@@ -186,11 +202,12 @@ func (s *Store) CoordinatorReserveCaptureSnapshot(grant CoordinatorGrant, reques
 		JOIN dependencies p ON p.id=c.task_id
 		WHERE r.project_id=?3 AND r.mission_id=?4 AND t.state<>'ACCEPTED'
 	) SELECT EXISTS(SELECT 1 FROM dependencies WHERE id=?2)`, reviewTaskID, capture.TaskID, grant.ProjectID, grant.MissionID).Scan(&cycle)
-	if err != nil {
-		return Workspace{}, err
-	}
-	if cycle {
-		return Workspace{}, errors.New("capture review would create a dependency cycle with the source task")
+		if err != nil {
+			return Workspace{}, err
+		}
+		if cycle {
+			return Workspace{}, errors.New("capture review would create a dependency cycle with the source task")
+		}
 	}
 	var outstanding int
 	var duplicate bool

@@ -115,6 +115,13 @@ func reserveFreshExecutionContext(tx *sql.Tx, grant CoordinatorGrant, reservatio
 		if strategy != "READ_ONLY_SNAPSHOT" || context.RequiredGate != IndependentReviewGate || !reviewRevisionPattern.MatchString(execution.BaseRevision) {
 			return errors.New("fresh reviewer requires an eligible revision snapshot and independent review gate")
 		}
+		revision, _, _, err := freshReviewArtifactRevision(tx, task, stage)
+		if err != nil {
+			return err
+		}
+		if revision != "" && execution.BaseRevision != revision {
+			return errors.New("fresh review snapshot must match the accepted artifact revision")
+		}
 		context.SnapshotRevision = execution.BaseRevision
 		context.SnapshotCapture, err = readDirectiveSnapshotCapture(tx, workspace, task)
 		if err != nil {
@@ -133,6 +140,36 @@ func reserveFreshExecutionContext(tx *sql.Tx, grant CoordinatorGrant, reservatio
 	_, err = tx.Exec(`INSERT INTO fresh_writer_contexts(reservation_id,generation,manifest,digest) VALUES(?,?,?,?)`,
 		reservation, manifest.Generation, string(body), freshExecutionDigest(body))
 	return err
+}
+
+var errFreshReviewArtifactUnavailable = errors.New("fresh review requires its exact accepted artifact revision")
+
+func freshReviewArtifactRevision(tx *sql.Tx, task string, stage *TeamStage) (revision, sourceTask string, sourceGeneration int, err error) {
+	if stage == nil || stage.AcceptedArtifactFrom == "" {
+		return "", "", 0, nil
+	}
+	var prerequisite string
+	var generation int
+	err = tx.QueryRow(`SELECT p.id,p.generation FROM team_stage_tasks review
+		JOIN team_stage_tasks producer ON producer.team_id=review.team_id AND producer.stage_id=?
+		JOIN task_dependencies d ON d.task_id=review.task_id AND d.prerequisite_id=producer.task_id
+		JOIN tasks t ON t.id=review.task_id JOIN tasks p ON p.id=producer.task_id AND p.mission_id=t.mission_id
+		WHERE review.task_id=? AND p.state='ACCEPTED' AND p.required_gate=?`,
+		stage.AcceptedArtifactFrom, task, CommittedArtifactGate).Scan(&prerequisite, &generation)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", 0, errFreshReviewArtifactUnavailable
+	}
+	if err != nil {
+		return "", "", 0, err
+	}
+	acceptance, err := readTaskAcceptance(tx, prerequisite, generation, CommittedArtifactGate)
+	if err != nil {
+		return "", "", 0, err
+	}
+	if acceptance.Status != "RECORDED" || !reviewRevisionPattern.MatchString(acceptance.Revision) {
+		return "", "", 0, errFreshReviewArtifactUnavailable
+	}
+	return acceptance.Revision, prerequisite, generation, nil
 }
 
 var errFreshInputsUnavailable = errors.New("fresh execution requires a compatible pinned profile and bounded prerequisites")

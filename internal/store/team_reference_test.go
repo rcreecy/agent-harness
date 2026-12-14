@@ -15,8 +15,11 @@ func TestReferenceTeamsReleaseWritingAndRequireIndependentEditorialAcceptance(t 
 	s, planning, _ := sessionAuthorityFixture(t)
 	project := planning.ProjectID
 	artifact := &TeamStageArtifact{Path: "feature.txt", ExpectedSHA256: strings.Repeat("a", 64)}
-	if _, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 2, artifact, nil); err == nil {
+	if _, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 3, artifact, nil); err == nil {
 		t.Fatal("unknown reference version was published")
+	}
+	if _, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 2, artifact, nil); err == nil {
+		t.Fatal("fresh development reference was published without profile pins")
 	}
 	if _, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 1, nil, nil); err == nil {
 		t.Fatal("development was published without its exact artifact policy")
@@ -39,6 +42,28 @@ func TestReferenceTeamsReleaseWritingAndRequireIndependentEditorialAcceptance(t 
 	engineering, err := s.CoordinatorInstantiateTeam(grant, "feature", input)
 	if err != nil || len(engineering.Stages) != 2 || engineering.Stages[0].StageID != "implement" || engineering.Stages[1].State != core.Pending {
 		t.Fatalf("engineering instance: %+v, %v", engineering, err)
+	}
+	writer, err := s.CoordinatorPublishAgentDefinition(grant, "implementer", 0, AgentDefinitionInput{
+		Role: core.RoleImplementation, Description: "Implement the exact change", Instructions: "Write only within the assigned worktree.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewer, err := s.CoordinatorPublishAgentDefinition(grant, "validator", 0, AgentDefinitionInput{
+		Role: core.RoleReviewer, Description: "Verify the exact change", Instructions: "Review the pinned read-only snapshot.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := s.CoordinatorPublishReferenceTeam(grant, dev.Name, dev.Version, "software-development", 2, artifact,
+		map[string]AgentDefinitionRef{"implement": writer.AgentDefinitionRef, "validate": reviewer.AgentDefinitionRef})
+	if err != nil || fresh.Version != 2 || fresh.Stages[0].FreshWorkspace != "GIT_WORKTREE" ||
+		fresh.Stages[1].FreshWorkspace != "READ_ONLY_SNAPSHOT" {
+		t.Fatalf("version 2 did not publish the exact fresh routes: %+v, %v", fresh, err)
+	}
+	original, err := s.CoordinatorTeamDefinition(grant, dev.Name, dev.Version)
+	if err != nil || original.Stages[0].FreshWorkspace != "" || original.Stages[1].FreshWorkspace != "" {
+		t.Fatalf("fresh reference publication altered the original version: %+v, %v", original, err)
 	}
 	if _, err := s.CoordinatorPublishReferenceTeam(planning, "writing", 0, "technical-writing", 1, nil, nil); !errors.Is(err, core.ErrStaleVersion) {
 		t.Fatalf("displaced grant published a reference: %v", err)

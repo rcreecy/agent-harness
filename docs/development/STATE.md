@@ -56,6 +56,8 @@ Fresh PASS and FAIL capture review claims can now settle their execution slot af
 
 A replacement coordinator now archives a settled snapshot reviewer on its original delivered native turn. The installed fixture rejected a mismatched settlement, recovered an archive interrupted before finalization, and removed the accepted snapshot while preserving the attested report. The legacy paused-Goal archive route passed regression. [Accepted snapshot archive evidence](CONTROL-PLANE-ACCEPTANCE.md#accepted-snapshot-archive-after-replacement)
 
+R4 TM-01 and TM-05 have installed fixture evidence for the version 2 software-development reference. The replacement coordinator released a pinned fresh Git successor after mixed integration and started a separate reviewer on the successor's exact accepted snapshot. Earlier reference versions retain their routes. The fixture reached validator launch. Signed-in production and the validator's protected disposition remain open. [Development continuation evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-software-development-after-integration)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

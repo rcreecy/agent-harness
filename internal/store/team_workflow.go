@@ -33,16 +33,17 @@ func requireTeamNativeDispatch(tx *sql.Tx, taskID string) error {
 var workflowKey = regexp.MustCompile(`^[a-z][a-z0-9-]{0,47}$`)
 
 type TeamStage struct {
-	ID               string              `json:"id"`
-	Objective        string              `json:"objective"`
-	Role             string              `json:"role"`
-	Gate             string              `json:"gate"`
-	Prerequisites    []string            `json:"prerequisites,omitempty"`
-	Artifact         *TeamStageArtifact  `json:"artifact,omitempty"`
-	AgentDefinition  *AgentDefinitionRef `json:"agent_definition,omitempty"`
-	MaxReviewRepairs int                 `json:"max_review_repairs,omitempty"`
-	FreshWorkspace   string              `json:"fresh_workspace,omitempty"`
-	RequiredShare    string              `json:"required_share,omitempty"`
+	ID                   string              `json:"id"`
+	Objective            string              `json:"objective"`
+	Role                 string              `json:"role"`
+	Gate                 string              `json:"gate"`
+	Prerequisites        []string            `json:"prerequisites,omitempty"`
+	Artifact             *TeamStageArtifact  `json:"artifact,omitempty"`
+	AgentDefinition      *AgentDefinitionRef `json:"agent_definition,omitempty"`
+	MaxReviewRepairs     int                 `json:"max_review_repairs,omitempty"`
+	FreshWorkspace       string              `json:"fresh_workspace,omitempty"`
+	RequiredShare        string              `json:"required_share,omitempty"`
+	AcceptedArtifactFrom string              `json:"accepted_artifact_from,omitempty"`
 }
 
 type TeamStageArtifact struct {
@@ -58,19 +59,23 @@ func validTeamArtifactAdmissionGrant(grant CoordinatorGrant) bool {
 func (stage TeamStage) validateGate() error {
 	switch stage.FreshWorkspace {
 	case "":
+	case "GIT_WORKTREE":
+		if stage.Role != core.RoleImplementation || stage.Gate != CommittedArtifactGate {
+			return errors.New("a fresh Git worktree stage requires an implementation profile and committed artifact policy")
+		}
 	case "ARTIFACT_DIRECTORY":
-		if stage.Role != core.RoleImplementation || stage.RequiredShare != "DELIVERABLE" {
+		if stage.Role != core.RoleImplementation || stage.RequiredShare != "DELIVERABLE" || stage.Gate != IndependentReviewGate {
 			return errors.New("a fresh artifact directory stage requires a writer and a shared deliverable")
 		}
 	case "READ_ONLY_SNAPSHOT":
-		if stage.Role != core.RoleReviewer {
+		if stage.Role != core.RoleReviewer || stage.Gate != IndependentReviewGate {
 			return errors.New("a fresh snapshot stage requires a reviewer")
 		}
 	default:
 		return errors.New("unsupported fresh workflow workspace")
 	}
-	if stage.FreshWorkspace != "" && (stage.AgentDefinition == nil || stage.Gate != IndependentReviewGate || stage.MaxReviewRepairs != 0) {
-		return errors.New("a fresh writing stage requires a pinned profile and independent review")
+	if stage.FreshWorkspace != "" && (stage.AgentDefinition == nil || stage.MaxReviewRepairs != 0) {
+		return errors.New("a fresh workspace stage requires a pinned profile and excludes legacy review repair")
 	}
 	if stage.RequiredShare != "" && !((stage.RequiredShare == "DELIVERABLE" && stage.FreshWorkspace == "ARTIFACT_DIRECTORY") ||
 		(stage.RequiredShare == "REVIEW_REPORT" && stage.FreshWorkspace == "READ_ONLY_SNAPSHOT")) {
@@ -152,6 +157,12 @@ func orderTeamStages(stages []TeamStage) ([]TeamStage, error) {
 				return nil, errors.New("workflow prerequisite is unknown, duplicated, or self-referential")
 			}
 			seen[prerequisite] = true
+		}
+		if stage.AcceptedArtifactFrom != "" && (stage.FreshWorkspace != "READ_ONLY_SNAPSHOT" ||
+			!seen[stage.AcceptedArtifactFrom] || !slices.ContainsFunc(stages, func(source TeamStage) bool {
+			return source.ID == stage.AcceptedArtifactFrom && source.Gate == CommittedArtifactGate
+		})) {
+			return nil, errors.New("accepted artifact review requires a fresh snapshot and a direct committed artifact prerequisite")
 		}
 	}
 	ordered := make([]TeamStage, 0, len(stages))

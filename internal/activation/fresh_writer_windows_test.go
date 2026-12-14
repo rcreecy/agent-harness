@@ -992,16 +992,16 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 	}
 	t.Logf("fixture repair accepted exact capture %s with evidence %s; superseded tasks %s and %s; disposed finding %s",
 		result.Revision, result.EvidenceID, result.SourceTaskID, result.ReviewTaskID, result.FindingID)
+	grant, control = checkCaptureCleanupAfterReplacement(t, ctx, db, grant, control, root, rejected, revised, report, review.TurnID, reservations)
 	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" {
 		checkMixedRepairIntegration(t, ctx, db, grant, control, root, revised, result)
 	}
-	checkCaptureCleanupAfterReplacement(t, ctx, db, grant, control, root, rejected, revised, report, review.TurnID, reservations)
 }
 
 func checkCaptureCleanupAfterReplacement(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
 	root string, rejected store.NativeReviewArtifact, accepted store.WorkspaceArtifactCapture, acceptedReport store.NativeReviewArtifact,
 	reviewTurn string, reservations map[string]string,
-) {
+) (store.CoordinatorGrant, *productiveTaskObserver) {
 	t.Helper()
 	type cleanupItem struct {
 		ID    string `json:"workspace_id"`
@@ -1022,9 +1022,14 @@ func checkCaptureCleanupAfterReplacement(t *testing.T, ctx context.Context, db *
 	if err != nil {
 		t.Fatal(err)
 	}
+	flags := []string{"--allow-workspace-cleanup", "--allow-managed-writer-retirement", "--allow-snapshot-cleanup",
+		"--snapshot-reviewer-profile", grant.SnapshotReviewerProfile}
+	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" {
+		flags = append(flags, "--allow-team-artifact-admission", "--allow-workspace-capture", "--allow-writer-interruption",
+			"--integration-target", grant.IntegrationTarget, "--allow-integration-acceptance", "--max-provision-attempts", "3")
+	}
 	replacement := replaceManagedCoordinatorFixture(t, ctx, os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"), grant.ArtifactGitExecutable,
-		binding, grant, grant.WorkspacePrepareRoot, grant.WorkspacePrepareBase, "--allow-workspace-cleanup",
-		"--allow-managed-writer-retirement", "--allow-snapshot-cleanup", "--snapshot-reviewer-profile", grant.SnapshotReviewerProfile)
+		binding, grant, grant.WorkspacePrepareRoot, grant.WorkspacePrepareBase, flags...)
 	var displaced WorkerStatus
 	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_completed_managed_writer",
 		map[string]string{"reservation_id": reservations[rejected.SnapshotCapture.SourceTaskID]}, &displaced); err == nil {
@@ -1210,6 +1215,7 @@ func checkCaptureCleanupAfterReplacement(t *testing.T, ctx context.Context, db *
 	}
 	t.Logf("replacement grant %d archived settled reviewer turn %s, removed snapshot %s and retained accepted report %s",
 		grant.Version, reviewTurn, acceptedSnapshot.ID, retained.EvidenceID)
+	return grant, control
 }
 
 func prepareFreshFixturePeer(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,

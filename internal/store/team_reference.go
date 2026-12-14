@@ -12,12 +12,12 @@ import (
 func (s *Store) CoordinatorPublishReferenceTeam(grant CoordinatorGrant, name string, expectedVersion int,
 	reference string, referenceVersion int, artifact *TeamStageArtifact, agentsByStage map[string]AgentDefinitionRef,
 ) (TeamDefinition, error) {
-	if referenceVersion != 1 && (reference != "technical-writing" || (referenceVersion != 2 && referenceVersion != 3)) {
-		return TeamDefinition{}, errors.New("reference workflow version is unavailable")
-	}
 	var stages []TeamStage
 	switch reference {
 	case "software-development":
+		if referenceVersion != 1 && referenceVersion != 2 {
+			return TeamDefinition{}, errors.New("software-development reference version is unavailable")
+		}
 		if artifact == nil {
 			return TeamDefinition{}, errors.New("software development requires a pinned implementation artifact path and SHA-256")
 		}
@@ -27,7 +27,15 @@ func (s *Store) CoordinatorPublishReferenceTeam(grant CoordinatorGrant, name str
 			{ID: "validate", Role: core.RoleReviewer, Gate: IndependentReviewGate, Prerequisites: []string{"implement"},
 				Objective: "Independently inspect the accepted change and record the exact tested revision, verification results and findings. Use INDEPENDENT_REVIEW as the evidence kind. Include the report in review_text and omit digest so Harness hashes the exact text."},
 		}
+		if referenceVersion == 2 {
+			stages[0].FreshWorkspace = "GIT_WORKTREE"
+			stages[1].FreshWorkspace = "READ_ONLY_SNAPSHOT"
+			stages[1].AcceptedArtifactFrom = "implement"
+		}
 	case "technical-writing":
+		if referenceVersion < 1 || referenceVersion > 3 {
+			return TeamDefinition{}, errors.New("technical-writing reference version is unavailable")
+		}
 		if artifact != nil {
 			return TeamDefinition{}, errors.New("technical writing uses independently reviewed draft and revision artifacts")
 		}

@@ -22,7 +22,9 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 	t.Helper()
 	const path = "integration-peer.txt"
 	const contents = "Independent integration fixture.\n"
+	const successorPath, successorBytes = "successor.txt", "Fresh integration successor fixture.\n"
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(contents)))
+	successorDigest := fmt.Sprintf("%x", sha256.Sum256([]byte(successorBytes)))
 	args := prepareFreshFixturePeer(t, ctx, db, grant, control, "mixed-integration-peer", store.WorkspaceArtifactCapture{
 		Path: path, SHA256: digest,
 	})
@@ -61,10 +63,33 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 	}, &peer); err != nil || peer.State != "PRESERVED" {
 		t.Fatalf("integration peer capture failed: %+v, %v", peer, err)
 	}
-	dependent, err := db.CoordinatorAdmitTask(grant, "mixed-integration-consumer", "Consume both integrated fixture outputs", "TEST",
-		core.RoleReviewer, []string{revised.TaskID, peer.TaskID})
-	if err != nil || dependent.State != core.Pending {
-		t.Fatalf("integration dependent did not wait for pending peer: %+v, %v", dependent, err)
+	var definition store.TeamDefinition
+	profiles := map[string]store.AgentDefinitionRef{
+		"implement": {Name: "fresh-engineer", Version: 1},
+		"validate":  {Name: "capture-reviewer", Version: 1},
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_team_publish_reference", map[string]any{
+		"name": "integration-successor", "expected_version": 0, "reference": "software-development", "reference_version": 2,
+		"agents_by_stage": profiles, "artifact": store.TeamStageArtifact{Path: successorPath, ExpectedSHA256: successorDigest},
+	}, &definition); err != nil || len(definition.Stages) != 2 || definition.Stages[0].FreshWorkspace != "GIT_WORKTREE" ||
+		definition.Stages[1].FreshWorkspace != "READ_ONLY_SNAPSHOT" {
+		t.Fatalf("could not publish the fresh development reference: %+v, %v", definition, err)
+	}
+	var team store.TeamInstance
+	if err := callProductiveCoordinator(ctx, control, "coordinator_team_instantiate", map[string]any{
+		"request_id": "mixed-integration-consumer", "name": definition.Name, "definition_name": definition.Name,
+		"definition_version": definition.Version, "objective": "Consume both integrated fixture outputs",
+		"prerequisites": []string{revised.TaskID, peer.TaskID},
+	}, &team); err != nil || len(team.Stages) != 2 || team.Stages[0].State != core.Pending {
+		t.Fatalf("integration dependent did not wait for pending peer: %+v, %v", team, err)
+	}
+	dependent := team.Stages[0]
+	for _, stage := range team.Stages {
+		if err := callProductiveCoordinator(ctx, control, "coordinator_task_set_priority", map[string]any{
+			"task_id": stage.TaskID, "expected_version": stage.Version, "priority": 10,
+		}, &stage); err != nil {
+			t.Fatalf("could not prioritize the fresh successor stages: %v", err)
+		}
 	}
 	run := func(exe string, arguments ...string) {
 		t.Helper()
@@ -134,9 +159,12 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_accept", request, &replay); err != nil || replay != result.Acceptance {
 		t.Fatalf("mixed integration replay changed evidence: %+v, %v", replay, err)
 	}
-	state, err := db.StatusForProject(dependent.ID, grant.ProjectID)
+	state, err := db.StatusForProject(dependent.TaskID, grant.ProjectID)
 	if err != nil || state["state"] != core.Ready {
 		t.Fatalf("mixed integration did not release the downstream task: %+v, %v", state, err)
+	}
+	if ready, err := db.ReadyDelegatedNativeTasks(grant, dependent.TaskID, 1); err != nil || len(ready) != 0 {
+		t.Fatalf("legacy continuation considered the fresh Git stage: %+v, %v", ready, err)
 	}
 	var repair struct {
 		Acceptance struct {
@@ -149,7 +177,122 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 		t.Fatalf("combined acceptance overwrote the repair's reviewed revision: %+v, %v", repair, err)
 	}
 	t.Logf("mixed candidate %s at %s retained repair evidence %s on %s and accepted peer under %s, releasing dependent %s",
-		candidate.ID, candidate.Revision, closed.EvidenceID, revised.Revision, result.Acceptance.LeftEvidence, dependent.ID)
+		candidate.ID, candidate.Revision, closed.EvidenceID, revised.Revision, result.Acceptance.LeftEvidence, dependent.TaskID)
+	var view struct {
+		Work store.FreshWork `json:"fresh_work"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &view); err != nil ||
+		view.Work.State != "READY" || len(view.Work.Tasks) == 0 || view.Work.Tasks[0].TaskID != dependent.TaskID ||
+		view.Work.Tasks[0].Profile != profiles["implement"] || view.Work.Tasks[0].WorkspaceStrategy != "GIT_WORKTREE" {
+		t.Fatalf("integration did not surface its fresh successor: %+v, %v", view.Work, err)
+	}
+	pick := view.Work.Tasks[0]
+	var successorWorkspace store.Workspace
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", map[string]string{
+		"request_id": "prepare-fresh-integration-successor",
+	}, &successorWorkspace); err != nil || successorWorkspace.State != "READY" {
+		t.Fatalf("could not prepare the successor's workspace: %+v, %v", successorWorkspace, err)
+	}
+	launchArgs := map[string]any{"task_id": pick.TaskID, "expected_version": pick.ExpectedVersion,
+		"workspace_id": successorWorkspace.ID, "request_id": "launch-fresh-integration-successor"}
+	var successor, launchReplay struct {
+		Reservation store.NativeWorkerReservation
+		Turn        string `json:"started_turn_id"`
+		Delivery    map[string]string
+		Generation  int
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", launchArgs, &successor); err != nil ||
+		successor.Reservation.State != store.NativeWorkerObserved || successor.Turn == "" || successor.Reservation.NativeSessionID == assignment.SessionID {
+		t.Fatalf("could not continue with a distinct fresh writer: %+v, %v", successor, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", launchArgs, &launchReplay); err != nil ||
+		launchReplay.Reservation.ID != successor.Reservation.ID || launchReplay.Turn != successor.Turn {
+		t.Fatalf("fresh successor changed on replay: %+v, %v", launchReplay, err)
+	}
+	successorAssignment := core.Assignment{ID: successor.Delivery["assignment_id"], TaskID: pick.TaskID,
+		SessionID: successor.Reservation.NativeSessionID, Generation: successor.Generation}
+	status, err := db.DirectiveStatusForWorker(grant.ProjectID, successorAssignment, successor.Delivery["outbox_id"])
+	pinned, ok := status["task_context"].(store.DirectiveTaskContext)
+	if err != nil || !ok || pinned.Execution == nil || pinned.Execution.Workflow != definition.Name ||
+		pinned.Execution.WorkflowVersion != definition.Version || len(pinned.Prerequisites) != 2 {
+		t.Fatalf("fresh successor lost the workflow or accepted inputs: %+v, %v", status, err)
+	}
+	for _, input := range pinned.Prerequisites {
+		revision, evidence, expected := "", "", ""
+		switch input.TaskID {
+		case revised.TaskID:
+			revision, evidence, expected = revised.Revision, closed.EvidenceID, revised.SHA256
+		case peer.TaskID:
+			revision, evidence, expected = candidate.Revision, result.Acceptance.LeftEvidence, peer.SHA256
+		}
+		if revision == "" || input.State != core.Accepted || input.Acceptance == nil ||
+			input.Acceptance.Revision != revision || input.Acceptance.EvidenceID != evidence ||
+			input.Artifact == nil || input.Artifact.ExpectedSHA256 != expected {
+			t.Fatalf("fresh successor lost exact accepted prerequisite: %+v", input)
+		}
+	}
+	t.Logf("integration released fresh-only dependent %s with both exact accepted inputs and one native successor turn %s",
+		pick.TaskID, successor.Turn)
+	stopCaptureFixtureTurn(t, ctx, grant, control, successorWorkspace, successor.Reservation.ID,
+		successorAssignment.SessionID, successor.Turn, "coordinator_interrupt_writer")
+	if err := os.WriteFile(filepath.Join(successorWorkspace.Directory, successorPath), []byte(successorBytes), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CompleteNativeHandoff(store.NativeHandoff{ProjectID: grant.ProjectID, Assignment: successorAssignment,
+		OutboxID: successor.Delivery["outbox_id"], QueueID: successor.Turn, Payload: "Fixture successor file after native interruption",
+		Kind: store.CommittedArtifactGate, Outcome: "UNKNOWN", Digest: "sha256:" + successorDigest}); err != nil {
+		t.Fatal(err)
+	}
+	target, err = db.CommittedArtifactTarget(grant.ProjectID, successorAssignment.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var successorCapture store.WorkspaceArtifactCapture
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_capture_artifact", map[string]any{
+		"workspace_id": successorWorkspace.ID, "task_id": successorAssignment.TaskID, "expected_version": target.Version,
+	}, &successorCapture); err != nil || successorCapture.State != "PRESERVED" {
+		t.Fatalf("could not capture the fresh successor artifact: %+v, %v", successorCapture, err)
+	}
+	if _, err := db.CoordinatorAcceptCommittedArtifact(grant, target, store.CommittedArtifactObservation{
+		Path: successorPath, Revision: successorCapture.Revision, SHA256: successorDigest, Size: int64(len(successorBytes)),
+	}, func() error {
+		output, err := exec.CommandContext(ctx, git, "-C", root, "rev-parse", "--verify", successorCapture.Ref).Output()
+		if err != nil || strings.TrimSpace(string(output)) != successorCapture.Revision {
+			return fmt.Errorf("successor capture ref changed")
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &view); err != nil ||
+		view.Work.State != "READY" || len(view.Work.Tasks) == 0 || view.Work.Tasks[0].TaskID != team.Stages[1].TaskID ||
+		view.Work.Tasks[0].BaseRevision != successorCapture.Revision {
+		t.Fatalf("validator planner lost the accepted implementation revision: %+v, %v", view.Work, err)
+	}
+	validator := view.Work.Tasks[0]
+	snapshotArgs := map[string]string{"request_id": "prepare-reference-validator", "source_workspace_id": peer.WorkspaceID, "review_task_id": validator.TaskID}
+	var snapshot store.Workspace
+	if err := callProductiveCoordinator(ctx, control, "coordinator_prepare_capture_snapshot", snapshotArgs, &snapshot); err == nil ||
+		!strings.Contains(err.Error(), "capture snapshot must match the accepted artifact revision") {
+		t.Fatalf("validator did not reject a different preserved revision: %+v, %v", snapshot, err)
+	}
+	snapshotArgs["source_workspace_id"] = successorCapture.WorkspaceID
+	if err := callProductiveCoordinator(ctx, control, "coordinator_prepare_capture_snapshot", snapshotArgs, &snapshot); err != nil ||
+		snapshot.State != "READY" || snapshot.BaseRevision != successorCapture.Revision {
+		t.Fatalf("could not prepare the accepted implementation snapshot: %+v, %v", snapshot, err)
+	}
+	checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, successorPath), successorBytes)
+	var validation struct {
+		Turn string `json:"started_turn_id"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", map[string]any{
+		"request_id": "launch-reference-validator", "workspace_id": snapshot.ID, "task_id": validator.TaskID,
+		"expected_version": validator.ExpectedVersion,
+	}, &validation); err != nil || validation.Turn == "" {
+		t.Fatalf("could not start fresh validation of the accepted revision: %+v, %v", validation, err)
+	}
+	t.Logf("development reference started validator turn %s on the exact accepted successor revision %s",
+		validation.Turn, successorCapture.Revision)
 }
 
 func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,

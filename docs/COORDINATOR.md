@@ -253,6 +253,18 @@ role and pin it to `edit` in the writing reference. Use
 `coordinator_agent_definition` to recover an exact revision. A later publication
 affects a team only when a new team definition pins it and is instantiated.
 
+For fresh development, publish `software-development` reference version 2.
+Pin an implementation profile to `implement` and a reviewer profile to
+`validate`. Provide the independently expected artifact path and digest.
+Use `coordinator_context` to select the implementation task, then prepare a
+managed worktree and start the fresh writer. After committed artifact
+acceptance, `fresh_work` lists the validator with the required `base_revision`.
+Use `coordinator_prepare_capture_snapshot` when the preserved implementation
+capture matches that revision. If integration recorded a different combined
+revision, use the protected `workspace prepare-snapshot` command for the exact
+`base_revision`. Launch the pinned reviewer on that snapshot. An independent
+review decision is still required to accept validation.
+
 For fresh writing, publish `technical-writing` reference version 3. Pin the
 writer profiles to `draft` and `revise` and the reviewer profiles to `edit`
 and `validate`. Use delegated artifact directories for the writers and

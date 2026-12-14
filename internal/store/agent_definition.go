@@ -44,7 +44,7 @@ const noRequiredFreshRuntime = `NOT EXISTS(
 		AND a.name=json_extract(stage.value,'$.agent_definition.name')
 		AND a.version=json_extract(stage.value,'$.agent_definition.version')
 	WHERE st.task_id=t.id AND i.project_id=m.project_id AND i.mission_id=m.id
-	AND (a.runtime_requirements<>'{}' OR json_extract(stage.value,'$.fresh_workspace') IN ('ARTIFACT_DIRECTORY','READ_ONLY_SNAPSHOT'))
+	AND (a.runtime_requirements<>'{}' OR json_extract(stage.value,'$.fresh_workspace') IN ('GIT_WORKTREE','ARTIFACT_DIRECTORY','READ_ONLY_SNAPSHOT'))
 )`
 
 func (input AgentDefinitionInput) validate() error {
