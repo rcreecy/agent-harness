@@ -6,7 +6,7 @@ R0–R6 govern new product work. The earlier sequences record the baseline and i
 
 | Milestone | Objective | Exit gate |
 |---|---|---|
-| R0 | Reconcile the design and preserve historical evidence | ADR-009, baseline checks, mixed-mode and rollback rules |
+| R0 | Reconcile the design and preserve historical evidence | ADR-019, baseline checks, mixed-mode and rollback rules |
 | R1 | Launch one pinned READY worktree task from scoped coordinator MCP | EX-01. A fresh native turn makes a disposable change, hands it off and reaches its gated disposition without an idle worker or intake Goal |
 | R2 | Recover exact attempts and separate live slots from custody | EX-02–12 and MG-01–03. Concurrency one progresses into review after observed quiescence and preservation |
 | R3 | Bind reusable profiles to ordinary and workflow tasks | PR-01–04. Immutable pins, bounded context, supported runtime configuration and distinct sessions |

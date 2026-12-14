@@ -43,7 +43,7 @@ A task record is not a Codex thread; an assignment links the two. No background 
 
 ## Task-first execution
 
-The Director delegates outcomes and policy to the coordinator. Harness persists execution obligations before invoking Codex. Codex owns sign-in, runtime state and approvals. A reservation identifies the task and next generation before a thread exists. The assignment and outbox own execution and delivery state after binding. Workspace custody and acceptance retain their existing gates. See [ADR-009](decisions/009-task-first-execution.md).
+The Director delegates outcomes and policy to the coordinator. Harness persists execution obligations before invoking Codex. Codex owns sign-in, runtime state and approvals. A reservation identifies the task and next generation before a thread exists. The assignment and outbox own execution and delivery state after binding. Workspace custody and acceptance retain their existing gates. See [ADR-019](decisions/019-task-first-execution.md).
 
 ## Runtime components (logical modules, not microservices)
 

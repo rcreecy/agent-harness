@@ -1,4 +1,4 @@
-# ADR-009 — Task-first native execution
+# ADR-019 — Task-first native execution
 
 Accepted product direction, 2026-12-14. Baseline `aff6162bebb4b6f2f04224f498f7e67b5e287130`.
 

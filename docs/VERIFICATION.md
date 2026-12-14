@@ -34,6 +34,12 @@ The [control plane acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md) m
 | AH-024 | V-INTEGRATION-01–02 | Semantic conflict, stale target and exact remediation verification |
 | AH-025 | V-TEAM-01–04 | Versioned reusable organizations, cross-team work and permission negatives |
 | AH-026 | V-END-TO-END-01, V-ENDURANCE-01 | Single connected coordinator, actual elapsed/usage measures, interventions and final obligations |
+| AH-027 | DR-01–04 | Connected Desktop mission management, coordinator replacement, continuation and accurate status |
+| AH-028 | EX-01–07, EX-09–11, PR-01–04, MG-01–03 | Observed fresh native execution, immutable context, safe replay, policy fences and mixed-mode recovery |
+| AH-029 | EX-08, EX-12, TM-05–06 | Capacity-one progress through preserved handoff to a fresh reviewer, exact integration safeguards, budget and cleanup evidence |
+| AH-030 | TM-01–06, PR-02–04 | Exact workflow and profile versions, software review and repair, writing and editorial verification |
+
+Record respecification gate outcomes in the [task-first acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md#task-first-execution). Native launch, productive handoff, independent acceptance and connected supervision require distinct observations.
 
 ## Test cases (normative behavior)
 

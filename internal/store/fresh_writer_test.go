@@ -57,10 +57,30 @@ func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
 	if _, err := f.db.ReserveFreshWriter(grant, "stale", workspace.ID, task.TaskID, task.Version+1); err == nil {
 		t.Fatal("a stale task version could reserve a native effect")
 	}
-	pending, err := f.db.ReserveFreshWriter(grant, "fresh", workspace.ID, task.TaskID, task.Version)
-	if err != nil || !pending.Fresh {
-		t.Fatalf("reserve fresh writer: %+v, %v", pending, err)
+	type reserveResult struct {
+		worker NativeWorkerReservation
+		err    error
 	}
+	results := make(chan reserveResult, 2)
+	start := make(chan struct{})
+	for range 2 {
+		go func() {
+			<-start
+			var worker NativeWorkerReservation
+			err := f.db.WithDispatchLock(func() error {
+				var err error
+				worker, err = f.db.ReserveFreshWriter(grant, "fresh", workspace.ID, task.TaskID, task.Version)
+				return err
+			})
+			results <- reserveResult{worker: worker, err: err}
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	if first.err != nil || second.err != nil || first.worker.ID == "" || first.worker.ID != second.worker.ID || first.worker.Fresh == second.worker.Fresh {
+		t.Fatalf("concurrent requests did not share one fresh reservation: %+v, %+v", first, second)
+	}
+	pending := first.worker
 	f.reopen(t)
 	if _, err := f.db.ReserveFreshWriter(grant, "peer", peerWorkspace.ID, peer.TaskID, peer.Version); !errors.Is(err, errAssignmentCapacity) {
 		t.Fatalf("pending fresh writer did not persistently occupy capacity: %v", err)
