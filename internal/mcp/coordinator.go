@@ -967,6 +967,14 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			context["mission_objective"] = mission.Objective
 			context["mission_version"] = mission.Version
 			context["mission_policy_version"] = mission.PolicyVersion
+			if s.LaunchFreshWriter != nil || s.LaunchFreshSnapshotReviewer != nil {
+				work, err := s.Store.CoordinatorFreshWork(grant, s.LaunchFreshWriter != nil, s.LaunchFreshSnapshotReviewer != nil)
+				if err != nil {
+					context["fresh_work"] = store.FreshWork{State: "UNKNOWN"}
+				} else {
+					context["fresh_work"] = work
+				}
+			}
 			items, more, err := s.Store.CoordinatorWorkspaces(grant)
 			if err != nil {
 				context["workspace_status"] = "UNKNOWN"

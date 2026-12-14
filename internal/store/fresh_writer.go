@@ -77,34 +77,12 @@ func reserveFreshExecutionContext(tx *sql.Tx, grant CoordinatorGrant, reservatio
 	if state != core.Ready || incomplete || (missionState != core.MissionActive && missionState != core.MissionBlocked) {
 		return errors.New("fresh execution requires a READY task with accepted prerequisites")
 	}
-	context, err := readDirectiveTaskContext(tx, task)
+	context, stage, err := readFreshTaskInputs(tx, task, role)
 	if err != nil {
 		return err
 	}
-	if context.AgentDefinition == nil || context.AgentDefinition.Role != role || context.PrereqsTruncated {
-		return errors.New("fresh execution requires a compatible pinned profile and bounded prerequisites")
-	}
-	stage, _, err := readTaskTeamStage(tx, task)
-	if err != nil {
-		return err
-	}
-	if stage != nil && stage.FreshWorkspace != "" {
-		if stage.FreshWorkspace != strategy {
-			return errors.New("fresh execution workspace does not match the pinned workflow stage")
-		}
-		for _, input := range context.Prerequisites {
-			producer, _, err := readTaskTeamStage(tx, input.TaskID)
-			if err != nil {
-				return err
-			}
-			if producer == nil {
-				continue
-			}
-			if (producer.RequiredShare == "DELIVERABLE" && input.Deliverable == nil) ||
-				(producer.RequiredShare == "REVIEW_REPORT" && (input.Review == nil || !input.Review.Shared)) {
-				return errors.New("workflow prerequisite lacks its required shared output")
-			}
-		}
+	if stage != nil && stage.FreshWorkspace != "" && stage.FreshWorkspace != strategy {
+		return errors.New("fresh execution workspace does not match the pinned workflow stage")
 	}
 	switch role {
 	case core.RoleImplementation:
@@ -146,16 +124,50 @@ func reserveFreshExecutionContext(tx *sql.Tx, grant CoordinatorGrant, reservatio
 	context.WorkspaceStrategy = strategy
 	context.Execution = &execution
 	manifest.Context = context
-	body, err := json.Marshal(manifest)
+	body, err := encodeFreshExecutionManifest(manifest)
 	if err != nil {
 		return err
-	}
-	if len(body) > 32*1024 {
-		return errors.New("fresh writer context exceeds 32 KiB")
 	}
 	_, err = tx.Exec(`INSERT INTO fresh_writer_contexts(reservation_id,generation,manifest,digest) VALUES(?,?,?,?)`,
 		reservation, manifest.Generation, string(body), freshExecutionDigest(body))
 	return err
+}
+
+var errFreshInputsUnavailable = errors.New("fresh execution requires a compatible pinned profile and bounded prerequisites")
+var errFreshShareUnavailable = errors.New("workflow prerequisite lacks its required shared output")
+var errFreshContextTooLarge = errors.New("fresh execution context exceeds 32 KiB")
+
+func encodeFreshExecutionManifest(manifest freshExecutionManifest) ([]byte, error) {
+	body, err := json.Marshal(manifest)
+	if err == nil && len(body) > 32*1024 {
+		return nil, errFreshContextTooLarge
+	}
+	return body, err
+}
+
+func readFreshTaskInputs(tx *sql.Tx, task, role string) (DirectiveTaskContext, *TeamStage, error) {
+	context, err := readDirectiveTaskContext(tx, task)
+	if err != nil {
+		return context, nil, err
+	}
+	if context.AgentDefinition == nil || context.AgentDefinition.Role != role || context.PrereqsTruncated {
+		return context, nil, errFreshInputsUnavailable
+	}
+	stage, _, err := readTaskTeamStage(tx, task)
+	if err != nil || stage == nil || stage.FreshWorkspace == "" {
+		return context, stage, err
+	}
+	for _, input := range context.Prerequisites {
+		producer, _, err := readTaskTeamStage(tx, input.TaskID)
+		if err != nil {
+			return context, stage, err
+		}
+		if producer != nil && ((producer.RequiredShare == "DELIVERABLE" && input.Deliverable == nil) ||
+			(producer.RequiredShare == "REVIEW_REPORT" && (input.Review == nil || !input.Review.Shared))) {
+			return context, stage, errFreshShareUnavailable
+		}
+	}
+	return context, stage, nil
 }
 
 func freshExecutionDigest(body []byte) string {

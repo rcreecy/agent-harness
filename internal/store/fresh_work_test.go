@@ -1,0 +1,140 @@
+package store
+
+import (
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"agent-harness/internal/core"
+)
+
+func TestFreshWorkRanksOnlyScopedReadyTasksAndCapsReadback(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	f.grant.SnapshotReviewerProfile = t.TempDir()
+	f.grant.ArtifactGitExecutable = coordinatorExecutableFixture(t)
+	grant := issueNativeWorkerFixture(t, f.db, f.grant)
+	reviewer, err := f.db.CoordinatorPublishAgentDefinition(grant, "fresh-reviewer", 0, AgentDefinitionInput{
+		Role: core.RoleReviewer, Description: "Fixture reviewer", Instructions: "Review the exact snapshot.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	admit := func(id string, priority int, prerequisites []string, profile *AgentDefinitionRef) core.Task {
+		t.Helper()
+		task, err := f.db.CoordinatorAdmitTaskWithProfile(grant, id, "Fixture review", IndependentReviewGate,
+			core.RoleReviewer, prerequisites, "", profile)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.CoordinatorSetTaskPriority(grant, task.ID, task.Version, priority); err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	legacy := admit("legacy-review", 99, nil, nil)
+	pending := admit("waiting-review", 98, []string{legacy.ID}, &reviewer.AgentDefinitionRef)
+	var ready []core.Task
+	for i := 1; i <= 9; i++ {
+		ready = append(ready, admit(fmt.Sprintf("fresh-review-%d", i), i, nil, &reviewer.AgentDefinitionRef))
+	}
+	report, err := f.db.CoordinatorFreshWork(grant, false, true)
+	if err != nil || report.State != "READY" || !report.Truncated || len(report.Tasks) != 8 {
+		t.Fatalf("fresh ready page: %+v, %v", report, err)
+	}
+	for i, item := range report.Tasks {
+		expected := ready[len(ready)-1-i]
+		if item.TaskID != expected.ID || item.TaskID == pending.ID || item.Priority != len(ready)-i ||
+			item.ExpectedVersion != expected.Version+1 || item.Profile != reviewer.AgentDefinitionRef || item.WorkspaceStrategy != "READ_ONLY_SNAPSHOT" {
+			t.Fatalf("rank %d did not preserve the exact ready task: %+v", i, item)
+		}
+	}
+	if used, err := f.db.CoordinatorNativeWorkerProvisionBudget(grant); err != nil || used.Used != 0 {
+		t.Fatalf("readback charged the provision budget: %+v, %v", used, err)
+	}
+	mission, err := f.db.CoordinatorMissionAvailability(grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.CoordinatorSetMissionPaused(grant, mission.Version, true); err != nil {
+		t.Fatal(err)
+	}
+	if paused, err := f.db.CoordinatorFreshWork(grant, false, true); err != nil || paused.State != "MISSION_PAUSED" || len(paused.Tasks) != 0 {
+		t.Fatalf("paused mission advertised fresh work: %+v, %v", paused, err)
+	}
+	replacement := issueNativeWorkerFixture(t, f.db, grant)
+	if _, err := f.db.CoordinatorFreshWork(grant, false, true); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("displaced coordinator read planning state: %v", err)
+	}
+	if current, err := f.db.CoordinatorFreshWork(replacement, false, true); err != nil || current.State != "MISSION_PAUSED" {
+		t.Fatalf("replacing the coordinator discarded the pause: %+v, %v", current, err)
+	}
+}
+
+func TestFreshWorkSurfacesPeerBeyondOversizedInputs(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	f.grant.SnapshotReviewerProfile = t.TempDir()
+	f.grant.ArtifactGitExecutable = coordinatorExecutableFixture(t)
+	grant := issueNativeWorkerFixture(t, f.db, f.grant)
+	profile, err := f.db.CoordinatorPublishAgentDefinition(grant, "snapshot-reviewer", 0, AgentDefinitionInput{
+		Role: core.RoleReviewer, Description: "Review fixture artifacts", Instructions: "Inspect the exact accepted inputs.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const worker = "fixture-artifact-writer"
+	if err := f.db.EnrollSessionForProjectRole(worker, grant.ProjectID, core.RoleImplementation); err != nil {
+		t.Fatal(err)
+	}
+	var dependencies []string
+	for i := 0; i < 32; i++ {
+		// Valid Git paths contain ampersands. JSON escaping their bytes makes
+		// the serialized context exceed its limit even at 32 prerequisites.
+		path := fmt.Sprintf("fixture/%s/%02d.txt", strings.Repeat("&", 200), i)
+		digest := strings.Repeat("a", 64)
+		_, task, err := f.db.AdmitCommittedArtifactTask(grant.ProjectID, grant.MissionID, "Preserve an accepted fixture input",
+			core.RoleImplementation, path, digest, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, err := f.db.ClaimIdempotentForProject(task.ID, grant.ProjectID, worker, task.Version, "claim-"+task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.CheckpointForSession(grant.ProjectID, a, "{}"); err != nil {
+			t.Fatal(err)
+		}
+		target, err := f.db.CommittedArtifactTarget(grant.ProjectID, task.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.AcceptCommittedArtifact(target, CommittedArtifactObservation{
+			Path: path, SHA256: digest, Revision: strings.Repeat("b", 40), Size: 1,
+		}, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		dependencies = append(dependencies, task.ID)
+	}
+	var highest string
+	for i := 1; i <= 9; i++ {
+		task, err := f.db.CoordinatorAdmitTaskWithProfile(grant, fmt.Sprintf("large-review-%d", i), "Review the oversized fixture inputs",
+			IndependentReviewGate, core.RoleReviewer, dependencies, "", &profile.AgentDefinitionRef)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.CoordinatorSetTaskPriority(grant, task.ID, task.Version, i); err != nil {
+			t.Fatal(err)
+		}
+		highest = task.ID
+	}
+	peer, err := f.db.CoordinatorAdmitTaskWithProfile(grant, "small-review", "Review an independent fixture",
+		IndependentReviewGate, core.RoleReviewer, nil, "", &profile.AgentDefinitionRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := f.db.CoordinatorFreshWork(grant, false, true)
+	if err != nil || report.State != "READY" || !report.Truncated || len(report.Tasks) != 1 || report.Tasks[0].TaskID != peer.ID ||
+		len(report.Blocked) != 8 || report.Blocked[0] != (FreshWorkBlock{TaskID: highest, Cause: "CONTEXT_TOO_LARGE"}) {
+		t.Fatalf("oversized inputs masked eligible peer or lost the blocking cause: %+v, %v", report, err)
+	}
+}

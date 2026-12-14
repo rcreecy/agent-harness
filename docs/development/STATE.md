@@ -32,6 +32,8 @@ R4 TM-04 has fixture evidence for technical-writing reference version 3. Fresh a
 
 R4 TM-03 and TM-06 have installed anonymous evidence for workstream hold, team pause, obsolete priority selection, independent progress and provision and execution limits. R5 DR-02 has partial evidence for a replacement coordinator observing concurrent fresh artifact-directory writer and snapshot reviewer turns on the original runtime. Both receipts survived and exact readback added no provisioning attempt. Productive concurrency and connected Desktop approval continuity remain open. [Steering and replacement evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-workstream-steering-and-coordinator-replacement)
 
+R5 planning readback now surfaces priority-ordered fresh tasks with exact versions, profile pins and workspace requirements in `coordinator_context`. The native steering probe selected the highest eligible task after reprioritization. The handoff probe recovered a bound review snapshot and launched its reviewer at capacity one. Store tests checked bounded output, oversize input blockers and stale grants. Connected approval and productive continuation evidence remain open. [Fresh work evidence](CONTROL-PLANE-ACCEPTANCE.md#prioritized-fresh-work-readback)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

@@ -36,6 +36,17 @@ func checkFreshWorkstreamSteering(t *testing.T, ctx context.Context, harness, gi
 			t.Fatalf("expected %d of two provision attempts used: %+v, %v", used, b, err)
 		}
 	}
+	plan := func(state string, count int) []store.FreshWorkItem {
+		t.Helper()
+		var result struct {
+			Work store.FreshWork `json:"fresh_work"`
+		}
+		call("coordinator_context", map[string]string{}, &result)
+		if result.Work.State != state || len(result.Work.Tasks) != count || result.Work.Truncated {
+			t.Fatalf("fresh work context did not report %s with %d tasks: %+v", state, count, result.Work)
+		}
+		return result.Work.Tasks
+	}
 	publishLane := func(name, role, strategy string, count int) store.TeamInstance {
 		t.Helper()
 		var stream store.Workstream
@@ -65,6 +76,7 @@ func checkFreshWorkstreamSteering(t *testing.T, ctx context.Context, harness, gi
 	}
 	writer := publishLane("writing-lane", core.RoleImplementation, "ARTIFACT_DIRECTORY", 2)
 	reviewer := publishLane("review-lane", core.RoleReviewer, "READ_ONLY_SNAPSHOT", 1)
+	plan("READY", 3)
 	prepareWriter := func(stage store.TeamStageTask) map[string]any {
 		t.Helper()
 		var workspace store.Workspace
@@ -92,9 +104,13 @@ func checkFreshWorkstreamSteering(t *testing.T, ctx context.Context, harness, gi
 	}
 	hold(0, true)
 	deny(launchWriter, selected, "workstream is held")
+	if items := plan("READY", 1); items[0].TaskID != reviewer.Stages[0].TaskID || items[0].WorkspaceStrategy != "READ_ONLY_SNAPSHOT" {
+		t.Fatalf("workstream hold hid the healthy review peer: %+v", items)
+	}
 	hold(1, false)
 	setState(core.MissionPaused)
 	deny(launchWriter, selected, "team is held")
+	plan("READY", 1)
 	var blocked, unblocked struct {
 		Version int
 		State   string
@@ -129,9 +145,17 @@ func checkFreshWorkstreamSteering(t *testing.T, ctx context.Context, harness, gi
 	setState(core.MissionActive)
 	deny(launchWriter, selected, "independently eligible")
 	budget(1)
-	selected["expected_version"] = priority.Version
+	items := plan("READY", 2)
+	pick := items[0]
+	if pick.TaskID != selected["task_id"] || pick.ExpectedVersion != priority.Version || pick.Priority != 10 ||
+		pick.Profile != (store.AgentDefinitionRef{Name: "writing-lane", Version: 1}) || pick.WorkspaceStrategy != "ARTIFACT_DIRECTORY" ||
+		pick.WorkstreamID != writer.WorkstreamID {
+		t.Fatalf("context ranked a different task or lost the exact launch identity: %+v", items)
+	}
+	selected["expected_version"] = pick.ExpectedVersion
 	call(launchWriter, selected, &writerRun)
 	deny(launchWriter, waiting, "provisioning attempt budget exhausted")
+	plan("PROVISION_BUDGET_EXHAUSTED", 0)
 	setState(core.MissionPaused)
 	call(launchWriter, selected, &replay)
 	if reviewRun.Turn == "" || writerRun.Turn == "" || reviewRun.Turn == writerRun.Turn ||
@@ -175,6 +199,7 @@ func checkFreshWorkstreamSteering(t *testing.T, ctx context.Context, harness, gi
 	deny(launchWriter, waiting, "team is held")
 	setState(core.MissionActive)
 	deny(launchWriter, waiting, "assignment capacity exhausted")
+	plan("CAPACITY_EXHAUSTED", 0)
 	budget(0)
 	// Route drift must withhold native observation without hiding ownership.
 	fixture, err := sql.Open("sqlite", binding.Database)
@@ -202,4 +227,6 @@ func checkFreshWorkstreamSteering(t *testing.T, ctx context.Context, harness, gi
 	}
 	t.Logf("replacement grant %d observed concurrent writer turn %s and reviewer turn %s, preserved their receipts, and fenced changed routes",
 		grant.Version, writerRun.Turn, reviewRun.Turn)
+	t.Logf("coordinator context selected fresh task %s at version %d with %s v%d, ranked ahead of its peer",
+		pick.TaskID, pick.ExpectedVersion, pick.Profile.Name, pick.Profile.Version)
 }

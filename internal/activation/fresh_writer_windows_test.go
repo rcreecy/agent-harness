@@ -219,6 +219,19 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 		t.Fatalf("could not prepare the exact capture snapshot: %+v, %v", snapshot, err)
 	}
 	checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, capture.Path), content)
+	if os.Getenv(freshWriterProbe) == "handoff" {
+		var view struct {
+			Work store.FreshWork `json:"fresh_work"`
+		}
+		want := store.FreshWorkSnapshot{WorkspaceID: snapshot.ID, SourceWorkspaceID: capture.WorkspaceID, Revision: capture.Revision, State: "READY"}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &view); err != nil ||
+			view.Work.State != "READY" || len(view.Work.Tasks) != 1 || view.Work.Tasks[0].TaskID != task.ID ||
+			view.Work.Tasks[0].ExpectedVersion != task.Version || view.Work.Tasks[0].CaptureSnapshot == nil ||
+			*view.Work.Tasks[0].CaptureSnapshot != want {
+			t.Fatalf("next fresh work lost the exact review snapshot: %+v, %v", view.Work, err)
+		}
+		t.Logf("coordinator context selected review task %s and its exact preserved snapshot %s at %s", task.ID, snapshot.ID, capture.Revision)
+	}
 	var review struct {
 		Reservation store.NativeWorkerReservation
 		Delivery    map[string]string

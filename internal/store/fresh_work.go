@@ -1,0 +1,280 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"path/filepath"
+	"time"
+
+	"agent-harness/internal/core"
+)
+
+type FreshWorkItem struct {
+	TaskID            string             `json:"task_id"`
+	ExpectedVersion   int                `json:"expected_version"`
+	Priority          int                `json:"priority"`
+	Objective         string             `json:"objective"`
+	WorkstreamID      string             `json:"workstream_id,omitempty"`
+	Profile           AgentDefinitionRef `json:"agent_definition"`
+	WorkspaceStrategy string             `json:"workspace_strategy"`
+	BaseRevision      string             `json:"base_revision,omitempty"`
+	CaptureSnapshot   *FreshWorkSnapshot `json:"capture_snapshot,omitempty"`
+}
+
+type FreshWorkSnapshot struct {
+	WorkspaceID       string `json:"workspace_id"`
+	SourceWorkspaceID string `json:"source_workspace_id"`
+	Revision          string `json:"revision"`
+	State             string `json:"state"`
+	directory         string
+}
+
+type FreshWorkBlock struct {
+	TaskID string `json:"task_id"`
+	Cause  string `json:"cause"`
+}
+
+type FreshWork struct {
+	State     string           `json:"state"`
+	Tasks     []FreshWorkItem  `json:"tasks,omitempty"`
+	Blocked   []FreshWorkBlock `json:"blocked,omitempty"`
+	Truncated bool             `json:"truncated,omitempty"`
+}
+
+// CoordinatorFreshWork ranks durable task choices without requiring an idle
+// session. Workspace and effective native permissions are checked at launch.
+func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers bool) (FreshWork, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return FreshWork{}, err
+	}
+	defer tx.Rollback()
+	mission, err := requireCoordinatorGrantBinding(tx, grant)
+	if err != nil {
+		return FreshWork{}, err
+	}
+	writers = writers && grant.FreshWriterDelegated()
+	reviewers = reviewers && grant.SnapshotReviewerProfile != ""
+	if grant.NativeSocket == "" || grant.CodexExecutable == "" || grant.WorkspaceCleanupOnly() || grant.WriterArchiveRecoveryOnly() ||
+		(!writers && !reviewers) {
+		return FreshWork{}, errors.New("fresh work readback requires delegated native launch")
+	}
+	if mission.status == core.MissionPaused {
+		return FreshWork{State: "MISSION_PAUSED"}, nil
+	}
+	if mission.status != core.MissionActive && mission.status != core.MissionBlocked {
+		return FreshWork{State: "MISSION_UNAVAILABLE"}, nil
+	}
+	var mode string
+	var used int
+	var unresolved bool
+	if err := tx.QueryRowContext(ctx, `SELECT (SELECT value FROM runtime_state WHERE key='dispatch_mode'),
+		(`+countNativeWorkerAttempts+`),
+		EXISTS(SELECT 1 FROM native_worker_provisions p WHERE p.project_id=? AND p.mission_id=? AND p.state IN ('PENDING','UNKNOWN')
+			AND NOT EXISTS(SELECT 1 FROM workspace_native_writers w WHERE w.reservation_id=p.id)
+			AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.reservation_id=p.id))`,
+		grant.ProjectID, grant.MissionID, grant.Version, grant.ProjectID, grant.MissionID).Scan(&mode, &used, &unresolved); err != nil {
+		return FreshWork{}, err
+	}
+	if mode != "ENABLED" {
+		return FreshWork{State: "DISPATCH_DISABLED"}, nil
+	}
+	if used >= nativeWorkerProvisionLimit(grant) {
+		return FreshWork{State: "PROVISION_BUDGET_EXHAUSTED"}, nil
+	}
+	active, limit, err := assignmentCapacity(tx, grant.ProjectID)
+	if err != nil {
+		return FreshWork{}, err
+	}
+	if active >= limit {
+		return FreshWork{State: "CAPACITY_EXHAUSTED"}, nil
+	}
+	const pageSize = 8
+	const scanLimit = 32
+	const strategy = `CASE WHEN t.required_role='reviewer' THEN 'READ_ONLY_SNAPSHOT'
+		WHEN t.required_gate='COMMITTED_ARTIFACT' THEN 'GIT_WORKTREE' ELSE 'ARTIFACT_DIRECTORY' END`
+	rows, err := tx.QueryContext(ctx, `SELECT t.id,t.version,t.priority,COALESCE(tw.workstream_id,''),t.required_role,t.generation+1,
+		COALESCE(i.definition_name,''),COALESCE(i.definition_version,0),`+strategy+`
+		FROM tasks t JOIN missions m ON m.id=t.mission_id
+		LEFT JOIN task_workstreams tw ON tw.task_id=t.id
+		LEFT JOIN task_profile_pins pin ON pin.task_id=t.id AND pin.project_id=m.project_id
+		LEFT JOIN team_stage_tasks st ON st.task_id=t.id
+		LEFT JOIN team_instances i ON i.id=st.team_id AND i.project_id=m.project_id AND i.mission_id=m.id
+		LEFT JOIN team_definitions d ON d.project_id=i.project_id AND d.name=i.definition_name AND d.version=i.definition_version
+		LEFT JOIN json_each(d.definition) stage ON json_extract(stage.value,'$.id')=st.stage_id
+		LEFT JOIN capture_repairs repair ON repair.task_id=t.id
+		LEFT JOIN workspaces source ON source.id=repair.source_workspace_id
+		JOIN agent_definitions ad ON ad.project_id=m.project_id AND ad.role=t.required_role
+			AND ad.name=CASE WHEN st.task_id IS NULL THEN pin.name ELSE json_extract(stage.value,'$.agent_definition.name') END
+			AND ad.version=CASE WHEN st.task_id IS NULL THEN pin.version ELSE json_extract(stage.value,'$.agent_definition.version') END
+		WHERE m.project_id=?1 AND m.id=?2 AND t.state='READY' AND `+noDispatchHold+` AND `+noQuarantinedNativeDirective+`
+		AND COALESCE(json_extract(stage.value,'$.fresh_workspace'),`+strategy+`)=`+strategy+`
+		AND (repair.task_id IS NULL OR (?8 AND source.project_id=m.project_id AND source.mission_id=m.id AND source.base_revision=?9))
+		AND NOT EXISTS(SELECT 1 FROM task_dependencies q JOIN tasks p ON p.id=q.prerequisite_id
+			WHERE q.task_id=t.id AND (p.state<>'ACCEPTED' OR p.mission_id<>t.mission_id))
+		AND NOT EXISTS(SELECT 1 FROM assignments a WHERE a.task_id=t.id AND a.state IN ('CLAIMED','ACTIVE','HANDOFF'))
+		AND ((?3 AND t.required_role='implementation' AND `+noWritableWorkerFence+`
+			AND ((?4 AND t.required_gate='COMMITTED_ARTIFACT' AND EXISTS(SELECT 1 FROM committed_artifact_policies p WHERE p.task_id=t.id))
+				OR (?5 AND t.required_gate='INDEPENDENT_REVIEW'))
+			AND NOT EXISTS(SELECT 1 FROM workspace_native_writers other JOIN native_worker_provisions p ON p.id=other.reservation_id
+				WHERE other.task_id=t.id AND p.state<>'FAILED_DEFINITE' AND `+unreleasedWorkspaceTaskRoute+`))
+		OR (?6 AND t.required_role='reviewer' AND t.required_gate='INDEPENDENT_REVIEW' AND t.native_required=1
+			AND COALESCE(json_extract(stage.value,'$.max_review_repairs'),0)=0
+			AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r JOIN native_worker_provisions p ON p.id=r.reservation_id
+				WHERE r.task_id=t.id AND r.archived=0 AND p.state<>'FAILED_DEFINITE')))
+		ORDER BY t.priority DESC,t.created_at,t.id LIMIT ?7`,
+		grant.ProjectID, grant.MissionID, writers && !unresolved, grant.AllowWorkspaceCapture,
+		grant.AllowArtifactWorkspace && grant.WorkspacePrepareRoot != "", reviewers, scanLimit+1,
+		mission.status == core.MissionActive && grant.SnapshotReviewerProfile != "" && grant.WorkspacePrepareRoot != "" &&
+			validWorkspacePreparationGrant(grant), grant.WorkspacePrepareBase)
+	if err != nil {
+		return FreshWork{}, err
+	}
+	defer rows.Close()
+	type candidate struct {
+		FreshWorkItem
+		Role            string
+		Generation      int
+		Workflow        string
+		WorkflowVersion int
+	}
+	candidates := make([]candidate, 0, scanLimit)
+	result := FreshWork{State: "NONE"}
+	block := func(task, cause string) {
+		if len(result.Blocked) < pageSize {
+			result.Blocked = append(result.Blocked, FreshWorkBlock{TaskID: task, Cause: cause})
+		} else {
+			result.Truncated = true
+		}
+	}
+	for rows.Next() {
+		if len(candidates) == scanLimit {
+			result.Truncated = true
+			break
+		}
+		var item candidate
+		if err := rows.Scan(&item.TaskID, &item.ExpectedVersion, &item.Priority, &item.WorkstreamID, &item.Role, &item.Generation,
+			&item.Workflow, &item.WorkflowVersion, &item.WorkspaceStrategy); err != nil {
+			return FreshWork{}, err
+		}
+		candidates = append(candidates, item)
+	}
+	if err := rows.Err(); err != nil {
+		return FreshWork{}, err
+	}
+	if err := rows.Close(); err != nil {
+		return FreshWork{}, err
+	}
+	for _, item := range candidates {
+		if len(result.Tasks) == pageSize {
+			result.Truncated = true
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return FreshWork{}, err
+		}
+		context, stage, err := readFreshTaskInputs(tx, item.TaskID, item.Role)
+		if errors.Is(err, errFreshInputsUnavailable) {
+			block(item.TaskID, "PINNED_INPUTS_UNAVAILABLE")
+			continue
+		}
+		if errors.Is(err, errFreshShareUnavailable) {
+			block(item.TaskID, "REQUIRED_SHARE_UNAVAILABLE")
+			continue
+		}
+		if err != nil {
+			return FreshWork{}, err
+		}
+		if stage != nil && stage.FreshWorkspace != "" && stage.FreshWorkspace != item.WorkspaceStrategy {
+			block(item.TaskID, "WORKFLOW_WORKSPACE_UNAVAILABLE")
+			continue
+		}
+		item.Profile, item.Objective = context.AgentDefinition.AgentDefinitionRef, context.Objective
+		switch item.WorkspaceStrategy {
+		case "GIT_WORKTREE":
+			if context.Artifact == nil {
+				block(item.TaskID, "ARTIFACT_POLICY_UNAVAILABLE")
+				continue
+			}
+			item.BaseRevision = grant.WorkspacePrepareBase
+			if context.CaptureRepair != nil {
+				source, _, err := captureRepairSource(tx, grant, *context.CaptureRepair)
+				if err != nil {
+					block(item.TaskID, "REPAIR_SOURCE_UNAVAILABLE")
+					continue
+				}
+				item.BaseRevision = source.BaseRevision
+			}
+		case "READ_ONLY_SNAPSHOT":
+			snapshot, err := readFreshWorkSnapshot(ctx, tx, grant, item.TaskID)
+			if err != nil {
+				return FreshWork{}, err
+			}
+			item.CaptureSnapshot = snapshot
+			if snapshot != nil {
+				context.SnapshotRevision = snapshot.Revision
+				context.SnapshotCapture, err = readDirectiveSnapshotCapture(tx, snapshot.WorkspaceID, item.TaskID)
+				if err != nil {
+					return FreshWork{}, err
+				}
+			}
+		case "ARTIFACT_DIRECTORY":
+			context.DeliverablePath = DirectoryDeliverableName
+		}
+		context.WorkspaceStrategy = item.WorkspaceStrategy
+		context.Execution = &DirectiveExecutionContext{Version: 1, Mission: mission.Objective, PolicyVersion: mission.PolicyVersion,
+			WorkstreamID: item.WorkstreamID, Workflow: item.Workflow, WorkflowVersion: item.WorkflowVersion, BaseRevision: item.BaseRevision}
+		if snapshot := item.CaptureSnapshot; snapshot != nil {
+			context.Execution.Workspace, context.Execution.BaseRevision = snapshot.directory, snapshot.Revision
+		}
+		if _, err := encodeFreshExecutionManifest(freshExecutionManifest{TaskID: item.TaskID, TaskVersion: item.ExpectedVersion,
+			Generation: item.Generation, Context: context}); err != nil {
+			if errors.Is(err, errFreshContextTooLarge) {
+				block(item.TaskID, "CONTEXT_TOO_LARGE")
+				continue
+			}
+			return FreshWork{}, err
+		}
+		result.Tasks = append(result.Tasks, item.FreshWorkItem)
+	}
+	if len(result.Tasks) > 0 {
+		result.State = "READY"
+	} else if result.Truncated {
+		result.State = "UNCONFIRMED"
+	} else if len(result.Blocked) > 0 {
+		result.State = "BLOCKED"
+	} else if unresolved && writers {
+		result.State = "PROVISION_RECONCILIATION_REQUIRED"
+	}
+	return result, nil
+}
+
+func readFreshWorkSnapshot(ctx context.Context, tx *sql.Tx, grant CoordinatorGrant, task string) (*FreshWorkSnapshot, error) {
+	var slot FreshWorkSnapshot
+	err := tx.QueryRowContext(ctx, `SELECT r.workspace_id,r.source_workspace_id,w.base_revision,w.state,w.directory
+		FROM coordinator_capture_snapshot_requests r JOIN workspaces w ON w.id=r.workspace_id
+		WHERE r.project_id=? AND r.mission_id=? AND r.review_task_id=? AND w.project_id=r.project_id AND w.mission_id=r.mission_id
+		ORDER BY (w.state='REMOVED'),r.workspace_id LIMIT 1`, grant.ProjectID, grant.MissionID, task).
+		Scan(&slot.WorkspaceID, &slot.SourceWorkspaceID, &slot.Revision, &slot.State, &slot.directory)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if grant.WorkspacePrepareRoot == "" || filepath.Dir(slot.directory) != grant.WorkspacePrepareRoot {
+		slot.State = "POOL_UNCONFIRMED"
+	} else if slot.State == "READY" {
+		capture, err := readDirectiveSnapshotCapture(tx, slot.WorkspaceID, task)
+		if err != nil {
+			return nil, err
+		}
+		if capture == nil || capture.SourceWorkspaceID != slot.SourceWorkspaceID || !reviewRevisionPattern.MatchString(slot.Revision) {
+			slot.State = "CAPTURE_UNCONFIRMED"
+		}
+	}
+	return &slot, nil
+}
