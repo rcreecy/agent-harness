@@ -58,6 +58,8 @@ A replacement coordinator now archives a settled snapshot reviewer on its origin
 
 R4 TM-01 and TM-05 have installed fixture evidence for the version 2 software-development reference. The replacement coordinator released a pinned fresh Git successor after mixed integration and started a separate reviewer on the successor's exact accepted snapshot. Earlier reference versions retain their routes. The fixture reached validator launch. Signed-in production and the validator's protected disposition remain open. [Development continuation evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-software-development-after-integration)
 
+R4 TM-05 now has installed fixture evidence for coordinator snapshot preparation on a combined acceptance revision. Planning recovered the preserved source, preparation rejected integration ref drift, and replay recovered the same snapshot. The fresh validator's protected attestation and archive passed. Cleanup rejected source ref drift and retained the attested report after removal. The file production and review decision were fixtures. Connected productive acceptance remains open. [Combined validation evidence](CONTROL-PLANE-ACCEPTANCE.md#validation-of-combined-acceptance)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

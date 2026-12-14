@@ -53,13 +53,11 @@ func cleanupCoordinatorSnapshot(db *store.Store, binding activation.CoordinatorB
 			defer root.Close()
 			withPreservedSource := func(action func(func() error) error) error {
 				return withIntegrationGitConfig(g, func() error {
-					if !artifactGitOID.MatchString(proof.Capture.Revision) {
-						return errors.New("snapshot cleanup requires an exact preserved Git revision")
-					}
-					if err := verifyPreservedCleanupArtifact(g, proof.Workspace, proof.Capture); err != nil {
+					refs, err := verifyCaptureSnapshotSource(g, proof.CaptureSnapshotSource)
+					if err != nil {
 						return err
 					}
-					return holdVerifiedGitRefs(g, []string{proof.Capture.Ref}, proof.Capture.Revision, action)
+					return holdGitRefExpectations(g, refs, action)
 				})
 			}
 			switch w.State {
@@ -152,8 +150,8 @@ func prepareCoordinatorCaptureSnapshot(db *store.Store, binding activation.Coord
 			if w.State != "RESERVED" && w.State != "PROVISIONING" && w.State != "READY" {
 				return nil
 			}
-			source, capture, err := db.CoordinatorCaptureSnapshotSource(grant, sourceID)
-			if err != nil || !sameArtifactPath(source.Repository, m.ProjectRoot) || capture.Revision != w.BaseRevision {
+			proof, err := db.CoordinatorCaptureSnapshotSource(grant, w, sourceID, taskID)
+			if err != nil || !sameArtifactPath(proof.Workspace.Repository, m.ProjectRoot) {
 				return errors.New("capture snapshot source or revision changed")
 			}
 			return withIntegrationGitConfig(g, func() error {
@@ -161,8 +159,8 @@ func prepareCoordinatorCaptureSnapshot(db *store.Store, binding activation.Coord
 					if err := check(); err != nil {
 						return err
 					}
-					if err := verifyPreservedCleanupArtifact(g, source, capture); err != nil {
-						return errors.New("capture snapshot requires the observed exact preserved writer artifact")
+					if _, err := verifyCaptureSnapshotSource(g, proof); err != nil {
+						return err
 					}
 					if w.State == "READY" {
 						return snapshotRevisionVerifier(m.ProjectRoot, grant.ArtifactGitExecutable)(w)
@@ -174,6 +172,29 @@ func prepareCoordinatorCaptureSnapshot(db *store.Store, binding activation.Coord
 		})
 	})
 	return w, err
+}
+
+func verifyCaptureSnapshotSource(g committedArtifactGit, proof store.CaptureSnapshotSource) ([]gitRefExpectation, error) {
+	if err := verifyPreservedCleanupArtifact(g, proof.Workspace, proof.Capture); err != nil {
+		return nil, err
+	}
+	refs := []gitRefExpectation{{ref: proof.Capture.Ref, revision: proof.Capture.Revision}}
+	if proof.IntegrationID == "" {
+		return refs, nil
+	}
+	if !workspaceIDPattern.MatchString(proof.IntegrationID) || !artifactGitOID.MatchString(proof.Revision) {
+		return nil, errors.New("capture snapshot requires a valid accepted integration ref and revision")
+	}
+	ref := (store.IntegrationCandidate{ID: proof.IntegrationID}).Ref()
+	observed, err := workspaceCandidateRef(g, ref)
+	if err != nil || observed != proof.Revision {
+		return nil, errors.New("capture snapshot requires the exact accepted integration ref")
+	}
+	artifact, err := g.observe(proof.Revision, proof.Capture.Path)
+	if err != nil || artifact.SHA256 != proof.Capture.SHA256 {
+		return nil, errors.New("accepted integration revision no longer verifies the preserved artifact")
+	}
+	return append(refs, gitRefExpectation{ref: ref, revision: proof.Revision}), nil
 }
 
 func snapshotRevisionVerifier(root, git string) func(store.Workspace) error {

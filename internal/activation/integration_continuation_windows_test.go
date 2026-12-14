@@ -253,37 +253,66 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 	}, &successorCapture); err != nil || successorCapture.State != "PRESERVED" {
 		t.Fatalf("could not capture the fresh successor artifact: %+v, %v", successorCapture, err)
 	}
-	if _, err := db.CoordinatorAcceptCommittedArtifact(grant, target, store.CommittedArtifactObservation{
-		Path: successorPath, Revision: successorCapture.Revision, SHA256: successorDigest, Size: int64(len(successorBytes)),
-	}, func() error {
-		output, err := exec.CommandContext(ctx, git, "-C", root, "rev-parse", "--verify", successorCapture.Ref).Output()
-		if err != nil || strings.TrimSpace(string(output)) != successorCapture.Revision {
-			return fmt.Errorf("successor capture ref changed")
-		}
-		return nil
-	}); err != nil {
-		t.Fatal(err)
+	var nextIntegration struct{ Candidate store.IntegrationCandidate }
+	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_prepare", map[string]string{
+		"request_id": "prepare-reference-successor-integration", "left_workspace_id": successorCapture.WorkspaceID, "target_revision": candidate.Revision,
+	}, &nextIntegration); err != nil || nextIntegration.Candidate.State != "READY" ||
+		nextIntegration.Candidate.Revision == successorCapture.Revision {
+		t.Fatalf("successor did not produce a distinct combined revision: %+v, %v", nextIntegration, err)
+	}
+	combined := nextIntegration.Candidate
+	run(harness, "integration", "verify", "--project-root", root, "--git", git, "--id", combined.ID, "--revision", combined.Revision,
+		"--evidence", "fixture-successor-combined-artifact-check", "--pass", "--confirm")
+	run(harness, "integration", "promote", "--project-root", root, "--git", git, "--id", combined.ID, "--revision", combined.Revision,
+		"--target", grant.IntegrationTarget, "--base", candidate.Revision, "--confirm-exclusive-git-custody", "--confirm")
+	var snapshot store.Workspace
+	if err := callProductiveCoordinator(ctx, control, "coordinator_prepare_capture_snapshot", map[string]string{
+		"request_id": "prepare-reference-validator", "source_workspace_id": successorCapture.WorkspaceID, "review_task_id": team.Stages[1].TaskID,
+	}, &snapshot); err == nil || !strings.Contains(err.Error(), "requires its exact accepted artifact revision") {
+		t.Fatalf("validator prepared a snapshot before predecessor acceptance: %+v, %v", snapshot, err)
+	}
+	var successorAccepted store.IntegrationAcceptance
+	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_accept", map[string]string{
+		"candidate_id": combined.ID, "candidate_revision": combined.Revision,
+	}, &successorAccepted); err != nil || successorAccepted.Revision != combined.Revision || successorAccepted.LeftEvidence == "" {
+		t.Fatalf("could not accept the combined successor: %+v, %v", successorAccepted, err)
 	}
 	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &view); err != nil ||
 		view.Work.State != "READY" || len(view.Work.Tasks) == 0 || view.Work.Tasks[0].TaskID != team.Stages[1].TaskID ||
-		view.Work.Tasks[0].BaseRevision != successorCapture.Revision {
+		view.Work.Tasks[0].BaseRevision != combined.Revision || view.Work.Tasks[0].SourceWorkspaceID != successorCapture.WorkspaceID {
 		t.Fatalf("validator planner lost the accepted implementation revision: %+v, %v", view.Work, err)
 	}
 	validator := view.Work.Tasks[0]
 	snapshotArgs := map[string]string{"request_id": "prepare-reference-validator", "source_workspace_id": peer.WorkspaceID, "review_task_id": validator.TaskID}
-	var snapshot store.Workspace
 	if err := callProductiveCoordinator(ctx, control, "coordinator_prepare_capture_snapshot", snapshotArgs, &snapshot); err == nil ||
 		!strings.Contains(err.Error(), "capture snapshot must match the accepted artifact revision") {
 		t.Fatalf("validator did not reject a different preserved revision: %+v, %v", snapshot, err)
 	}
-	snapshotArgs["source_workspace_id"] = successorCapture.WorkspaceID
+	snapshotArgs["source_workspace_id"] = validator.SourceWorkspaceID
+	run(git, "-C", root, "update-ref", combined.Ref(), successorCapture.Revision, combined.Revision)
+	if err := callProductiveCoordinator(ctx, control, "coordinator_prepare_capture_snapshot", snapshotArgs, &snapshot); err == nil ||
+		!strings.Contains(err.Error(), "requires the exact accepted integration ref") {
+		t.Fatalf("validator accepted an integration ref that moved: %+v, %v", snapshot, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &view); err != nil ||
+		len(view.Work.Tasks) == 0 || view.Work.Tasks[0].CaptureSnapshot == nil ||
+		view.Work.Tasks[0].CaptureSnapshot.PrepareRequestID != snapshotArgs["request_id"] ||
+		view.Work.Tasks[0].CaptureSnapshot.State != "RESERVED" {
+		t.Fatalf("could not recover the reserved snapshot request: %+v, %v", view.Work, err)
+	}
+	reservedSnapshot := view.Work.Tasks[0].CaptureSnapshot.WorkspaceID
+	run(git, "-C", root, "update-ref", combined.Ref(), combined.Revision, successorCapture.Revision)
 	if err := callProductiveCoordinator(ctx, control, "coordinator_prepare_capture_snapshot", snapshotArgs, &snapshot); err != nil ||
-		snapshot.State != "READY" || snapshot.BaseRevision != successorCapture.Revision {
+		snapshot.State != "READY" || snapshot.BaseRevision != combined.Revision || snapshot.ID != reservedSnapshot {
 		t.Fatalf("could not prepare the accepted implementation snapshot: %+v, %v", snapshot, err)
 	}
 	checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, successorPath), successorBytes)
+	checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, path), contents)
 	var validation struct {
-		Turn string `json:"started_turn_id"`
+		Reservation store.NativeWorkerReservation
+		Turn        string `json:"started_turn_id"`
+		Delivery    map[string]string
+		Generation  int
 	}
 	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", map[string]any{
 		"request_id": "launch-reference-validator", "workspace_id": snapshot.ID, "task_id": validator.TaskID,
@@ -291,8 +320,61 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 	}, &validation); err != nil || validation.Turn == "" {
 		t.Fatalf("could not start fresh validation of the accepted revision: %+v, %v", validation, err)
 	}
-	t.Logf("development reference started validator turn %s on the exact accepted successor revision %s",
-		validation.Turn, successorCapture.Revision)
+	t.Logf("development reference started validator turn %s on combined revision %s from capture %s and replayed snapshot %s",
+		validation.Turn, combined.Revision, successorCapture.Revision, snapshot.ID)
+	validationAssignment := core.Assignment{ID: validation.Delivery["assignment_id"], TaskID: validator.TaskID,
+		SessionID: validation.Reservation.NativeSessionID, Generation: validation.Generation}
+	claim, err := db.CompleteNativeHandoff(store.NativeHandoff{
+		ProjectID: grant.ProjectID, Assignment: validationAssignment, OutboxID: validation.Delivery["outbox_id"], QueueID: validation.Turn,
+		Payload: "Fixture handoff for the combined revision", Kind: store.IndependentReviewGate, Outcome: "PASS",
+		ReviewText: "The exact combined snapshot contains the successor and independent peer fixtures.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := db.CoordinatorNativeReviewArtifact(grant, validator.TaskID, claim["review_artifact_id"])
+	if err != nil || report.SnapshotRevision != combined.Revision || report.SnapshotCapture == nil ||
+		report.SnapshotCapture.SourceWorkspaceID != successorCapture.WorkspaceID {
+		t.Fatalf("validator report lost the combined revision or source capture: %+v, %v", report, err)
+	}
+	stopCaptureFixtureTurn(t, ctx, grant, control, snapshot, validation.Reservation.ID, validationAssignment.SessionID,
+		validation.Turn, "coordinator_interrupt_reviewer")
+	var settled map[string]string
+	if err := callProductiveCoordinator(ctx, control, "coordinator_settle_capture_review", map[string]string{
+		"reservation_id": validation.Reservation.ID, "evidence_id": report.EvidenceID,
+	}, &settled); err != nil || settled["settled_turn_id"] != validation.Turn {
+		t.Fatalf("could not settle the exact combined review turn: %+v, %v", settled, err)
+	}
+	fixtureAttester := core.NewID()
+	if err := db.EnrollSessionForProjectRole(fixtureAttester, grant.ProjectID, core.RoleReviewer); err != nil {
+		t.Fatal(err)
+	}
+	run(harness, "task", "approve-review", "--project-root", root, "--git", git, "--task", report.TaskID,
+		"--expected-version", fmt.Sprint(report.Version), "--reviewer", fixtureAttester, "--revision", combined.Revision,
+		"--evidence", report.EvidenceID, "--review-sha256", report.SHA256, "--submitted-artifact",
+		"--explanation", "Disposable attestation of the combined snapshot fixture", "--confirm")
+	var archived WorkerStatus
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", map[string]string{
+		"reservation_id": validation.Reservation.ID,
+	}, &archived); err != nil || archived.Execution != "OBSERVED_ARCHIVED" {
+		t.Fatalf("could not archive the combined reviewer: %+v, %v", archived, err)
+	}
+	cleanup := map[string]any{"workspace_id": snapshot.ID, "expected_version": snapshot.Version}
+	var removed struct{ State string }
+	run(git, "-C", root, "update-ref", successorCapture.Ref, combined.Revision, successorCapture.Revision)
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup", cleanup, &removed); err == nil {
+		t.Fatal("cleanup accepted drift in the preserved source capture")
+	}
+	checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, successorPath), successorBytes)
+	run(git, "-C", root, "update-ref", successorCapture.Ref, successorCapture.Revision, combined.Revision)
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup", cleanup, &removed); err != nil || removed.State != "REMOVED" {
+		t.Fatalf("could not clean up the archived combined snapshot: %+v, %v", removed, err)
+	}
+	retained, err := db.CoordinatorNativeReviewArtifact(grant, validator.TaskID, report.EvidenceID)
+	if err != nil || retained.AttestedRevision != combined.Revision || retained.Text != report.Text {
+		t.Fatalf("combined snapshot cleanup lost the retained review: %+v, %v", retained, err)
+	}
+	t.Logf("combined validator retained attested report %s after exact archive and removal of snapshot %s", report.EvidenceID, snapshot.ID)
 }
 
 func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,

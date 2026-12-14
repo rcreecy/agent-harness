@@ -19,7 +19,7 @@ func (s *Store) SnapshotHasCapturedReview(w Workspace) (bool, error) {
 const snapshotCleanupRouteRows = `
 	JOIN coordinator_capture_snapshot_requests request ON request.workspace_id=w.id
 	JOIN workspace_artifact_captures source ON source.workspace_id=request.source_workspace_id
-	JOIN workspace_candidates candidate ON candidate.workspace_id=source.workspace_id AND candidate.state='PRESERVED' AND candidate.revision=w.base_revision
+	JOIN workspace_candidates candidate ON candidate.workspace_id=source.workspace_id AND candidate.state='PRESERVED'
 	JOIN workspaces origin ON origin.id=source.workspace_id AND origin.project_id=w.project_id AND origin.mission_id=w.mission_id AND origin.repository=w.repository
 	JOIN workspace_native_reviewers r ON r.workspace_id=w.id AND r.task_id=request.review_task_id AND r.archived=1
 	JOIN snapshot_reviewer_archive_attempts archive ON archive.reservation_id=r.reservation_id
@@ -42,7 +42,7 @@ const snapshotCleanupProofRows = snapshotCleanupRouteRows + `
 	JOIN evidence e ON e.id=json_extract(accepted.payload,'$.evidence_id') AND e.task_id=t.id AND e.assignment_id=a.id AND e.generation=a.generation
 	JOIN native_review_artifacts artifact ON artifact.evidence_id=e.id AND e.digest='sha256:'||artifact.sha256
 	JOIN events review ON review.kind='REVIEW_ATTESTED' AND review.task_id=t.id AND review.assignment_id=a.id AND review.generation=a.generation
-	WHERE t.state='ACCEPTED'
+	WHERE t.state='ACCEPTED' AND (candidate.revision=w.base_revision OR request.integration_candidate_id IS NOT NULL)
 	AND json_extract(review.payload,'$.project_id')=w.project_id AND json_extract(review.payload,'$.mission_id')=w.mission_id
 	AND json_extract(review.payload,'$.revision')=w.base_revision AND json_extract(review.payload,'$.submitted_artifact')=1
 	AND json_extract(review.payload,'$.evidence_id')=e.id AND json_extract(review.payload,'$.artifact_id')=e.id
@@ -64,13 +64,12 @@ const supersededSnapshotCleanupProofRows = snapshotCleanupRouteRows + `
 		AND f.outbox_id=artifact.outbox_id AND f.settled_turn_id=f.started_turn_id
 	JOIN directive_bindings delivered ON delivered.id=f.outbox_id AND delivered.assignment_id=a.id
 		AND delivered.generation=a.generation AND delivered.state='DELIVERED'
-	WHERE t.state='SUPERSEDED'` + snapshotCleanupGuard
+	WHERE t.state='SUPERSEDED' AND candidate.revision=w.base_revision AND request.integration_candidate_id IS NULL` + snapshotCleanupGuard
 
 type SnapshotCleanupSource struct {
-	Workspace Workspace
-	Capture   WorkspaceArtifactCapture
-	Socket    string
-	Profile   string
+	CaptureSnapshotSource
+	Socket  string
+	Profile string
 }
 
 // CoordinatorSnapshotCleanupSource confirms provenance and verifies the
@@ -113,9 +112,12 @@ func (s *Store) CoordinatorSnapshotCleanupSource(grant CoordinatorGrant, snapsho
 		return SnapshotCleanupSource{}, err
 	}
 	capture, found, err := readWorkspaceArtifactCapture(tx, w)
-	if err != nil || !found || capture.State != "PRESERVED" || capture.Revision != snapshot.BaseRevision {
+	if err != nil || !found || capture.State != "PRESERVED" {
 		return SnapshotCleanupSource{}, errors.New("snapshot cleanup requires its exact preserved source revision")
 	}
-	proof.Workspace, proof.Capture = w, capture
+	proof.CaptureSnapshotSource, err = readBoundCaptureSnapshotSource(tx, snapshot, w, capture, task)
+	if err != nil {
+		return SnapshotCleanupSource{}, err
+	}
 	return proof, nil
 }

@@ -259,10 +259,11 @@ Pin an implementation profile to `implement` and a reviewer profile to
 Use `coordinator_context` to select the implementation task, then prepare a
 managed worktree and start the fresh writer. After committed artifact
 acceptance, `fresh_work` lists the validator with the required `base_revision`.
-Use `coordinator_prepare_capture_snapshot` when the preserved implementation
-capture matches that revision. If integration recorded a different combined
-revision, use the protected `workspace prepare-snapshot` command for the exact
-`base_revision`. Launch the pinned reviewer on that snapshot. An independent
+Use the `source_workspace_id` from that choice with
+`coordinator_prepare_capture_snapshot`. If acceptance recorded a combined
+revision, Harness prepares that revision from the recorded integration evidence.
+If preparation reports ref drift, reconcile the Git custody before replaying the
+recorded request. Launch the pinned reviewer on the ready snapshot. An independent
 review decision is still required to accept validation.
 
 For fresh writing, publish `technical-writing` reference version 3. Pin the

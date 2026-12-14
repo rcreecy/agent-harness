@@ -1025,7 +1025,7 @@ func checkCaptureCleanupAfterReplacement(t *testing.T, ctx context.Context, db *
 	flags := []string{"--allow-workspace-cleanup", "--allow-managed-writer-retirement", "--allow-snapshot-cleanup",
 		"--snapshot-reviewer-profile", grant.SnapshotReviewerProfile}
 	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" {
-		flags = append(flags, "--allow-team-artifact-admission", "--allow-workspace-capture", "--allow-writer-interruption",
+		flags = append(flags, "--allow-team-artifact-admission", "--allow-workspace-capture", "--allow-writer-interruption", "--allow-reviewer-interruption",
 			"--integration-target", grant.IntegrationTarget, "--allow-integration-acceptance", "--max-provision-attempts", "3")
 	}
 	replacement := replaceManagedCoordinatorFixture(t, ctx, os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"), grant.ArtifactGitExecutable,

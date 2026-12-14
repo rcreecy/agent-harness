@@ -476,7 +476,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	if mission.State == core.MissionActive && s.PrepareCaptureSnapshot != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_prepare_capture_snapshot",
-			"description": "Prepare a read-only snapshot of an exact preserved managed-writer capture for one native review task in the same workstream. Repeat the request after a lost response.",
+			"description": "Prepare a read-only snapshot for one native review task from a preserved managed-writer capture in the same workstream. An accepted-artifact validator uses the predecessor's recorded acceptance revision, including a promoted combined revision. Repeat the request after a lost response.",
 			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "source_workspace_id": "string", "review_task_id": "string"},
 				"request_id", "source_workspace_id", "review_task_id"),
 		})

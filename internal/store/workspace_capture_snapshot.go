@@ -77,15 +77,80 @@ func requireCapturedArtifactReview(tx *sql.Tx, target CommittedArtifactVerificat
 	return nil
 }
 
-// CoordinatorCaptureSnapshotSource reads only a preserved capture in the active
-// granted mission. The actuator separately verifies the Git ref and bytes.
-func (s *Store) CoordinatorCaptureSnapshotSource(grant CoordinatorGrant, sourceID string) (Workspace, WorkspaceArtifactCapture, error) {
+type CaptureSnapshotSource struct {
+	Workspace     Workspace
+	Capture       WorkspaceArtifactCapture
+	Revision      string
+	IntegrationID string
+}
+
+// CoordinatorCaptureSnapshotSource rechecks the persisted source binding.
+// The actuator separately verifies the Git refs and bytes.
+func (s *Store) CoordinatorCaptureSnapshotSource(grant CoordinatorGrant, snapshot Workspace, sourceID, taskID string) (CaptureSnapshotSource, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return Workspace{}, WorkspaceArtifactCapture{}, err
+		return CaptureSnapshotSource{}, err
 	}
 	defer tx.Rollback()
-	return captureSnapshotSource(tx, grant, sourceID)
+	w, capture, err := captureSnapshotSource(tx, grant, sourceID)
+	if err != nil {
+		return CaptureSnapshotSource{}, err
+	}
+	return readBoundCaptureSnapshotSource(tx, snapshot, w, capture, taskID)
+}
+
+func readBoundCaptureSnapshotSource(tx *sql.Tx, snapshot, source Workspace, capture WorkspaceArtifactCapture, task string) (CaptureSnapshotSource, error) {
+	var boundIntegration string
+	if err := tx.QueryRow(`SELECT COALESCE(integration_candidate_id,'') FROM coordinator_capture_snapshot_requests
+		WHERE workspace_id=? AND project_id=? AND mission_id=? AND review_task_id=? AND source_workspace_id=?`,
+		snapshot.ID, source.ProjectID, source.MissionID, task, source.ID).Scan(&boundIntegration); err != nil {
+		return CaptureSnapshotSource{}, err
+	}
+	proof, err := resolveCaptureSnapshotSource(tx, source, capture, task)
+	if err != nil || proof.Revision != snapshot.BaseRevision || proof.IntegrationID != boundIntegration {
+		return CaptureSnapshotSource{}, errors.New("capture snapshot no longer matches its recorded source revision")
+	}
+	return proof, nil
+}
+
+func resolveCaptureSnapshotSource(tx *sql.Tx, source Workspace, capture WorkspaceArtifactCapture, task string) (CaptureSnapshotSource, error) {
+	stage, _, err := readTaskTeamStage(tx, task)
+	if err != nil {
+		return CaptureSnapshotSource{}, err
+	}
+	revision, producer, generation, err := freshReviewArtifactRevision(tx, task, stage)
+	if err != nil {
+		return CaptureSnapshotSource{}, err
+	}
+	proof := CaptureSnapshotSource{Workspace: source, Capture: capture, Revision: capture.Revision}
+	if revision == "" {
+		return proof, nil
+	}
+	if producer != capture.TaskID || generation != capture.Generation {
+		return CaptureSnapshotSource{}, errors.New("capture snapshot must match the accepted artifact revision and task generation")
+	}
+	if revision == capture.Revision {
+		return proof, nil
+	}
+	// The preserved capture supplies the exact producer and bytes. The
+	// recorded promoted candidate supplies the accepted snapshot revision.
+	err = tx.QueryRow(`SELECT i.id FROM integration_candidates i
+		JOIN integration_acceptances ia ON ia.candidate_id=i.id AND ia.verification_evidence=i.evidence
+		JOIN committed_artifact_verifications v ON v.task_id=?1 AND v.revision=?2 AND v.blob_sha256=?3
+		JOIN evidence e ON e.id=v.evidence_id AND e.task_id=?1 AND e.assignment_id=?4 AND e.generation=?5
+		WHERE i.project_id=?6 AND i.mission_id=?7 AND i.candidate_revision=?2 AND i.state='PROMOTED' AND i.evidence<>''
+		AND ((i.left_workspace=?8 AND i.left_revision=?9 AND ia.left_evidence=v.evidence_id)
+		OR (i.right_workspace=?8 AND i.right_revision=?9 AND ia.right_repair_evidence IS NULL AND ia.right_evidence=v.evidence_id))
+		ORDER BY i.id LIMIT 1`, capture.TaskID, revision, capture.SHA256, capture.AssignmentID, capture.Generation,
+		source.ProjectID, source.MissionID, source.ID, capture.Revision).Scan(&proof.IntegrationID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return CaptureSnapshotSource{}, errors.New("capture snapshot requires recorded integration acceptance for the exact source")
+	}
+	if err != nil {
+		return CaptureSnapshotSource{}, err
+	}
+	proof.Revision = revision
+	return proof, nil
 }
 
 func captureSnapshotSource(tx *sql.Tx, grant CoordinatorGrant, sourceID string) (Workspace, WorkspaceArtifactCapture, error) {
@@ -144,8 +209,11 @@ func (s *Store) CoordinatorReserveCaptureSnapshot(grant CoordinatorGrant, reques
 	if err == nil {
 		w, err := readScopedWorkspace(tx, workspaceColumns, grant, previousID)
 		if err != nil || previousSource != source.ID || previousTask != reviewTaskID || w.Strategy != "READ_ONLY_SNAPSHOT" || w.Repository != source.Repository ||
-			w.BaseRevision != capture.Revision || w.WorkstreamID != source.WorkstreamID || filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot {
+			w.WorkstreamID != source.WorkstreamID || filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot {
 			return Workspace{}, errors.New("capture snapshot request is already bound to different inputs")
+		}
+		if _, err := readBoundCaptureSnapshotSource(tx, w, source, capture, reviewTaskID); err != nil {
+			return Workspace{}, err
 		}
 		return w, nil
 	}
@@ -173,15 +241,12 @@ func (s *Store) CoordinatorReserveCaptureSnapshot(grant CoordinatorGrant, reques
 	if err != nil || stage != nil && stage.MaxReviewRepairs != 0 {
 		return Workspace{}, errors.New("capture snapshot requires a stage compatible with the exact snapshot reviewer route")
 	}
-	revision, sourceTask, sourceGeneration, err := freshReviewArtifactRevision(tx, reviewTaskID, stage)
+	proof, err := resolveCaptureSnapshotSource(tx, source, capture, reviewTaskID)
 	if err != nil {
 		return Workspace{}, err
 	}
-	if revision != "" && (revision != capture.Revision || sourceTask != capture.TaskID || sourceGeneration != capture.Generation) {
-		return Workspace{}, errors.New("capture snapshot must match the accepted artifact revision and task generation")
-	}
 	// An exact post-acceptance validator adds no obligation to the source.
-	if revision == "" {
+	if stage == nil || stage.AcceptedArtifactFrom == "" {
 		var promotionStarted bool
 		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM integration_candidates
 		WHERE project_id=? AND mission_id=? AND state IN ('PROMOTING','PROMOTED')
@@ -221,17 +286,17 @@ func (s *Store) CoordinatorReserveCaptureSnapshot(grant CoordinatorGrant, reques
 		return Workspace{}, errors.New("capture snapshot already exists or the project has reached its snapshot reservation limit")
 	}
 	w, fresh, err := reserveWorkspace(tx, "READ_ONLY_SNAPSHOT", source.ProjectID, source.MissionID, source.WorkstreamID,
-		source.Repository, grant.WorkspacePrepareRoot, capture.Revision, core.NewID())
+		source.Repository, grant.WorkspacePrepareRoot, proof.Revision, core.NewID())
 	if err != nil || !fresh {
 		return Workspace{}, errors.New("could not create a unique capture snapshot reservation")
 	}
-	if _, err := tx.Exec(`INSERT INTO coordinator_capture_snapshot_requests(project_id,mission_id,request_id,source_workspace_id,review_task_id,workspace_id)
-		VALUES(?,?,?,?,?,?)`, grant.ProjectID, grant.MissionID, request, source.ID, reviewTaskID, w.ID); err != nil {
+	if _, err := tx.Exec(`INSERT INTO coordinator_capture_snapshot_requests(project_id,mission_id,request_id,source_workspace_id,review_task_id,workspace_id,integration_candidate_id)
+		VALUES(?,?,?,?,?,?,NULLIF(?,''))`, grant.ProjectID, grant.MissionID, request, source.ID, reviewTaskID, w.ID, proof.IntegrationID); err != nil {
 		return Workspace{}, err
 	}
 	if err := insertMissionEvent(tx, grant.MissionID, "CAPTURE_SNAPSHOT_RESERVED", map[string]any{
 		"project_id": grant.ProjectID, "request_id": request, "source_workspace_id": source.ID, "workspace_id": w.ID,
-		"review_task_id": reviewTaskID, "revision": capture.Revision, "assignment_id": capture.AssignmentID, "generation": capture.Generation, "grant_version": grant.Version,
+		"review_task_id": reviewTaskID, "revision": proof.Revision, "assignment_id": capture.AssignmentID, "generation": capture.Generation, "grant_version": grant.Version,
 	}); err != nil {
 		return Workspace{}, err
 	}

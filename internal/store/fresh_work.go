@@ -19,6 +19,7 @@ type FreshWorkItem struct {
 	Profile           AgentDefinitionRef `json:"agent_definition"`
 	WorkspaceStrategy string             `json:"workspace_strategy"`
 	BaseRevision      string             `json:"base_revision,omitempty"`
+	SourceWorkspaceID string             `json:"source_workspace_id,omitempty"`
 	CaptureSnapshot   *FreshWorkSnapshot `json:"capture_snapshot,omitempty"`
 }
 
@@ -210,7 +211,7 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 				item.BaseRevision = source.BaseRevision
 			}
 		case "READ_ONLY_SNAPSHOT":
-			revision, _, _, err := freshReviewArtifactRevision(tx, item.TaskID, stage)
+			revision, producer, generation, err := freshReviewArtifactRevision(tx, item.TaskID, stage)
 			if errors.Is(err, errFreshReviewArtifactUnavailable) {
 				block(item.TaskID, "ACCEPTED_ARTIFACT_REVISION_UNAVAILABLE")
 				continue
@@ -224,6 +225,25 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 				return FreshWork{}, err
 			}
 			item.CaptureSnapshot = snapshot
+			if revision != "" && (snapshot == nil || snapshot.State == "REMOVED") && grant.AllowWorkspaceCapture && grant.WorkspacePrepareRoot != "" {
+				var sourceID string
+				err := tx.QueryRowContext(ctx, `SELECT c.workspace_id FROM workspace_artifact_captures c JOIN workspaces w ON w.id=c.workspace_id
+					JOIN committed_artifact_verifications v ON v.task_id=c.task_id
+					JOIN evidence e ON e.id=v.evidence_id AND e.assignment_id=c.assignment_id AND e.generation=c.generation
+					WHERE c.task_id=? AND c.generation=? AND w.project_id=? AND w.mission_id=? AND COALESCE(w.workstream_id,'')=?`,
+					producer, generation, grant.ProjectID, grant.MissionID, item.WorkstreamID).Scan(&sourceID)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return FreshWork{}, err
+				}
+				if err == nil {
+					source, capture, err := captureSnapshotSource(tx, grant, sourceID)
+					if err == nil {
+						if proof, err := resolveCaptureSnapshotSource(tx, source, capture, item.TaskID); err == nil && proof.Revision == revision {
+							item.SourceWorkspaceID = source.ID
+						}
+					}
+				}
+			}
 			if snapshot != nil {
 				if revision != "" && revision != snapshot.Revision {
 					block(item.TaskID, "SNAPSHOT_ACCEPTANCE_REVISION_MISMATCH")
@@ -293,8 +313,11 @@ func readFreshWorkSnapshot(ctx context.Context, tx *sql.Tx, grant CoordinatorGra
 			slot.State = "CAPTURE_UNCONFIRMED"
 		} else if slot.State != "READY" && validateCoordinatorIdentifier("request", requestID) == nil {
 			source, preserved, err := captureSnapshotSource(tx, grant, slot.SourceWorkspaceID)
-			if err == nil && preserved.Revision == slot.Revision && source.Repository == repository && source.WorkstreamID == workstream {
-				slot.PrepareRequestID = requestID
+			if err == nil && source.Repository == repository && source.WorkstreamID == workstream {
+				snapshot := Workspace{ID: slot.WorkspaceID, BaseRevision: slot.Revision}
+				if _, err := readBoundCaptureSnapshotSource(tx, snapshot, source, preserved, task); err == nil {
+					slot.PrepareRequestID = requestID
+				}
 			}
 		}
 	}

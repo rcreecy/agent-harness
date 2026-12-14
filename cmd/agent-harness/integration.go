@@ -718,6 +718,19 @@ func holdIntegrationRefs(g committedArtifactGit, c store.IntegrationCandidate, r
 
 // Callers validate the exact ref names and revision before preparing the transaction.
 func holdVerifiedGitRefs(g committedArtifactGit, refs []string, revision string, run func(func() error) error) error {
+	expectations := make([]gitRefExpectation, 0, len(refs))
+	for _, ref := range refs {
+		expectations = append(expectations, gitRefExpectation{ref: ref, revision: revision})
+	}
+	return holdGitRefExpectations(g, expectations, run)
+}
+
+type gitRefExpectation struct {
+	ref      string
+	revision string
+}
+
+func holdGitRefExpectations(g committedArtifactGit, refs []gitRefExpectation, run func(func() error) error) error {
 	args, err := g.scopedGitArgs(g.root, "", "-")
 	if err != nil {
 		return err
@@ -749,7 +762,7 @@ func holdVerifiedGitRefs(g committedArtifactGit, refs []string, revision string,
 	readback.Buffer(make([]byte, 256), 1024)
 	commands := "start\n"
 	for _, ref := range refs {
-		commands += "option no-deref\nverify " + ref + " " + revision + "\n"
+		commands += "option no-deref\nverify " + ref.ref + " " + ref.revision + "\n"
 	}
 	commands += "prepare\n"
 	if _, err := io.WriteString(in, commands); err != nil || !readback.Scan() || readback.Text() != "start: ok" ||

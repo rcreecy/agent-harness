@@ -197,17 +197,33 @@ func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, 
 
 func readDirectiveSnapshotCapture(tx *sql.Tx, workspaceID, taskID string) (*DirectiveSnapshotCapture, error) {
 	var capture DirectiveSnapshotCapture
-	err := tx.QueryRow(`SELECT c.workspace_id,c.task_id,c.path,c.sha256 FROM coordinator_capture_snapshot_requests s
+	var revision, captureRevision, project, mission string
+	err := tx.QueryRow(`SELECT c.workspace_id,c.task_id,c.path,c.sha256,w.base_revision,p.revision,w.project_id,w.mission_id
+		FROM coordinator_capture_snapshot_requests s
 		JOIN workspaces w ON w.id=s.workspace_id AND w.project_id=s.project_id AND w.mission_id=s.mission_id
 		JOIN workspace_artifact_captures c ON c.workspace_id=s.source_workspace_id
-		JOIN workspace_candidates p ON p.workspace_id=c.workspace_id AND p.revision=w.base_revision AND p.state='PRESERVED'
+		JOIN workspace_candidates p ON p.workspace_id=c.workspace_id AND p.state='PRESERVED'
 		WHERE s.workspace_id=? AND s.review_task_id=?`, workspaceID, taskID).
-		Scan(&capture.SourceWorkspaceID, &capture.SourceTaskID, &capture.Path, &capture.SHA256)
+		Scan(&capture.SourceWorkspaceID, &capture.SourceTaskID, &capture.Path, &capture.SHA256, &revision, &captureRevision, &project, &mission)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if revision != captureRevision {
+		source, err := scanWorkspace(tx.QueryRow(`SELECT `+workspaceColumns+` FROM workspaces WHERE id=? AND project_id=? AND mission_id=?`,
+			capture.SourceWorkspaceID, project, mission))
+		if err != nil {
+			return nil, err
+		}
+		artifact, found, err := readWorkspaceArtifactCapture(tx, source)
+		if err != nil || !found {
+			return nil, errors.New("combined snapshot has no preserved source capture")
+		}
+		if _, err := readBoundCaptureSnapshotSource(tx, Workspace{ID: workspaceID, BaseRevision: revision}, source, artifact, taskID); err != nil {
+			return nil, err
+		}
 	}
 	return &capture, nil
 }

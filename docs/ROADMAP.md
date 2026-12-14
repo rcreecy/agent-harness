@@ -14,7 +14,7 @@ R0–R6 govern new product work. The earlier sequences record the baseline and i
 | R5 | Deliver mission management and replacement through native Desktop | DR-01–04. One coordinator chat, approval attribution and durable recovery |
 | R6 | Validate sustained delivery, writing and legacy recovery | R4–R5 native demonstrations and compatibility parity before retiring legacy dispatch |
 
-The [task-first acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md#task-first-execution) records the current checkpoints. R3's runtime requirements bind to the operator's delegated Codex configuration. The installed anonymous runtime verifies distinct sessions and immutable pins. Signed-in handoff and revision-bound replacement remain required for productive acceptance. The R4 development reference pins a fresh Git writer and a read-only validator. The validator MUST use the implementation's recorded acceptance revision. The connected demonstration MUST carry both stages through their existing acceptance gates.
+The [task-first acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md#task-first-execution) records the current checkpoints. R3's runtime requirements bind to the operator's delegated Codex configuration. The installed anonymous runtime verifies distinct sessions and immutable pins. Signed-in handoff and revision-bound replacement remain required for productive acceptance. The R4 development reference pins a fresh Git writer and a read-only validator. The coordinator prepares the validator snapshot from the implementation's recorded acceptance revision, including an accepted combined integration revision. The connected demonstration MUST carry both stages through their existing acceptance gates.
 
 ## Historical milestones
 
