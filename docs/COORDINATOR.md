@@ -132,10 +132,13 @@ coordinator_recover_fresh_execution on that reservation before planning a
 replacement. Preserve the original assignment on an UNCONFIRMED result.
 Recover any unfinished_dispatch_requests listed by coordinator_context using
 their original IDs. Report delivery uncertainty and preserve existing owners.
-For a submitted review awaiting attestation, discover its evidence reference
+For a submitted review awaiting disposition, discover its evidence reference
 in coordinator_context.pending_native_reviews or task_get.
 Call coordinator_review_artifact to recover the exact assignment generation,
-digest, submitting worker and any pinned snapshot revision. For an artifact
+claim_outcome, digest, submitting worker and any pinned snapshot revision.
+If decision_state is FAILED_REVIEW_CLAIM, present the exact report and
+candidate to the Director for disposition. The worker claim supplies no
+authority to approve the candidate or launch repair. For a passing artifact
 directory, check directory_preservation and capture the file when required and
 delegated. Treat VERIFIED preservation as evidence for the pending decision.
 Bring pending attestation

@@ -34,9 +34,10 @@ type DirectiveExecutionContext struct {
 }
 
 type DirectiveSnapshotCapture struct {
-	SourceTaskID string `json:"source_task_id"`
-	Path         string `json:"relative_path"`
-	SHA256       string `json:"sha256"`
+	SourceWorkspaceID string `json:"source_workspace_id,omitempty"`
+	SourceTaskID      string `json:"source_task_id"`
+	Path              string `json:"relative_path"`
+	SHA256            string `json:"sha256"`
 }
 
 type DirectivePrerequisite struct {
@@ -191,10 +192,12 @@ func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, 
 
 func readDirectiveSnapshotCapture(tx *sql.Tx, workspaceID, taskID string) (*DirectiveSnapshotCapture, error) {
 	var capture DirectiveSnapshotCapture
-	err := tx.QueryRow(`SELECT c.task_id,c.path,c.sha256 FROM coordinator_capture_snapshot_requests s
+	err := tx.QueryRow(`SELECT c.workspace_id,c.task_id,c.path,c.sha256 FROM coordinator_capture_snapshot_requests s
+		JOIN workspaces w ON w.id=s.workspace_id AND w.project_id=s.project_id AND w.mission_id=s.mission_id
 		JOIN workspace_artifact_captures c ON c.workspace_id=s.source_workspace_id
+		JOIN workspace_candidates p ON p.workspace_id=c.workspace_id AND p.revision=w.base_revision AND p.state='PRESERVED'
 		WHERE s.workspace_id=? AND s.review_task_id=?`, workspaceID, taskID).
-		Scan(&capture.SourceTaskID, &capture.Path, &capture.SHA256)
+		Scan(&capture.SourceWorkspaceID, &capture.SourceTaskID, &capture.Path, &capture.SHA256)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}

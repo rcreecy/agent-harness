@@ -55,9 +55,9 @@ func (s *Store) CompleteNativeHandoff(h NativeHandoff) (map[string]string, error
 	if h.Outcome != "PASS" && h.Outcome != "FAIL" && h.Outcome != "UNKNOWN" {
 		return nil, errors.New("invalid handoff evidence outcome")
 	}
-	if h.ReviewText != "" && (h.Kind != IndependentReviewGate || h.Outcome != "PASS" ||
+	if h.ReviewText != "" && (h.Kind != IndependentReviewGate || (h.Outcome != "PASS" && h.Outcome != "FAIL") ||
 		!strings.HasPrefix(h.Digest, "sha256:") || validateReviewText(h.ReviewText, strings.TrimPrefix(h.Digest, "sha256:")) != nil) {
-		return nil, errors.New("review text requires an independent review PASS claim and exact text SHA-256")
+		return nil, errors.New("review text requires an independent review PASS or FAIL claim and exact text SHA-256")
 	}
 	tx, err := s.db.Begin()
 	if err != nil {

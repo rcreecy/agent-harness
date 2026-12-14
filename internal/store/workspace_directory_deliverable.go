@@ -88,6 +88,7 @@ const directoryHandoffRows = `FROM workspaces w
 	JOIN directive_bindings d ON d.id=h.outbox_id AND d.project_id=w.project_id AND d.mission_id=w.mission_id
 		AND d.task_id=t.id AND d.assignment_id=a.id AND d.generation=a.generation AND d.state='DELIVERED'
 	WHERE w.id=? AND route.socket_path=? AND route.profile_path=? AND p.state='OBSERVED'
+	AND e.kind=t.required_gate AND e.assurance='CLAIM' AND e.source='WORKER' AND e.outcome='PASS'
 	AND NOT EXISTS(SELECT 1 FROM writable_worker_retirements retirement WHERE retirement.reservation_id=p.id)
 	AND NOT EXISTS(SELECT 1 FROM assignments other WHERE other.session_id=s.id AND other.id<>a.id AND other.state IN ('CLAIMED','ACTIVE','HANDOFF'))
 	AND NOT EXISTS(SELECT 1 FROM directive_bindings other WHERE other.assignment_id=a.id AND other.id<>d.id)

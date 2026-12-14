@@ -242,9 +242,55 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 	}
 	if anonymous {
 		readNativeFreshTaskProfile(t, ctx, grant.NativeSocket, grant.SnapshotReviewerProfile, grant.ProjectID, assignment, review.Delivery["outbox_id"], profile)
+		checkFailedCaptureReviewReadback(t, ctx, db, grant, control, assignment, review.Delivery["outbox_id"], review.StartedTurn, capture)
 	}
 	t.Logf("capacity one handed off writer %s to fresh reviewer %s, turn %s, capture %s, sha256 %s",
 		writer, review.Reservation.NativeSessionID, review.StartedTurn, capture.Revision, capture.SHA256)
+}
+
+func checkFailedCaptureReviewReadback(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, assignment core.Assignment, outbox, turn string, capture store.WorkspaceArtifactCapture,
+) {
+	t.Helper()
+	worker, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, grant.SnapshotReviewerProfile, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.conn.CloseNow()
+	worker.threadID = assignment.SessionID
+	const text = "Fixture finding for the captured calculator. The exported addition function lacks a documentation comment."
+	args := map[string]string{
+		"project_id": grant.ProjectID, "task_id": assignment.TaskID, "assignment_id": assignment.ID, "session_id": assignment.SessionID,
+		"generation": fmt.Sprint(assignment.Generation), "outbox_id": outbox, "queued_message_id": turn,
+		"payload": "Fixture review handoff. No model output or decision.", "kind": store.IndependentReviewGate, "outcome": "FAIL", "review_text": text,
+	}
+	var claim map[string]string
+	if err := callProductiveMCP(ctx, worker, "agent_harness", "task_complete_native_handoff", args, &claim); err != nil ||
+		claim["assurance"] != "CLAIM" || claim["review_artifact_id"] == "" {
+		t.Fatalf("failed review fixture did not persist the exact report: %+v, %v", claim, err)
+	}
+	var context struct {
+		Pending []store.PendingNativeReview `json:"pending_native_reviews"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &context); err != nil ||
+		len(context.Pending) != 1 || context.Pending[0].EvidenceID != claim["review_artifact_id"] || context.Pending[0].Outcome != "FAIL" {
+		t.Fatalf("coordinator could not discover the failed report: %+v, %v", context, err)
+	}
+	var report store.NativeReviewArtifact
+	if err := callProductiveCoordinator(ctx, control, "coordinator_review_artifact", map[string]string{
+		"task_id": assignment.TaskID, "evidence_id": claim["review_artifact_id"],
+	}, &report); err != nil || report.DecisionState != "FAILED_REVIEW_CLAIM" || report.ClaimOutcome != "FAIL" || report.Text != text ||
+		report.AttestedRevision != "" || report.SnapshotRevision != capture.Revision ||
+		report.SnapshotCapture == nil || report.SnapshotCapture.SourceWorkspaceID != capture.WorkspaceID ||
+		report.SnapshotCapture.SHA256 != capture.SHA256 || report.SnapshotCapture.Path != capture.Path {
+		t.Fatalf("coordinator failed-report readback lost its exact capture or claim: %+v, %v", report, err)
+	}
+	status, err := db.StatusForProject(assignment.TaskID, grant.ProjectID)
+	ref, ok := status["submitted_review_artifact"].(map[string]string)
+	if err != nil || status["state"] != core.Verifying || !ok || ref["claim_outcome"] != "FAIL" {
+		t.Fatalf("failed review did not remain a claim awaiting disposition: %+v, %v", status, err)
+	}
+	t.Logf("fixture review evidence %s digest %s remains FAIL/CLAIM on candidate %s", report.EvidenceID, report.SHA256, report.SnapshotRevision)
 }
 
 func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,

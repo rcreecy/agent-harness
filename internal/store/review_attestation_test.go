@@ -13,6 +13,64 @@ import (
 	"agent-harness/internal/core"
 )
 
+func TestFailedNativeReviewReportSurvivesReplacementWithoutAcceptance(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	const reviewer = "12345678-abcd-7abc-8abc-123456789abc"
+	f.provision(t, "native-reviewer", reviewer, core.RoleReviewer)
+	task, err := f.db.CoordinatorAdmitTask(f.grant, "review", "Review the changed report", IndependentReviewGate, core.RoleReviewer, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignment, outbox, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(f.grant, task.ID, reviewer, task.Version, "launch-review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const queue = "fixture-receipt"
+	if err := f.db.SetOutboxSubmittedUnknown(outbox, queue); err != nil {
+		t.Fatal(err)
+	}
+	input := NativeHandoff{ProjectID: f.grant.ProjectID, Assignment: assignment, OutboxID: outbox, QueueID: queue,
+		Payload: "Review concluded with an unresolved finding", Kind: IndependentReviewGate, Outcome: "FAIL", ReviewText: "The checked output omits the required error case."}
+	claim, err := f.db.CompleteNativeHandoff(input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evidence := claim["review_artifact_id"]
+	f.reopen(t)
+	next := issueNativeWorkerFixture(t, f.db, f.grant)
+	if _, err := f.db.CoordinatorNativeReviewArtifact(f.grant, task.ID, evidence); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("displaced coordinator retained failed-report access: %v", err)
+	}
+	report, err := f.db.CoordinatorNativeReviewArtifact(next, task.ID, evidence)
+	if err != nil || report.ClaimOutcome != "FAIL" || report.DecisionState != "FAILED_REVIEW_CLAIM" ||
+		report.Text != input.ReviewText || report.AssignmentID != assignment.ID || report.AttestedRevision != "" {
+		t.Fatalf("replacement lost the exact failed report: %+v, %v", report, err)
+	}
+	if replay, err := f.db.CompleteNativeHandoff(input); err != nil || replay["review_artifact_id"] != evidence {
+		t.Fatalf("failed-review replay changed the original report: %+v, %v", replay, err)
+	}
+	input.Outcome = "PASS"
+	if _, err := f.db.CompleteNativeHandoff(input); err == nil {
+		t.Fatal("submitted FAIL report could be replaced with PASS")
+	}
+	proof := ReviewAttestation{ArtifactID: evidence, Revision: strings.Repeat("a", 40), ReviewerSessionID: "fixture-attester",
+		Explanation: "fixture review", UseSubmittedArtifact: true}
+	if err := f.db.AcceptReviewed(next.ProjectID, task.ID, report.Version, evidence, report.SHA256, proof, func() error {
+		t.Fatal("a failed report reached the revision confirmation callback")
+		return nil
+	}); err == nil || err.Error() != "required evidence not found" {
+		t.Fatalf("failed worker report became acceptance evidence: %v", err)
+	}
+	tx, err := f.db.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := readNativeReviewArtifact(tx, next.ProjectID, next.MissionID, task.ID, evidence); err == nil {
+		t.Fatal("failed report was accessible through the pass-only artifact reader")
+	}
+}
+
 func TestReviewContinuationRollsBackAndFencesGrantReplacement(t *testing.T) {
 	f, grant := makeDispatchBatchFixture(t)
 	db := f.db

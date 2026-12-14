@@ -44,10 +44,12 @@ type NativeReviewArtifact struct {
 	Generation            int                        `json:"generation"`
 	SHA256                string                     `json:"sha256"`
 	Text                  string                     `json:"text"`
+	ClaimOutcome          string                     `json:"claim_outcome"`
 	DecisionState         string                     `json:"decision_state"`
 	WorkerSessionID       string                     `json:"worker_session_id"`
 	SnapshotWorkspaceID   string                     `json:"snapshot_workspace_id,omitempty"`
 	SnapshotRevision      string                     `json:"snapshot_revision,omitempty"`
+	SnapshotCapture       *DirectiveSnapshotCapture  `json:"snapshot_capture,omitempty"`
 	AttestedRevision      string                     `json:"attested_revision,omitempty"`
 	DirectoryCapture      *DirectoryCaptureReference `json:"directory_capture,omitempty"`
 	DirectoryPreservation string                     `json:"directory_preservation,omitempty"`
@@ -65,6 +67,7 @@ type PendingNativeReview struct {
 	Version    int    `json:"task_version"`
 	EvidenceID string `json:"evidence_id"`
 	SHA256     string `json:"sha256"`
+	Outcome    string `json:"claim_outcome"`
 }
 
 // A bounded list of references only. Exact report bytes and provenance are
@@ -87,13 +90,13 @@ func (s *Store) CoordinatorPendingNativeReviews(grant CoordinatorGrant) ([]Pendi
 	if installed, err := hasNativeReviewArtifacts(tx); err != nil || !installed {
 		return nil, false, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT t.id,t.version,e.id,ar.sha256 FROM tasks t
+	rows, err := tx.QueryContext(ctx, `SELECT t.id,t.version,e.id,ar.sha256,e.outcome FROM tasks t
 		JOIN missions m ON m.id=t.mission_id
 		JOIN assignments a ON a.task_id=t.id AND a.generation=t.generation AND a.state='HANDOFF'
 		JOIN evidence e ON e.assignment_id=a.id AND e.task_id=t.id AND e.generation=t.generation
 		JOIN native_review_artifacts ar ON ar.evidence_id=e.id AND e.digest='sha256:'||ar.sha256
 		WHERE m.project_id=? AND m.id=? AND t.state='VERIFYING' AND t.required_gate='INDEPENDENT_REVIEW'
-		AND e.kind=t.required_gate AND e.assurance='CLAIM' AND e.source='WORKER' AND e.outcome='PASS'
+		AND e.kind=t.required_gate AND e.assurance='CLAIM' AND e.source='WORKER' AND e.outcome IN ('PASS','FAIL')
 		AND length(CAST(t.id AS BLOB)) BETWEEN 1 AND 256 AND length(CAST(e.id AS BLOB)) BETWEEN 1 AND 256
 		AND typeof(ar.sha256)='text' AND length(CAST(ar.sha256 AS BLOB))=64 AND ar.sha256 NOT GLOB '*[^0-9a-f]*'
 		ORDER BY t.priority DESC,t.created_at,t.id,e.id LIMIT ?`, grant.ProjectID, grant.MissionID, limit+1)
@@ -104,7 +107,7 @@ func (s *Store) CoordinatorPendingNativeReviews(grant CoordinatorGrant) ([]Pendi
 	items := make([]PendingNativeReview, 0, limit)
 	for rows.Next() {
 		var item PendingNativeReview
-		if err := rows.Scan(&item.TaskID, &item.Version, &item.EvidenceID, &item.SHA256); err != nil {
+		if err := rows.Scan(&item.TaskID, &item.Version, &item.EvidenceID, &item.SHA256, &item.Outcome); err != nil {
 			return nil, false, err
 		}
 		if len(items) == limit {
@@ -127,7 +130,7 @@ func (s *Store) CoordinatorNativeReviewArtifact(grant CoordinatorGrant, task, ev
 	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
 		return NativeReviewArtifact{}, err
 	}
-	artifact, err := readNativeReviewArtifact(tx, grant.ProjectID, grant.MissionID, task, evidence)
+	artifact, err := readNativeReviewArtifactForDecision(tx, grant.ProjectID, grant.MissionID, task, evidence, true)
 	if err != nil {
 		return NativeReviewArtifact{}, err
 	}
@@ -178,6 +181,12 @@ func (s *Store) CoordinatorNativeReviewArtifact(grant CoordinatorGrant, task, ev
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return NativeReviewArtifact{}, err
 	}
+	if artifact.SnapshotWorkspaceID != "" {
+		artifact.SnapshotCapture, err = readDirectiveSnapshotCapture(tx, artifact.SnapshotWorkspaceID, task)
+		if err != nil {
+			return NativeReviewArtifact{}, err
+		}
+	}
 	if artifact.SnapshotRevision != "" && artifact.AttestedRevision != "" && artifact.SnapshotRevision != artifact.AttestedRevision {
 		artifact.DecisionState = "ARTIFACT_ATTESTATION_UNCONFIRMED"
 		artifact.AttestedRevision = ""
@@ -189,24 +198,31 @@ func readPendingNativeReviewReference(tx *sql.Tx, task string, generation int) (
 	if installed, err := hasNativeReviewArtifacts(tx); err != nil || !installed {
 		return nil, err
 	}
-	var evidence, digest string
-	err := tx.QueryRow(`SELECT e.id, ar.sha256 FROM native_review_artifacts ar JOIN evidence e ON e.id=ar.evidence_id
+	var evidence, digest, outcome string
+	err := tx.QueryRow(`SELECT e.id, ar.sha256, e.outcome FROM native_review_artifacts ar JOIN evidence e ON e.id=ar.evidence_id
 		JOIN assignments a ON a.id=e.assignment_id AND a.task_id=e.task_id AND a.generation=e.generation
-		WHERE e.task_id=? AND e.generation=? AND a.state='HANDOFF' AND e.digest='sha256:'||ar.sha256`, task, generation).Scan(&evidence, &digest)
+		WHERE e.task_id=? AND e.generation=? AND a.state='HANDOFF' AND e.digest='sha256:'||ar.sha256
+		AND e.kind='INDEPENDENT_REVIEW' AND e.assurance='CLAIM' AND e.source='WORKER' AND e.outcome IN ('PASS','FAIL')`,
+		task, generation).Scan(&evidence, &digest, &outcome)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && !reviewDigestPattern.MatchString(digest)) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	return map[string]string{"evidence_id": evidence, "sha256": digest, "assurance": "CLAIM"}, nil
+	return map[string]string{"evidence_id": evidence, "sha256": digest, "assurance": "CLAIM", "claim_outcome": outcome}, nil
 }
 
 func readNativeReviewArtifact(tx *sql.Tx, project, mission, task, evidence string) (NativeReviewArtifact, error) {
+	return readNativeReviewArtifactForDecision(tx, project, mission, task, evidence, false)
+}
+
+func readNativeReviewArtifactForDecision(tx *sql.Tx, project, mission, task, evidence string, includeFailed bool) (NativeReviewArtifact, error) {
 	artifact := NativeReviewArtifact{TaskID: task, EvidenceID: evidence}
 	var taskState string
 	var attestedRevision sql.NullString
-	err := tx.QueryRow(`SELECT t.version, ar.sha256, ar.body, t.state, a.session_id,a.id,a.generation,
+	err := tx.QueryRow(`SELECT t.version, ar.sha256, CASE WHEN length(CAST(ar.body AS BLOB))<=16384 THEN ar.body END,
+		t.state, a.session_id,a.id,a.generation,e.outcome,
 		CASE WHEN t.state='ACCEPTED' THEN (SELECT CASE WHEN json_valid(review.payload) THEN json_extract(review.payload,'$.revision') END
 			FROM events accepted JOIN events review ON review.kind='REVIEW_ATTESTED'
 			AND review.task_id=accepted.task_id AND review.assignment_id=accepted.assignment_id AND review.generation=accepted.generation
@@ -226,10 +242,11 @@ func readNativeReviewArtifact(tx *sql.Tx, project, mission, task, evidence strin
 		JOIN tasks t ON t.id=a.task_id AND t.generation=a.generation
 		JOIN missions m ON m.id=t.mission_id
 		WHERE m.project_id=? AND (?='' OR m.id=?) AND t.id=? AND e.id=? AND t.required_gate='INDEPENDENT_REVIEW'
-		AND e.kind=t.required_gate AND e.assurance='CLAIM' AND e.source='WORKER' AND e.outcome='PASS'
-		AND ((t.state='VERIFYING' AND a.state='HANDOFF') OR (t.state='ACCEPTED' AND a.state='RELEASED'))`,
-		project, mission, mission, task, evidence).Scan(&artifact.Version, &artifact.SHA256, &artifact.Text, &taskState,
-		&artifact.WorkerSessionID, &artifact.AssignmentID, &artifact.Generation, &attestedRevision)
+		AND e.kind=t.required_gate AND e.assurance='CLAIM' AND e.source='WORKER'
+		AND ((e.outcome='PASS' AND ((t.state='VERIFYING' AND a.state='HANDOFF') OR (t.state='ACCEPTED' AND a.state='RELEASED')))
+			OR (? AND e.outcome='FAIL' AND t.state='VERIFYING' AND a.state='HANDOFF'))`,
+		project, mission, mission, task, evidence, includeFailed).Scan(&artifact.Version, &artifact.SHA256, &artifact.Text, &taskState,
+		&artifact.WorkerSessionID, &artifact.AssignmentID, &artifact.Generation, &artifact.ClaimOutcome, &attestedRevision)
 	if errors.Is(err, sql.ErrNoRows) {
 		return NativeReviewArtifact{}, errors.New("no submitted review artifact matches this task, evidence and mission")
 	}
@@ -238,6 +255,10 @@ func readNativeReviewArtifact(tx *sql.Tx, project, mission, task, evidence strin
 	}
 	if err := validateReviewText(artifact.Text, artifact.SHA256); err != nil {
 		return NativeReviewArtifact{}, err
+	}
+	if artifact.ClaimOutcome == "FAIL" {
+		artifact.DecisionState = "FAILED_REVIEW_CLAIM"
+		return artifact, nil
 	}
 	artifact.DecisionState = "AWAITING_OPERATOR_ATTESTATION"
 	if taskState == "ACCEPTED" {

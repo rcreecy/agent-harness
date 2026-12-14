@@ -687,6 +687,18 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 			t.Fatal(err)
 		}
 		defer routeDB.Close()
+		if _, err := routeDB.Exec("UPDATE evidence SET outcome='FAIL' WHERE id=?", id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.DirectoryDeliverableWriter(grant, w.ID); err == nil {
+			t.Fatal("directory capture preflight selected a failed report")
+		}
+		if _, err := routeDB.Exec("UPDATE evidence SET outcome='PASS' WHERE id=?", id); err != nil {
+			t.Fatal(err)
+		}
+		if session, err := db.DirectoryDeliverableWriter(grant, w.ID); err != nil || session != worker.NativeSessionID {
+			t.Fatalf("directory capture preflight lost the passing report: %s, %v", session, err)
+		}
 		if _, err := routeDB.Exec("UPDATE workspace_writer_runtime_routes SET socket_path=? WHERE reservation_id=?", grant.NativeSocket+".fixture", worker.ID); err != nil {
 			t.Fatal(err)
 		}
