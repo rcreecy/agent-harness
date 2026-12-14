@@ -14,6 +14,8 @@ When the inventory shows `start_receipt_unconfirmed`, call `coordinator_recover_
 
 After replacement, use the original worktree and handoff version to capture the evidence. The replacement grant must authorize capture under the same pool, base and runtime. If capture is interrupted after ref publication, retry the same request. Only preservation with exact terminal turn readback releases the writer's execution slot for a fresh reviewer.
 
+After acceptance, use the original reservation ID with `coordinator_retire_completed_managed_writer`. A replacement grant can retire the accepted fresh writer under the same pool, base and runtime. Request `cleanup_workspace: true` only with a workspace cleanup grant. Check the archive and workspace results separately. Cleanup preserves the candidate ref.
+
 ## Start a fresh independent review
 
 Admit a review task with `coordinator_task_admit`. Use role `reviewer`, gate `INDEPENDENT_REVIEW` and an `agent_definition` object containing the exact profile name and version. For a captured writer output, place the reviewer in the writer's workstream and prepare its read-only snapshot with `coordinator_prepare_capture_snapshot`. Call `coordinator_launch_fresh_reviewer` with the task's READY version, snapshot ID and stable request ID. A preserved handoff with a confirmed settled writer turn releases the writer's live slot while retaining the candidate and assignment. The reviewer can then use that slot under the existing snapshot grant. Wait for the exact-revision review attestation before accepting the bound writer handoff.

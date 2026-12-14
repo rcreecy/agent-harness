@@ -17,15 +17,15 @@ func ArchiveUnusedWritableWorker(ctx context.Context, socket, workspace, profile
 	if reserve == nil {
 		return Inspection{}, errors.New("archive requires a reservation callback")
 	}
-	return archiveWritableWorkerAtSocket(ctx, socket, workspace, profile, threadID, func(bool) (bool, error) { return reserve() }, false, "")
+	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, func(bool) (bool, error) { return reserve() }, false, archiveTurnConstraint{}, nil)
 }
 
 // ArchiveCompletedManagedWriter archives the exact quiescent writer. The
 // caller must independently validate assignment and delivery before reserving.
-func ArchiveCompletedManagedWriter(ctx context.Context, socket, workspace, profile, threadID string,
+func ArchiveCompletedManagedWriter(ctx context.Context, socket, workspace, profile, threadID, settledTurn string,
 	reserve func(alreadyArchived bool) (bool, error),
 ) (Inspection, error) {
-	return archiveWritableWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, true, "")
+	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, true, archiveTurnConstraint{id: settledTurn}, nil)
 }
 
 // ArchiveInterruptedManagedWriter requires the same interrupted turn before
@@ -36,7 +36,7 @@ func ArchiveInterruptedManagedWriter(ctx context.Context, socket, workspace, pro
 	if !validTurnIdentifier(turnID) {
 		return Inspection{}, errors.New("archive requires the exact interrupted turn UUID")
 	}
-	return archiveWritableWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, true, turnID)
+	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, true, archiveTurnConstraint{id: turnID, interrupted: true}, nil)
 }
 
 // ArchiveSnapshotReviewer retires a quiescent snapshot reviewer. Empty and
@@ -44,7 +44,7 @@ func ArchiveInterruptedManagedWriter(ctx context.Context, socket, workspace, pro
 func ArchiveSnapshotReviewer(ctx context.Context, socket, workspace, profile, threadID string,
 	reserve func(alreadyArchived bool) (bool, error), beforeHistory func() (bool, error), goalAttempted bool,
 ) (Inspection, error) {
-	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, false, "", &snapshotArchiveGoal{beforeHistory, goalAttempted})
+	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, false, archiveTurnConstraint{}, &snapshotArchiveGoal{beforeHistory, goalAttempted})
 }
 
 type snapshotArchiveGoal struct {
@@ -82,20 +82,22 @@ func InspectQuiescentManagedWorker(ctx context.Context, socket, workspace, profi
 	return inspectQuiescentWorker(client, workspace, threadID), nil
 }
 
-func archiveWritableWorkerAtSocket(ctx context.Context, socket, workspace, profile, threadID string,
-	reserve func(bool) (bool, error), completed bool, interruptedTurn string,
-) (Inspection, error) {
-	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, completed, interruptedTurn, nil)
+type archiveTurnConstraint struct {
+	id          string
+	interrupted bool
 }
 
 func archiveWorkerAtSocket(ctx context.Context, socket, workspace, profile, threadID string,
-	reserve func(bool) (bool, error), completed bool, interruptedTurn string, snapshot *snapshotArchiveGoal,
+	reserve func(bool) (bool, error), completed bool, turn archiveTurnConstraint, snapshot *snapshotArchiveGoal,
 ) (Inspection, error) {
 	if err := validateWritablePaths(socket, workspace, profile); err != nil {
 		return Inspection{}, err
 	}
 	if !validTurnIdentifier(threadID) || reserve == nil {
 		return Inspection{}, errors.New("archive requires an exact native thread UUID and a reservation callback")
+	}
+	if turn.id != "" && !validTurnIdentifier(turn.id) {
+		return Inspection{}, errors.New("archive requires an exact native turn UUID")
 	}
 	if err := ValidateControlSocket(socket); err != nil {
 		return Inspection{}, err
@@ -107,14 +109,14 @@ func archiveWorkerAtSocket(ctx context.Context, socket, workspace, profile, thre
 		return Inspection{State: Unknown, Reason: "control_socket_upgrade_unavailable"}, nil
 	}
 	defer conn.CloseNow()
-	return archiveWorker(newSocketRPC(ctx, conn), filepath.Clean(workspace), filepath.Clean(profile), threadID, reserve, completed, interruptedTurn, snapshot)
+	return archiveWorker(newSocketRPC(ctx, conn), filepath.Clean(workspace), filepath.Clean(profile), threadID, reserve, completed, turn, snapshot)
 }
 
 func archiveUnusedWritableWorker(client *rpcClient, workspace, profile, threadID string, reserve func() (bool, error)) (Inspection, error) {
-	return archiveWorker(client, workspace, profile, threadID, func(bool) (bool, error) { return reserve() }, false, "", nil)
+	return archiveWorker(client, workspace, profile, threadID, func(bool) (bool, error) { return reserve() }, false, archiveTurnConstraint{}, nil)
 }
 
-func archiveWorker(client *rpcClient, workspace, profile, threadID string, reserve func(bool) (bool, error), completed bool, interruptedTurn string, snapshot *snapshotArchiveGoal) (Inspection, error) {
+func archiveWorker(client *rpcClient, workspace, profile, threadID string, reserve func(bool) (bool, error), completed bool, turn archiveTurnConstraint, snapshot *snapshotArchiveGoal) (Inspection, error) {
 	if snapshot != nil && snapshot.reserve != nil {
 		// Recovery can perform two bounded quiescence reads, a Goal write
 		// and archive on one connection within the original time limit.
@@ -158,8 +160,11 @@ func archiveWorker(client *rpcClient, workspace, profile, threadID string, reser
 		if before.State != Observed {
 			return before, nil
 		}
-		if interruptedTurn != "" && (before.Turn == nil || *before.Turn != (TurnState{ID: interruptedTurn, Status: "interrupted"})) {
+		if turn.interrupted && (before.Turn == nil || *before.Turn != (TurnState{ID: turn.id, Status: "interrupted"})) {
 			return Inspection{State: Mismatch, Reason: "archive_requires_exact_interrupted_turn", Turn: before.Turn}, nil
+		}
+		if turn.id != "" && !turn.interrupted && (before.Goal != nil || before.Turn == nil || before.Turn.ID != turn.id) {
+			return Inspection{State: Mismatch, Reason: "archive_requires_exact_goal_free_settled_turn", Turn: before.Turn}, nil
 		}
 	}
 	fresh, err := reserve(archived)
@@ -195,8 +200,11 @@ func archiveWorker(client *rpcClient, workspace, profile, threadID string, reser
 			return Inspection{State: Unknown, Reason: "archived_snapshot_reviewer_turn_unconfirmed"}, nil
 		}
 	}
-	if after.State == Observed && interruptedTurn != "" && (after.Turn == nil || *after.Turn != (TurnState{ID: interruptedTurn, Status: "interrupted"})) {
+	if after.State == Observed && turn.interrupted && (after.Turn == nil || *after.Turn != (TurnState{ID: turn.id, Status: "interrupted"})) {
 		after.State, after.Reason = Mismatch, "archived_interrupted_turn_mismatch"
+	}
+	if after.State == Observed && turn.id != "" && !turn.interrupted && (after.Turn == nil || after.Turn.ID != turn.id) {
+		after.State, after.Reason = Mismatch, "archived_settled_turn_mismatch"
 	}
 	return after, nil
 }

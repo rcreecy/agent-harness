@@ -9,29 +9,35 @@ import (
 	"agent-harness/internal/core"
 )
 
-func (s *Store) CoordinatorWorkspaceForWriterArchive(grant CoordinatorGrant, worker NativeWorkerReservation) (Workspace, error) {
+func (s *Store) CoordinatorWorkspaceForWriterArchive(grant CoordinatorGrant, worker NativeWorkerReservation) (Workspace, string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return Workspace{}, err
+		return Workspace{}, "", err
 	}
 	defer tx.Rollback()
 	if worker.GrantVersion == grant.Version && !grant.WriterArchiveRecoveryOnly() {
 		if err := requireCompletedManagedWriter(tx, grant, worker); err != nil {
-			return Workspace{}, err
+			return Workspace{}, "", err
 		}
 	} else {
 		if err := requireCompletedManagedWriter(tx, grant, worker); err != nil {
 			prior, finished, err := readRecoverableWriterRetirement(tx, grant, worker.ID)
 			if err != nil || prior != worker || finished {
-				return Workspace{}, errors.New("managed archive recovery no longer matches the bound runtime")
+				return Workspace{}, "", errors.New("managed archive recovery no longer matches the bound runtime")
 			}
 		}
 	}
 	writer, found, err := readWorkspaceWriter(tx, worker.ID)
 	if err != nil || !found || writer.Workspace.ID != worker.WorkspaceID {
-		return Workspace{}, errors.New("managed writer has no matching workspace")
+		return Workspace{}, "", errors.New("managed writer has no matching workspace")
 	}
-	return writer.Workspace, nil
+	var settledTurn string
+	err = tx.QueryRow(`SELECT COALESCE((SELECT f.settled_turn_id FROM fresh_writer_contexts f
+		JOIN workspace_native_writers ww ON ww.reservation_id=f.reservation_id
+		JOIN assignments a ON a.id=ww.assignment_id AND a.generation=f.generation
+		WHERE f.reservation_id=? AND f.settled_turn_id=f.started_turn_id),'')`,
+		worker.ID).Scan(&settledTurn)
+	return writer.Workspace, settledTurn, err
 }
 
 // ReserveManagedWriterRetirementWithLockHeld records the archive effect before
@@ -184,7 +190,7 @@ func requireCompletedManagedWriter(tx *sql.Tx, grant CoordinatorGrant, worker Na
 }
 
 // PriorManagedWriterForArchive binds replacement archive authority to the
-// original accepted directory or superseded capture and its private runtime.
+// original accepted output or superseded capture and its private runtime.
 func (s *Store) PriorManagedWriterForArchive(grant CoordinatorGrant, id string) (NativeWorkerReservation, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -216,7 +222,10 @@ func readPriorManagedWriterForArchive(tx *sql.Tx, grant CoordinatorGrant, id str
 		return NativeWorkerReservation{}, err
 	}
 	if writer.Workspace.Strategy == "GIT_WORKTREE" {
-		return item, requireDisposedManagedWriter(tx, item, true)
+		if err := requireDisposedManagedWriter(tx, item, true); err == nil {
+			return item, nil
+		}
+		return item, requirePriorAcceptedCaptureArchive(tx, grant, item, writer.Workspace)
 	}
 	if writer.Workspace.Strategy != "ARTIFACT_DIRECTORY" || !directoryWorkspaceInGrant(grant, writer.Workspace) {
 		return NativeWorkerReservation{}, errors.New("prior directory archive requires explicit artifact delegation")
@@ -233,6 +242,33 @@ func readPriorManagedWriterForArchive(tx *sql.Tx, grant CoordinatorGrant, id str
 		return NativeWorkerReservation{}, errors.New("prior directory archive requires the exact accepted preserved deliverable")
 	}
 	return item, nil
+}
+
+func requirePriorAcceptedCaptureArchive(tx *sql.Tx, grant CoordinatorGrant, worker NativeWorkerReservation, workspace Workspace) error {
+	capture, found, err := readWorkspaceArtifactCapture(tx, workspace)
+	if err != nil || !found || capture.State != "PRESERVED" || workspace.BaseRevision != grant.WorkspacePrepareBase {
+		return errors.New("prior writer archive requires a preserved capture on the delegated base")
+	}
+	accepted, err := acceptedWorkspaceArtifact(tx, workspace, capture)
+	if err != nil || !accepted {
+		return errors.New("prior writer archive requires acceptance of the exact capture")
+	}
+	var settled bool
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM fresh_writer_contexts f
+		JOIN workspace_native_writers w ON w.reservation_id=f.reservation_id
+		JOIN workspace_writer_runtime_routes r ON r.reservation_id=f.reservation_id
+		WHERE f.reservation_id=? AND w.workspace_id=? AND w.task_id=? AND w.assignment_id=?
+		AND f.generation=? AND f.started_turn_id=f.settled_turn_id
+		AND r.provision_grant_version=? AND r.provision_coordinator_session_id=?)`,
+		worker.ID, workspace.ID, capture.TaskID, capture.AssignmentID, capture.Generation,
+		worker.GrantVersion, worker.CoordinatorSessionID).Scan(&settled)
+	if err != nil {
+		return err
+	}
+	if !settled {
+		return errors.New("prior accepted capture archive requires the exact settled fresh writer")
+	}
+	return requireDisposedManagedWriter(tx, worker, false)
 }
 
 func requireDisposedManagedWriter(tx *sql.Tx, worker NativeWorkerReservation, supersededOnly bool) error {

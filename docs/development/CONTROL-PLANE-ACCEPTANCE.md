@@ -132,6 +132,10 @@ On Windows Codex 0.177.4, Go 1.27.4 and Git 2.52.0.windows.1, the anonymous `Tes
 
 Independent source review and focused tests checked exact Git ref locking, Goal changes between inspections, the acceptance fence before settlement, and preservation of a historical accepted pending capture without recording a native settlement. The legacy existing-ref and mixed repair integration probes passed. The labs disposed of their App Servers and repositories. This is partial R2 EX-08 and R5 DR-02 evidence. The file and handoff were fixtures. Model output, independent review judgment and connected Desktop approvals remain open.
 
+### Accepted writer cleanup after replacement
+
+The anonymous Windows mixed repair fixture accepted corrected candidate `5cf4e9abe48940701b19651531e755a5d67a6109` with evidence `e60bd0bc-9f93-4cf1-b008-47e55070fc6d`. Replacement grant 4 rejected archive with a missing settlement. Native preflight rejected a different turn ID before reserving an archive. After restoring the fixture's exact settlement, the replacement observed archive of turn `01a2768d-206d-7732-b8ab-9e6dfdecef5d`. With separate cleanup delegation it removed worktree `4e2c8b18-5cd7-4be4-bca4-f110254e7228` in one attempt. Replay returned the recorded archive and removal. Git still resolved the preserved candidate ref. The same run removed the superseded pair and retained its failed-review report. An independent session reviewed the archive and replay paths. The repair, attestations and approval inputs were fixtures. The lab disposed of its App Server and repository.
+
 This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATION.md) defines the underlying AH and V gates. [STATE](STATE.md) preserves earlier observations and their scope. A passing fixture or a historical single native wake does not pass an operational scenario. Use PASS only when the complete operation sequence is observed and the evidence is available for review.
 
 ## Baseline

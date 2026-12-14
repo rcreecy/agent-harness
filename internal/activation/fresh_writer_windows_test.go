@@ -683,11 +683,11 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" {
 		checkMixedRepairIntegration(t, ctx, db, grant, control, root, revised, result)
 	}
-	checkSupersededCaptureCleanup(t, ctx, db, grant, control, root, rejected, reservations)
+	checkCaptureCleanupAfterReplacement(t, ctx, db, grant, control, root, rejected, revised, reservations)
 }
 
-func checkSupersededCaptureCleanup(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
-	root string, rejected store.NativeReviewArtifact, reservations map[string]string,
+func checkCaptureCleanupAfterReplacement(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
+	root string, rejected store.NativeReviewArtifact, accepted store.WorkspaceArtifactCapture, reservations map[string]string,
 ) {
 	t.Helper()
 	type cleanupItem struct {
@@ -774,6 +774,64 @@ func checkSupersededCaptureCleanup(t *testing.T, ctx context.Context, db *store.
 	}
 	t.Logf("replacement grant %d removed superseded snapshot %s and writer worktree %s after exact archives; retained ref %s and failed report %s",
 		grant.Version, snapshot.ID, source.ID, ref, original.EvidenceID)
+
+	writer, err := db.Workspace(grant.ProjectID, accepted.WorkspaceID)
+	if err != nil || writer.State != "READY" {
+		t.Fatalf("accepted worktree lost custody before archive: %+v, %v", writer, err)
+	}
+	reservation := reservations[accepted.TaskID]
+	fixture, err := sql.Open("sqlite", binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Close()
+	var originalTurn string
+	if err := fixture.QueryRow(`SELECT settled_turn_id FROM fresh_writer_contexts WHERE reservation_id=?`, reservation).Scan(&originalTurn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fixture.Exec(`UPDATE fresh_writer_contexts SET settled_turn_id=NULL WHERE reservation_id=?`, reservation); err != nil {
+		t.Fatal(err)
+	}
+	const retireTool = "coordinator_retire_completed_managed_writer"
+	args := map[string]any{"reservation_id": reservation, "cleanup_workspace": true}
+	var premature WorkerStatus
+	if err := callProductiveCoordinator(ctx, control, retireTool, args, &premature); err == nil {
+		t.Fatal("replacement archived the accepted writer without its settled turn")
+	}
+	// Borrow the distinct snapshot ID as an inert wrong turn UUID.
+	if _, err := fixture.Exec(`UPDATE fresh_writer_contexts SET started_turn_id=?,settled_turn_id=? WHERE reservation_id=?`, snapshot.ID, snapshot.ID, reservation); err != nil {
+		t.Fatal(err)
+	}
+	if err := callProductiveCoordinator(ctx, control, retireTool, args, &premature); err != nil ||
+		premature.Execution != "UNCONFIRMED" || premature.Observation == nil ||
+		premature.Observation.Reason != "archive_requires_exact_goal_free_settled_turn" {
+		t.Fatalf("replacement did not refuse a different observed native turn: %+v, %v", premature, err)
+	}
+	if _, err := fixture.Exec(`UPDATE fresh_writer_contexts SET started_turn_id=?,settled_turn_id=? WHERE reservation_id=?`, originalTurn, originalTurn, reservation); err != nil {
+		t.Fatal(err)
+	}
+	for _, execution := range []string{"OBSERVED_ARCHIVED", "ARCHIVE_RECORDED"} {
+		var result struct {
+			WorkerStatus
+			Cleanup struct {
+				State    string
+				Attempts int `json:"cleanup_attempts"`
+			} `json:"workspace_cleanup"`
+		}
+		if err := callProductiveCoordinator(ctx, control, retireTool, args, &result); err != nil ||
+			result.Execution != execution || result.Cleanup.State != "REMOVED" || result.Cleanup.Attempts != 1 {
+			t.Fatalf("accepted worktree archive or cleanup readback failed: %+v, %v", result, err)
+		}
+	}
+	if _, err := os.Lstat(writer.Directory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("accepted worktree remained after cleanup: %v", err)
+	}
+	revision, err = exec.CommandContext(ctx, grant.ArtifactGitExecutable, "-C", root, "rev-parse", "--verify", accepted.Ref).Output()
+	if err != nil || strings.TrimSpace(string(revision)) != accepted.Revision {
+		t.Fatalf("accepted candidate ref was lost: %s, %v", revision, err)
+	}
+	t.Logf("replacement grant %d archived accepted fresh turn %s, removed worktree %s once and retained revision %s",
+		grant.Version, originalTurn, writer.ID, accepted.Revision)
 }
 
 func prepareFreshFixturePeer(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,

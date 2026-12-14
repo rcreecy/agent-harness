@@ -153,12 +153,12 @@ func RetireCompletedManagedWriter(binding CoordinatorBinding, grant store.Coordi
 		if enrollment != core.SessionEnrolled {
 			return errors.New("retirement requires the current enrolled managed writer")
 		}
-		workspace, err := db.CoordinatorWorkspaceForWriterArchive(grant, worker)
+		workspace, settledTurn, err := db.CoordinatorWorkspaceForWriterArchive(grant, worker)
 		if err != nil || ValidateManagedWriterRoute(current.Manifest, workspace, grant.WritableCodexProfile) != nil {
 			return errors.New("retirement requires the exact managed worktree route")
 		}
 		observed, err := nativecontrol.ArchiveCompletedManagedWriter(context.Background(), grant.NativeSocket,
-			workspace.Directory, grant.WritableCodexProfile, worker.NativeSessionID, func(alreadyArchived bool) (bool, error) {
+			workspace.Directory, grant.WritableCodexProfile, worker.NativeSessionID, settledTurn, func(alreadyArchived bool) (bool, error) {
 				if recovery {
 					return false, nil
 				}

@@ -36,6 +36,8 @@ R5 planning readback now surfaces priority-ordered fresh tasks with exact versio
 
 R2 EX-08 and R5 DR-02 now have an installed anonymous fixture that continues across coordinator replacement. The replacement recovered the original turn receipt, preserved the Git candidate after an interrupted finalization and launched a fresh reviewer at capacity one. The fixture verified that the displaced grant and a mismatched route could not capture and that the slot stayed occupied until exact settlement. Signed-in output, actual review judgment and connected Desktop approval continuity remain open. [Replacement handoff evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-handoff-after-replacement)
 
+R4 cleanup and R5 recovery have fixture evidence for retiring an accepted fresh Git writer after replacement. The retirement rejected missing settlement and a different turn. It archived the original turn, removed its exact worktree once and retained the candidate ref. Superseded cleanup also passed in the same trial. [Accepted cleanup evidence](CONTROL-PLANE-ACCEPTANCE.md#accepted-writer-cleanup-after-replacement)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.
