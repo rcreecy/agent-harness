@@ -14,7 +14,7 @@ Use the same inputs for readback after a lost reply. Check `coordinator_native_a
 
 When the inventory shows `start_receipt_unconfirmed`, call `coordinator_recover_fresh_execution` with that reservation ID. It checks the original native first input and records a matching receipt. If history cannot confirm it, retain the assignment and surface the unresolved launch. A replacement coordinator can use the same operation under the original workspace and runtime delegation.
 
-After replacement, use the original worktree and handoff version to capture the evidence. The replacement grant must authorize capture under the same pool, base and runtime. If capture is interrupted after ref publication, retry the same request. Only preservation with exact terminal turn readback releases the writer's execution slot for a fresh reviewer.
+For an exact fresh Git handoff, read `managed_assignments.capture` in coordinator context. Use its expected version and the recorded worktree and task IDs for `NOT_RESERVED` or `PENDING`. Reconcile an `UNCONFIRMED` assignment before starting capture. A `PRESERVED` revision can be checked by replay or used to prepare a capture-bound review. After replacement, the grant must authorize new capture under the original pool, base and runtime. Only preservation with exact terminal turn readback releases the writer's execution slot for a fresh reviewer.
 
 After acceptance, use the original reservation ID with `coordinator_retire_completed_managed_writer`. A replacement grant can retire the accepted fresh writer under the same pool, base and runtime. Request `cleanup_workspace: true` only with a workspace cleanup grant. Check the archive and workspace results separately. Cleanup preserves the candidate ref.
 

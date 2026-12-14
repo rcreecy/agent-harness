@@ -48,6 +48,8 @@ The attended signed-in retry reproduced the exact file and pending handoff reque
 
 The distinct-title six-minute trial reproduced the productive file and native handoff wait. The exact turn remained nonterminal at its deadline. Approval and Git capture remain open. The expired window cannot resume this lab. [Signed-in trial evidence](CONTROL-PLANE-ACCEPTANCE.md#productive-fresh-writer-at-the-handoff-gate)
 
+The replacement coordinator can now read the exact fresh Git handoff version and capture disposition alongside the retained assignment. The installed fixture reported an unreserved handoff, withheld a revision on route mismatch, recovered the pending revision after an injected interruption, and returned the preserved revision after replay. This is partial DR-02 and DR-04 evidence. Productive approval and connected Desktop operation remain open. [Capture readback evidence](CONTROL-PLANE-ACCEPTANCE.md#capture-disposition-in-replacement-context)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

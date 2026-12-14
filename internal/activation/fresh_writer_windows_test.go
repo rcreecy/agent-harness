@@ -249,6 +249,9 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		t.Fatalf("could not preserve observed fresh output: %+v, %v", capture, err)
 	}
 	t.Logf("preserved exact fresh handoff %s at %s. Independent acceptance remains a separate gate.", capture.AssignmentID, capture.Revision)
+	if mode == "replacement-handoff" {
+		checkFreshCaptureReadback(t, ctx, control, captureArgs, "PRESERVED", capture.Revision)
+	}
 	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", args, &replay); err != nil || replay.SettledTurn != terminalTurn {
 		t.Fatalf("capture did not settle the exact fresh execution: %+v, %v", replay, err)
 	}
@@ -1253,10 +1256,12 @@ func checkPriorFreshCaptureRecovery(t *testing.T, ctx context.Context, db *store
 	defer fixture.Close()
 	const captureTool = "coordinator_workspace_capture_artifact"
 	var failed store.WorkspaceArtifactCapture
+	checkFreshCaptureReadback(t, ctx, control, captureArgs, "NOT_RESERVED", "")
 	if _, err := fixture.Exec(`UPDATE workspace_writer_runtime_routes SET profile_path=? WHERE reservation_id=?`,
 		grant.WritableCodexProfile+"-fixture-mismatch", reservation); err != nil {
 		t.Fatal(err)
 	}
+	checkFreshCaptureReadback(t, ctx, control, captureArgs, "UNCONFIRMED", "")
 	if err := callProductiveCoordinator(ctx, control, captureTool, captureArgs, &failed); err == nil {
 		t.Fatal("replacement capture accepted a changed original writer route")
 	}
@@ -1278,6 +1283,7 @@ func checkPriorFreshCaptureRecovery(t *testing.T, ctx context.Context, db *store
 	if err != nil || !found || pending.State != "PENDING" {
 		t.Fatalf("replacement capture lost the durable intent: %+v, %v", pending, err)
 	}
+	checkFreshCaptureReadback(t, ctx, control, captureArgs, "PENDING", pending.Revision)
 	ref, err := exec.CommandContext(ctx, grant.ArtifactGitExecutable, "-C", workspace.Repository, "rev-parse", "--verify", pending.Ref).Output()
 	if err != nil || strings.TrimSpace(string(ref)) != pending.Revision {
 		t.Fatalf("interrupted capture lost the preserved ref: %q, %v", ref, err)
@@ -1289,4 +1295,23 @@ func checkPriorFreshCaptureRecovery(t *testing.T, ctx context.Context, db *store
 		t.Fatal(err)
 	}
 	t.Logf("replacement reserved the exact writer candidate %s and retained its slot after published-ref finalization was interrupted", pending.Revision)
+}
+
+func checkFreshCaptureReadback(t *testing.T, ctx context.Context, control *productiveTaskObserver, captureArgs map[string]any, state, revision string) {
+	t.Helper()
+	var view struct {
+		Assignments []store.ManagedAssignmentReadback `json:"managed_assignments"`
+		Truncated   bool                              `json:"managed_assignments_truncated"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &view); err != nil ||
+		view.Truncated || len(view.Assignments) != 1 {
+		t.Fatalf("capture readback lost the owned assignment: %+v, %v", view, err)
+	}
+	item := view.Assignments[0]
+	if item.TaskID != captureArgs["task_id"] || item.WorkspaceID != captureArgs["workspace_id"] ||
+		item.Capture == nil || item.Capture.ExpectedVersion != captureArgs["expected_version"] ||
+		item.Capture.State != state || item.Capture.Revision != revision {
+		t.Fatalf("capture readback did not retain the exact handoff and %s disposition: %+v, capture=%+v", state, item, item.Capture)
+	}
+	t.Logf("coordinator context reported capture %s for handoff version %d, revision %q", state, item.Capture.ExpectedVersion, revision)
 }
