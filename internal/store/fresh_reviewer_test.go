@@ -16,6 +16,7 @@ func TestFreshSnapshotReviewerPinAndCapacity(t *testing.T) {
 	f.grant.MaxConcurrency = 1
 	grant := issueNativeWorkerFixture(t, f.db, f.grant)
 	input := AgentDefinitionInput{Role: core.RoleReviewer, Description: "Review the candidate", Instructions: "Review the exact pinned revision."}
+	input.Runtime = core.ProfileRuntime{Provider: "openai", Model: "fixture-model", ReasoningEffort: "low"}
 	profile, err := f.db.CoordinatorPublishAgentDefinition(grant, "reviewer", 0, input)
 	if err != nil {
 		t.Fatal(err)
@@ -34,6 +35,7 @@ func TestFreshSnapshotReviewerPinAndCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	input.Instructions = "Use new review instructions."
+	input.Runtime.ReasoningEffort = "high"
 	updated, err := f.db.CoordinatorPublishAgentDefinition(grant, profile.Name, profile.Version, input)
 	if err != nil {
 		t.Fatal(err)
@@ -103,12 +105,29 @@ func TestFreshSnapshotReviewerPinAndCapacity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("verified archive did not release unattached capacity: %v", err)
 	}
-	observed, err := f.db.FinishNativeWorker(grant, reservation.ID, NativeWorkerObserved, workerFixtureUUID)
+	required, err := f.db.FreshExecutionRuntime(grant, reservation.ID)
+	if err != nil || required != profile.Runtime {
+		t.Fatalf("fresh reservation lost its runtime pin: %+v, %v", required, err)
+	}
+	observed, err := f.db.FinishFreshNativeWorker(grant, reservation.ID, NativeWorkerObserved, workerFixtureUUID, &required)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(grant, task.ID, observed.NativeSessionID, task.Version, "legacy"); err == nil {
 		t.Fatal("legacy dispatch claimed a fresh-only reviewer")
+	}
+	var recordedRuntime string
+	if err := f.db.db.QueryRow(`SELECT observed_runtime FROM fresh_writer_contexts WHERE reservation_id=?`, reservation.ID).Scan(&recordedRuntime); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.db.Exec(`UPDATE fresh_writer_contexts SET observed_runtime=NULL WHERE reservation_id=?`, reservation.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, err := f.db.ClaimFreshExecution(grant, observed, task.ID, task.Version); err == nil {
+		t.Fatal("fresh claim bypassed the missing runtime observation")
+	}
+	if _, err := f.db.db.Exec(`UPDATE fresh_writer_contexts SET observed_runtime=? WHERE reservation_id=?`, recordedRuntime, reservation.ID); err != nil {
+		t.Fatal(err)
 	}
 	assignment, outbox, _, err := f.db.ClaimFreshExecution(grant, observed, task.ID, task.Version)
 	if err != nil {
@@ -178,5 +197,84 @@ func TestFreshSnapshotReviewerPinAndCapacity(t *testing.T) {
 	if err != nil || !ok || pinned.AgentDefinition == nil || *pinned.AgentDefinition != profile || pinned.SnapshotRevision != snapshot.BaseRevision ||
 		delivery["receipt_kind"] != "native_turn" || delivery["native_turn_id"] != fixtureInterruptTurn || delivery["queued_message_id"] != fixtureInterruptTurn {
 		t.Fatalf("review context did not preserve the original profile and revision: %+v, %v", delivery, err)
+	}
+}
+
+func TestRuntimeProfilePinsDoNotMaskLegacyReviewWork(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	const reviewer = "12345678-abcd-7abc-8abc-123456789abc"
+	executable := f.grant.CodexExecutable
+	planning, err := f.db.IssueCoordinatorGrant(f.grant.ProjectID, f.grant.MissionID, f.grant.SessionID, f.grant.Version, f.grant.MaxConcurrency)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.grant = planning
+	input := AgentDefinitionInput{Role: core.RoleReviewer, Description: "Exact runtime review", Instructions: "Review the pinned revision."}
+	input.Runtime.Model = "fixture\nmodel"
+	if _, err := f.db.CoordinatorPublishAgentDefinition(f.grant, "reviewer", 0, input); err == nil {
+		t.Fatal("accepted a runtime selector containing a newline")
+	}
+	input.Runtime.Model = "fixture-model"
+	profile, err := f.db.CoordinatorPublishAgentDefinition(f.grant, "reviewer", 0, input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.CoordinatorAdmitTaskWithProfile(f.grant, "unsupported", "Review the output", "TEST", core.RoleReviewer,
+		nil, "", &profile.AgentDefinitionRef); err == nil {
+		t.Fatal("admitted a constrained profile on a gate without a fresh execution route")
+	}
+	direct, err := f.db.CoordinatorAdmitTaskWithProfile(f.grant, "direct", "Review the output", IndependentReviewGate, core.RoleReviewer,
+		nil, "", &profile.AgentDefinitionRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	stages := []TeamStage{{
+		ID: "review", Objective: "Review the output", Role: core.RoleReviewer, Gate: IndependentReviewGate, AgentDefinition: &profile.AgentDefinitionRef,
+	}}
+	stages[0].MaxReviewRepairs = 1
+	if _, err := f.db.CoordinatorPublishTeamDefinition(f.grant, "repairs", 0, stages); err == nil {
+		t.Fatal("published a constrained reviewer that cannot enter the snapshot repair route")
+	}
+	stages[0].MaxReviewRepairs = 0
+	definition, err := f.db.CoordinatorPublishTeamDefinition(f.grant, "reviews", 0, stages)
+	if err != nil {
+		t.Fatal(err)
+	}
+	team, err := f.db.CoordinatorInstantiateTeam(f.grant, "team-review", TeamInstanceInput{
+		Name: "review", DefinitionName: definition.Name, DefinitionVersion: definition.Version, Objective: "Review the output",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.grant.CodexExecutable = executable
+	f.grant = issueNativeWorkerFixture(t, f.db, f.grant)
+	f.provision(t, "reviewer", reviewer, core.RoleReviewer)
+	peer := f.admitReview(t, "legacy-peer")
+	for _, task := range []string{direct.ID, team.Stages[0].TaskID} {
+		var nativeRequired bool
+		if err := f.db.db.QueryRow(`SELECT native_required FROM tasks WHERE id=?`, task).Scan(&nativeRequired); err != nil || !nativeRequired {
+			t.Fatalf("planning-only admission did not preserve the task's future native route: %t, %v", nativeRequired, err)
+		}
+		if _, err := f.db.CoordinatorSetTaskPriority(f.grant, task, 1, 5); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(f.grant, task, reviewer, 2, "legacy-"+task); err == nil ||
+			!strings.Contains(err.Error(), "task profile requires a fresh execution") {
+			t.Fatalf("legacy claim did not reject constrained task %s: %v", task, err)
+		}
+	}
+	tx, err := f.db.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	candidates, session, err := probeMissionRoutes(tx, f.grant, func(pool []string) (string, string, error) {
+		if len(pool) == 1 && pool[0] == reviewer {
+			return reviewer, "", nil
+		}
+		return "", "no worker", nil
+	}, map[string]any{})
+	if err != nil || session != reviewer || len(candidates) != 1 || candidates[0].ID != peer.ID {
+		t.Fatalf("constrained tasks masked an eligible legacy peer: %+v, %q, %v", candidates, session, err)
 	}
 }

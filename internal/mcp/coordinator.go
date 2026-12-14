@@ -296,11 +296,14 @@ func (s *Server) coordinatorTools() []interface{} {
 	instantiateTeamSchema["properties"].(map[string]interface{})["prerequisites"] = map[string]interface{}{
 		"type": "array", "items": map[string]string{"type": "string"}, "maxItems": 16,
 	}
+	agentPublishSchema := objectSchemaRequired(map[string]string{"name": "string", "expected_version": "integer",
+		"description": "string", "instructions": "string", "role": "string"}, "name", "expected_version", "description", "instructions", "role")
+	agentPublishSchema["properties"].(map[string]interface{})["runtime"] =
+		objectSchemaRequired(map[string]string{"provider": "string", "model": "string", "reasoning_effort": "string"})
 	available = append(available,
 		map[string]interface{}{
-			"name": "coordinator_agent_publish", "description": "Publish immutable behavior guidance for an implementation or reviewer stage. Expected version zero creates a definition. Description is limited to 240 UTF-8 bytes and instructions to 1600. Grants no permissions or native runtime settings.",
-			"inputSchema": objectSchemaRequired(map[string]string{"name": "string", "expected_version": "integer",
-				"description": "string", "instructions": "string", "role": "string"}, "name", "expected_version", "description", "instructions", "role"),
+			"name": "coordinator_agent_publish", "description": "Publish immutable guidance and optional requirements for the delegated Codex provider, model and reasoning effort. Expected version zero creates a definition. The requirements are checked before fresh dispatch and do not change native configuration or authority.",
+			"inputSchema": agentPublishSchema,
 		},
 		map[string]interface{}{
 			"name": "coordinator_team_publish_reference", "description": "Publish a project-local reference workflow. Use reference_version 1 for software-development and supply the approved artifact path and SHA-256. Technical-writing version 2 includes shared-file input guidance. Optionally pin agent versions by stage.",

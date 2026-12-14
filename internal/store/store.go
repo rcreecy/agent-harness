@@ -1042,6 +1042,8 @@ CREATE TABLE IF NOT EXISTS mission_dispatch_links (
 		{"evidence", "source", "TEXT NOT NULL DEFAULT 'LEGACY' CHECK(source IN ('LEGACY','WORKER','LOCAL'))"},
 		{"fresh_writer_contexts", "started_turn_id", "TEXT"},
 		{"fresh_writer_contexts", "start_directive_digest", "TEXT"},
+		{"fresh_writer_contexts", "observed_runtime", "TEXT"},
+		{"agent_definitions", "runtime_requirements", "TEXT NOT NULL DEFAULT '{}'"},
 	} {
 		var count int
 		if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, column.table, column.name).Scan(&count); err != nil {
@@ -1784,6 +1786,7 @@ func readyDispatchTasks(db interface {
 		  AND (t.native_required=0 OR ?6>0)
 		  AND ` + noQuarantinedNativeDirective + `
 		  AND ` + noDispatchHold + `
+		  AND ` + noRequiredFreshRuntime + `
 		  AND (?7=0 OR ` + teamAllowsNativeDispatch + `)
 		  AND (?4='' OR EXISTS (
 		    SELECT 1 FROM sessions s WHERE s.project_id=m.project_id AND s.status='ENROLLED' AND s.role=t.required_role
@@ -1854,6 +1857,7 @@ func (s *Store) ReadyTasksForSession(projectID, sessionID string, limit int) ([]
 		return nil, errors.New("invalid project or limit")
 	}
 	query := `SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND m.status IN ('ACTIVE','BLOCKED') AND t.state='READY' AND t.native_required=0 AND ` + noWritableWorkerFence + ` AND ` + noQuarantinedNativeDirective + ` AND ` + noDispatchHold + `
+		AND ` + noRequiredFreshRuntime + `
 		AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=? AND s.project_id=m.project_id AND ` + noSocketNativeWorker + ` AND ` + noWorkerDispatchHold + `)`
 	args := []any{projectID, sessionID}
 	if role != core.RoleCoordinator {
@@ -2768,6 +2772,9 @@ func claimTask(tx *sql.Tx, taskID, sessionID string, expectedVersion int, reques
 		return core.Assignment{}, err
 	}
 	if err := requireCooperativeClaimSession(tx, taskProject, sessionID); err != nil {
+		return core.Assignment{}, err
+	}
+	if err := requireLegacyRuntimeProfile(tx, taskID); err != nil {
 		return core.Assignment{}, err
 	}
 	if nativeRequired {

@@ -115,23 +115,74 @@ func freshExecutionDigest(body []byte) string {
 	return fmt.Sprintf("sha256:%x", sha256.Sum256(body))
 }
 
+// FreshExecutionRuntime returns the requirements from the immutable launch
+// snapshot. Publishing a newer profile cannot change this reservation.
+func (s *Store) FreshExecutionRuntime(grant CoordinatorGrant, reservationID string) (core.ProfileRuntime, error) {
+	var body, digest string
+	if err := s.db.QueryRow(`SELECT f.manifest,f.digest FROM fresh_writer_contexts f
+		JOIN native_worker_provisions p ON p.id=f.reservation_id
+		WHERE p.id=? AND p.project_id=? AND p.mission_id=? AND p.grant_version=? AND p.coordinator_session_id=?`,
+		reservationID, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID).Scan(&body, &digest); err != nil {
+		return core.ProfileRuntime{}, err
+	}
+	manifest, err := decodeFreshExecutionManifest(body, digest)
+	if err != nil {
+		return core.ProfileRuntime{}, err
+	}
+	return manifest.Context.AgentDefinition.Runtime, nil
+}
+
 func requireFreshExecutionClaim(tx *sql.Tx, project, session, task string, version, generation int, reservation string) error {
-	var bound string
+	var bound, body, digest string
+	var observed sql.NullString
 	var matches bool
 	err := tx.QueryRow(`SELECT f.reservation_id, COALESCE(w.task_id,r.task_id)=? AND COALESCE(w.requested_version,r.requested_version)=?
-		AND f.generation=? AND f.outbox_id IS NULL
+		AND f.generation=? AND f.outbox_id IS NULL,f.manifest,f.digest,f.observed_runtime
 		FROM fresh_writer_contexts f JOIN native_worker_provisions p ON p.id=f.reservation_id
 		LEFT JOIN workspace_native_writers w ON w.reservation_id=p.id
 		LEFT JOIN workspace_native_reviewers r ON r.reservation_id=p.id
 		WHERE p.project_id=? AND p.native_session_id=?`,
-		task, version, generation, project, session).Scan(&bound, &matches)
+		task, version, generation, project, session).Scan(&bound, &matches, &body, &digest, &observed)
 	if errors.Is(err, sql.ErrNoRows) && reservation == "" {
-		return nil
+		return requireLegacyRuntimeProfile(tx, task)
 	}
 	if err != nil || reservation == "" || reservation != bound || !matches {
 		return errors.New("fresh worker requires its original reserved execution")
 	}
+	manifest, err := decodeFreshExecutionManifest(body, digest)
+	if err != nil || manifest.TaskID != task || manifest.TaskVersion != version || manifest.Generation != generation {
+		return errors.New("fresh execution context does not match the claimed task version and generation")
+	}
+	if expected := manifest.Context.AgentDefinition.Runtime; expected != (core.ProfileRuntime{}) {
+		runtime, err := decodeObservedRuntime(observed)
+		if err != nil || runtime == nil || !expected.Matches(*runtime) {
+			return errors.New("fresh worker has no observed runtime satisfying the pinned profile")
+		}
+	}
 	return nil
+}
+
+func requireLegacyRuntimeProfile(tx *sql.Tx, taskID string) error {
+	profile, err := readTaskAgentDefinition(tx, taskID)
+	if err != nil {
+		return err
+	}
+	if profile != nil && profile.Runtime != (core.ProfileRuntime{}) {
+		return errors.New("task profile requires a fresh execution with runtime readback")
+	}
+	return nil
+}
+
+func decodeObservedRuntime(raw sql.NullString) (*core.ProfileRuntime, error) {
+	if !raw.Valid {
+		return nil, nil
+	}
+	var runtime core.ProfileRuntime
+	if len(raw.String) > 512 || json.Unmarshal([]byte(raw.String), &runtime) != nil ||
+		!runtime.Valid() || runtime == (core.ProfileRuntime{}) {
+		return nil, errors.New("stored native runtime observation is invalid")
+	}
+	return &runtime, nil
 }
 
 func (s *Store) ClaimFreshExecution(grant CoordinatorGrant, reservation NativeWorkerReservation, task string, version int) (core.Assignment, string, string, error) {
@@ -141,18 +192,26 @@ func (s *Store) ClaimFreshExecution(grant CoordinatorGrant, reservation NativeWo
 func (s *Store) FreshExecutionReadback(grant CoordinatorGrant, reservation NativeWorkerReservation) (map[string]any, error) {
 	var digest string
 	var outbox, assignment sql.NullString
-	var startedTurn, settledTurn sql.NullString
+	var startedTurn, settledTurn, observedRuntime sql.NullString
 	var generation int
-	err := s.db.QueryRow(`SELECT f.digest,f.outbox_id,COALESCE(w.assignment_id,r.assignment_id),f.generation,f.started_turn_id,f.settled_turn_id FROM fresh_writer_contexts f
+	err := s.db.QueryRow(`SELECT f.digest,f.outbox_id,COALESCE(w.assignment_id,r.assignment_id),f.generation,f.started_turn_id,
+		f.settled_turn_id,f.observed_runtime FROM fresh_writer_contexts f
 		JOIN native_worker_provisions p ON p.id=f.reservation_id
 		LEFT JOIN workspace_native_writers w ON w.reservation_id=p.id
 		LEFT JOIN workspace_native_reviewers r ON r.reservation_id=p.id
 		WHERE p.id=? AND p.project_id=? AND p.mission_id=?`, reservation.ID, grant.ProjectID, grant.MissionID).
-		Scan(&digest, &outbox, &assignment, &generation, &startedTurn, &settledTurn)
+		Scan(&digest, &outbox, &assignment, &generation, &startedTurn, &settledTurn, &observedRuntime)
 	if err != nil {
 		return nil, err
 	}
 	result := map[string]any{"reservation": reservation, "context_digest": digest, "generation": generation}
+	runtime, err := decodeObservedRuntime(observedRuntime)
+	if err != nil {
+		return nil, err
+	}
+	if runtime != nil {
+		result["observed_runtime"] = runtime
+	}
 	if !outbox.Valid {
 		if reservation.State != NativeWorkerFailedDefinite {
 			result["next"] = "Reconcile the original native allocation before any replacement"
@@ -233,11 +292,20 @@ func readWorkerDirectiveContext(tx *sql.Tx, a core.Assignment, outbox string) (D
 	if err != nil {
 		return DirectiveTaskContext{}, err
 	}
-	var manifest freshExecutionManifest
-	if generation != a.Generation || len(body) > 32*1024 || freshExecutionDigest([]byte(body)) != digest ||
-		json.Unmarshal([]byte(body), &manifest) != nil || manifest.Context.Execution == nil || manifest.Context.Execution.Version != 1 ||
+	manifest, err := decodeFreshExecutionManifest(body, digest)
+	if err != nil || generation != a.Generation ||
 		manifest.TaskID != a.TaskID || manifest.Generation != a.Generation {
 		return DirectiveTaskContext{}, errors.New("fresh execution context failed integrity or scope validation")
 	}
 	return manifest.Context, nil
+}
+
+func decodeFreshExecutionManifest(body, digest string) (freshExecutionManifest, error) {
+	var manifest freshExecutionManifest
+	if len(body) > 32*1024 || freshExecutionDigest([]byte(body)) != digest ||
+		json.Unmarshal([]byte(body), &manifest) != nil || manifest.Context.Execution == nil || manifest.Context.Execution.Version != 1 ||
+		manifest.Context.AgentDefinition == nil || !manifest.Context.AgentDefinition.Runtime.Valid() {
+		return manifest, errors.New("fresh execution context failed integrity or profile validation")
+	}
+	return manifest, nil
 }

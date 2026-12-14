@@ -455,6 +455,21 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 // current grant that reserved it. An observed new worker is enrolled in this
 // transaction. Uncertainty never enrolls a session or permits a retry.
 func (s *Store) FinishNativeWorker(grant CoordinatorGrant, reservationID, state, nativeSessionID string) (NativeWorkerReservation, error) {
+	return s.finishNativeWorker(grant, reservationID, state, nativeSessionID, nil)
+}
+
+func (s *Store) FinishFreshNativeWorker(grant CoordinatorGrant, reservationID, state, nativeSessionID string,
+	runtime *core.ProfileRuntime,
+) (NativeWorkerReservation, error) {
+	if runtime != nil && (!runtime.Valid() || *runtime == (core.ProfileRuntime{}) || nativeSessionID == "") {
+		return NativeWorkerReservation{}, errors.New("fresh native runtime observation requires an exact allocated thread and valid readback")
+	}
+	return s.finishNativeWorker(grant, reservationID, state, nativeSessionID, runtime)
+}
+
+func (s *Store) finishNativeWorker(grant CoordinatorGrant, reservationID, state, nativeSessionID string,
+	runtime *core.ProfileRuntime,
+) (NativeWorkerReservation, error) {
 	if err := validateCoordinatorIdentifier("reservation", reservationID); err != nil {
 		return NativeWorkerReservation{}, err
 	}
@@ -524,6 +539,15 @@ func (s *Store) FinishNativeWorker(grant CoordinatorGrant, reservationID, state,
 	}
 	if rows, err := result.RowsAffected(); err != nil || rows != 1 {
 		return NativeWorkerReservation{}, errors.New("native provisioning reservation changed before finish")
+	}
+	if runtime != nil {
+		updated, err := tx.Exec(`UPDATE fresh_writer_contexts SET observed_runtime=? WHERE reservation_id=?`, Marshal(runtime), reservation.ID)
+		if err != nil {
+			return NativeWorkerReservation{}, err
+		}
+		if rows, err := updated.RowsAffected(); err != nil || rows != 1 {
+			return NativeWorkerReservation{}, errors.New("native runtime observation has no fresh execution context")
+		}
 	}
 	if err := recordNativeWorkerEvent(tx, reservation, "NATIVE_WORKER_PROVISION_"+state); err != nil {
 		return NativeWorkerReservation{}, err

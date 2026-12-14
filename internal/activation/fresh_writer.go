@@ -106,7 +106,11 @@ func launchFreshExecutionLocked(db *store.Store, m Manifest, grant store.Coordin
 	if !reservation.Fresh {
 		return db.FreshExecutionReadback(grant, reservation)
 	}
-	observation, provisionErr := prepare(context.Background(), grant.NativeSocket, workspace.Directory, profile)
+	required, err := db.FreshExecutionRuntime(grant, reservation.ID)
+	if err != nil {
+		return nil, err
+	}
+	observation, provisionErr := prepare(context.Background(), grant.NativeSocket, workspace.Directory, profile, required)
 	state := store.NativeWorkerUnknown
 	switch {
 	case !observation.Attempted:
@@ -114,7 +118,7 @@ func launchFreshExecutionLocked(db *store.Store, m Manifest, grant store.Coordin
 	case observation.State == nativecontrol.Observed:
 		state = store.NativeWorkerObserved
 	}
-	reservation, err = db.FinishNativeWorker(grant, reservation.ID, state, observation.ThreadID)
+	reservation, err = db.FinishFreshNativeWorker(grant, reservation.ID, state, observation.ThreadID, observation.Runtime)
 	if err != nil {
 		return nil, err
 	}

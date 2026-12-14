@@ -647,6 +647,10 @@ func (s *Store) CoordinatorAdmitTaskWithProfile(grant CoordinatorGrant, requestI
 		if definition.Role != role {
 			return core.Task{}, errors.New("agent definition is incompatible with the task role")
 		}
+		if err := definition.validateExecutionGate(requiredGate); err != nil {
+			return core.Task{}, err
+		}
+		task.NativeRequired = definition.Runtime != (core.ProfileRuntime{})
 	}
 	if workstreamID != "" {
 		var bound bool
@@ -679,7 +683,7 @@ func (s *Store) CoordinatorAdmitTaskWithProfile(grant CoordinatorGrant, requestI
 }
 
 func admitCoordinatorTask(tx *sql.Tx, mission core.Mission, grant CoordinatorGrant, task *core.Task, workstreamID string) error {
-	if err := admitTask(tx, mission, task, requiresDelegatedNativeTask(grant, task.RequiredRole)); err != nil {
+	if err := admitTask(tx, mission, task, task.NativeRequired || requiresDelegatedNativeTask(grant, task.RequiredRole)); err != nil {
 		return err
 	}
 	if workstreamID != "" {

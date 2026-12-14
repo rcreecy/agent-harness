@@ -173,7 +173,7 @@ func (s *Store) CoordinatorPublishTeamDefinition(grant CoordinatorGrant, name st
 		return TeamDefinition{}, err
 	}
 	for _, stage := range stages {
-		if err := validateStageAgent(tx, mission.ProjectID, stage); err != nil {
+		if _, err := stageAgentRequiresFreshRuntime(tx, mission.ProjectID, stage); err != nil {
 			return TeamDefinition{}, fmt.Errorf("workflow stage %s: %w", stage.ID, err)
 		}
 	}
@@ -325,9 +325,6 @@ func (s *Store) CoordinatorInstantiateTeam(grant CoordinatorGrant, requestID str
 		return TeamInstance{}, err
 	}
 	for _, stage := range ordered {
-		if err := validateStageAgent(tx, mission.ProjectID, stage); err != nil {
-			return TeamInstance{}, fmt.Errorf("workflow stage %s: %w", stage.ID, err)
-		}
 		if stage.MaxReviewRepairs > 0 && !requiresDelegatedNativeTask(grant, stage.Role) {
 			return TeamInstance{}, fmt.Errorf("workflow stage %s requires delegated native reviewer dispatch for review repair", stage.ID)
 		}
@@ -354,6 +351,10 @@ func (s *Store) CoordinatorInstantiateTeam(grant CoordinatorGrant, requestID str
 	}
 	tasks := make(map[string]string, len(ordered))
 	for _, stage := range ordered {
+		requiresFresh, err := stageAgentRequiresFreshRuntime(tx, mission.ProjectID, stage)
+		if err != nil {
+			return TeamInstance{}, fmt.Errorf("workflow stage %s: %w", stage.ID, err)
+		}
 		deps := input.Prerequisites
 		if len(stage.Prerequisites) > 0 {
 			deps = make([]string, 0, len(stage.Prerequisites))
@@ -362,7 +363,7 @@ func (s *Store) CoordinatorInstantiateTeam(grant CoordinatorGrant, requestID str
 			}
 		}
 		task := core.Task{ID: core.NewID(), MissionID: mission.MissionID, Objective: input.Objective + ". " + stage.Objective,
-			Version: 1, RequiredGate: stage.Gate, RequiredRole: stage.Role, Dependencies: deps}
+			Version: 1, RequiredGate: stage.Gate, RequiredRole: stage.Role, Dependencies: deps, NativeRequired: requiresFresh}
 		if err := admitCoordinatorTask(tx, mission, grant, &task, input.WorkstreamID); err != nil {
 			return TeamInstance{}, fmt.Errorf("admit workflow stage %s: %w", stage.ID, err)
 		}

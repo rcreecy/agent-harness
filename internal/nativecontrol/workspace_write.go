@@ -6,6 +6,8 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+
+	"agent-harness/internal/core"
 )
 
 type threadSandbox struct {
@@ -29,27 +31,36 @@ func (sandbox threadSandbox) matchesWorkspaceWrite(workspace string) bool {
 	return true
 }
 
-// A ready backend does not distinguish MXC from the legacy implementations.
-// Read only the effective backend selector and keep raw configuration private.
 func checkMXCWorkspace(client *rpcClient, workspace string) string {
+	_, reason := inspectMXCWorkspace(client, workspace)
+	return reason
+}
+
+// A ready backend does not distinguish MXC from legacy implementations.
+// Decode only the backend and native runtime selectors.
+func inspectMXCWorkspace(client *rpcClient, workspace string) (core.ProfileRuntime, string) {
+	var selectors core.ProfileRuntime
 	var config struct {
 		Config struct {
-			Windows struct {
+			Model           string `json:"model"`
+			Provider        string `json:"model_provider"`
+			ReasoningEffort string `json:"model_reasoning_effort"`
+			Windows         struct {
 				Sandbox string `json:"sandbox"`
 			} `json:"windows"`
 		} `json:"config"`
 	}
 	if err := client.call("config/read", map[string]any{"cwd": workspace, "includeLayers": false}, &config); err != nil ||
 		config.Config.Windows.Sandbox != "mxc" {
-		return "workspace_write_mxc_unconfirmed"
+		return selectors, "workspace_write_mxc_unconfirmed"
 	}
 	var readiness struct {
 		Status string `json:"status"`
 	}
 	if err := client.call("windowsSandbox/readiness", struct{}{}, &readiness); err != nil || readiness.Status != "ready" {
-		return "workspace_write_sandbox_unconfirmed"
+		return selectors, "workspace_write_sandbox_unconfirmed"
 	}
-	return ""
+	return core.ProfileRuntime{Provider: config.Config.Provider, Model: config.Config.Model, ReasoningEffort: config.Config.ReasoningEffort}, ""
 }
 
 func validateWritablePaths(socket, workspace, profile string) error {

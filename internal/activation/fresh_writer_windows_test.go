@@ -146,48 +146,62 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 	db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver, revision string,
 ) {
 	t.Helper()
+	capacity := 1
+	if os.Getenv(freshWriterProbe) == "review" {
+		capacity = 2
+	}
 	var limit map[string]int
 	if err := callProductiveCoordinator(ctx, control, "coordinator_set_concurrency",
-		map[string]int{"expected_version": 1, "limit": 1}, &limit); err != nil || limit["limit"] != 1 {
-		t.Fatalf("could not establish a single execution slot: %v, %v", limit, err)
+		map[string]int{"expected_version": 1, "limit": capacity}, &limit); err != nil || limit["limit"] != capacity {
+		t.Fatalf("could not establish %d execution slots: %v, %v", capacity, limit, err)
 	}
-	profile, err := db.CoordinatorPublishAgentDefinition(grant, "fresh-reviewer", 0, store.AgentDefinitionInput{
-		Role: core.RoleReviewer, Description: "Reviewer of the preserved candidate", Instructions: "Review only the exact snapshot. Report evidence as an independent review.",
-	})
-	if err != nil {
-		t.Fatal(err)
+	required := core.ProfileRuntime{Provider: "openai", ReasoningEffort: "low"}
+	var profile store.AgentDefinition
+	if err := callProductiveCoordinator(ctx, control, "coordinator_agent_publish", map[string]any{
+		"name": "fresh-reviewer", "expected_version": 0, "role": core.RoleReviewer,
+		"description": "Reviewer of the preserved candidate", "instructions": "Review only the exact snapshot. Report evidence as an independent review.",
+		"runtime": required,
+	}, &profile); err != nil || profile.Runtime != required {
+		t.Fatalf("could not publish the reviewer with its runtime requirements: %+v, %v", profile, err)
 	}
-	var task struct {
+	type reviewTask struct {
 		ID      string `json:"task_id"`
 		Version int    `json:"admitted_version"`
 	}
-	if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]any{
-		"request_id": "fresh-snapshot-review", "objective": "Review the exact disposable Git revision snapshot",
-		"required_gate": store.IndependentReviewGate, "role": core.RoleReviewer, "agent_definition": profile.AgentDefinitionRef,
-	}, &task); err != nil || task.ID == "" {
-		t.Fatalf("could not admit the pinned ad hoc review: %+v, %v", task, err)
+	prepare := func(request string, pin store.AgentDefinitionRef) (reviewTask, store.Workspace, map[string]any) {
+		t.Helper()
+		var task reviewTask
+		if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]any{
+			"request_id": request, "objective": "Review the exact disposable Git revision snapshot",
+			"required_gate": store.IndependentReviewGate, "role": core.RoleReviewer, "agent_definition": pin,
+		}, &task); err != nil || task.ID == "" {
+			t.Fatalf("could not admit the pinned ad hoc review: %+v, %v", task, err)
+		}
+		var snapshot store.Workspace
+		cmd := exec.CommandContext(ctx, harness, "workspace", "prepare-snapshot", "--project-root", binding.Manifest.ProjectRoot,
+			"--git", git, "--workspace-root", grant.WorkspacePrepareRoot, "--mission", grant.MissionID,
+			"--base", revision, "--request-id", request, "--confirm")
+		if output, err := cmd.CombinedOutput(); err != nil || json.Unmarshal(output, &snapshot) != nil ||
+			snapshot.State != "READY" || snapshot.BaseRevision != revision {
+			t.Fatalf("could not prepare the exact revision snapshot: %s, %v", output, err)
+		}
+		return task, snapshot, map[string]any{"request_id": request, "workspace_id": snapshot.ID, "task_id": task.ID, "expected_version": task.Version}
 	}
-	var snapshot store.Workspace
-	cmd := exec.CommandContext(ctx, harness, "workspace", "prepare-snapshot", "--project-root", binding.Manifest.ProjectRoot,
-		"--git", git, "--workspace-root", grant.WorkspacePrepareRoot, "--mission", grant.MissionID,
-		"--base", revision, "--request-id", "fresh-review-snapshot", "--confirm")
-	if output, err := cmd.CombinedOutput(); err != nil || json.Unmarshal(output, &snapshot) != nil ||
-		snapshot.State != "READY" || snapshot.BaseRevision != revision {
-		t.Fatalf("could not prepare the exact revision snapshot: %s, %v", output, err)
-	}
-	args := map[string]any{"request_id": "fresh-native-review", "workspace_id": snapshot.ID, "task_id": task.ID, "expected_version": task.Version}
+	task, snapshot, args := prepare("fresh-native-review", profile.AgentDefinitionRef)
 	type launchResult struct {
 		Reservation store.NativeWorkerReservation
 		Delivery    map[string]string
 		Generation  int
-		StartedTurn string `json:"started_turn_id"`
+		StartedTurn string                        `json:"started_turn_id"`
+		Runtime     *core.ProfileRuntime          `json:"observed_runtime"`
+		Observation nativecontrol.ProvisionResult `json:"native_observation"`
 		Reason      string
 	}
 	var outcome launchResult
 	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", args, &outcome); err != nil ||
 		outcome.Reservation.State != store.NativeWorkerObserved || outcome.Delivery["queued_message_id"] == "" || outcome.Generation != 1 ||
-		outcome.StartedTurn == "" {
-		t.Fatalf("fresh review could not launch at capacity one: %+v, %v", outcome, err)
+		outcome.StartedTurn == "" || outcome.Runtime == nil || outcome.Runtime.Model == "" || !required.Matches(*outcome.Runtime) {
+		t.Fatalf("fresh review could not launch at capacity %d: %+v, %v", capacity, outcome, err)
 	}
 	reviewer := outcome.Reservation.NativeSessionID
 	observed, err := nativecontrol.InspectWithTurn(ctx, grant.NativeSocket, snapshot.Directory, reviewer)
@@ -204,7 +218,8 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 	var replay launchResult
 	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", args, &replay); err != nil ||
 		replay.Reservation.ID != outcome.Reservation.ID || replay.Reservation.NativeSessionID != reviewer ||
-		replay.Delivery["queued_message_id"] != outcome.Delivery["queued_message_id"] || replay.StartedTurn != outcome.StartedTurn {
+		replay.Delivery["queued_message_id"] != outcome.Delivery["queued_message_id"] || replay.StartedTurn != outcome.StartedTurn ||
+		replay.Runtime == nil || *replay.Runtime != *outcome.Runtime {
 		t.Fatalf("fresh review replay changed the execution: %+v, %v", replay, err)
 	}
 	var inventory NativeAssignmentInventory
@@ -213,11 +228,47 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 		!inventory.Assignments[0].FreshExecution || inventory.Assignments[0].StartedTurnID != outcome.StartedTurn {
 		t.Fatalf("native assignment inventory lost its acknowledged turn: %+v, %v", inventory, err)
 	}
-	t.Logf("capacity one: fresh reviewer %s received turn acknowledgement %s on the exact read-only revision %s",
-		reviewer, outcome.StartedTurn, revision)
+	t.Logf("capacity %d: fresh reviewer %s received turn acknowledgement %s on the exact read-only revision %s",
+		capacity, reviewer, outcome.StartedTurn, revision)
+	t.Logf("fresh reviewer profile %s v%d observed provider %s, model %s, reasoning effort %s; exact launch replay preserved all three",
+		profile.Name, profile.Version, outcome.Runtime.Provider, outcome.Runtime.Model, outcome.Runtime.ReasoningEffort)
 	if os.Getenv(freshWriterProbe) == "recovery" {
 		checkNativeLostFreshReceipt(t, ctx, harness, git, binding, grant, control, outcome.Reservation.ID, outcome.Delivery["outbox_id"], outcome.StartedTurn)
+		return
 	}
+	incompatible := required
+	incompatible.Model = "harness-unavailable-fixture-model"
+	var updated store.AgentDefinition
+	if err := callProductiveCoordinator(ctx, control, "coordinator_agent_publish", map[string]any{
+		"name": profile.Name, "expected_version": profile.Version, "role": core.RoleReviewer,
+		"description": profile.Description, "instructions": profile.Instructions, "runtime": incompatible,
+	}, &updated); err != nil || updated.Version != profile.Version+1 || updated.Runtime != incompatible {
+		t.Fatalf("could not publish the incompatible fixture revision: %+v, %v", updated, err)
+	}
+	_, _, badArgs := prepare("fresh-incompatible-review", updated.AgentDefinitionRef)
+	var declined launchResult
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", badArgs, &declined); err != nil ||
+		declined.Reservation.State != store.NativeWorkerFailedDefinite || declined.Reservation.NativeSessionID != "" ||
+		declined.Observation.Attempted || declined.Observation.Reason != "delegated_runtime_does_not_match_profile_requirements" ||
+		declined.StartedTurn != "" || len(declined.Delivery) != 0 {
+		t.Fatalf("incompatible profile reached native allocation or dispatch: %+v, %v", declined, err)
+	}
+	secondTask, _, secondArgs := prepare("fresh-peer-review", profile.AgentDefinitionRef)
+	var second launchResult
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", secondArgs, &second); err != nil ||
+		second.Reservation.State != store.NativeWorkerObserved || second.Reservation.NativeSessionID == "" ||
+		second.Reservation.NativeSessionID == reviewer || second.StartedTurn == "" || second.StartedTurn == outcome.StartedTurn ||
+		second.Generation != 1 || second.Runtime == nil || *second.Runtime != *outcome.Runtime {
+		t.Fatalf("a second task pinned to the same profile failed to get a distinct execution: %+v, %v", second, err)
+	}
+	secondAssignment := core.Assignment{ID: second.Delivery["assignment_id"], TaskID: secondTask.ID, SessionID: second.Reservation.NativeSessionID, Generation: second.Generation}
+	secondReceipt, err := db.DirectiveStatusForWorker(grant.ProjectID, secondAssignment, second.Delivery["outbox_id"])
+	secondPin, ok := secondReceipt["task_context"].(store.DirectiveTaskContext)
+	if err != nil || !ok || secondPin.AgentDefinition == nil || *secondPin.AgentDefinition != profile {
+		t.Fatalf("the second task lost the original profile pin: %+v, %v", secondReceipt, err)
+	}
+	t.Logf("profile %s v%d launched distinct reviewer %s with turn %s; incompatible v%d failed before allocation",
+		profile.Name, profile.Version, second.Reservation.NativeSessionID, second.StartedTurn, updated.Version)
 }
 
 func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, grant store.CoordinatorGrant,

@@ -14,6 +14,8 @@ Follow-up on December 14 switched fresh submissions from queue/resume to direct 
 
 The recovery follow-up persists the exact first directive digest before native submission. In the disposable 0.177.4 lab a replacement coordinator restored a missing start receipt from the original thread history, and the displaced grant was rejected. Separate gates for ambiguous native allocation, signed-in handoff, and productive Desktop continuation remain open.
 
+R3 is partial. Profile revisions can require exact provider, model and reasoning effort from the approved native configuration. Harness checks those values before allocation and persists the effective thread settings before delivery. Two anonymous fresh tasks pinned to v1 received distinct native threads. Incompatible v2 did not allocate. Independent review identified legacy task starvation, and the regression now covers filtering ordinary and workflow pins before route ranking. Next is a complete profile-driven artifact handoff and replacement execution with a dedicated signed-in lab profile. [Effective runtime evidence](CONTROL-PLANE-ACCEPTANCE.md#effective-runtime-requirements)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

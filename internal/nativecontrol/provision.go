@@ -8,6 +8,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"agent-harness/internal/core"
 )
 
 const provisionGoalObjective = "Agent Harness intake hold. Keep this Goal paused pending an authorized assignment."
@@ -17,19 +19,20 @@ const provisionGoalBudget = 100
 // effect. Attempted means the thread/start request could have been submitted.
 // ThreadID is present only after the runtime confirms the workspace binding.
 type ProvisionResult struct {
-	State     State        `json:"state"`
-	Reason    string       `json:"reason,omitempty"`
-	Attempted bool         `json:"attempted"`
-	ThreadID  string       `json:"thread_id,omitempty"`
-	Thread    *ThreadState `json:"thread,omitempty"`
-	Goal      *GoalState   `json:"goal,omitempty"`
+	State     State                `json:"state"`
+	Reason    string               `json:"reason,omitempty"`
+	Attempted bool                 `json:"attempted"`
+	ThreadID  string               `json:"thread_id,omitempty"`
+	Thread    *ThreadState         `json:"thread,omitempty"`
+	Goal      *GoalState           `json:"goal,omitempty"`
+	Runtime   *core.ProfileRuntime `json:"observed_runtime,omitempty"`
 }
 
 // ProvisionPaused establishes an inert native thread through an explicitly
 // supplied local Codex socket. The caller must authorize and persist the intent
 // before calling. Uncertain results require reconciliation rather than a retry.
 func ProvisionPaused(ctx context.Context, socketPath, workspace string) (ProvisionResult, error) {
-	return provisionThread(ctx, socketPath, workspace, "", false, false)
+	return provisionThread(ctx, socketPath, workspace, "", false, false, core.ProfileRuntime{})
 }
 
 // ProvisionPausedWritable checks the operator-bound private profile and MXC
@@ -39,28 +42,28 @@ func ProvisionPausedWritable(ctx context.Context, socketPath, workspace, profile
 	if err := validateWritablePaths(socketPath, workspace, profile); err != nil {
 		return ProvisionResult{}, err
 	}
-	return provisionThread(ctx, socketPath, workspace, profile, true, false)
+	return provisionThread(ctx, socketPath, workspace, profile, true, false, core.ProfileRuntime{})
 }
 
 // PrepareFreshWriter creates a task-specific thread using the managed writer
 // policy. The caller must own the launch reservation and submit the first turn.
-func PrepareFreshWriter(ctx context.Context, socketPath, workspace, profile string) (ProvisionResult, error) {
+func PrepareFreshWriter(ctx context.Context, socketPath, workspace, profile string, required core.ProfileRuntime) (ProvisionResult, error) {
 	if err := validateWritablePaths(socketPath, workspace, profile); err != nil {
 		return ProvisionResult{}, err
 	}
-	return provisionThread(ctx, socketPath, workspace, profile, true, true)
+	return provisionThread(ctx, socketPath, workspace, profile, true, true, required)
 }
 
 // PrepareFreshSnapshotReviewer observes a goal-free read-only thread on the
 // delegated MXC runtime before any review directive can be submitted.
-func PrepareFreshSnapshotReviewer(ctx context.Context, socketPath, workspace, profile string) (ProvisionResult, error) {
+func PrepareFreshSnapshotReviewer(ctx context.Context, socketPath, workspace, profile string, required core.ProfileRuntime) (ProvisionResult, error) {
 	if err := validateWritablePaths(socketPath, workspace, profile); err != nil {
 		return ProvisionResult{}, err
 	}
-	return provisionThread(ctx, socketPath, workspace, profile, false, true)
+	return provisionThread(ctx, socketPath, workspace, profile, false, true, required)
 }
 
-func provisionThread(ctx context.Context, socketPath, workspace, profile string, writable, fresh bool) (ProvisionResult, error) {
+func provisionThread(ctx context.Context, socketPath, workspace, profile string, writable, fresh bool, required core.ProfileRuntime) (ProvisionResult, error) {
 	if !cleanLocalPath(socketPath) || !cleanLocalPath(workspace) {
 		return ProvisionResult{}, errors.New("paused provisioning requires clean absolute local paths")
 	}
@@ -88,7 +91,7 @@ func provisionThread(ctx context.Context, socketPath, workspace, profile string,
 	defer conn.CloseNow()
 	client := newSocketRPC(ctx, conn)
 	if fresh {
-		return startThreadWithPolicy(ctx, client, workspace, profile, writable, true, nil, nil), nil
+		return startThreadWithPolicy(ctx, client, workspace, profile, writable, true, required, nil, nil), nil
 	}
 	return provisionPausedThread(ctx, client, workspace, profile), nil
 }
@@ -120,11 +123,11 @@ func provisionPausedThread(ctx context.Context, client *rpcClient, workspace, pr
 func provisionPausedThreadWithPolicy(ctx context.Context, client *rpcClient, workspace, profile string, writable bool,
 	recordIdentity, reserveGoal func(string) error,
 ) ProvisionResult {
-	return startThreadWithPolicy(ctx, client, workspace, profile, writable, false, recordIdentity, reserveGoal)
+	return startThreadWithPolicy(ctx, client, workspace, profile, writable, false, core.ProfileRuntime{}, recordIdentity, reserveGoal)
 }
 
 func startThreadWithPolicy(ctx context.Context, client *rpcClient, workspace, profile string, writable, fresh bool,
-	recordIdentity, reserveGoal func(string) error,
+	required core.ProfileRuntime, recordIdentity, reserveGoal func(string) error,
 ) ProvisionResult {
 	home, err := client.initialize()
 	if err != nil {
@@ -134,8 +137,12 @@ func startThreadWithPolicy(ctx context.Context, client *rpcClient, workspace, pr
 		if !cleanLocalPath(home) || !sameLocalPath(filepath.Clean(home), profile) {
 			return ProvisionResult{State: Mismatch, Reason: "workspace_write_profile_mismatch"}
 		}
-		if reason := checkMXCWorkspace(client, workspace); reason != "" {
+		settings, reason := inspectMXCWorkspace(client, workspace)
+		if reason != "" {
 			return ProvisionResult{State: Unknown, Reason: reason}
+		}
+		if fresh && !required.Matches(settings) {
+			return ProvisionResult{State: Mismatch, Reason: "delegated_runtime_does_not_match_profile_requirements"}
 		}
 	}
 	if ctx.Err() != nil {
@@ -143,6 +150,9 @@ func startThreadWithPolicy(ctx context.Context, client *rpcClient, workspace, pr
 	}
 	var started struct {
 		CWD               string               `json:"cwd"`
+		Model             string               `json:"model"`
+		ModelProvider     string               `json:"modelProvider"`
+		ReasoningEffort   string               `json:"reasoningEffort"`
 		ApprovalPolicy    string               `json:"approvalPolicy"`
 		ApprovalsReviewer string               `json:"approvalsReviewer"`
 		Sandbox           threadSandbox        `json:"sandbox"`
@@ -204,6 +214,14 @@ func startThreadWithPolicy(ctx context.Context, client *rpcClient, workspace, pr
 		return result
 	}
 	if fresh {
+		effective := core.ProfileRuntime{Provider: started.ModelProvider, Model: started.Model, ReasoningEffort: started.ReasoningEffort}
+		if effective.Valid() && effective != (core.ProfileRuntime{}) {
+			result.Runtime = &effective
+		}
+		if required != (core.ProfileRuntime{}) && (result.Runtime == nil || !required.Matches(effective)) {
+			result.State, result.Reason = Mismatch, "observed_runtime_does_not_match_profile_requirements"
+			return result
+		}
 		if !checkWorkspaceHandoffTools(client, result.ThreadID) {
 			result.State, result.Reason = Mismatch, "workspace_worker_handoff_tools_unconfirmed"
 			return result
