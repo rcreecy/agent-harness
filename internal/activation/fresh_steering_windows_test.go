@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"os"
 	"os/exec"
 	"strings"
 	"testing"
@@ -163,6 +164,24 @@ func checkFreshWorkstreamSteering(t *testing.T, ctx context.Context, harness, gi
 		t.Fatalf("paused team lost exact launch replay or native concurrency: %+v, %+v, %+v", reviewRun, writerRun, replay)
 	}
 	budget(2)
+	fixture, err := sql.Open("sqlite", binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Close()
+	if _, err := fixture.Exec(`CREATE TRIGGER interrupt_steering_worktree_prepare BEFORE UPDATE OF state ON workspaces
+		WHEN OLD.state='PROVISIONING' AND NEW.state='READY' AND OLD.strategy='GIT_WORKTREE'
+		BEGIN SELECT RAISE(ABORT,'fixture lost worktree preparation finalization'); END`); err != nil {
+		t.Fatal(err)
+	}
+	const worktreeRequest = "steering-worktree-recovery"
+	const prepareWorkspace = "coordinator_workspace_prepare"
+	deny(prepareWorkspace, map[string]string{"request_id": worktreeRequest, "workstream_id": reviewer.WorkstreamID},
+		"fixture lost worktree preparation finalization")
+	if _, err := fixture.Exec(`DROP TRIGGER interrupt_steering_worktree_prepare`); err != nil {
+		t.Fatal(err)
+	}
+	priorGrant := grant
 	old := control
 	grant = replaceManagedCoordinatorFixture(t, ctx, harness, git, binding, grant, grant.WorkspacePrepareRoot, grant.WorkspacePrepareBase,
 		"--allow-artifact-workspace", "--snapshot-reviewer-profile", grant.SnapshotReviewerProfile, "--max-provision-attempts", "2")
@@ -171,6 +190,44 @@ func checkFreshWorkstreamSteering(t *testing.T, ctx context.Context, harness, gi
 	if err := callProductiveCoordinator(ctx, old, "coordinator_native_assignments", map[string]string{}, &displaced); err == nil {
 		t.Fatal("displaced coordinator retained execution inventory")
 	}
+	if _, err := db.CoordinatorUnfinishedWorkspacePreparations(priorGrant); err == nil {
+		t.Fatal("displaced grant retained preparation replay readback")
+	}
+	var pending struct {
+		Preparations []store.UnfinishedWorkspacePreparation `json:"unfinished_workspace_preparations"`
+	}
+	call("coordinator_context", map[string]string{}, &pending)
+	if len(pending.Preparations) != 1 {
+		t.Fatalf("replacement did not recover the unfinished worktree: %+v", pending)
+	}
+	preparation := pending.Preparations[0]
+	if preparation.RequestID != worktreeRequest || preparation.State != "PROVISIONING" ||
+		preparation.Strategy != "GIT_WORKTREE" || preparation.Workstream != reviewer.WorkstreamID {
+		t.Fatalf("replacement lost exact worktree replay arguments: %+v", preparation)
+	}
+	before, err := db.Workspace(grant.ProjectID, preparation.WorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	identity, err := os.Stat(before.Directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var recovered store.Workspace
+	call(prepareWorkspace, map[string]string{"request_id": preparation.RequestID,
+		"workstream_id": preparation.Workstream, "strategy": preparation.Strategy}, &recovered)
+	readyIdentity, err := os.Stat(recovered.Directory)
+	if err != nil || !os.SameFile(identity, readyIdentity) || recovered.ID != before.ID ||
+		recovered.State != "READY" || recovered.AdminID != before.ID || recovered.BaseRevision != base {
+		t.Fatalf("replay lost the original worktree or Git registration: %+v, %v", recovered, err)
+	}
+	pending.Preparations = nil
+	call("coordinator_context", map[string]string{}, &pending)
+	if len(pending.Preparations) != 0 {
+		t.Fatalf("confirmed workspace remained in unfinished preparations: %+v", pending)
+	}
+	t.Logf("replacement grant %d recovered preparation %s on the original Git worktree %s and retained both live slots",
+		grant.Version, preparation.RequestID, recovered.ID)
 	var inventory NativeAssignmentInventory
 	call("coordinator_native_assignments", map[string]string{}, &inventory)
 	if len(inventory.Assignments) != 2 || inventory.Truncated {
@@ -207,11 +264,6 @@ func checkFreshWorkstreamSteering(t *testing.T, ctx context.Context, harness, gi
 	plan("CAPACITY_EXHAUSTED", 0)
 	budget(0)
 	// Route drift must withhold native observation without hiding ownership.
-	fixture, err := sql.Open("sqlite", binding.Database)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer fixture.Close()
 	if _, err := fixture.Exec(`UPDATE workspace_writer_runtime_routes SET profile_path=? WHERE reservation_id=?`,
 		grant.WritableCodexProfile+"-fixture-mismatch", writerRun.Reservation.ID); err != nil {
 		t.Fatal(err)

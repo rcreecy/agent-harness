@@ -994,19 +994,28 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 					ID         string `json:"workspace_id"`
 					State      string `json:"state"`
 					Workstream string `json:"workstream_id,omitempty"`
+					Strategy   string `json:"strategy"`
 					Reason     string `json:"reason,omitempty"`
 					RetryAt    string `json:"retry_at,omitempty"`
 					Pinned     bool   `json:"retention_pinned,omitempty"`
 				}
 				workspaces := make([]summary, 0, len(items))
 				for _, item := range items {
-					workspaces = append(workspaces, summary{item.ID, item.State, item.WorkstreamID, item.Reason, item.RetryAt, item.Pinned})
+					workspaces = append(workspaces, summary{item.ID, item.State, item.WorkstreamID, item.Strategy, item.Reason, item.RetryAt, item.Pinned})
 				}
 				context["workspace_status"] = "RECORDED"
 				context["workspaces"] = workspaces
 				context["workspaces_truncated"] = more
 			} else {
 				context["workspace_status"] = "NONE"
+			}
+			if mission.State == core.MissionActive && s.PrepareWorkspace != nil {
+				preparations, err := s.Store.CoordinatorUnfinishedWorkspacePreparations(grant)
+				if err != nil {
+					context["unfinished_workspace_preparations_status"] = "UNKNOWN"
+				} else if len(preparations) > 0 {
+					context["unfinished_workspace_preparations"] = preparations
+				}
 			}
 			if grant.AllowWorkspaceCleanup && s.CleanupWorkspace != nil {
 				requests, more, err := s.Store.CoordinatorUnsettledWorkspaceCleanupPasses(grant)

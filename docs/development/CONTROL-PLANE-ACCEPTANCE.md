@@ -192,6 +192,12 @@ The installed Windows Codex 0.177.4 anonymous mixed repair probe started fresh w
 
 The same fixture proceeded through the successor's protected integration and the combined validator's attestation and cleanup. It used Go 1.27.4 and Git 2.52.0.windows.1 and removed its App Server and repository. The inputs, output and decisions were fixtures. Signed-in model use of the inputs remains open.
 
+### Unfinished worktree preparation after replacement
+
+In the Windows Codex 0.177.4 anonymous steering fixture, an injected failure interrupted finalization after an approved worktree was materialized. Replacement grant 4 recovered `steering-worktree-recovery` for `094c7b45-cf46-4eb3-a17a-43a4ae050c43` from `coordinator_context`. Replay confirmed `READY` on the original directory and Git registration. The displaced grant could not read the replay request. The completed workspace disappeared from unfinished preparation readback. The replacement still observed the original active fresh writer turn `01a276e8-df72-7273-9f95-e67de39e25e8` and reviewer turn `01a276e8-de72-7111-8598-340b8278c586`, with both slots held and no new provision attempt. A store regression separately verified that operator-owned preparations, a paused mission, and a changed approved base did not expose replay hints.
+
+The lab used Go 1.27.4 and Git 2.52.0.windows.1. It removed its App Server and repository. The finalization failure and work were fixtures. Independent source review checked scope and custody. Connected productive recovery remains open.
+
 This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATION.md) defines the underlying AH and V gates. [STATE](STATE.md) preserves earlier observations and their scope. A passing fixture or a historical single native wake does not pass an operational scenario. Use PASS only when the complete operation sequence is observed and the evidence is available for review.
 
 ## Baseline

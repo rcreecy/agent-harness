@@ -222,6 +222,58 @@ func (s *Store) CoordinatorWorkspaces(grant CoordinatorGrant) ([]Workspace, bool
 	return listWorkspaces(tx, s.workspaceReadColumns(), grant.ProjectID, grant.MissionID)
 }
 
+type UnfinishedWorkspacePreparation struct {
+	RequestID   string `json:"prepare_request_id"`
+	WorkspaceID string `json:"workspace_id"`
+	Workstream  string `json:"workstream_id,omitempty"`
+	Strategy    string `json:"strategy"`
+	State       string `json:"state"`
+}
+
+// CoordinatorUnfinishedWorkspacePreparations recovers only the arguments of
+// earlier coordinator reservations that are still in the current grant's pool.
+func (s *Store) CoordinatorUnfinishedWorkspacePreparations(grant CoordinatorGrant) ([]UnfinishedWorkspacePreparation, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	mission, err := requireCoordinatorGrantBinding(tx, grant)
+	if err != nil {
+		return nil, err
+	}
+	if mission.status != core.MissionActive || grant.WorkspacePrepareRoot == "" || !validWorkspacePreparationGrant(grant) {
+		return nil, nil
+	}
+	rows, err := tx.Query(`SELECT r.request_id,w.id,COALESCE(w.workstream_id,''),w.strategy,w.state,w.directory
+		FROM coordinator_worktree_requests r JOIN workspaces w ON w.id=r.workspace_id
+		WHERE r.project_id=?1 AND r.mission_id=?2 AND w.project_id=r.project_id AND w.mission_id=r.mission_id
+		AND w.state IN ('RESERVED','PROVISIONING') AND length(CAST(r.request_id AS BLOB)) BETWEEN 1 AND 256
+		AND ((w.strategy='GIT_WORKTREE' AND w.base_revision=?3)
+			OR (w.strategy='SCRATCH_DIRECTORY' AND ?4 AND w.base_revision='')
+			OR (w.strategy='ARTIFACT_DIRECTORY' AND ?5 AND w.base_revision=''))
+		ORDER BY w.created_at,w.id LIMIT ?6`, grant.ProjectID, grant.MissionID, grant.WorkspacePrepareBase,
+		grant.AllowScratchWorkspace, grant.AllowArtifactWorkspace, instanceConcurrencyLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []UnfinishedWorkspacePreparation
+	for rows.Next() {
+		var item UnfinishedWorkspacePreparation
+		var directory string
+		if err := rows.Scan(&item.RequestID, &item.WorkspaceID, &item.Workstream, &item.Strategy, &item.State, &directory); err != nil {
+			return nil, err
+		}
+		if directory != filepath.Join(grant.WorkspacePrepareRoot, item.WorkspaceID) ||
+			validateCoordinatorIdentifier("request", item.RequestID) != nil {
+			continue
+		}
+		items = append(items, item)
+	}
+	return items, rows.Err()
+}
+
 func (s *Store) CoordinatorOldestWorkspace(grant CoordinatorGrant) (string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {

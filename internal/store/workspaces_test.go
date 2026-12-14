@@ -74,12 +74,47 @@ func TestCoordinatorWorktreeReservationIsScopedReplayableAndBounded(t *testing.T
 	if replay, err := reserve(f.db, current, lane.ID, request); err != nil || replay != w {
 		t.Fatalf("replacement replay = %+v, %v", replay, err)
 	}
+	preparations, err := f.db.CoordinatorUnfinishedWorkspacePreparations(current)
+	if err != nil || len(preparations) != instanceConcurrencyLimit {
+		t.Fatalf("replacement preparation inventory = %+v, %v", preparations, err)
+	}
+	found := false
+	for _, preparation := range preparations {
+		if preparation.WorkspaceID == operator.ID {
+			t.Fatal("worktree replay inventory included an operator-owned workspace")
+		}
+		if preparation.WorkspaceID == w.ID {
+			found = preparation == (UnfinishedWorkspacePreparation{RequestID: request, WorkspaceID: w.ID, Workstream: lane.ID,
+				Strategy: "GIT_WORKTREE", State: "RESERVED"})
+		}
+	}
+	if !found {
+		t.Fatalf("replacement lost the workstream preparation: %+v", preparations)
+	}
 	if _, err := f.db.db.Exec(`UPDATE events SET payload=json_remove(payload,'$.result.project_id')
 		WHERE kind='WORKSPACE_RESERVED' AND json_extract(payload,'$.result.workspace_id')=?`, w.ID); err != nil {
 		t.Fatal(err)
 	}
 	if history, err := f.db.CoordinatorWorkspaceHistory(current, w.ID); err != nil || len(history.Events) != 1 || history.Events[0].Kind != "WORKSPACE_RESERVED" {
 		t.Fatalf("legacy delegated workspace history = %+v, %v", history, err)
+	}
+	mission, err := f.db.CoordinatorMissionAvailability(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.CoordinatorSetMissionPaused(current, mission.Version, true); err != nil {
+		t.Fatal(err)
+	}
+	if items, err := f.db.CoordinatorUnfinishedWorkspacePreparations(current); err != nil || len(items) != 0 {
+		t.Fatalf("paused mission exposed workspace replay: %+v, %v", items, err)
+	}
+	if _, err := f.db.CoordinatorSetMissionPaused(current, mission.Version+1, false); err != nil {
+		t.Fatal(err)
+	}
+	current.WorkspacePrepareBase = strings.Repeat("b", 40)
+	current = issueNativeWorkerFixture(t, f.db, current)
+	if items, err := f.db.CoordinatorUnfinishedWorkspacePreparations(current); err != nil || len(items) != 0 {
+		t.Fatalf("grant with a different Git base exposed old preparations: %+v, %v", items, err)
 	}
 }
 
