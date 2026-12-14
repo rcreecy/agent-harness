@@ -82,7 +82,7 @@ func checkFreshCoordinatorBinding(binding CoordinatorBinding, grant store.Coordi
 	return current, nil
 }
 
-func SettleFailedCaptureReview(binding CoordinatorBinding, grant store.CoordinatorGrant, reservation, evidence string) (map[string]any, error) {
+func SettleCaptureReview(binding CoordinatorBinding, grant store.CoordinatorGrant, reservation, evidence string, failedOnly bool) (map[string]any, error) {
 	db, err := store.Open(binding.Database)
 	if err != nil {
 		return nil, err
@@ -94,7 +94,7 @@ func SettleFailedCaptureReview(binding CoordinatorBinding, grant store.Coordinat
 		if err != nil {
 			return err
 		}
-		target, err := db.FailedCaptureReviewSettlementTarget(grant, reservation, evidence)
+		target, err := db.CaptureReviewSettlementTarget(grant, reservation, evidence, failedOnly)
 		if err != nil {
 			return err
 		}
@@ -107,23 +107,25 @@ func SettleFailedCaptureReview(binding CoordinatorBinding, grant store.Coordinat
 		if err := ValidateSnapshotReviewerRoute(current.Manifest, target.Workspace, target.Profile); err != nil {
 			return err
 		}
-		observed, err := nativecontrol.InspectQuiescentManagedWorker(context.Background(), grant.NativeSocket,
-			target.Workspace.Directory, target.Profile, target.Assignment.SessionID)
-		if err != nil {
-			return err
-		}
-		if observed.State != nativecontrol.Observed || observed.Goal != nil || observed.Turn == nil ||
-			observed.Turn.Status == "inProgress" || observed.Turn.ID != target.StartedTurnID {
-			return errors.New("failed review settlement requires quiescence on the original goal-free turn")
-		}
-		if _, err := checkFreshCoordinatorBinding(binding, grant); err != nil {
-			return err
-		}
-		if err := db.RecordFailedCaptureReviewSettlement(grant, target, observed.Turn.ID); err != nil {
-			return err
-		}
-		result["settlement"], result["settled_turn_id"] = "OBSERVED", observed.Turn.ID
-		return nil
+		return nativecontrol.WithDirectoryIdentity(target.Workspace.Directory, target.Workspace.AdminID, func() error {
+			observed, err := nativecontrol.InspectQuiescentManagedWorker(context.Background(), grant.NativeSocket,
+				target.Workspace.Directory, target.Profile, target.Assignment.SessionID)
+			if err != nil {
+				return err
+			}
+			if observed.State != nativecontrol.Observed || observed.Goal != nil || observed.Turn == nil ||
+				observed.Turn.Status == "inProgress" || observed.Turn.ID != target.StartedTurnID {
+				return errors.New("capture review settlement requires quiescence on the original goal-free turn")
+			}
+			if _, err := checkFreshCoordinatorBinding(binding, grant); err != nil {
+				return err
+			}
+			if err := db.RecordCaptureReviewSettlement(grant, target, observed.Turn.ID); err != nil {
+				return err
+			}
+			result["settlement"], result["settled_turn_id"] = "OBSERVED", observed.Turn.ID
+			return nil
+		})
 	})
 	return result, err
 }

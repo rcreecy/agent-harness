@@ -163,7 +163,11 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
 		})
 	}
-	if s.SettleFailedCaptureReview != nil {
+	if s.SettleCaptureReview != nil {
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_settle_capture_review", "description": "Release a fresh capture review's live slot after Codex confirms its original turn is quiescent. Requires the exact PASS or FAIL submitted report. Assignment, custody and protected attestation remain separate.",
+			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string", "evidence_id": "string"}, "reservation_id", "evidence_id"),
+		})
 		available = append(available, map[string]interface{}{
 			"name": "coordinator_settle_failed_capture_review", "description": "Release a fresh capture review's live slot after Codex confirms quiescence on its original turn. Requires the exact failed report. Assignment, custody and review obligations remain in effect.",
 			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string", "evidence_id": "string"}, "reservation_id", "evidence_id"),
@@ -528,15 +532,15 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = recovery
-	case "coordinator_settle_failed_capture_review":
+	case "coordinator_settle_capture_review", "coordinator_settle_failed_capture_review":
 		var args struct {
 			ReservationID string `json:"reservation_id"`
 			EvidenceID    string `json:"evidence_id"`
 		}
-		if s.SettleFailedCaptureReview == nil || decoder.Decode(&args) != nil || args.ReservationID == "" || args.EvidenceID == "" {
-			return nil, errors.New("failed capture review settlement requires a runtime grant and exact reservation and evidence IDs")
+		if s.SettleCaptureReview == nil || decoder.Decode(&args) != nil || args.ReservationID == "" || args.EvidenceID == "" {
+			return nil, errors.New("capture review settlement requires a runtime grant and exact reservation and evidence IDs")
 		}
-		settlement, err := s.SettleFailedCaptureReview(args.ReservationID, args.EvidenceID)
+		settlement, err := s.SettleCaptureReview(args.ReservationID, args.EvidenceID, name == "coordinator_settle_failed_capture_review")
 		if err != nil {
 			return nil, err
 		}

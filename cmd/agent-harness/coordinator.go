@@ -702,11 +702,11 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		}
 		if grant.SnapshotReviewerProfile != "" {
 			if !grant.WorkspaceCleanupOnly() {
-				server.SettleFailedCaptureReview = func(reservation, evidence string) (map[string]any, error) {
+				server.SettleCaptureReview = func(reservation, evidence string, failedOnly bool) (map[string]any, error) {
 					if !workspaceIDPattern.MatchString(reservation) || !workspaceIDPattern.MatchString(evidence) {
-						return nil, errors.New("failed capture review settlement requires exact reservation and evidence UUIDs")
+						return nil, errors.New("capture review settlement requires exact reservation and evidence UUIDs")
 					}
-					return activation.SettleFailedCaptureReview(binding, grant, reservation, evidence)
+					return activation.SettleCaptureReview(binding, grant, reservation, evidence, failedOnly)
 				}
 			}
 			server.LaunchFreshSnapshotReviewer = func(request, workspace, task string, version int) (map[string]any, error) {

@@ -145,14 +145,14 @@ in coordinator_context.pending_native_reviews or task_get.
 Call coordinator_review_artifact to recover the exact assignment generation,
 claim_outcome, digest, submitting worker and any pinned snapshot revision.
 If decision_state is FAILED_REVIEW_CLAIM, present the exact report and
-candidate to the Director for disposition. The worker claim supplies no
-authority to approve the candidate or launch repair. When the failed capture
-review is quiescent, use coordinator_settle_failed_capture_review with the
-reviewer's reservation ID from coordinator_native_assignments and the report's
-evidence ID. The live slot becomes available after exact terminal readback.
-The report and review obligations remain pending. For a passing artifact
-directory, check directory_preservation and capture the file when required and
-delegated. Treat VERIFIED preservation as evidence for the pending decision.
+candidate to the Director for disposition. For a quiescent fresh capture
+review with a PASS or FAIL report, use coordinator_settle_capture_review.
+Take the reviewer's reservation ID from coordinator_native_assignments and
+the evidence ID from the exact report. The live slot becomes available after
+terminal readback. Protected attestation, repair decisions and archive remain
+separate actions. For a passing artifact directory, check
+directory_preservation and capture the file when required and delegated.
+Treat VERIFIED preservation as evidence for the pending decision.
 
 For a settled failed capture review, the Director can confirm one bounded
 repair using `task authorize-capture-repair` with the installed project root,

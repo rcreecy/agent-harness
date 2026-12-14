@@ -166,7 +166,7 @@ func assignmentCapacityExcept(tx *sql.Tx, projectID, reservation string) (active
 		JOIN native_worker_provisions p ON p.id=f.reservation_id AND p.state='OBSERVED'
 		JOIN assignments a ON a.id=sr.assignment_id AND a.generation=f.generation
 		JOIN tasks t ON t.id=a.task_id AND t.generation=a.generation
-		WHERE `+freshAcceptedReviewerNeedsArchive+`
+		WHERE `+freshAcceptedReviewerNeedsArchive+` AND f.settled_turn_id IS NULL
 		UNION ALL
 		SELECT p.project_id FROM fresh_writer_contexts f
 		JOIN native_worker_provisions p ON p.id=f.reservation_id
@@ -180,7 +180,7 @@ func assignmentCapacityExcept(tx *sql.Tx, projectID, reservation string) (active
 }
 
 const freshAcceptedReviewerNeedsArchive = `a.state='RELEASED' AND t.state='ACCEPTED' AND sr.archived=0
-	AND f.started_turn_id IS NOT NULL AND f.settled_turn_id IS NULL`
+	AND f.started_turn_id IS NOT NULL`
 
 func requireAssignmentCapacity(tx *sql.Tx, projectID, sessionID string) error {
 	return requireAssignmentCapacityExcept(tx, projectID, sessionID, "")

@@ -165,27 +165,32 @@ func (s *Store) RecordRecoveredFreshStart(grant CoordinatorGrant, expected Fresh
 	return tx.Commit()
 }
 
-type FailedCaptureReviewSettlement struct {
+type CaptureReviewSettlement struct {
 	FreshRecoveryTarget
 	Capture       DirectiveSnapshotCapture
 	EvidenceID    string
 	ReportSHA256  string
+	Outcome       string
 	SettledTurnID string
 }
 
-func (s *Store) FailedCaptureReviewSettlementTarget(grant CoordinatorGrant, reservation, evidence string) (FailedCaptureReviewSettlement, error) {
+func (s *Store) CaptureReviewSettlementTarget(grant CoordinatorGrant, reservation, evidence string, failedOnly bool) (CaptureReviewSettlement, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
-		return FailedCaptureReviewSettlement{}, err
+		return CaptureReviewSettlement{}, err
 	}
 	defer tx.Rollback()
-	return readFailedCaptureReviewSettlement(tx, grant, reservation, evidence)
+	return readCaptureReviewSettlement(tx, grant, reservation, evidence, failedOnly)
 }
 
-func readFailedCaptureReviewSettlement(tx *sql.Tx, grant CoordinatorGrant, reservation, evidence string) (FailedCaptureReviewSettlement, error) {
-	var result FailedCaptureReviewSettlement
+func readFailedCaptureReviewSettlement(tx *sql.Tx, grant CoordinatorGrant, reservation, evidence string) (CaptureReviewSettlement, error) {
+	return readCaptureReviewSettlement(tx, grant, reservation, evidence, true)
+}
+
+func readCaptureReviewSettlement(tx *sql.Tx, grant CoordinatorGrant, reservation, evidence string, failedOnly bool) (CaptureReviewSettlement, error) {
+	var result CaptureReviewSettlement
 	if validateBoundedIdentifier("review evidence", evidence) != nil {
-		return result, errors.New("review settlement requires exact failed review evidence")
+		return result, errors.New("review settlement requires exact review evidence")
 	}
 	target, err := readFreshRecoveryTarget(tx, grant, reservation)
 	if err != nil {
@@ -196,8 +201,9 @@ func readFailedCaptureReviewSettlement(tx *sql.Tx, grant CoordinatorGrant, reser
 		return result, errors.New("review settlement requires a handed-off fresh snapshot review with an exact start receipt")
 	}
 	report, err := readNativeReviewArtifactForDecision(tx, grant.ProjectID, grant.MissionID, target.Assignment.TaskID, evidence, true)
-	if err != nil || report.ClaimOutcome != "FAIL" || report.AssignmentID != target.Assignment.ID || report.Generation != target.Assignment.Generation {
-		return result, errors.New("review settlement requires the exact failed handoff report")
+	if err != nil || (failedOnly && report.ClaimOutcome != "FAIL") ||
+		report.AssignmentID != target.Assignment.ID || report.Generation != target.Assignment.Generation {
+		return result, errors.New("review settlement requires the exact eligible handoff report")
 	}
 	capture, err := readDirectiveSnapshotCapture(tx, target.Workspace.ID, target.Assignment.TaskID)
 	if err != nil || capture == nil {
@@ -216,18 +222,19 @@ func readFailedCaptureReviewSettlement(tx *sql.Tx, grant CoordinatorGrant, reser
 		return result, errors.New("review settlement requires resolved native controls and the original turn")
 	}
 	result.FreshRecoveryTarget, result.Capture, result.EvidenceID, result.ReportSHA256 = target, *capture, evidence, report.SHA256
+	result.Outcome = report.ClaimOutcome
 	return result, nil
 }
 
-// RecordFailedCaptureReviewSettlement releases capacity only. The handoff,
+// RecordCaptureReviewSettlement releases capacity only. The handoff,
 // assignment, report, workspace, and acceptance obligations remain owned.
-func (s *Store) RecordFailedCaptureReviewSettlement(grant CoordinatorGrant, expected FailedCaptureReviewSettlement, turn string) error {
+func (s *Store) RecordCaptureReviewSettlement(grant CoordinatorGrant, expected CaptureReviewSettlement, turn string) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
-	current, err := readFailedCaptureReviewSettlement(tx, grant, expected.ReservationID, expected.EvidenceID)
+	current, err := readCaptureReviewSettlement(tx, grant, expected.ReservationID, expected.EvidenceID, false)
 	if err != nil {
 		return err
 	}
@@ -242,11 +249,15 @@ func (s *Store) RecordFailedCaptureReviewSettlement(grant CoordinatorGrant, expe
 	if count, err := updated.RowsAffected(); err != nil || count != 1 {
 		return errors.New("review settlement lost its exact execution")
 	}
-	if err := insertMissionEvent(tx, grant.MissionID, "FAILED_CAPTURE_REVIEW_SETTLED", map[string]any{
+	kind := "CAPTURE_REVIEW_SETTLED"
+	if current.Outcome == "FAIL" {
+		kind = "FAILED_CAPTURE_REVIEW_SETTLED"
+	}
+	if err := insertMissionEvent(tx, grant.MissionID, kind, map[string]any{
 		"project_id": grant.ProjectID, "grant_version": grant.Version, "reservation_id": current.ReservationID,
 		"assignment_id": current.Assignment.ID, "generation": current.Assignment.Generation,
 		"workspace_id": current.Workspace.ID, "reviewed_revision": current.Workspace.BaseRevision,
-		"evidence_id": current.EvidenceID, "report_sha256": current.ReportSHA256, "native_turn_id": turn,
+		"evidence_id": current.EvidenceID, "report_sha256": current.ReportSHA256, "native_turn_id": turn, "claim_outcome": current.Outcome,
 	}); err != nil {
 		return err
 	}

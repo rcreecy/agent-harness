@@ -52,6 +52,8 @@ The replacement coordinator can now read the exact fresh Git handoff version and
 
 An unfinished capture-bound review snapshot now exposes the original preparation request through fresh-work readback when current scope permits replay. Replacement recovered a materialized snapshot whose finalization was interrupted, confirmed the same directory identity and launched a reviewer. The blocked mission retained custody readback and withheld the replay ID. [Snapshot recovery evidence](CONTROL-PLANE-ACCEPTANCE.md#snapshot-preparation-replay-after-replacement)
 
+Fresh PASS and FAIL capture review claims can now settle their execution slot after exact terminal readback. In the anonymous fixture, a peer started at capacity one while a PASS report awaited protected attestation. The writer's independent review gate still blocked acceptance. An accepted settled reviewer remained visible for archive without holding a slot. [PASS settlement evidence](CONTROL-PLANE-ACCEPTANCE.md#pass-review-settlement-before-protected-attestation)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

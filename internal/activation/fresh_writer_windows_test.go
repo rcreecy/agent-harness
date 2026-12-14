@@ -440,10 +440,80 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 		checkFailedCaptureReviewReadback(t, ctx, db, grant, control, assignment, review.Reservation.ID,
 			review.Delivery["outbox_id"], review.StartedTurn, capture)
 	}
+	if anonymous && os.Getenv(freshWriterProbe) == "replacement-handoff" {
+		checkPassedCaptureReviewSettlement(t, ctx, db, grant, control, capture, captureReviewRun{Workspace: snapshot,
+			Assignment: assignment, ReservationID: review.Reservation.ID, OutboxID: review.Delivery["outbox_id"], TurnID: review.StartedTurn})
+	}
 	t.Logf("capacity one handed off writer %s to fresh reviewer %s, turn %s, capture %s, sha256 %s",
 		writer, review.Reservation.NativeSessionID, review.StartedTurn, capture.Revision, capture.SHA256)
 	return captureReviewRun{Workspace: snapshot, Assignment: assignment, ReservationID: review.Reservation.ID,
 		OutboxID: review.Delivery["outbox_id"], TurnID: review.StartedTurn}
+}
+
+func checkPassedCaptureReviewSettlement(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, capture store.WorkspaceArtifactCapture, review captureReviewRun,
+) {
+	t.Helper()
+	claim, err := db.CompleteNativeHandoff(store.NativeHandoff{
+		ProjectID: grant.ProjectID, Assignment: review.Assignment, OutboxID: review.OutboxID, QueueID: review.TurnID,
+		Payload: "Fixture PASS handoff bound to the preserved calculator", Kind: store.IndependentReviewGate,
+		Outcome: "PASS", ReviewText: "The exact calculator fixture returns the sum of its two inputs.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := db.CoordinatorNativeReviewArtifact(grant, review.Assignment.TaskID, claim["review_artifact_id"])
+	if err != nil || report.ClaimOutcome != "PASS" || report.DecisionState != "AWAITING_OPERATOR_ATTESTATION" || report.SnapshotRevision != capture.Revision {
+		t.Fatalf("could not discover the exact pending PASS report: %+v, %v", report, err)
+	}
+	const settleTool = "coordinator_settle_capture_review"
+	args := map[string]string{"reservation_id": review.ReservationID, "evidence_id": report.EvidenceID}
+	var settlement map[string]string
+	if err := callProductiveCoordinator(ctx, control, settleTool, args, &settlement); err == nil {
+		t.Fatal("PASS settlement released an active reviewer")
+	}
+	stopCaptureFixtureTurn(t, ctx, grant, control, review.Workspace, review.ReservationID,
+		review.Assignment.SessionID, review.TurnID, "coordinator_interrupt_reviewer")
+	if err := callProductiveCoordinator(ctx, control, "coordinator_settle_failed_capture_review", args, &settlement); err == nil {
+		t.Fatal("failed review endpoint settled a PASS report")
+	}
+	for _, want := range []string{"OBSERVED", "ALREADY_RECORDED"} {
+		if err := callProductiveCoordinator(ctx, control, settleTool, args, &settlement); err != nil ||
+			settlement["settlement"] != want || settlement["settled_turn_id"] != review.TurnID {
+			t.Fatalf("PASS settlement or replay lost the exact turn: %+v, %v", settlement, err)
+		}
+	}
+	peer := prepareFreshFixturePeer(t, ctx, db, grant, control, "pending-pass-peer", capture)
+	var launch struct {
+		Reservation store.NativeWorkerReservation
+		Turn        string `json:"started_turn_id"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", peer, &launch); err != nil ||
+		launch.Reservation.State != store.NativeWorkerObserved || launch.Turn == "" {
+		t.Fatalf("PASS settlement did not release capacity for an independent task: %+v, %v", launch, err)
+	}
+	target, err := db.CommittedArtifactTarget(grant.ProjectID, capture.TaskID)
+	if err != nil || target.Assignment.ID != capture.AssignmentID || target.Version != capture.TaskVersion {
+		t.Fatalf("PASS settlement lost the writer's exact handoff: %+v, %v", target, err)
+	}
+	fixtureFile, err := os.Stat(filepath.Join(review.Workspace.Directory, capture.Path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CoordinatorAcceptCommittedArtifact(grant, target, store.CommittedArtifactObservation{
+		Path: capture.Path, Revision: capture.Revision, SHA256: capture.SHA256, Size: fixtureFile.Size(),
+	}, func() error {
+		t.Fatal("unattested capture reached final Git confirmation")
+		return nil
+	}); err == nil || err.Error() != "captured artifact is awaiting its independent review acceptance" {
+		t.Fatalf("PASS settlement bypassed or failed to exercise protected review attestation: %v", err)
+	}
+	retained, err := db.CoordinatorNativeReviewArtifact(grant, report.TaskID, report.EvidenceID)
+	if err != nil || retained.DecisionState != "AWAITING_OPERATOR_ATTESTATION" || retained.SHA256 != report.SHA256 {
+		t.Fatalf("PASS settlement changed its protected review obligation: %+v, %v", retained, err)
+	}
+	t.Logf("capacity one settled PASS review turn %s and launched peer turn %s while report %s still awaited attestation",
+		review.TurnID, launch.Turn, report.EvidenceID)
 }
 
 func recoverFreshReviewSnapshot(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
@@ -487,7 +557,8 @@ func recoverFreshReviewSnapshot(t *testing.T, ctx context.Context, db *store.Sto
 	}
 	replacement := replaceManagedCoordinatorFixture(t, ctx, os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"),
 		grant.ArtifactGitExecutable, binding, grant, grant.WorkspacePrepareRoot, grant.WorkspacePrepareBase,
-		"--allow-workspace-capture", "--snapshot-reviewer-profile", grant.SnapshotReviewerProfile)
+		"--allow-workspace-capture", "--snapshot-reviewer-profile", grant.SnapshotReviewerProfile,
+		"--allow-reviewer-interruption", "--allow-team-artifact-admission")
 	if err := callProductiveCoordinator(ctx, control, prepare, args, &refused); err == nil {
 		t.Fatal("displaced grant could still prepare the reserved snapshot")
 	}
@@ -884,6 +955,16 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 	status, err := db.StatusForProject(repair.TaskID, grant.ProjectID)
 	if err != nil || status["state"] != core.Accepted {
 		t.Fatalf("corrected capture was not accepted: %+v, %v", status, err)
+	}
+	var archiveView NativeAssignmentInventory
+	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]string{}, &archiveView); err != nil || archiveView.Truncated {
+		t.Fatalf("could not inspect archive obligations after protected closeout: %+v, %v", archiveView, err)
+	}
+	if !slices.ContainsFunc(archiveView.Assignments, func(item NativeAssignmentStatus) bool {
+		return item.ReservationID == review.ReservationID && item.ArchiveRequired && item.TaskState == core.Accepted &&
+			item.ExecutionSlot == "RELEASED" && item.SettledTurnID == review.TurnID
+	}) {
+		t.Fatalf("settled accepted reviewer disappeared before archive: %+v", archiveView)
 	}
 	var next struct {
 		State         string
