@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -231,6 +232,59 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 			t.Fatalf("fresh successor lost exact accepted prerequisite: %+v", input)
 		}
 	}
+	if _, err := os.Lstat(filepath.Join(successorWorkspace.Directory, path)); !os.IsNotExist(err) {
+		t.Fatalf("fixture successor checkout should lack the integrated peer file: %v", err)
+	}
+	worker, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, grant.WritableCodexProfile, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = worker.conn.CloseNow() })
+	worker.threadID = successorAssignment.SessionID
+	receipt := map[string]string{"project_id": grant.ProjectID, "task_id": successorAssignment.TaskID,
+		"assignment_id": successorAssignment.ID, "session_id": successorAssignment.SessionID,
+		"generation": fmt.Sprint(successorAssignment.Generation), "outbox_id": successor.Delivery["outbox_id"]}
+	const inputKey = "prerequisite_git_evidence_id"
+	const readTool = "task_delivery_status"
+	receipt[inputKey] = core.NewID()
+	var shared store.CommittedPrerequisite
+	if err := callProductiveMCP(ctx, worker, "agent_harness", readTool, receipt, &shared); err == nil {
+		t.Fatal("worker read evidence outside its delivered prerequisites")
+	}
+	run(git, "-C", root, "update-ref", grant.IntegrationTarget, base, candidate.Revision)
+	for _, input := range pinned.Prerequisites {
+		receipt[inputKey] = input.Acceptance.EvidenceID
+		err := callProductiveMCP(ctx, worker, "agent_harness", readTool, receipt, &shared)
+		body, decodeErr := base64.StdEncoding.DecodeString(shared.Base64)
+		if err != nil || decodeErr != nil || shared.EvidenceID != input.Acceptance.EvidenceID || shared.TaskID != input.TaskID ||
+			shared.Path != input.Artifact.Path || shared.Revision != input.Acceptance.Revision ||
+			shared.SHA256 != input.Artifact.ExpectedSHA256 || fmt.Sprintf("%x", sha256.Sum256(body)) != shared.SHA256 {
+			t.Fatalf("worker did not read the exact accepted Git prerequisite %s: %+v, %v", input.TaskID, shared, err)
+		}
+		if input.TaskID == peer.TaskID && string(body) != contents {
+			t.Fatal("worker did not receive the integrated peer bytes")
+		}
+	}
+	run(git, "-C", root, "update-ref", grant.IntegrationTarget, candidate.Revision, base)
+	receipt[inputKey] = result.Acceptance.LeftEvidence
+	if _, err := fixtureDB.Exec(`UPDATE committed_artifact_verifications SET blob_size=? WHERE evidence_id=?`,
+		store.MaxCommittedPrerequisiteBytes+1, result.Acceptance.LeftEvidence); err != nil {
+		t.Fatal(err)
+	}
+	if err := callProductiveMCP(ctx, worker, "agent_harness", readTool, receipt, &shared); err == nil ||
+		!strings.Contains(err.Error(), "lacks a current bounded verification") {
+		t.Fatalf("worker did not reject oversized prerequisite evidence: %v", err)
+	}
+	if _, err := fixtureDB.Exec(`UPDATE committed_artifact_verifications SET blob_size=? WHERE evidence_id=?`,
+		len(contents), result.Acceptance.LeftEvidence); err != nil {
+		t.Fatal(err)
+	}
+	receipt["outbox_id"] = launch.Delivery["outbox_id"]
+	if err := callProductiveMCP(ctx, worker, "agent_harness", readTool, receipt, &shared); err == nil {
+		t.Fatal("worker read its prerequisite using another assignment's outbox")
+	}
+	t.Logf("fresh writer turn %s read both accepted Git prerequisite blobs through its exact delivery while the integration target differed",
+		successor.Turn)
 	t.Logf("integration released fresh-only dependent %s with both exact accepted inputs and one native successor turn %s",
 		pick.TaskID, successor.Turn)
 	stopCaptureFixtureTurn(t, ctx, grant, control, successorWorkspace, successor.Reservation.ID,

@@ -60,6 +60,8 @@ R4 TM-01 and TM-05 have installed fixture evidence for the version 2 software-de
 
 R4 TM-05 now has installed fixture evidence for coordinator snapshot preparation on a combined acceptance revision. Planning recovered the preserved source, preparation rejected integration ref drift, and replay recovered the same snapshot. The fresh validator's protected attestation and archive passed. Cleanup rejected source ref drift and retained the attested report after removal. The file production and review decision were fixtures. Connected productive acceptance remains open. [Combined validation evidence](CONTROL-PLANE-ACCEPTANCE.md#validation-of-combined-acceptance)
 
+R4 TM-01 and TM-05 now include retrieval of the exact accepted Git inputs before the successor's handoff. Its approved worktree base lacked the peer file. The installed anonymous lab retrieved the repair and the integrated peer through the successor's own worker MCP binding, checked both digests and refused unknown evidence, an oversized verification and another assignment's outbox. Connected signed-in consumption remains open. [Git prerequisite evidence](CONTROL-PLANE-ACCEPTANCE.md#accepted-git-prerequisite-readback)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

@@ -814,7 +814,15 @@ func runMCP(dbPath string) {
 	server := &mcp.Server{Store: s, Project: *project, RuntimeID: writer.RuntimeID, ProcessID: writer.ProcessID, ProcessStartedAt: writer.ProcessStartedAt,
 		ProjectRuntime: func() (string, activation.SchedulerObservation) {
 			return activation.ObservedProjectRuntime(*db, *project)
-		}, ReviewArtifactRoot: func() (string, error) { return activation.ObservedReviewArtifactRoot(*db, *project) }}
+		}, ReviewArtifactRoot: func() (string, error) { return activation.ObservedReviewArtifactRoot(*db, *project) },
+		ReadCommittedPrerequisite: func(target store.CommittedPrerequisiteTarget) ([]byte, error) {
+			root, err := activation.ObservedWorkerProjectRoot(*db, *project)
+			if err != nil || !sameArtifactPath(root, target.Repository) {
+				return nil, errors.New("committed prerequisite repository does not match the installed project")
+			}
+			g := committedArtifactGit{root: root, executable: target.GitExecutable}
+			return g.readArtifactBlob(target.Revision, target.Path, target.Size)
+		}}
 	if err := server.Serve(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

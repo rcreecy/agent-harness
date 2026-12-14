@@ -186,6 +186,12 @@ The installed anonymous Windows Codex 0.177.4 mixed repair probe used the replac
 
 The fixture submitted a review claim and settled the exact interrupted turn. Protected CLI attestation recorded report `ae929a8a-d834-4e4b-be7f-95f993abf69d` on the combined revision. After the reviewer archive, cleanup refused a moved original capture ref and preserved the snapshot's bytes. Restoring the ref allowed removal and exact readback of the attested report. Independent source review verified that cleanup holds both Git ref expectations through removal. The lab used Go 1.27.4 and Git 2.52.0.windows.1 and removed its App Server and repository. The files, report and attestation were fixtures. Signed-in model delivery and connected Director operation remain open.
 
+### Accepted Git prerequisite readback
+
+The installed Windows Codex 0.177.4 anonymous mixed repair probe started fresh writer turn `01a276e2-5b48-74f3-b4b6-20795267eb77` while its approved worktree base lacked the peer's file. Before handoff, the worker called `task_delivery_status` on its own native connection using the evidence IDs from its immutable directive. It retrieved the preserved repair at `68db1edeb32cd80bac2940aea73115462efa523e` and the peer at the accepted combined revision `488ea4f449a2b3924fa726eac7c5f255f5631705` while the integration target pointed elsewhere. Both responses matched the recorded digest and the peer file matched the exact fixture bytes. The read refused unknown evidence, a verification above the 16 KiB limit and another assignment's outbox. Independent review checked the receipt and current-grant predicates.
+
+The same fixture proceeded through the successor's protected integration and the combined validator's attestation and cleanup. It used Go 1.27.4 and Git 2.52.0.windows.1 and removed its App Server and repository. The inputs, output and decisions were fixtures. Signed-in model use of the inputs remains open.
+
 This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATION.md) defines the underlying AH and V gates. [STATE](STATE.md) preserves earlier observations and their scope. A passing fixture or a historical single native wake does not pass an operational scenario. Use PASS only when the complete operation sequence is observed and the evidence is available for review.
 
 ## Baseline

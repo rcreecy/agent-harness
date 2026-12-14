@@ -163,33 +163,41 @@ func (g committedArtifactGit) currentHead() (string, error) {
 }
 
 func (g committedArtifactGit) observe(revision, path string) (store.CommittedArtifactObservation, error) {
+	contents, err := g.readArtifactBlob(revision, path, store.MaxArtifactBytes)
+	if err != nil {
+		return store.CommittedArtifactObservation{}, err
+	}
+	digest := sha256.Sum256(contents)
+	return store.CommittedArtifactObservation{Revision: revision, Path: path, SHA256: hex.EncodeToString(digest[:]), Size: int64(len(contents))}, nil
+}
+
+func (g committedArtifactGit) readArtifactBlob(revision, path string, maxBytes int64) ([]byte, error) {
 	if !artifactGitOID.MatchString(revision) {
-		return store.CommittedArtifactObservation{}, errors.New("artifact verification requires a full lowercase Git commit ID")
+		return nil, errors.New("artifact verification requires a full lowercase Git commit ID")
 	}
 	entry, err := g.read(1024, "ls-tree", "-z", "-l", "--full-tree", revision, "--", path)
 	if err != nil {
-		return store.CommittedArtifactObservation{}, err
+		return nil, err
 	}
 	metadata, foundPath, ok := bytes.Cut(entry, []byte{'\t'})
 	fields := strings.Fields(string(metadata))
 	if !ok || string(foundPath) != path+"\x00" || len(fields) != 4 ||
 		(fields[0] != "100644" && fields[0] != "100755") || fields[1] != "blob" ||
 		len(fields[2]) != len(revision) || !artifactGitOID.MatchString(fields[2]) {
-		return store.CommittedArtifactObservation{}, errors.New("the required path is not an exact regular Git blob in the specified commit")
+		return nil, errors.New("the required path is not an exact regular Git blob in the specified commit")
 	}
 	size, err := strconv.ParseInt(fields[3], 10, 64)
-	if err != nil || size < 0 || size > store.MaxArtifactBytes {
-		return store.CommittedArtifactObservation{}, errors.New("committed artifact exceeds the verification size limit")
+	if err != nil || size < 0 || size > maxBytes {
+		return nil, errors.New("committed artifact exceeds the verification size limit")
 	}
 	contents, err := g.read(size, "cat-file", "blob", fields[2])
 	if err != nil {
-		return store.CommittedArtifactObservation{}, err
+		return nil, err
 	}
 	if int64(len(contents)) != size {
-		return store.CommittedArtifactObservation{}, errors.New("committed artifact length differs from its Git tree entry")
+		return nil, errors.New("committed artifact length differs from its Git tree entry")
 	}
-	digest := sha256.Sum256(contents)
-	return store.CommittedArtifactObservation{Revision: revision, Path: path, SHA256: hex.EncodeToString(digest[:]), Size: size}, nil
+	return contents, nil
 }
 
 func (g committedArtifactGit) read(limit int64, args ...string) ([]byte, error) {

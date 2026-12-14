@@ -257,7 +257,11 @@ For fresh development, publish `software-development` reference version 2.
 Pin an implementation profile to `implement` and a reviewer profile to
 `validate`. Provide the independently expected artifact path and digest.
 Use `coordinator_context` to select the implementation task, then prepare a
-managed worktree and start the fresh writer. After committed artifact
+managed worktree and start the fresh writer. To read a committed prerequisite,
+the writer uses its delivered `acceptance.evidence_id` as
+`prerequisite_git_evidence_id` in `task_delivery_status`. The tool returns the
+bounded file from its accepted revision even if the grant pins an earlier
+checkout base. After committed artifact
 acceptance, `fresh_work` lists the validator with the required `base_revision`.
 Use the `source_workspace_id` from that choice with
 `coordinator_prepare_capture_snapshot`. If acceptance recorded a combined

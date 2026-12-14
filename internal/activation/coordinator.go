@@ -73,6 +73,20 @@ func ObservedReviewArtifactRoot(database, projectID string) (string, error) {
 	return (CoordinatorBinding{Manifest: m, Database: filepath.Join(m.StateRoot, "agent-harness.db")}).ReviewArtifactRoot()
 }
 
+// ObservedWorkerProjectRoot rechecks the installation before a worker reads
+// an accepted Git blob through the locally approved executable.
+func ObservedWorkerProjectRoot(database, projectID string) (string, error) {
+	m, ok := observedProjectManifest(database, projectID)
+	if !ok {
+		return "", errors.New("worker Git read requires the installed project binding")
+	}
+	binding, err := BindCoordinator(m.ProjectRoot)
+	if err != nil || binding.Manifest.ProjectID != projectID || !samePath(database, binding.Database) {
+		return "", errors.New("worker Git project root does not match the installed database")
+	}
+	return binding.Manifest.ProjectRoot, nil
+}
+
 func observedProjectManifest(database, projectID string) (Manifest, bool) {
 	path, err := filepath.Abs(database)
 	if err != nil || filepath.Base(path) != "agent-harness.db" || requireDirectCoordinatorPath(path) != nil {
