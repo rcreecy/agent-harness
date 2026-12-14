@@ -40,6 +40,16 @@ func (s *Store) BlockTask(projectID, taskID string, expectedVersion int, cause, 
 }
 
 func (s *Store) blockTask(projectID, taskID string, expectedVersion int, cause, detail, condition string, grant *CoordinatorGrant) (map[string]any, error) {
+	var result map[string]any
+	err := s.WithDispatchLock(func() error {
+		var err error
+		result, err = s.blockTaskWithLockHeld(projectID, taskID, expectedVersion, cause, detail, condition, grant)
+		return err
+	})
+	return result, err
+}
+
+func (s *Store) blockTaskWithLockHeld(projectID, taskID string, expectedVersion int, cause, detail, condition string, grant *CoordinatorGrant) (map[string]any, error) {
 	for _, field := range []struct {
 		name  string
 		value string

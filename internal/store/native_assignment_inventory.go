@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"path/filepath"
 	"time"
 )
 
@@ -24,7 +25,7 @@ type NativeAssignmentInventoryItem struct {
 	FreshExecution        bool   `json:"fresh_execution,omitempty"`
 	StartedTurnID         string `json:"started_turn_id,omitempty"`
 	SettledTurnID         string `json:"settled_turn_id,omitempty"`
-	PriorWriterSession    string `json:"-"`
+	PriorNativeSession    string `json:"-"`
 	PriorWorkspaceVersion int    `json:"-"`
 
 	StartReceiptUnconfirmed bool `json:"start_receipt_unconfirmed,omitempty"`
@@ -45,15 +46,23 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
 		return nil, false, err
 	}
+	var artifactPoolPrefix string
+	if grant.AllowArtifactWorkspace && grant.WorkspacePrepareRoot != "" {
+		artifactPoolPrefix = grant.WorkspacePrepareRoot + string(filepath.Separator)
+	}
 	rows, err := tx.QueryContext(ctx, nativeDirectiveBindings+`
 		SELECT t.id,COALESCE(tw.workstream_id,''),a.id,a.generation,t.state,a.state,
 		CASE WHEN length(CAST(a.created_at AS BLOB)) BETWEEN 20 AND 40 THEN a.created_at ELSE '' END,
 		CASE WHEN count(d.id)=1 THEN min(d.state) ELSE 'UNKNOWN' END,p.id,p.role,COALESCE(w.id,''),
 		p.grant_version=?3 AND p.coordinator_session_id=?4,
 		CASE WHEN s.status IN ('ENROLLED','PROVISIONAL','RETIRED') THEN s.status ELSE 'MISMATCH' END,
-		CASE WHEN ?6 AND p.grant_version<?3 AND p.role='implementation' AND s.status='ENROLLED'
-			AND w.strategy='GIT_WORKTREE' AND w.state='READY' AND wr.socket_path=?7 AND wr.profile_path=?8
-			AND wr.provision_grant_version<=p.grant_version THEN p.native_session_id ELSE '' END,
+		CASE WHEN p.grant_version<?3 AND s.status='ENROLLED' AND w.state='READY' AND (
+			(?6 AND p.role='implementation' AND wr.socket_path=?7 AND wr.profile_path=?8
+				AND wr.provision_grant_version<=p.grant_version AND (w.strategy='GIT_WORKTREE' OR
+					(w.strategy='ARTIFACT_DIRECTORY' AND f.reservation_id IS NOT NULL AND ?9<>'' AND w.directory=?9||w.id)))
+			OR (p.role='reviewer' AND w.strategy='READ_ONLY_SNAPSHOT' AND sr.archived=0 AND f.reservation_id IS NOT NULL
+				AND sr.socket_path=?7 AND ?10<>'' AND sr.profile_path=?10)
+		) THEN p.native_session_id ELSE '' END,
 		COALESCE(w.version,0),f.reservation_id IS NOT NULL,COALESCE(f.started_turn_id,''),COALESCE(f.settled_turn_id,''),
 		f.start_directive_digest IS NOT NULL AND f.started_turn_id IS NULL AND count(d.id)=1
 			AND min(d.state) IN ('PENDING','UNKNOWN'),
@@ -74,7 +83,8 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		AND (ww.reservation_id IS NULL OR (ww.assignment_id=a.id AND ww.task_id=t.id AND w.id IS NOT NULL))
 		AND (sr.reservation_id IS NULL OR (sr.assignment_id=a.id AND sr.task_id=t.id AND w.id IS NOT NULL))
 		GROUP BY a.id ORDER BY f.settled_turn_id IS NOT NULL,a.id LIMIT ?5`, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, instanceConcurrencyLimit+1,
-		grant.WorkspaceWriters && grant.WritableCodexProfile != "", grant.NativeSocket, grant.WritableCodexProfile)
+		grant.WorkspaceWriters && grant.WritableCodexProfile != "", grant.NativeSocket, grant.WritableCodexProfile,
+		artifactPoolPrefix, grant.SnapshotReviewerProfile)
 	if err != nil {
 		return nil, false, err
 	}
@@ -87,7 +97,7 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		var item NativeAssignmentInventoryItem
 		if err := rows.Scan(&item.TaskID, &item.WorkstreamID, &item.AssignmentID, &item.Generation, &item.TaskState,
 			&item.AssignmentState, &item.AssignedAt, &item.DeliveryState, &item.ReservationID, &item.Role, &item.WorkspaceID, &item.CurrentGrant, &item.Enrollment,
-			&item.PriorWriterSession, &item.PriorWorkspaceVersion, &item.FreshExecution, &item.StartedTurnID, &item.SettledTurnID,
+			&item.PriorNativeSession, &item.PriorWorkspaceVersion, &item.FreshExecution, &item.StartedTurnID, &item.SettledTurnID,
 			&item.StartReceiptUnconfirmed, &item.ArchiveRequired); err != nil {
 			return nil, false, err
 		}

@@ -209,6 +209,12 @@ To pause new assignments in one workstream, pass its `hold_version` as
 Release it with `held=false` and the current version. Existing owners can
 finish and hand off, and other workstreams remain eligible. After release,
 use a fresh reconciliation request when you want to dispatch eligible work.
+For a fresh launch, reread the task version after a hold, unblock or priority
+change. Team pause, workstream hold, task block and priority changes serialize
+with native launch. Existing turns and their exact receipts remain bound.
+A replacement coordinator can use `coordinator_native_assignments` to observe
+those turns on the original verified private runtime and
+`coordinator_recover_fresh_execution` to read their recorded first-turn receipts.
 During upgrades, restart all coordinator and worker MCP processes and use the
 upgraded CLI before relying on workstream holds. Older binaries do not enforce
 them.

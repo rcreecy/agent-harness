@@ -30,6 +30,8 @@ R4 TM-05 has fixture evidence for promoting the exact combined revision of a pre
 
 R4 TM-04 has fixture evidence for technical-writing reference version 3. Fresh artifact-directory writers and read-only editors launched draft, edit, revise and final validation at capacity one. Protected approvals enforced exact shared files and findings. The accepted guide survived physical cleanup. Signed-in model output, source-based editorial judgment and connected Desktop approvals remain open. [Writing evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-technical-writing-workflow)
 
+R4 TM-03 and TM-06 have installed anonymous evidence for workstream hold, team pause, obsolete priority selection, independent progress and provision and execution limits. R5 DR-02 has partial evidence for a replacement coordinator observing concurrent fresh artifact-directory writer and snapshot reviewer turns on the original runtime. Both receipts survived and exact readback added no provisioning attempt. Productive concurrency and connected Desktop approval continuity remain open. [Steering and replacement evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-workstream-steering-and-coordinator-replacement)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

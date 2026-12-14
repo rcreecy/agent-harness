@@ -14,6 +14,16 @@ func (s *Store) SetTaskPriority(projectID, taskID string, expectedVersion, prior
 }
 
 func (s *Store) setTaskPriority(projectID, taskID string, expectedVersion, priority int, grant *CoordinatorGrant) (map[string]any, error) {
+	var result map[string]any
+	err := s.WithDispatchLock(func() error {
+		var err error
+		result, err = s.setTaskPriorityWithLockHeld(projectID, taskID, expectedVersion, priority, grant)
+		return err
+	})
+	return result, err
+}
+
+func (s *Store) setTaskPriorityWithLockHeld(projectID, taskID string, expectedVersion, priority int, grant *CoordinatorGrant) (map[string]any, error) {
 	if err := validateBoundedIdentifier("project", projectID); err != nil {
 		return nil, err
 	}

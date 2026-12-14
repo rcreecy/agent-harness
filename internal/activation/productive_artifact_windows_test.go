@@ -1051,6 +1051,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		"--mission", plan.MissionID, "--expected-version", fmt.Sprint(plan.Version), "--max-concurrency", ceiling, "--dispatch-codex", codex,
 		"--worker-socket", socket, "--artifact-git", git, "--confirm"}
 	freshWriting := os.Getenv(freshWriterProbe) == "writing"
+	freshSteering := os.Getenv(freshWriterProbe) == "steering"
 	interrupt := os.Getenv(productiveTaskRecovery) == "reviewer-interrupt" || os.Getenv(snapshotReviewerPolicyProbe) == "capture" ||
 		os.Getenv(freshWriterProbe) == "handoff" || os.Getenv(freshWriterProbe) == "repair" || freshWriting
 	if interrupt {
@@ -1069,7 +1070,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if workspaceWriters {
 		args = append(args, "--workspace-writers")
 		if mode := os.Getenv(freshWriterProbe); os.Getenv(snapshotReviewerPolicyProbe) != "" || mode == "review" || mode == "recovery" ||
-			mode == "handoff" || mode == "repair" || freshWriting || writerMode == productiveCaptureReview || writerMode == productiveFreshHandoff {
+			mode == "handoff" || mode == "repair" || freshWriting || freshSteering || writerMode == productiveCaptureReview || writerMode == productiveFreshHandoff {
 			args = append(args, "--snapshot-reviewer-profile", writerProfile)
 		}
 		if productiveWorktrees {
@@ -1089,7 +1090,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 			if os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" {
 				args = append(args, "--allow-scratch-workspace")
 			}
-			if os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" || freshWriting {
+			if os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" || freshWriting || freshSteering {
 				args = append(args, "--allow-artifact-workspace")
 			}
 			if os.Getenv(snapshotReviewerPolicyProbe) == "capture" || os.Getenv(freshWriterProbe) == "repair" {
@@ -1117,11 +1118,14 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 			os.Getenv(freshWriterProbe) == "repair" || freshWriting {
 			args = append(args, "--allow-managed-writer-retirement")
 		}
-		if os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE") == "1" || (os.Getenv(freshWriterProbe) != "" && !freshWriting) {
+		if os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE") == "1" || (os.Getenv(freshWriterProbe) != "" && !freshWriting && !freshSteering) {
 			args = append(args, "--allow-workspace-capture")
 		}
 		if freshWriting {
 			args = append(args, "--max-provision-attempts", "5")
+		}
+		if freshSteering {
+			args = append(args, "--max-provision-attempts", "2")
 		}
 	}
 	writerInterrupt := writerMode == "interrupt" || writerMode == "worktree-interrupt" || writerMode == "worktree-repair" || writerMode == productiveCaptureReview || os.Getenv(productiveTaskRecovery) == "workspace-writers"
@@ -1189,7 +1193,7 @@ func callProductiveMCP(ctx context.Context, control *productiveTaskObserver, ser
 		return fmt.Errorf("native MCP %s: %w", tool, err)
 	}
 	if frame.Error != nil && (os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" || os.Getenv(freshWriterProbe) == "repair" ||
-		os.Getenv(freshWriterProbe) == "writing") {
+		os.Getenv(freshWriterProbe) == "writing" || os.Getenv(freshWriterProbe) == "steering") {
 		return fmt.Errorf("native MCP %s: %.500s", tool, frame.Error)
 	}
 	if frame.Error != nil || json.Unmarshal(frame.Result, &result) != nil {

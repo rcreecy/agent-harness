@@ -20,6 +20,20 @@ const testThread = "1a111111-1111-4111-8111-111111111111"
 const anotherThread = "2b222222-2222-4222-8222-222222222222"
 const initializeReply = `{"id":1,"result":{"userAgent":"fixture"}}`
 
+func TestInspectConnectedRejectsReboundProfileBeforeThreadRead(t *testing.T) {
+	workspace := t.TempDir()
+	profile := t.TempDir()
+	rebound := t.TempDir()
+	for _, home := range []string{"", rebound} {
+		var calls bytes.Buffer
+		reply := fmt.Sprintf(`{"id":1,"result":{"userAgent":"fixture","codexHome":%q}}`, home)
+		result := inspectConnected(newRPCClient(strings.NewReader(reply+"\n"), &calls), workspace, testThread, profile, true, false)
+		if result.State != Mismatch || result.Reason != "native_profile_unconfirmed" || strings.Contains(calls.String(), "thread/") {
+			t.Fatalf("wrong App Server profile permitted metadata read: %+v, %s", result, calls.String())
+		}
+	}
+}
+
 func newRPCClient(in io.Reader, out io.Writer) *rpcClient {
 	scanner := bufio.NewScanner(in)
 	scanner.Buffer(make([]byte, 4096), maxFrameBytes)
