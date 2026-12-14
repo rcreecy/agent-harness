@@ -180,10 +180,15 @@ func checkFreshWorkstreamSteering(t *testing.T, ctx context.Context, harness, gi
 	for _, item := range inventory.Assignments {
 		active[item.ReservationID] = item
 	}
+	pins := map[string]store.AgentDefinitionRef{
+		writerRun.Reservation.ID: {Name: "writing-lane", Version: 1},
+		reviewRun.Reservation.ID: {Name: "review-lane", Version: 1},
+	}
 	for _, run := range []launch{reviewRun, writerRun} {
 		item := active[run.Reservation.ID]
 		if item.CurrentGrant || item.TurnID != run.Turn || item.TurnStatus != "inProgress" ||
-			item.AssignmentID != run.Delivery["assignment_id"] || item.StartedTurnID != run.Turn || item.Execution != "OBSERVED_ACTIVE" {
+			item.AssignmentID != run.Delivery["assignment_id"] || item.StartedTurnID != run.Turn || item.Execution != "OBSERVED_ACTIVE" ||
+			item.Profile != pins[run.Reservation.ID] || item.ProfileStatus != "PINNED" || item.ExecutionSlot != "HELD" {
 			t.Fatalf("replacement did not observe exact prior turn %s: %+v", run.Turn, item)
 		}
 		var recovery struct {
@@ -221,11 +226,12 @@ func checkFreshWorkstreamSteering(t *testing.T, ctx context.Context, harness, gi
 		t.Fatalf("mismatched runtime silenced outstanding ownership: %+v", inventory)
 	}
 	for _, item := range inventory.Assignments {
-		if item.Execution != "PRIOR_GRANT_UNOBSERVED" || item.TurnID != "" || active[item.ReservationID].AssignmentID != item.AssignmentID {
+		if item.Execution != "PRIOR_GRANT_UNOBSERVED" || item.TurnID != "" || active[item.ReservationID].AssignmentID != item.AssignmentID ||
+			item.Profile != pins[item.ReservationID] || item.ProfileStatus != "PINNED" || item.ExecutionSlot != "HELD" {
 			t.Fatalf("changed runtime acquired native observation authority: %+v", item)
 		}
 	}
-	t.Logf("replacement grant %d observed concurrent writer turn %s and reviewer turn %s, preserved their receipts, and fenced changed routes",
+	t.Logf("replacement grant %d observed concurrent writer turn %s and reviewer turn %s, preserved their receipts, and retained both pinned profiles and held slots through route mismatch",
 		grant.Version, writerRun.Turn, reviewRun.Turn)
 	t.Logf("coordinator context selected fresh task %s at version %d with %s v%d, ranked ahead of its peer",
 		pick.TaskID, pick.ExpectedVersion, pick.Profile.Name, pick.Profile.Version)

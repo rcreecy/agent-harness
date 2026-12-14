@@ -2,6 +2,8 @@
 
 The Director sets mission outcomes, standards, priorities and budgets. Use the task-first writer for a READY worktree or artifact-directory task with a pinned implementation profile when the connection advertises it. The session-oriented commands below document compatibility and recovery. See the [current roadmap](ROADMAP.md#profile-driven-delivery) for fresh reviewer and workflow gates.
 
+For a progress report, read mission capacity and the provision budget from `coordinator_context`. Use `coordinator_native_assignments` to group visible fresh assignments by their pinned profile and report held slots, native waits and handoffs that retain custody after slot release. Mark a truncated inventory or unconfirmed native state in the report. Use `fresh_work` for eligible next actions and distinguish protected approval decisions from routine coordinator work.
+
 ## Start a fresh implementation task
 
 Publish an implementation profile and pin its revision in a workflow stage with a committed-artifact policy. Instantiate the workflow, prepare the worktree in the task's workstream and read the current READY task version. Call `coordinator_launch_fresh_writer` with `request_id`, `workspace_id`, `task_id` and `expected_version`. The action uses the existing verified activation, private runtime, managed writer grant and capture delegation.

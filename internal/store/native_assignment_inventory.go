@@ -9,24 +9,27 @@ import (
 )
 
 type NativeAssignmentInventoryItem struct {
-	TaskID                string `json:"task_id"`
-	WorkstreamID          string `json:"workstream_id,omitempty"`
-	AssignmentID          string `json:"assignment_id"`
-	Generation            int    `json:"generation"`
-	TaskState             string `json:"task_state"`
-	AssignmentState       string `json:"assignment_state"`
-	AssignedAt            string `json:"assigned_at,omitempty"`
-	DeliveryState         string `json:"delivery_state"`
-	ReservationID         string `json:"reservation_id"`
-	Role                  string `json:"role"`
-	WorkspaceID           string `json:"workspace_id,omitempty"`
-	CurrentGrant          bool   `json:"current_grant"`
-	Enrollment            string `json:"enrollment"`
-	FreshExecution        bool   `json:"fresh_execution,omitempty"`
-	StartedTurnID         string `json:"started_turn_id,omitempty"`
-	SettledTurnID         string `json:"settled_turn_id,omitempty"`
-	PriorNativeSession    string `json:"-"`
-	PriorWorkspaceVersion int    `json:"-"`
+	TaskID                string             `json:"task_id"`
+	WorkstreamID          string             `json:"workstream_id,omitempty"`
+	AssignmentID          string             `json:"assignment_id"`
+	Generation            int                `json:"generation"`
+	TaskState             string             `json:"task_state"`
+	AssignmentState       string             `json:"assignment_state"`
+	AssignedAt            string             `json:"assigned_at,omitempty"`
+	DeliveryState         string             `json:"delivery_state"`
+	ReservationID         string             `json:"reservation_id"`
+	Role                  string             `json:"role"`
+	WorkspaceID           string             `json:"workspace_id,omitempty"`
+	CurrentGrant          bool               `json:"current_grant"`
+	Enrollment            string             `json:"enrollment"`
+	FreshExecution        bool               `json:"fresh_execution,omitempty"`
+	StartedTurnID         string             `json:"started_turn_id,omitempty"`
+	SettledTurnID         string             `json:"settled_turn_id,omitempty"`
+	Profile               AgentDefinitionRef `json:"profile,omitzero"`
+	ProfileStatus         string             `json:"profile_status,omitempty"`
+	ExecutionSlot         string             `json:"execution_slot,omitempty"`
+	PriorNativeSession    string             `json:"-"`
+	PriorWorkspaceVersion int                `json:"-"`
 
 	StartReceiptUnconfirmed bool `json:"start_receipt_unconfirmed,omitempty"`
 	ArchiveRequired         bool `json:"archive_required,omitempty"`
@@ -66,7 +69,9 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		COALESCE(w.version,0),f.reservation_id IS NOT NULL,COALESCE(f.started_turn_id,''),COALESCE(f.settled_turn_id,''),
 		f.start_directive_digest IS NOT NULL AND f.started_turn_id IS NULL AND count(d.id)=1
 			AND min(d.state) IN ('PENDING','UNKNOWN'),
-		COALESCE((`+freshAcceptedReviewerNeedsArchive+`),0)
+		COALESCE((`+freshAcceptedReviewerNeedsArchive+`),0),
+		CASE WHEN length(CAST(f.manifest AS BLOB)) BETWEEN 1 AND ?11 THEN f.manifest ELSE '' END,
+		CASE WHEN length(f.digest)=71 THEN f.digest ELSE '' END
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
 		JOIN assignments a ON a.task_id=t.id AND a.generation=t.generation
 		JOIN native_worker_provisions p ON p.native_session_id=a.session_id AND p.project_id=m.project_id AND p.mission_id=m.id
@@ -84,7 +89,7 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		AND (sr.reservation_id IS NULL OR (sr.assignment_id=a.id AND sr.task_id=t.id AND w.id IS NOT NULL))
 		GROUP BY a.id ORDER BY f.settled_turn_id IS NOT NULL,a.id LIMIT ?5`, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, instanceConcurrencyLimit+1,
 		grant.WorkspaceWriters && grant.WritableCodexProfile != "", grant.NativeSocket, grant.WritableCodexProfile,
-		artifactPoolPrefix, grant.SnapshotReviewerProfile)
+		artifactPoolPrefix, grant.SnapshotReviewerProfile, maxFreshExecutionManifestBytes)
 	if err != nil {
 		return nil, false, err
 	}
@@ -95,14 +100,33 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 			return items, true, nil
 		}
 		var item NativeAssignmentInventoryItem
+		var manifestBody, manifestDigest string
 		if err := rows.Scan(&item.TaskID, &item.WorkstreamID, &item.AssignmentID, &item.Generation, &item.TaskState,
 			&item.AssignmentState, &item.AssignedAt, &item.DeliveryState, &item.ReservationID, &item.Role, &item.WorkspaceID, &item.CurrentGrant, &item.Enrollment,
 			&item.PriorNativeSession, &item.PriorWorkspaceVersion, &item.FreshExecution, &item.StartedTurnID, &item.SettledTurnID,
-			&item.StartReceiptUnconfirmed, &item.ArchiveRequired); err != nil {
+			&item.StartReceiptUnconfirmed, &item.ArchiveRequired, &manifestBody, &manifestDigest); err != nil {
 			return nil, false, err
 		}
 		if _, err := time.Parse(time.RFC3339Nano, item.AssignedAt); err != nil {
 			item.AssignedAt = ""
+		}
+		if item.FreshExecution {
+			item.ProfileStatus = "UNCONFIRMED"
+			manifest, err := decodeFreshExecutionManifest(manifestBody, manifestDigest)
+			if err == nil && manifest.TaskID == item.TaskID && manifest.Generation == item.Generation {
+				pin := manifest.Context.AgentDefinition
+				if pin.Role == item.Role && pin.Version > 0 && workflowKey.MatchString(pin.Name) {
+					item.Profile, item.ProfileStatus = pin.AgentDefinitionRef, "PINNED"
+				}
+			}
+			switch {
+			case item.SettledTurnID == "":
+				item.ExecutionSlot = "HELD"
+			case item.SettledTurnID == item.StartedTurnID:
+				item.ExecutionSlot = "RELEASED"
+			default:
+				item.ExecutionSlot = "UNCONFIRMED"
+			}
 		}
 		items = append(items, item)
 	}

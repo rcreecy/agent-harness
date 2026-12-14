@@ -42,6 +42,8 @@ The previously authorized disposable profile is still signed in. The first bound
 
 The signed-in writer follow-up verified the exact model-produced calculator file. The installed runtime replayed the pending handoff approval on the same turn. The coordinator independently reported the exact wait while delivery remained unconfirmed. R1 now has productive output evidence. Native operator approval, terminal capture, review and acceptance remain open. [Productive handoff boundary](CONTROL-PLANE-ACCEPTANCE.md#productive-fresh-writer-at-the-handoff-gate)
 
+R5 DR-04 now has coordinator MCP evidence for frozen profile and slot readback. The replacement observed both pinned profiles and held slots, then retained that durable readback when native observation was fenced. The store check verified release after exact settlement with custody still pending. The connected Director report remains open. [Director readback evidence](CONTROL-PLANE-ACCEPTANCE.md#director-readback-of-pinned-profiles-and-slots)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

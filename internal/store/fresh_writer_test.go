@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -111,10 +112,30 @@ func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
 		t.Fatalf("claim could not transfer its own prelaunch capacity: %+v, %v", assignment, err)
 	}
 	status, err := f.db.DirectiveStatusForWorker(grant.ProjectID, assignment, outbox)
-	context, ok := status["task_context"].(DirectiveTaskContext)
-	if err != nil || !ok || context.AgentDefinition == nil || *context.AgentDefinition != profile ||
-		context.Execution == nil || context.Execution.Workflow != workflow.Name || context.Execution.BaseRevision != workspace.BaseRevision {
+	pinned, ok := status["task_context"].(DirectiveTaskContext)
+	if err != nil || !ok || pinned.AgentDefinition == nil || *pinned.AgentDefinition != profile ||
+		pinned.Execution == nil || pinned.Execution.Workflow != workflow.Name || pinned.Execution.BaseRevision != workspace.BaseRevision {
 		t.Fatalf("worker lost its frozen profile, workflow or base: %+v, %v", status, err)
+	}
+	checkInventory := func(profileStatus, slot string, want AgentDefinitionRef) {
+		t.Helper()
+		items, more, err := f.db.CoordinatorNativeAssignmentInventory(context.Background(), grant)
+		if err != nil || more || len(items) != 1 || items[0].AssignmentID != assignment.ID ||
+			items[0].Profile != want || items[0].ProfileStatus != profileStatus || items[0].ExecutionSlot != slot {
+			t.Fatalf("inventory lost fresh custody, profile or slot disposition: %+v, %v", items, err)
+		}
+	}
+	checkInventory("PINNED", "HELD", profile.AgentDefinitionRef)
+	var originalDigest string
+	if err := f.db.db.QueryRow(`SELECT digest FROM fresh_writer_contexts WHERE reservation_id=?`, pending.ID).Scan(&originalDigest); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.db.Exec(`UPDATE fresh_writer_contexts SET digest=? WHERE reservation_id=?`, "sha256:"+strings.Repeat("0", 64), pending.ID); err != nil {
+		t.Fatal(err)
+	}
+	checkInventory("UNCONFIRMED", "HELD", AgentDefinitionRef{})
+	if _, err := f.db.db.Exec(`UPDATE fresh_writer_contexts SET digest=? WHERE reservation_id=?`, originalDigest, pending.ID); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := f.db.ReserveFreshWriter(grant, "peer", peerWorkspace.ID, peer.TaskID, peer.Version); !errors.Is(err, errAssignmentCapacity) {
 		t.Fatalf("binding the fresh assignment released live capacity early: %v", err)
@@ -176,6 +197,7 @@ func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
 	if binding, err := f.db.CommittedArtifactTarget(grant.ProjectID, task.TaskID); err != nil || binding.Assignment.ID != assignment.ID {
 		t.Fatalf("execution settlement released custody or accepted the task: %+v, %v", binding, err)
 	}
+	checkInventory("PINNED", "RELEASED", profile.AgentDefinitionRef)
 	next, err := f.db.ReserveFreshWriter(grant, "peer", peerWorkspace.ID, peer.TaskID, peer.Version)
 	if err != nil || !next.Fresh {
 		t.Fatalf("a preserved, quiescent writer could not free a slot: %+v, %v", next, err)

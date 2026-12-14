@@ -19,6 +19,8 @@ type freshExecutionManifest struct {
 	Context     DirectiveTaskContext `json:"task_context"`
 }
 
+const maxFreshExecutionManifestBytes = 32 * 1024
+
 func (s *Store) ReplayFreshWriter(grant CoordinatorGrant, request, workspace, task string, version int) (NativeWorkerReservation, bool, error) {
 	return s.replayWorkspaceWriter(grant, request, workspace, task, version, true)
 }
@@ -139,7 +141,7 @@ var errFreshContextTooLarge = errors.New("fresh execution context exceeds 32 KiB
 
 func encodeFreshExecutionManifest(manifest freshExecutionManifest) ([]byte, error) {
 	body, err := json.Marshal(manifest)
-	if err == nil && len(body) > 32*1024 {
+	if err == nil && len(body) > maxFreshExecutionManifestBytes {
 		return nil, errFreshContextTooLarge
 	}
 	return body, err
@@ -387,7 +389,7 @@ func readWorkerDirectiveContext(tx *sql.Tx, a core.Assignment, outbox string) (D
 
 func decodeFreshExecutionManifest(body, digest string) (freshExecutionManifest, error) {
 	var manifest freshExecutionManifest
-	if len(body) > 32*1024 || freshExecutionDigest([]byte(body)) != digest ||
+	if len(body) > maxFreshExecutionManifestBytes || freshExecutionDigest([]byte(body)) != digest ||
 		json.Unmarshal([]byte(body), &manifest) != nil || manifest.Context.Execution == nil || manifest.Context.Execution.Version != 1 ||
 		manifest.Context.AgentDefinition == nil || manifest.Context.AgentDefinition.AgentDefinitionInput.validate() != nil {
 		return manifest, errors.New("fresh execution context failed integrity or profile validation")
