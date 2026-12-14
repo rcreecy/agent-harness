@@ -198,6 +198,12 @@ In the Windows Codex 0.177.4 anonymous steering fixture, an injected failure int
 
 The lab used Go 1.27.4 and Git 2.52.0.windows.1. It removed its App Server and repository. The finalization failure and work were fixtures. Independent source review checked scope and custody. Connected productive recovery remains open.
 
+### Prepared workspace selection for fresh writers
+
+In the installed Windows Codex 0.177.4 anonymous mixed integration fixture, replacement grant 4 surfaced ready successor `b98bb72c-5ccc-4258-9b6e-3a2818b13f3a`. The `fresh_work` choice suggested previously prepared worktree `0b588677-e731-404f-adca-0571c731a67f`, which was unbound in the approved workstream and base. The accepted peer's retained worktree was excluded. The coordinator launched native writer turn `01a276f1-e101-7a50-b377-1fb7baed7d8b` using the suggested ID. The same fixture then observed the existing exact-input, combined acceptance and validator cleanup checks.
+
+The anonymous steering fixture surfaced two distinct artifact-directory suggestions for the two ready writers. It used the first suggestion to start turn `01a276ef-876d-7793-bba9-2deff4c8229f` while the independent reviewer was active. Independent source review checked that hints carry no reservation and preserve launch-time custody checks. Both labs used Go 1.27.4 and Git 2.52.0.windows.1, then removed their App Servers and repositories. The files and decisions were fixtures. Signed-in productive operation remains open.
+
 This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATION.md) defines the underlying AH and V gates. [STATE](STATE.md) preserves earlier observations and their scope. A passing fixture or a historical single native wake does not pass an operational scenario. Use PASS only when the complete operation sequence is observed and the evidence is available for review.
 
 ## Baseline

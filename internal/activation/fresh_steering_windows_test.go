@@ -150,10 +150,12 @@ func checkFreshWorkstreamSteering(t *testing.T, ctx context.Context, harness, gi
 	pick := items[0]
 	if pick.TaskID != selected["task_id"] || pick.ExpectedVersion != priority.Version || pick.Priority != 10 ||
 		pick.Profile != (store.AgentDefinitionRef{Name: "writing-lane", Version: 1}) || pick.WorkspaceStrategy != "ARTIFACT_DIRECTORY" ||
-		pick.WorkstreamID != writer.WorkstreamID {
+		pick.WorkstreamID != writer.WorkstreamID || pick.PreparedWorkspaceID != selected["workspace_id"] ||
+		items[1].PreparedWorkspaceID != waiting["workspace_id"] || pick.PreparedWorkspaceID == items[1].PreparedWorkspaceID {
 		t.Fatalf("context ranked a different task or lost the exact launch identity: %+v", items)
 	}
 	selected["expected_version"] = pick.ExpectedVersion
+	selected["workspace_id"] = pick.PreparedWorkspaceID
 	call(launchWriter, selected, &writerRun)
 	deny(launchWriter, waiting, "provisioning attempt budget exhausted")
 	plan("PROVISION_BUDGET_EXHAUSTED", 0)

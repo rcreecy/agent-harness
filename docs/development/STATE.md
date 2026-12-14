@@ -64,6 +64,8 @@ R4 TM-01 and TM-05 now include retrieval of the exact accepted Git inputs before
 
 R5 DR-02 has installed fixture evidence for recovering a delegated worktree preparation lost after Git materialized it. Replacement read the original request from `coordinator_context`, replayed it against the same directory and Git registration, and preserved the two already active fresh turns. A paused mission or changed approved base withholds the replay hint. Connected supervision remains open. [Worktree recovery evidence](CONTROL-PLANE-ACCEPTANCE.md#unfinished-worktree-preparation-after-replacement)
 
+R5 DR-02 now has installed fixture evidence for selecting an unused worktree across coordinator replacement. Planning excluded the retained integration peer worktree and suggested the original open worktree to the highest priority successor. The writer launched in that worktree. The steering fixture assigned distinct artifact-directory suggestions to its two ready writers. Signed-in continuation remains open. [Prepared workspace evidence](CONTROL-PLANE-ACCEPTANCE.md#prepared-workspace-selection-for-fresh-writers)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

@@ -5,22 +5,24 @@ import (
 	"database/sql"
 	"errors"
 	"path/filepath"
+	"slices"
 	"time"
 
 	"agent-harness/internal/core"
 )
 
 type FreshWorkItem struct {
-	TaskID            string             `json:"task_id"`
-	ExpectedVersion   int                `json:"expected_version"`
-	Priority          int                `json:"priority"`
-	Objective         string             `json:"objective"`
-	WorkstreamID      string             `json:"workstream_id,omitempty"`
-	Profile           AgentDefinitionRef `json:"agent_definition"`
-	WorkspaceStrategy string             `json:"workspace_strategy"`
-	BaseRevision      string             `json:"base_revision,omitempty"`
-	SourceWorkspaceID string             `json:"source_workspace_id,omitempty"`
-	CaptureSnapshot   *FreshWorkSnapshot `json:"capture_snapshot,omitempty"`
+	TaskID              string             `json:"task_id"`
+	ExpectedVersion     int                `json:"expected_version"`
+	Priority            int                `json:"priority"`
+	Objective           string             `json:"objective"`
+	WorkstreamID        string             `json:"workstream_id,omitempty"`
+	Profile             AgentDefinitionRef `json:"agent_definition"`
+	WorkspaceStrategy   string             `json:"workspace_strategy"`
+	BaseRevision        string             `json:"base_revision,omitempty"`
+	PreparedWorkspaceID string             `json:"prepared_workspace_id,omitempty"`
+	SourceWorkspaceID   string             `json:"source_workspace_id,omitempty"`
+	CaptureSnapshot     *FreshWorkSnapshot `json:"capture_snapshot,omitempty"`
 }
 
 type FreshWorkSnapshot struct {
@@ -170,6 +172,13 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 	if err := rows.Close(); err != nil {
 		return FreshWork{}, err
 	}
+	var prepared []Workspace
+	if writers && !unresolved && grant.WorkspacePrepareRoot != "" && validWorkspacePreparationGrant(grant) {
+		prepared, err = readPreparedFreshWriterWorkspaces(ctx, tx, grant)
+		if err != nil {
+			return FreshWork{}, err
+		}
+	}
 	for _, item := range candidates {
 		if len(result.Tasks) == pageSize {
 			result.Truncated = true
@@ -261,6 +270,17 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 		context.WorkspaceStrategy = item.WorkspaceStrategy
 		context.Execution = &DirectiveExecutionContext{Version: 1, Mission: mission.Objective, PolicyVersion: mission.PolicyVersion,
 			WorkstreamID: item.WorkstreamID, Workflow: item.Workflow, WorkflowVersion: item.WorkflowVersion, BaseRevision: item.BaseRevision}
+		preparedIndex := -1
+		if item.Role == core.RoleImplementation {
+			for i, w := range prepared {
+				if w.Strategy == item.WorkspaceStrategy && w.WorkstreamID == item.WorkstreamID && w.BaseRevision == item.BaseRevision {
+					item.PreparedWorkspaceID = w.ID
+					context.Execution.Workspace = w.Directory
+					preparedIndex = i
+					break
+				}
+			}
+		}
 		if snapshot := item.CaptureSnapshot; snapshot != nil {
 			context.Execution.Workspace, context.Execution.BaseRevision = snapshot.directory, snapshot.Revision
 		}
@@ -273,6 +293,9 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 			return FreshWork{}, err
 		}
 		result.Tasks = append(result.Tasks, item.FreshWorkItem)
+		if preparedIndex >= 0 {
+			prepared = slices.Delete(prepared, preparedIndex, preparedIndex+1)
+		}
 	}
 	if len(result.Tasks) > 0 {
 		result.State = "READY"
@@ -284,6 +307,37 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 		result.State = "PROVISION_RECONCILIATION_REQUIRED"
 	}
 	return result, nil
+}
+
+// Only suggest workspaces prepared by the coordinator in the current pool.
+// Physical custody and task eligibility still require launch-time verification.
+func readPreparedFreshWriterWorkspaces(ctx context.Context, tx *sql.Tx, grant CoordinatorGrant) ([]Workspace, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT `+workspaceColumns+` FROM workspaces
+		WHERE project_id=?1 AND mission_id=?2 AND state='READY'
+		AND ((strategy='GIT_WORKTREE' AND ?3 AND base_revision=?4 AND admin_id=id)
+			OR (strategy='ARTIFACT_DIRECTORY' AND ?5 AND base_revision='' AND admin_id<>''))
+		AND EXISTS(SELECT 1 FROM coordinator_worktree_requests r WHERE r.workspace_id=workspaces.id
+			AND r.project_id=workspaces.project_id AND r.mission_id=workspaces.mission_id)
+		AND NOT EXISTS(SELECT 1 FROM workspace_native_writers ww WHERE ww.workspace_id=workspaces.id)
+		AND NOT EXISTS(SELECT 1 FROM workspace_candidates c WHERE c.workspace_id=workspaces.id)
+		AND NOT EXISTS(SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=workspaces.id)
+		ORDER BY created_at,id LIMIT ?6`, grant.ProjectID, grant.MissionID, grant.AllowWorkspaceCapture, grant.WorkspacePrepareBase,
+		grant.AllowArtifactWorkspace, instanceConcurrencyLimit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var prepared []Workspace
+	for rows.Next() {
+		w, err := scanWorkspace(rows)
+		if err != nil {
+			return nil, err
+		}
+		if w.Directory == filepath.Join(grant.WorkspacePrepareRoot, w.ID) {
+			prepared = append(prepared, w)
+		}
+	}
+	return prepared, rows.Err()
 }
 
 func readFreshWorkSnapshot(ctx context.Context, tx *sql.Tx, grant CoordinatorGrant, task string) (*FreshWorkSnapshot, error) {

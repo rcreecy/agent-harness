@@ -182,20 +182,25 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 	var view struct {
 		Work store.FreshWork `json:"fresh_work"`
 	}
+	var preparedPeerID string
+	if err := fixtureDB.QueryRow(`SELECT workspace_id FROM coordinator_worktree_requests
+		WHERE project_id=? AND mission_id=? AND request_id='settlement-peer-worktree'`,
+		grant.ProjectID, grant.MissionID).Scan(&preparedPeerID); err != nil {
+		t.Fatal(err)
+	}
 	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &view); err != nil ||
 		view.Work.State != "READY" || len(view.Work.Tasks) == 0 || view.Work.Tasks[0].TaskID != dependent.TaskID ||
-		view.Work.Tasks[0].Profile != profiles["implement"] || view.Work.Tasks[0].WorkspaceStrategy != "GIT_WORKTREE" {
+		view.Work.Tasks[0].Profile != profiles["implement"] || view.Work.Tasks[0].WorkspaceStrategy != "GIT_WORKTREE" ||
+		view.Work.Tasks[0].PreparedWorkspaceID != preparedPeerID {
 		t.Fatalf("integration did not surface its fresh successor: %+v, %v", view.Work, err)
 	}
 	pick := view.Work.Tasks[0]
-	var successorWorkspace store.Workspace
-	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", map[string]string{
-		"request_id": "prepare-fresh-integration-successor",
-	}, &successorWorkspace); err != nil || successorWorkspace.State != "READY" {
-		t.Fatalf("could not prepare the successor's workspace: %+v, %v", successorWorkspace, err)
+	successorWorkspace, err := db.Workspace(grant.ProjectID, pick.PreparedWorkspaceID)
+	if err != nil || successorWorkspace.State != "READY" || successorWorkspace.BaseRevision != pick.BaseRevision {
+		t.Fatalf("suggested successor workspace lost its readiness or base: %+v, %v", successorWorkspace, err)
 	}
 	launchArgs := map[string]any{"task_id": pick.TaskID, "expected_version": pick.ExpectedVersion,
-		"workspace_id": successorWorkspace.ID, "request_id": "launch-fresh-integration-successor"}
+		"workspace_id": pick.PreparedWorkspaceID, "request_id": "launch-fresh-integration-successor"}
 	var successor, launchReplay struct {
 		Reservation store.NativeWorkerReservation
 		Turn        string `json:"started_turn_id"`
@@ -206,6 +211,7 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 		successor.Reservation.State != store.NativeWorkerObserved || successor.Turn == "" || successor.Reservation.NativeSessionID == assignment.SessionID {
 		t.Fatalf("could not continue with a distinct fresh writer: %+v, %v", successor, err)
 	}
+	t.Logf("fresh successor turn %s reused unbound worktree %s prepared before coordinator replacement", successor.Turn, preparedPeerID)
 	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", launchArgs, &launchReplay); err != nil ||
 		launchReplay.Reservation.ID != successor.Reservation.ID || launchReplay.Turn != successor.Turn {
 		t.Fatalf("fresh successor changed on replay: %+v, %v", launchReplay, err)
