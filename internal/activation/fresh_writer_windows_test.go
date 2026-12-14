@@ -52,7 +52,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	}
 	const path, content = "calculator.go", "package calculator\n\nfunc Add(a, b int) int { return a + b }\n"
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
-	objective := fmt.Sprintf("Create only %s in cwd using apply_patch, with exact bytes %q. Read task_delivery_status and record a COMMITTED_ARTIFACT handoff using task_complete_native_handoff. Use the admitted file digest. Do not use the shell, network, or make commits.", path, content)
+	objective := fmt.Sprintf("Create only %s in cwd using apply_patch, with exact bytes %q. Read task_delivery_status, then use task_complete_native_handoff with kind COMMITTED_ARTIFACT and the admitted digest prefixed with sha256:. Omit receipt_digest. Do not use the shell, network, or make commits.", path, content)
 	workflow, err := db.CoordinatorPublishTeamDefinition(grant, "fresh-team", 0, []store.TeamStage{{
 		ID: "write", Objective: objective, Role: core.RoleImplementation, Gate: store.CommittedArtifactGate,
 		AgentDefinition: &profile.AgentDefinitionRef, Artifact: &store.TeamStageArtifact{Path: path, ExpectedSHA256: digest},
@@ -180,8 +180,10 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			}
 			if approvalTerminal == 0 {
 				fmt.Printf("HARNESS_FRESH_WRITER_APPROVAL_WAIT thread=%s turn=%s\n", worker, outcome.StartedTurn)
+				title := "Agent Harness calculator handoff " + outcome.StartedTurn[len(outcome.StartedTurn)-8:]
 				terminal, closeTerminal := openDirectWorkerTerminal(t, ctx, grant.CodexExecutable, grant.NativeSocket,
-					workspace.Directory, grant.WritableCodexProfile, appData, lab, worker, "175000",
+					workspace.Directory, grant.WritableCodexProfile, appData, lab, worker,
+					strconv.FormatInt(productiveFreshApprovalTimeout.Milliseconds(), 10), title,
 					"Review the disposable fresh writer's native request. Use the native prompt if you authorize it. Leave the chat input empty.")
 				defer closeTerminal()
 				approvalTerminal = terminal

@@ -44,7 +44,7 @@ The signed-in writer follow-up verified the exact model-produced calculator file
 
 R5 DR-04 now has coordinator MCP evidence for frozen profile and slot readback. The replacement observed both pinned profiles and held slots, then retained that durable readback when native observation was fenced. The store check verified release after exact settlement with custody still pending. The connected Director report remains open. [Director readback evidence](CONTROL-PLANE-ACCEPTANCE.md#director-readback-of-pinned-profiles-and-slots)
 
-The attended signed-in retry reproduced the exact file and pending handoff request. The official client and its Windows Terminal window were present. The original turn remained nonterminal at the 180-second deadline. Operator readback of prompt presentation is pending. [Attended handoff evidence](CONTROL-PLANE-ACCEPTANCE.md#productive-fresh-writer-at-the-handoff-gate)
+The attended signed-in retry reproduced the exact file and pending handoff request. The original turn remained nonterminal at the 180-second deadline. The operator's screenshot confirmed prompt presentation in both expired trials and showed that Terminal's relaunch could not find the cleaned-up worktree. The direct writer probe now uses a unique window title and a six-minute deadline. [Attended handoff evidence](CONTROL-PLANE-ACCEPTANCE.md#productive-fresh-writer-at-the-handoff-gate)
 
 ## Historical current state
 

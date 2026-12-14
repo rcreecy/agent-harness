@@ -103,10 +103,10 @@ func openDirectReviewerTerminal(t *testing.T, ctx context.Context, codex, socket
 		limit = "175000"
 		message = "Choose Leave paused, then confirm readiness in the main chat. Please leave the reviewer input empty."
 	}
-	return openDirectWorkerTerminal(t, ctx, codex, socket, workspace, profile, appData, lab, reviewer, limit, message)
+	return openDirectWorkerTerminal(t, ctx, codex, socket, workspace, profile, appData, lab, reviewer, limit, "Agent Harness native readiness", message)
 }
 
-func openDirectWorkerTerminal(t *testing.T, ctx context.Context, codex, socket, workspace, profile, appData, lab, thread, limit, message string) (windows.Handle, func()) {
+func openDirectWorkerTerminal(t *testing.T, ctx context.Context, codex, socket, workspace, profile, appData, lab, thread, limit, title, message string) (windows.Handle, func()) {
 	t.Helper()
 	terminal, err := exec.LookPath("wt.exe")
 	if err != nil {
@@ -151,7 +151,7 @@ exit $exitCode
 	startCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	// Windows Terminal requires exact quoting for its child command line.
-	args := []string{terminal, "-w", "new", "new-tab", "--title", "Agent Harness native readiness",
+	args := []string{terminal, "-w", "new", "new-tab", "--title", title,
 		"--suppressApplicationTitle", "-d", workspace, powershell, "-NoLogo", "-NoProfile", "-File", script,
 		codex, socket, workspace, profile, appData, lab, thread, limit, message}
 	cmd := exec.CommandContext(startCtx, args[0], args[1:]...)
@@ -184,7 +184,7 @@ exit $exitCode
 					_ = windows.CloseHandle(handle)
 					t.Fatal("could not correlate the visible official native process")
 				}
-				fmt.Printf("HARNESS_DIRECT_TERMINAL_STARTED thread=%s\n", thread)
+				fmt.Printf("HARNESS_DIRECT_TERMINAL_STARTED thread=%s title=%q\n", thread, title)
 				return handle, func() {
 					defer windows.CloseHandle(handle)
 					if state, _ := windows.WaitForSingleObject(handle, 0); state == uint32(windows.WAIT_TIMEOUT) {

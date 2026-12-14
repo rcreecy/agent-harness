@@ -48,6 +48,7 @@ const snapshotReviewerPolicyProbe = "AGENT_HARNESS_SNAPSHOT_REVIEWER_POLICY_PROB
 const freshWriterProbe = "AGENT_HARNESS_MXC_FRESH_WRITER_PROBE"
 const productiveFreshWriter = "fresh-writer"
 const productiveFreshHandoff = "fresh-handoff"
+const productiveFreshApprovalTimeout = 6 * time.Minute
 
 // TestProductiveHarnessTask requires separate authorization for one reviewer
 // turn and trust for its one disposable generated project MCP registration.
@@ -119,6 +120,9 @@ func TestProductiveHarnessTask(t *testing.T) {
 		timeout := 90 * time.Second
 		if approvalTrial {
 			timeout = 190 * time.Second
+		}
+		if freshWriterApproval {
+			timeout = productiveFreshApprovalTimeout + 10*time.Second
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
@@ -242,6 +246,9 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	timeout := 82 * time.Second
 	if approvalTrial {
 		timeout = 180 * time.Second
+		if os.Getenv(productiveTaskWriter) == productiveFreshWriter {
+			timeout = productiveFreshApprovalTimeout
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
