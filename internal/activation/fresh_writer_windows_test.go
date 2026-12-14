@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -127,6 +128,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	}
 	var terminalTurn string
 	var approvalTerminal windows.Handle
+	var inspectedApproval bool
 	var latest nativecontrol.Inspection
 	for {
 		observed, err := nativecontrol.InspectWithTurn(ctx, grant.NativeSocket, workspace.Directory, worker)
@@ -138,7 +140,42 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			if observed.Thread == nil || !slices.Contains(observed.Thread.ActiveFlags, "waitingOnApproval") {
 				t.Fatalf("fresh thread %s turn %s is waiting for user input", worker, observed.Turn.ID)
 			}
-			if os.Getenv(productiveTaskApprovalTrial) != "direct" || observed.Turn.ID != outcome.StartedTurn {
+			if observed.Turn.ID != outcome.StartedTurn {
+				t.Fatal("native approval wait did not match the original fresh turn")
+			}
+			if !inspectedApproval {
+				kind, err := observeFreshWriterApproval(ctx, grant, workspace, worker, outcome.StartedTurn)
+				if err != nil {
+					if os.Getenv(productiveTaskApprovalTrial) == "direct" {
+						t.Fatalf("cannot open the approval client without exact native readback: %v", err)
+					}
+					t.Logf("fresh writer approval request replay unconfirmed: %v", err)
+				} else {
+					t.Logf("fresh writer native approval replayed for %s on turn %s; no response sent", kind, outcome.StartedTurn)
+					if kind == "task_complete_native_handoff" {
+						checkProductiveWriterFile(t, filepath.Join(workspace.Directory, path), content)
+						receipt, err := db.HistoricalDirectiveStatus(grant.ProjectID, assignment, outcome.Delivery["outbox_id"])
+						if err != nil || receipt["state"] != "SUBMITTED_UNKNOWN" || receipt["queued_message_id"] != outcome.StartedTurn {
+							t.Fatalf("pending approval changed the fresh writer receipt: %+v, %v", receipt, err)
+						}
+						var inventory NativeAssignmentInventory
+						if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]string{}, &inventory); err != nil ||
+							inventory.Truncated || len(inventory.Assignments) != 1 {
+							t.Fatalf("could not read the exact fresh writer assignment: %+v, %v", inventory, err)
+						}
+						wait := inventory.Assignments[0]
+						if wait.AssignmentID != assignment.ID || wait.ReservationID != outcome.Reservation.ID || wait.WorkspaceID != workspace.ID ||
+							wait.NativeSessionID != worker || wait.TurnID != outcome.StartedTurn || wait.TurnStatus != "inProgress" ||
+							wait.Execution != "WAITING_ON_APPROVAL" || wait.NativeInteraction != "NATIVE_CLIENT_REQUIRED" ||
+							wait.DeliveryState != "SUBMITTED_UNKNOWN" {
+							t.Fatalf("coordinator could not correlate the exact fresh writer approval wait: %+v", wait)
+						}
+						t.Log("coordinator confirmed the exact approval wait and unconfirmed handoff after observing the writer's file")
+					}
+				}
+				inspectedApproval = true
+			}
+			if os.Getenv(productiveTaskApprovalTrial) != "direct" {
 				t.Fatalf("native approval is pending on fresh thread %s turn %s", worker, observed.Turn.ID)
 			}
 			if approvalTerminal == 0 {
@@ -216,6 +253,81 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	if handoff {
 		checkFreshCapturedReview(t, ctx, db, grant, control, worker, capture, content, "fresh-capture-review", anonymous,
 			anonymous && mode != "replacement-handoff")
+	}
+}
+
+func observeFreshWriterApproval(ctx context.Context, grant store.CoordinatorGrant, workspace store.Workspace, thread, turn string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	observer, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, grant.WritableCodexProfile, false)
+	if err != nil {
+		return "", err
+	}
+	defer observer.conn.CloseNow()
+	observer.threadID, observer.turnID = thread, turn
+	observer.classifyApprovalBoundary = true
+
+	var resumed struct {
+		Thread                            productiveTaskThread
+		ApprovalPolicy, ApprovalsReviewer string
+		Sandbox                           struct {
+			Type                                 string
+			NetworkAccess                        *bool
+			WritableRoots                        []string
+			ExcludeTmpdirEnvVar, ExcludeSlashTmp bool
+		}
+	}
+	var request productiveTaskRPCFrame
+	for ready := false; !ready || request.Method == ""; {
+		var frame productiveTaskRPCFrame
+		if ready || request.Method != "" {
+			frame, err = observer.receive(ctx)
+		} else {
+			frame, err = observer.requestFrame(ctx, "thread/resume", map[string]any{"threadId": thread, "excludeTurns": true})
+		}
+		if errors.Is(err, errProductiveNativeApproval) && request.Method == "" {
+			request = frame
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		if frame.Method != "" {
+			continue
+		}
+		if ready || string(frame.ID) != strconv.Itoa(observer.request) ||
+			frame.Error != nil || json.Unmarshal(frame.Result, &resumed) != nil ||
+			resumed.Thread.ID != thread || !samePath(resumed.Thread.CWD, workspace.Directory) ||
+			resumed.Thread.Status.Type != "active" || resumed.Thread.Ephemeral == nil || *resumed.Thread.Ephemeral ||
+			resumed.ApprovalPolicy != "on-request" || resumed.ApprovalsReviewer != "user" ||
+			resumed.Sandbox.Type != "workspaceWrite" || resumed.Sandbox.NetworkAccess == nil || *resumed.Sandbox.NetworkAccess ||
+			resumed.Sandbox.WritableRoots == nil || !resumed.Sandbox.ExcludeTmpdirEnvVar || !resumed.Sandbox.ExcludeSlashTmp {
+			return "", errors.New("resume did not confirm the unchanged active writer route and native policy")
+		}
+		for _, root := range resumed.Sandbox.WritableRoots {
+			if !samePath(root, workspace.Directory) || requireDirectCoordinatorPath(root) != nil {
+				return "", errors.New("resumed writer reported a writable root outside its workspace")
+			}
+		}
+		ready = true
+	}
+	if request.Method == "mcpServer/elicitation/request" {
+		_, tool, err := observer.productiveApprovalRequest(request)
+		return tool, err
+	}
+	var target struct{ ThreadID, TurnID string }
+	if json.Unmarshal(request.Params, &target) != nil || target.ThreadID != thread || target.TurnID != turn {
+		return "", errors.New("native approval request did not match the fresh writer's exact turn")
+	}
+	switch request.Method {
+	case "item/fileChange/requestApproval":
+		return "file change", nil
+	case "item/commandExecution/requestApproval":
+		return "command execution", nil
+	case "item/permissions/requestApproval":
+		return "permissions", nil
+	default:
+		return "", errors.New("native approval request kind was unclassified")
 	}
 }
 

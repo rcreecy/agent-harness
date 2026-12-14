@@ -1385,7 +1385,7 @@ func (o *productiveTaskObserver) requestFrame(ctx context.Context, method string
 	for {
 		frame, err := o.receive(ctx)
 		if err != nil {
-			return productiveTaskRPCFrame{}, err
+			return frame, err
 		}
 		if frame.Method != "" {
 			continue

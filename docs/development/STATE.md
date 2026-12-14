@@ -38,7 +38,9 @@ R2 EX-08 and R5 DR-02 now have an installed anonymous fixture that continues acr
 
 R4 cleanup and R5 recovery have fixture evidence for retiring an accepted fresh Git writer after replacement. The retirement rejected missing settlement and a different turn. It archived the original turn, removed its exact worktree once and retained the candidate ref. Superseded cleanup also passed in the same trial. [Accepted cleanup evidence](CONTROL-PLANE-ACCEPTANCE.md#accepted-writer-cleanup-after-replacement)
 
-The previously authorized disposable profile is still signed in. A bounded signed-in probe reached a native wait on the actual fresh writer turn without an intake Goal or legacy worker. The opt-in direct probe can attach the official native terminal to that exact waiting thread. R1 still requires observed output and disposition. Connected Desktop approval continuity remains open. [Signed-in boundary evidence](CONTROL-PLANE-ACCEPTANCE.md#signed-in-fresh-writer-wait)
+The previously authorized disposable profile is still signed in. The first bounded signed-in probe reached a native wait on the actual fresh writer turn without an intake Goal or legacy worker. The opt-in direct probe launched the official native terminal for that exact waiting thread. The trial ended at its deadline before approval or output readback. [Signed-in boundary evidence](CONTROL-PLANE-ACCEPTANCE.md#signed-in-fresh-writer-wait)
+
+The signed-in writer follow-up verified the exact model-produced calculator file. The installed runtime replayed the pending handoff approval on the same turn. The coordinator independently reported the exact wait while delivery remained unconfirmed. R1 now has productive output evidence. Native operator approval, terminal capture, review and acceptance remain open. [Productive handoff boundary](CONTROL-PLANE-ACCEPTANCE.md#productive-fresh-writer-at-the-handoff-gate)
 
 ## Historical current state
 
