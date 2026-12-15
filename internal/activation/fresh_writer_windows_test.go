@@ -2433,14 +2433,14 @@ func checkOpenEndedFixtureAcceptance(t *testing.T, ctx context.Context, binding 
 	if os.Getenv(freshWriterProbe) == freshOpenEndedIntegration {
 		return
 	}
-	verify := func(revision string) (map[string]any, error) {
+	verify := func(version int, revision string) (map[string]any, error) {
 		var result map[string]any
 		err := callProductiveCoordinator(ctx, control, "coordinator_verify_artifact", map[string]any{
-			"task_id": capture.TaskID, "expected_version": capture.TaskVersion, "revision": revision,
+			"task_id": capture.TaskID, "expected_version": version, "revision": revision,
 		}, &result)
 		return result, err
 	}
-	if result, err := verify(grant.WorkspacePrepareBase); err == nil {
+	if result, err := verify(capture.TaskVersion, grant.WorkspacePrepareBase); err == nil {
 		t.Fatalf("the attestation unlocked a different revision: %+v", result)
 	}
 	target, err := db.CommittedArtifactTarget(grant.ProjectID, capture.TaskID)
@@ -2458,9 +2458,56 @@ func checkOpenEndedFixtureAcceptance(t *testing.T, ctx context.Context, binding 
 	}, false); err == nil {
 		t.Fatal("accepted a modified manifest under the old attestation")
 	}
-	if result, err := verify(capture.Revision); err != nil || result["state"] != "ACCEPTED" {
-		t.Fatalf("could not accept the exact independently reviewed capture: %+v, %v", result, err)
+	accepted, err := verify(capture.TaskVersion, capture.Revision)
+	if err != nil || accepted["state"] != "ACCEPTED" {
+		t.Fatalf("could not accept the exact independently reviewed capture: %+v, %v", accepted, err)
 	}
+	retireDeliveryReviewer(t, ctx, control, review)
+	retireDeliveryWriter(t, ctx, db, grant, control, capture)
+	completeDeliveryMission(t, ctx, control)
+	if replay, err := verify(capture.TaskVersion, capture.Revision); err != nil || store.Marshal(replay) != store.Marshal(accepted) {
+		t.Fatalf("direct acceptance replay after cleanup and completion changed its recorded outcome: %+v, %v", replay, err)
+	}
+	if replay, err := verify(capture.TaskVersion+1, capture.Revision); err == nil {
+		t.Fatalf("direct acceptance replay accepted a different handoff version: %+v", replay)
+	}
+	if replay, err := verify(capture.TaskVersion, grant.WorkspacePrepareBase); err == nil {
+		t.Fatalf("direct acceptance replay accepted a different revision: %+v", replay)
+	}
+	// A retained Git object alone cannot recover changed acceptance evidence.
+	fixture, err := sql.Open("sqlite", binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Close()
+	setDigest := func(digest string) {
+		t.Helper()
+		if _, err := fixture.Exec("UPDATE evidence SET digest=? WHERE id=?", digest, accepted["evidence_id"]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setDigest("sha256:" + strings.Repeat("b", 64))
+	if replay, err := verify(capture.TaskVersion, capture.Revision); err == nil {
+		t.Fatalf("direct acceptance replay accepted a changed evidence digest: %+v", replay)
+	}
+	setDigest("sha256:" + capture.SHA256)
+
+	moveRef := func(revision, old string) {
+		t.Helper()
+		if output, err := exec.CommandContext(ctx, grant.ArtifactGitExecutable, "-C", binding.Manifest.ProjectRoot,
+			"update-ref", capture.Ref, revision, old).CombinedOutput(); err != nil {
+			t.Fatalf("change disposable capture ref: %v: %s", err, output)
+		}
+	}
+	moveRef(grant.WorkspacePrepareBase, capture.Revision)
+	if result, err := verify(capture.TaskVersion, capture.Revision); err == nil {
+		t.Fatalf("direct acceptance replay ignored capture ref drift: %+v", result)
+	}
+	moveRef(capture.Revision, grant.WorkspacePrepareBase)
+	if replay, err := verify(capture.TaskVersion, capture.Revision); err != nil || store.Marshal(replay) != store.Marshal(accepted) {
+		t.Fatalf("reconciled capture did not recover the original accepted evidence: %+v, %v", replay, err)
+	}
+
 	t.Log("Installed anonymous runtime supplied the fresh sessions and terminal turns. Files, report, and protected attestation were disposable fixture inputs.")
 }
 

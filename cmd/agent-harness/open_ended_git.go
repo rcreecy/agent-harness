@@ -173,8 +173,39 @@ func verifyOpenEndedGitAcceptance(db *store.Store, g committedArtifactGit, grant
 	if err != nil {
 		return nil, err
 	}
-	return map[string]any{"ok": true, "task_id": target.TaskID, "state": "ACCEPTED", "evidence_id": evidence,
-		"revision": revision, "sha256": capture.SHA256, "assurance": "OBSERVED"}, nil
+	return openEndedAcceptanceResult(capture, evidence), nil
+}
+
+func openEndedAcceptanceResult(capture store.WorkspaceArtifactCapture, evidence string) map[string]any {
+	return map[string]any{"ok": true, "task_id": capture.TaskID, "state": "ACCEPTED", "evidence_id": evidence,
+		"revision": capture.Revision, "sha256": capture.SHA256, "assurance": "OBSERVED"}
+}
+
+func replayOpenEndedGitAcceptance(db *store.Store, g committedArtifactGit, grant store.CoordinatorGrant,
+	task string, version int, revision string,
+) (map[string]any, error) {
+	w, capture, evidence, err := db.CoordinatorOpenEndedAcceptanceReplay(grant, task, version, revision)
+	if err != nil || evidence == "" {
+		return nil, err
+	}
+	if !workspaceIDPattern.MatchString(w.ID) || capture.Ref != "refs/agent-harness/candidates/"+w.ID ||
+		!artifactGitOID.MatchString(revision) || !sameArtifactPath(w.Repository, g.root) {
+		return nil, errors.New("open-ended Git acceptance replay requires the original preserved ref and installed repository")
+	}
+	err = holdVerifiedGitRefs(g, []string{capture.Ref}, revision, func(stillHeld func() error) error {
+		if err := g.verifyCapturedWorkspaceCandidate(w.BaseRevision, capture); err != nil {
+			return err
+		}
+		current, proof, selected, err := db.CoordinatorOpenEndedAcceptanceReplay(grant, task, version, revision)
+		if err != nil || current.Repository != w.Repository || current.BaseRevision != w.BaseRevision || proof != capture || selected != evidence {
+			return errors.New("open-ended Git acceptance binding changed during replay")
+		}
+		return stillHeld()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return openEndedAcceptanceResult(capture, evidence), nil
 }
 
 func (g committedArtifactGit) observeIntegratedCapture(revision string, capture store.WorkspaceArtifactCapture) (store.CommittedArtifactObservation, error) {

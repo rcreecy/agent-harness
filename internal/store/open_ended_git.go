@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
@@ -390,4 +391,62 @@ func matchOpenEndedIntegrationObservation(c IntegrationCandidate, capture Worksp
 		return errors.New("combined revision does not match the exact captured file identities")
 	}
 	return nil
+}
+
+// CoordinatorOpenEndedAcceptanceReplay reads a completed direct acceptance.
+// Integrated and repaired artifacts have their own recorded dispositions.
+func (s *Store) CoordinatorOpenEndedAcceptanceReplay(grant CoordinatorGrant, task string, version int, revision string) (Workspace, WorkspaceArtifactCapture, string, error) {
+	var workspace Workspace
+	var capture WorkspaceArtifactCapture
+	if !grant.AllowOpenEndedGit || !grant.AllowWorkspaceCapture || grant.ArtifactGitExecutable == "" ||
+		version < 1 || !reviewRevisionPattern.MatchString(revision) || validateCoordinatorIdentifier("task", task) != nil {
+		return workspace, capture, "", nil
+	}
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return workspace, capture, "", err
+	}
+	defer tx.Rollback()
+	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+		return workspace, capture, "", err
+	}
+	var id, evidence, verifiedSHA string
+	var generation int
+	var size int64
+	err = tx.QueryRow(`SELECT c.workspace_id,v.evidence_id,t.generation,v.blob_sha256,v.blob_size
+		FROM tasks t JOIN missions m ON m.id=t.mission_id
+		JOIN committed_artifact_policies p ON p.task_id=t.id AND p.open_ended_scope IS NOT NULL AND p.repo_path='' AND p.expected_sha256=''
+		JOIN committed_artifact_verifications v ON v.task_id=t.id
+		JOIN evidence e ON e.id=v.evidence_id AND e.task_id=t.id AND e.generation=t.generation
+		JOIN workspace_artifact_captures c ON c.task_id=t.id AND c.assignment_id=e.assignment_id AND c.generation=t.generation
+		JOIN workspace_candidates candidate ON candidate.workspace_id=c.workspace_id AND candidate.revision=v.revision AND candidate.state='PRESERVED'
+		WHERE m.project_id=? AND m.id=? AND t.id=? AND t.required_gate='COMMITTED_ARTIFACT'
+		AND t.state='ACCEPTED' AND t.version-1=? AND c.task_version=? AND c.path='' AND v.revision=? AND v.blob_sha256=c.sha256 AND e.digest='sha256:'||c.sha256
+		AND NOT EXISTS(SELECT 1 FROM integration_acceptances i WHERE i.left_evidence=v.evidence_id OR i.right_evidence=v.evidence_id)
+		AND NOT EXISTS(SELECT 1 FROM capture_repairs r WHERE r.task_id=t.id)
+		AND NOT EXISTS(SELECT 1 FROM committed_artifact_continuations cc WHERE cc.task_id=t.id AND cc.evidence_id=v.evidence_id)`,
+		grant.ProjectID, grant.MissionID, task, version, version, revision).Scan(&id, &evidence, &generation, &verifiedSHA, &size)
+	if errors.Is(err, sql.ErrNoRows) {
+		return workspace, capture, "", nil
+	}
+	if err != nil {
+		return workspace, capture, "", err
+	}
+	acceptance, err := readTaskAcceptance(tx, task, generation, CommittedArtifactGate)
+	if err != nil || acceptance.Status != "RECORDED" || acceptance.EvidenceID != evidence || acceptance.Revision != revision {
+		return workspace, capture, "", errors.New("recorded open-ended acceptance does not match the exact original handoff")
+	}
+	workspace, err = readScopedWorkspace(tx, workspaceColumns, grant, id)
+	if err != nil || workspace.Strategy != "GIT_WORKTREE" {
+		return workspace, capture, "", errors.New("recorded open-ended acceptance has no managed Git workspace")
+	}
+	capture, found, err := readWorkspaceArtifactCapture(tx, workspace)
+	if err != nil || !found || capture.State != "PRESERVED" || capture.Revision != revision || capture.SHA256 != verifiedSHA {
+		return workspace, capture, "", errors.New("recorded open-ended acceptance has no exact preserved candidate")
+	}
+	measurement, err := capture.OpenEndedMeasurement()
+	if err != nil || size != measurement.totalBytes() || measurement.BaseRevision != workspace.BaseRevision {
+		return workspace, capture, "", errors.New("recorded open-ended acceptance has no valid measured manifest")
+	}
+	return workspace, capture, evidence, nil
 }

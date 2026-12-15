@@ -494,11 +494,23 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			if err != nil || approvedSession != grant.SessionID {
 				return nil, errors.New("coordinator enrollment binding changed")
 			}
+			reader := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: current.Manifest.ProjectRoot}
 			target, err := db.CoordinatorCommittedArtifactTarget(grant, taskID)
 			if err != nil {
+				if !continuation && grant.AllowOpenEndedGit {
+					replay, replayErr := replayOpenEndedGitAcceptance(db, reader, grant, taskID, version, revision)
+					if replayErr != nil {
+						return nil, replayErr
+					}
+					if replay != nil {
+						if bindingErr := checkCoordinatorEffectBinding(binding, grant); bindingErr != nil {
+							return nil, bindingErr
+						}
+						return replay, nil
+					}
+				}
 				return nil, err
 			}
-			reader := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: current.Manifest.ProjectRoot}
 			if target.OpenEndedScope != "" {
 				return verifyOpenEndedGitAcceptance(db, reader, grant, target, version, revision, continuation)
 			}

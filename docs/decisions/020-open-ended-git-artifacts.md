@@ -20,7 +20,7 @@ At exact native handoff, verify terminality and workspace ownership. Inspect the
 
 Require an independently attested verdict and applicable check results on the captured revision before acceptance. Bind the review to the manifest and exact candidate, and preserve the attestation and failed findings. Apply existing protected integration and promotion controls. Check applicable behavior on the exact combined revision and verify the target again before promotion. Changes to base, candidate, digest, policy or integration revision require the corresponding fresh verification and attestation. Preserve uncertain native or Git effects for reconciliation.
 
-Exact replay returns the recorded observation or disposition after checking its binding. A replay cannot replace a manifest, reuse a decision for another generation, or promote again after an ambiguous result.
+Exact replay returns the recorded observation or disposition after checking its binding. A direct `coordinator_verify_artifact` replay uses the original handoff version and exact revision. It rechecks the retained candidate and acceptance evidence, including after cleanup and mission completion. A replay cannot replace a manifest, reuse a decision for another generation, or promote again after an ambiguous result.
 
 ## Acceptance matrix
 
