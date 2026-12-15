@@ -135,6 +135,12 @@ The extended anonymous Windows `TestProductiveHarnessTask` passed in 183.45 seco
 
 The replacement coordinated peer integration and a software-development v2 guide team. The guide's capture reviewer independently assessed its original snapshot. After promotion of the final revision `d81ddffe8900efe791938275f6ef8065805b89f5` and removal of the guide writer's worktree, a separate fresh validator verified the batch tests and guide on that exact combined revision. After protected fixture attestation, validator retirement and snapshot removal, coordinator MCP returned mission completion. All seven accepted files remained readable afterward. The rehearsal exercised sequential installed native turns with fixture content, activation and attestations. The connected Desktop trial still needs signed-in overlap, replacement during active work, and the Director's real approvals.
 
+### Desktop software and writing preflight
+
+Both prepared Desktop labs now use the same clean Go 1.27.4 build from `6c39168ae44c762bd2a4ec2fb46bdfa4262a5cc7`, SHA-256 `b439fa1295583b3ec86579fdc42717ef27b778b0de12977ac152191849bf33c8`. The software project lacked the local prompt observer required for activation. Its project-local `UserPromptSubmit` registration now invokes a bounded metadata-only bridge scoped to the software lab. The writing project retains its own bridge and database.
+
+Direct MCP preflight for each rebuilt lab returned Manual activation with zero missions, tasks, assignments, sessions and events, and no wake registration. Both bridges allowed continuation for malformed input and refused to record an unknown synthetic session. The observer CLI confirmed the session rejection, and MCP still reported unknown hook coverage. These are local negative controls. Desktop hook trust, an actual enrolled prompt observation and activation canaries require the attended connection.
+
 ### Connected software trial preparation
 
 The disposable `desktop-software-b784de12` project pins calculator base `d3678c7436651dec4b1e1442b36b2c0b9f5d0ae9`. Validation, formatting and usage guidance have disjoint paths. Validation retains a planted upper bound of 11 on the first capture so the independent acceptance check can reject it. The private integration recipe file has SHA-256 `93aefebb779c878dbce7578ffb9c0bb9ee74c87e53e026a1fc4fc4d0b4ae51a4` and pins the external verifier executable and installed Codex. Start with the repaired validation and pending formatting capture, then integrate the guide onto that promoted target.
