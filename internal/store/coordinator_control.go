@@ -572,6 +572,16 @@ func (s *Store) CoordinatorAdmitTaskInWorkstream(grant CoordinatorGrant, request
 // CoordinatorAdmitTaskWithProfile pins a project-local specialist at admission.
 // The profile supplies instructions under the existing task and grant policy.
 func (s *Store) CoordinatorAdmitTaskWithProfile(grant CoordinatorGrant, requestID, objective, requiredGate, role string, dependencies []string, workstreamID string, profile *AgentDefinitionRef) (core.Task, error) {
+	return s.CoordinatorAdmitTaskWithArtifact(grant, requestID, objective, requiredGate, role, dependencies, workstreamID, profile, nil)
+}
+
+func (g CoordinatorGrant) FreshGitTaskAdmissionDelegated() bool {
+	return g.AllowTeamArtifactAdmission && g.AllowWorkspaceCapture && g.FreshWriterDelegated()
+}
+
+// CoordinatorAdmitTaskWithArtifact admits a pinned ordinary task and its
+// optional committed Git artifact policy in the same transaction.
+func (s *Store) CoordinatorAdmitTaskWithArtifact(grant CoordinatorGrant, requestID, objective, requiredGate, role string, dependencies []string, workstreamID string, profile *AgentDefinitionRef, artifact *TeamStageArtifact) (core.Task, error) {
 	if err := validateCoordinatorIdentifier("request", requestID); err != nil {
 		return core.Task{}, err
 	}
@@ -599,6 +609,9 @@ func (s *Store) CoordinatorAdmitTaskWithProfile(grant CoordinatorGrant, requestI
 	payload := map[string]any{"objective": objective, "required_gate": requiredGate, "role": role, "prerequisites": ordered}
 	if profile != nil {
 		payload["agent_definition"] = *profile
+	}
+	if artifact != nil {
+		payload["artifact"] = *artifact
 	}
 	if workstreamID != "" {
 		if err := validateCoordinatorIdentifier("workstream", workstreamID); err != nil {
@@ -641,7 +654,17 @@ func (s *Store) CoordinatorAdmitTaskWithProfile(grant CoordinatorGrant, requestI
 		return core.Task{}, err
 	}
 	if requiredGate == CommittedArtifactGate {
-		return core.Task{}, errCommittedArtifactPolicyRequired
+		if artifact == nil {
+			return core.Task{}, errCommittedArtifactPolicyRequired
+		}
+		if profile == nil || role != core.RoleImplementation || !grant.FreshGitTaskAdmissionDelegated() {
+			return core.Task{}, errors.New("committed artifact admission requires a pinned implementation profile and fresh Git task delegation")
+		}
+		if err := committedArtifactPolicy(*artifact).validate(); err != nil {
+			return core.Task{}, err
+		}
+	} else if artifact != nil {
+		return core.Task{}, errors.New("artifact policy requires the committed artifact gate")
 	}
 	if profile != nil {
 		definition, err := readAgentDefinition(tx, mission.ProjectID, *profile)
@@ -654,7 +677,7 @@ func (s *Store) CoordinatorAdmitTaskWithProfile(grant CoordinatorGrant, requestI
 		if err := definition.validateExecutionGate(requiredGate); err != nil {
 			return core.Task{}, err
 		}
-		task.NativeRequired = definition.Runtime != (core.ProfileRuntime{})
+		task.NativeRequired = artifact != nil || definition.Runtime != (core.ProfileRuntime{})
 	}
 	if workstreamID != "" {
 		var bound bool
@@ -672,6 +695,11 @@ func (s *Store) CoordinatorAdmitTaskWithProfile(grant CoordinatorGrant, requestI
 	if profile != nil {
 		if _, err := tx.Exec(`INSERT INTO task_profile_pins(task_id,project_id,name,version) VALUES(?,?,?,?)`,
 			task.ID, mission.ProjectID, profile.Name, profile.Version); err != nil {
+			return core.Task{}, err
+		}
+	}
+	if artifact != nil {
+		if err := insertCommittedArtifactPolicy(tx, task.ID, committedArtifactPolicy(*artifact)); err != nil {
 			return core.Task{}, err
 		}
 	}

@@ -490,7 +490,7 @@ func checkPassedCaptureReviewSettlement(t *testing.T, ctx context.Context, db *s
 			t.Fatalf("PASS settlement or replay lost the exact turn: %+v, %v", settlement, err)
 		}
 	}
-	peer := prepareFreshFixturePeer(t, ctx, db, grant, control, "pending-pass-peer", capture)
+	peer := prepareFreshFixturePeer(t, ctx, control, "pending-pass-peer", capture)
 	var launch struct {
 		Reservation store.NativeWorkerReservation
 		Turn        string `json:"started_turn_id"`
@@ -657,7 +657,7 @@ func checkFailedCaptureReviewReadback(t *testing.T, ctx context.Context, db *sto
 		peerArtifact.Path = mixedPeerPath
 		peerArtifact.SHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(mixedPeerBytes)))
 	}
-	peer := prepareFreshFixturePeer(t, ctx, db, grant, control, "settlement-peer", peerArtifact)
+	peer := prepareFreshFixturePeer(t, ctx, control, "settlement-peer", peerArtifact)
 	settle := map[string]string{"reservation_id": reservation, "evidence_id": report.EvidenceID}
 	var settlement map[string]string
 	if err := callProductiveCoordinator(ctx, control, "coordinator_settle_failed_capture_review", settle, &settlement); err == nil {
@@ -1285,31 +1285,46 @@ func checkCaptureCleanupAfterReplacement(t *testing.T, ctx context.Context, db *
 	return grant, control
 }
 
-func prepareFreshFixturePeer(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
+func prepareFreshFixturePeer(t *testing.T, ctx context.Context, control *productiveTaskObserver,
 	name string, capture store.WorkspaceArtifactCapture,
 ) map[string]any {
 	t.Helper()
-	definition, err := db.CoordinatorPublishTeamDefinition(grant, name, 0, []store.TeamStage{{
-		ID: "implement", Objective: "Exercise the released slot in an independent worktree", Role: core.RoleImplementation, Gate: store.CommittedArtifactGate,
-		AgentDefinition: &store.AgentDefinitionRef{Name: "fresh-engineer", Version: 1},
-		Artifact:        &store.TeamStageArtifact{Path: capture.Path, ExpectedSHA256: capture.SHA256},
-	}})
-	if err != nil {
-		t.Fatal(err)
+	profile := store.AgentDefinitionRef{Name: "fresh-engineer", Version: 1}
+	artifact := store.TeamStageArtifact{Path: capture.Path, ExpectedSHA256: capture.SHA256}
+	admit := map[string]any{"request_id": name, "objective": "Exercise the released slot in an independent worktree",
+		"role": core.RoleImplementation, "required_gate": store.CommittedArtifactGate, "agent_definition": profile, "artifact": artifact}
+	var task, replay struct {
+		ID      string                   `json:"task_id"`
+		State   string                   `json:"admitted_state"`
+		Version int                      `json:"admitted_version"`
+		Profile store.AgentDefinitionRef `json:"agent_definition"`
+		Policy  store.TeamStageArtifact  `json:"artifact"`
 	}
-	team, err := db.CoordinatorInstantiateTeam(grant, name, store.TeamInstanceInput{
-		Name: name, DefinitionName: definition.Name, DefinitionVersion: definition.Version, Objective: "Verify independent peer capacity",
-	})
-	if err != nil {
-		t.Fatal(err)
+	const tool = "coordinator_task_admit"
+	if err := callProductiveCoordinator(ctx, control, tool, admit, &task); err != nil ||
+		task.ID == "" || task.State != core.Ready || task.Version != 1 || task.Profile != profile || task.Policy != artifact {
+		t.Fatalf("could not admit the pinned ordinary Git writer: %+v, %v", task, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, tool, admit, &replay); err != nil || replay != task {
+		t.Fatalf("ordinary Git admission did not replay exactly: %+v, %v", replay, err)
+	}
+	admit["artifact"] = store.TeamStageArtifact{Path: "other-file.txt", ExpectedSHA256: artifact.ExpectedSHA256}
+	if err := callProductiveCoordinator(ctx, control, tool, admit, &replay); err == nil || !strings.Contains(err.Error(), "idempotency key reused") {
+		t.Fatalf("ordinary Git admission reused a changed policy: %v", err)
 	}
 	var workspace store.Workspace
 	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", map[string]string{"request_id": name + "-worktree"}, &workspace); err != nil ||
 		workspace.State != "READY" || workspace.ID == capture.WorkspaceID {
 		t.Fatalf("could not prepare the independent peer worktree: %+v, %v", workspace, err)
 	}
-	return map[string]any{"request_id": "launch-" + name, "workspace_id": workspace.ID,
-		"task_id": team.Stages[0].TaskID, "expected_version": team.Stages[0].Version}
+	launch := map[string]any{"request_id": "launch-" + name, "workspace_id": workspace.ID, "task_id": task.ID, "expected_version": task.Version}
+	var legacy store.NativeWorkerReservation
+	if err := callProductiveCoordinator(ctx, control, "coordinator_provision_workspace_writer", launch, &legacy); err == nil ||
+		!strings.Contains(err.Error(), "pinned committed artifact task requires a fresh Git execution") {
+		t.Fatalf("legacy provisioning did not fence the ordinary Git writer: %+v, %v", legacy, err)
+	}
+	t.Logf("coordinator admitted ordinary Git task %s with %s v%d and artifact %s", task.ID, profile.Name, profile.Version, artifact.Path)
+	return launch
 }
 
 func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,

@@ -13,6 +13,67 @@ import (
 	"agent-harness/internal/core"
 )
 
+func TestCoordinatorOrdinaryCommittedTaskPinsFreshRouteAndArtifact(t *testing.T) {
+	f, grant := makeDispatchBatchFixture(t)
+	profile, err := f.db.CoordinatorPublishAgentDefinition(grant, "engineer", 0, AgentDefinitionInput{
+		Role: core.RoleImplementation, Description: "Fixture engineer", Instructions: "Implement the exact output.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	artifact := TeamStageArtifact{Path: "output.txt", ExpectedSHA256: strings.Repeat("a", 64)}
+	admit := func(g CoordinatorGrant, policy *TeamStageArtifact) (core.Task, error) {
+		return f.db.CoordinatorAdmitTaskWithArtifact(g, "pinned-git", "Write the fixture", CommittedArtifactGate,
+			core.RoleImplementation, nil, "", &profile.AgentDefinitionRef, policy)
+	}
+	if _, err := admit(grant, &artifact); err == nil {
+		t.Fatal("admission succeeded without artifact and capture delegation")
+	}
+	grant.AllowTeamArtifactAdmission, grant.AllowWorkspaceCapture = true, true
+	grant = issueNativeWorkerFixture(t, f.db, grant)
+	bad := TeamStageArtifact{Path: "../outside.txt", ExpectedSHA256: artifact.ExpectedSHA256}
+	if _, err := admit(grant, &bad); err == nil {
+		t.Fatal("admission accepted a path outside the checkout")
+	}
+	admitted, err := admit(grant, &artifact)
+	if err != nil || admitted.State != core.Ready || !admitted.NativeRequired {
+		t.Fatalf("ordinary committed task was not admitted as native work: %+v, %v", admitted, err)
+	}
+	plan, err := f.db.CoordinatorFreshWork(grant, true, false)
+	if err != nil || plan.State != "READY" || len(plan.Tasks) != 1 || plan.Tasks[0].TaskID != admitted.ID ||
+		plan.Tasks[0].Profile != profile.AgentDefinitionRef || plan.Tasks[0].WorkspaceStrategy != "GIT_WORKTREE" {
+		t.Fatalf("fresh planning lost the ordinary committed task: %+v, %v", plan, err)
+	}
+	tx, err := f.db.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	policy, err := readCommittedArtifactPolicy(tx, admitted.ID)
+	if err != nil || policy != committedArtifactPolicy(artifact) {
+		t.Fatalf("admission did not record the exact artifact policy: %+v, %v", policy, err)
+	}
+	var legacy bool
+	if err := tx.QueryRow(`SELECT `+noRequiredFreshRuntime+` FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE t.id=?`, admitted.ID).Scan(&legacy); err != nil || legacy {
+		t.Fatalf("ordinary committed task entered legacy selection: %t, %v", legacy, err)
+	}
+	if err := requireLegacyRuntimeProfile(tx, admitted.ID); err == nil {
+		t.Fatal("ordinary committed task passed the direct legacy guard")
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	grant.AllowTeamArtifactAdmission, grant.AllowWorkspaceCapture = false, false
+	replacement := issueNativeWorkerFixture(t, f.db, grant)
+	replay, err := admit(replacement, &artifact)
+	if err != nil || Marshal(replay) != Marshal(admitted) {
+		t.Fatalf("replacement could not read its exact existing admission: %+v, %v", replay, err)
+	}
+	if _, err := admit(replacement, &bad); err == nil || !strings.Contains(err.Error(), "idempotency key reused") {
+		t.Fatalf("replacement admission replay accepted a different policy: %v", err)
+	}
+}
+
 func TestCoordinatorCommittedArtifactReadFencesEvidenceAndGrantChanges(t *testing.T) {
 	s := openCommittedArtifactFixture(t)
 	const project, coordinator = "lab", "coordinator"

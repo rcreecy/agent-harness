@@ -35,7 +35,8 @@ const noRequiredFreshRuntime = `NOT EXISTS(
 ) AND NOT EXISTS(
 	SELECT 1 FROM task_profile_pins p JOIN agent_definitions a
 		ON a.project_id=p.project_id AND a.name=p.name AND a.version=p.version
-	WHERE p.task_id=t.id AND p.project_id=m.project_id AND a.runtime_requirements<>'{}'
+	WHERE p.task_id=t.id AND p.project_id=m.project_id
+	AND (a.runtime_requirements<>'{}' OR t.required_gate='COMMITTED_ARTIFACT')
 ) AND NOT EXISTS(
 	SELECT 1 FROM team_stage_tasks st JOIN team_instances i ON i.id=st.team_id
 	JOIN team_definitions d ON d.project_id=i.project_id AND d.name=i.definition_name AND d.version=i.definition_version

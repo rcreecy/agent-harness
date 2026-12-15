@@ -102,6 +102,8 @@ New recurring wakes now direct the coordinator through archive, separately previ
 
 The coordinator can now retrieve a bounded accepted Git file by its task and recorded evidence after worktree cleanup and software mission completion. The installed mixed fixture returned both exact integration artifacts from their accepted revisions. [Accepted Git artifact evidence](CONTROL-PLANE-ACCEPTANCE.md#read-accepted-git-artifacts-after-mission-completion)
 
+The coordinator can admit an ordinary Git implementation task with an exact profile and committed artifact policy. Admission uses the existing artifact and capture grants. The task remains eligible only for fresh Git execution. [Ordinary Git task evidence](CONTROL-PLANE-ACCEPTANCE.md#ordinary-git-task-admission)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

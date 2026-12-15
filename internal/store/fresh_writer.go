@@ -295,6 +295,15 @@ func requireLegacyRuntimeProfile(tx *sql.Tx, taskID string) error {
 	if profile != nil && profile.Runtime != (core.ProfileRuntime{}) {
 		return errors.New("task profile requires a fresh execution with runtime readback")
 	}
+	if profile != nil && stage == nil {
+		var gate string
+		if err := tx.QueryRow(`SELECT required_gate FROM tasks WHERE id=?`, taskID).Scan(&gate); err != nil {
+			return err
+		}
+		if gate == CommittedArtifactGate {
+			return errors.New("pinned committed artifact task requires a fresh Git execution")
+		}
+	}
 	return nil
 }
 

@@ -297,6 +297,8 @@ func (s *Server) coordinatorTools() []interface{} {
 	}
 	admitSchema["properties"].(map[string]interface{})["agent_definition"] =
 		objectSchemaRequired(map[string]string{"name": "string", "version": "integer"}, "name", "version")
+	admitSchema["properties"].(map[string]interface{})["artifact"] =
+		objectSchemaRequired(map[string]string{"path": "string", "expected_sha256": "string"}, "path", "expected_sha256")
 	publishTeamSchema := objectSchemaRequired(map[string]string{"name": "string", "expected_version": "integer", "stages": "array"},
 		"name", "expected_version", "stages")
 	teamStageSchema := objectSchemaRequired(map[string]string{"id": "string", "objective": "string", "role": "string", "gate": "string"},
@@ -363,7 +365,7 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"workstream_id": "string", "expected_version": "integer", "held": "boolean"}, "workstream_id", "expected_version", "held"),
 		},
 		map[string]interface{}{
-			"name": "coordinator_task_admit", "description": "Admit a bounded task to the delegated mission. A ready task becomes eligible for existing dispatch policy. Requires a durable request ID.",
+			"name": "coordinator_task_admit", "description": "Admit a bounded task to the delegated mission. A COMMITTED_ARTIFACT task requires fresh Git admission delegation, an exact implementation profile pin and an artifact path and digest. Requires a durable request ID.",
 			"inputSchema": admitSchema,
 		},
 		map[string]interface{}{
@@ -985,6 +987,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"objective_amendment_delegated":        available && mission.MutationsAvailable && grant.AllowObjectiveAmendment,
 			"artifact_verification_delegated":      artifactVerificationDelegated,
 			"team_artifact_admission_delegated":    available && mission.MutationsAvailable && grant.AllowTeamArtifactAdmission,
+			"fresh_git_task_admission_delegated":   available && mission.MutationsAvailable && grant.FreshGitTaskAdmissionDelegated(),
 			"integration_preparation_delegated":    available && mission.MutationsAvailable && grant.IntegrationTarget != "" && s.PrepareIntegration != nil,
 			"integration_inputs_available":         available && mission.MutationsAvailable && grant.IntegrationTarget != "" && s.ObserveIntegrationInputs != nil,
 			"integration_check_delegated":          available && mission.MutationsAvailable && grant.IntegrationRecipeSHA256 != "" && s.CheckIntegration != nil,
@@ -1372,11 +1375,12 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			Prerequisites   []string                  `json:"prerequisites"`
 			WorkstreamID    string                    `json:"workstream_id"`
 			AgentDefinition *store.AgentDefinitionRef `json:"agent_definition"`
+			Artifact        *store.TeamStageArtifact  `json:"artifact"`
 		}
 		if err := decoder.Decode(&args); err != nil {
 			return nil, errors.New("invalid coordinator task arguments")
 		}
-		task, err := s.Store.CoordinatorAdmitTaskWithProfile(grant, args.RequestID, args.Objective, args.RequiredGate, args.Role, args.Prerequisites, args.WorkstreamID, args.AgentDefinition)
+		task, err := s.Store.CoordinatorAdmitTaskWithArtifact(grant, args.RequestID, args.Objective, args.RequiredGate, args.Role, args.Prerequisites, args.WorkstreamID, args.AgentDefinition, args.Artifact)
 		if err != nil {
 			return nil, err
 		}
@@ -1390,6 +1394,9 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		}
 		if args.AgentDefinition != nil {
 			response["agent_definition"] = args.AgentDefinition
+		}
+		if args.Artifact != nil {
+			response["artifact"] = args.Artifact
 		}
 		result = response
 	case "coordinator_set_concurrency":
