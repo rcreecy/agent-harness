@@ -84,7 +84,8 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	defer db.Close()
 	mode := os.Getenv(freshWriterProbe)
 	openEnded := isOpenEndedFixture(mode)
-	handoff := openEnded || mode == "handoff" || isCaptureRepairFixture(mode) || mode == "replacement-handoff" || os.Getenv(productiveTaskWriter) == productiveFreshHandoff
+	attendedDelivery := !anonymous && os.Getenv(productiveTaskWriter) == productiveFreshDelivery
+	handoff := attendedDelivery || openEnded || mode == "handoff" || isCaptureRepairFixture(mode) || mode == "replacement-handoff" || os.Getenv(productiveTaskWriter) == productiveFreshHandoff
 	if handoff {
 		var limit map[string]int
 		if err := callProductiveCoordinator(ctx, control, "coordinator_set_concurrency",
@@ -122,8 +123,12 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		workspaceKind, claimDigest = "GIT_WORKTREE", ""
 	}
 
+	missionObjective := fixtureObjective(mode)
+	if attendedDelivery {
+		missionObjective = fmt.Sprintf("Deliver the known-answer calculator. The implementation task writes %s with exact bytes %q and hands it off with the admitted SHA-256 prefixed by sha256:. Review tasks inspect the exact read-only snapshot and submit independent findings. Each task follows its own handoff instructions.", path, content)
+	}
 	var workflow store.TeamDefinition
-	if mode == freshOpenEndedIntegration {
+	if mode == freshOpenEndedIntegration || attendedDelivery {
 		example := readSpecialistExample(t, "code-reviewer")
 		reviewer, err := db.CoordinatorPublishAgentDefinition(grant, example.Name, example.ExpectedVersion, example.AgentDefinitionInput)
 		if err != nil {
@@ -144,7 +149,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		t.Fatal(err)
 	}
 	team, err := db.CoordinatorInstantiateTeam(grant, "fresh-team-instance", store.TeamInstanceInput{
-		Name: "fresh-team", DefinitionName: workflow.Name, DefinitionVersion: workflow.Version, Objective: fixtureObjective(mode),
+		Name: "fresh-team", DefinitionName: workflow.Name, DefinitionVersion: workflow.Version, Objective: missionObjective,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -439,7 +444,10 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		review := checkFreshCapturedReview(t, ctx, db, grant, control, worker, capture, content, "fresh-capture-review", anonymous,
 			anonymous && mode != "replacement-handoff" && (!openEnded || mode == freshOpenEndedRepair))
 		if !anonymous && productiveDirectFreshWriter(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial)) {
-			settleAttendedCaptureReview(t, ctx, db, grant, control, capture, review, lab, appData)
+			report := settleAttendedCaptureReview(t, ctx, db, grant, control, capture, review, lab, appData)
+			if attendedDelivery {
+				finishAttendedDelivery(t, ctx, binding, db, grant, control, capture, review, report, team.Stages[1].TaskID, lab, appData)
+			}
 		}
 		if openEnded && mode != freshOpenEndedRepair {
 			checkOpenEndedFixtureAcceptance(t, ctx, binding, db, grant, control, capture, review)

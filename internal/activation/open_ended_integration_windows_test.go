@@ -195,86 +195,12 @@ func checkOpenEndedFixtureSuccessor(t *testing.T, ctx context.Context, binding C
 	predecessorReview captureReviewRun, integrated store.IntegrationCandidate, validatorTask string,
 ) {
 	t.Helper()
-	retireReviewer := func(review captureReviewRun) {
-		t.Helper()
-		var retired WorkerStatus
-		if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", map[string]string{
-			"reservation_id": review.ReservationID,
-		}, &retired); err != nil || retired.Execution != "OBSERVED_ARCHIVED" {
-			t.Fatalf("retire exact reviewer: %+v, %v", retired, err)
-		}
-		var removed store.Workspace
-		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup", map[string]any{
-			"workspace_id": review.Workspace.ID, "expected_version": review.Workspace.Version,
-		}, &removed); err != nil || removed.State != "REMOVED" {
-			t.Fatalf("remove exact archived review snapshot: %+v, %v", removed, err)
-		}
-		if _, err := os.Lstat(review.Workspace.Directory); !os.IsNotExist(err) {
-			t.Fatalf("retired review snapshot directory must be absent: %v", err)
-		}
-	}
-	retireReviewer(predecessorReview)
-	var inventory NativeAssignmentInventory
-	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]string{}, &inventory); err != nil {
-		t.Fatal(err)
-	}
-	var writer NativeAssignmentStatus
-	for _, assignment := range inventory.Assignments {
-		if assignment.WorkspaceID == capture.WorkspaceID && assignment.AssignmentID == capture.AssignmentID {
-			writer = assignment
-			break
-		}
-	}
-	if !writer.ArchiveRequired || writer.SettledTurnID == "" {
-		t.Fatalf("source archive inventory lost the exact settled writer: %+v", inventory)
-	}
-	sourceWorkspace, err := db.Workspace(grant.ProjectID, capture.WorkspaceID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var retired struct {
-		WorkerStatus
-		Cleanup struct{ State string } `json:"workspace_cleanup"`
-	}
-	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_completed_managed_writer", map[string]any{
-		"reservation_id": writer.ReservationID, "cleanup_workspace": true,
-	}, &retired); err != nil || retired.Execution != "OBSERVED_ARCHIVED" || retired.Cleanup.State != "REMOVED" {
-		t.Fatalf("retire and clean the exact open-ended writer: %+v, %v", retired, err)
-	}
-	if _, err := os.Lstat(sourceWorkspace.Directory); !os.IsNotExist(err) {
-		t.Fatalf("retired writer directory must be absent: %v", err)
-	}
-	var next struct {
-		Work store.FreshWork `json:"fresh_work"`
-	}
-	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &next); err != nil ||
-		len(next.Work.Tasks) != 1 || next.Work.Tasks[0].TaskID != validatorTask || next.Work.Tasks[0].SourceWorkspaceID != capture.WorkspaceID ||
-		next.Work.Tasks[0].BaseRevision != integrated.Revision {
-		t.Fatalf("expected the software v2 validator to select the retained combined revision: %+v, %v", next.Work, err)
-	}
-	var snapshot store.Workspace
-	if err := callProductiveCoordinator(ctx, control, "coordinator_prepare_capture_snapshot", map[string]string{
-		"request_id": "open-ended-validator-snapshot", "source_workspace_id": capture.WorkspaceID, "review_task_id": validatorTask,
-	}, &snapshot); err != nil || snapshot.State != "READY" || snapshot.BaseRevision != integrated.Revision {
-		t.Fatalf("prepare validator snapshot after writer cleanup: %+v, %v", snapshot, err)
-	}
+	retireDeliveryReviewer(t, ctx, control, predecessorReview)
+	writer := retireDeliveryWriter(t, ctx, db, grant, control, capture)
+	review := launchDeliveryValidator(t, ctx, control, capture, integrated, validatorTask, predecessorReview.Assignment.SessionID, writer)
+	snapshot, assignment := review.Workspace, review.Assignment
 	checkOpenEndedBatchFixture(t, ctx, snapshot.Directory)
 	checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, "calculator_test.go"), openEndedCalculatorTest)
-	var launch struct {
-		Reservation store.NativeWorkerReservation
-		Delivery    map[string]string
-		Turn        string `json:"started_turn_id"`
-		Generation  int
-	}
-	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", map[string]any{
-		"request_id": "open-ended-validator-launch", "workspace_id": snapshot.ID, "task_id": validatorTask,
-		"expected_version": next.Work.Tasks[0].ExpectedVersion,
-	}, &launch); err != nil || launch.Turn == "" || launch.Reservation.NativeSessionID == predecessorReview.Assignment.SessionID ||
-		launch.Reservation.NativeSessionID == writer.NativeSessionID {
-		t.Fatalf("fresh independent validator failed to start: %+v, %v", launch, err)
-	}
-	assignment := core.Assignment{ID: launch.Delivery["assignment_id"], TaskID: validatorTask, SessionID: launch.Reservation.NativeSessionID, Generation: launch.Generation}
-	review := captureReviewRun{Workspace: snapshot, Assignment: assignment, ReservationID: launch.Reservation.ID, TurnID: launch.Turn, OutboxID: launch.Delivery["outbox_id"]}
 	report, err := db.CompleteNativeHandoff(store.NativeHandoff{
 		ProjectID: grant.ProjectID, Assignment: assignment, QueueID: review.TurnID, OutboxID: review.OutboxID,
 		Payload: "Disposable validator fixture", Kind: store.IndependentReviewGate, Outcome: "PASS",
@@ -308,7 +234,103 @@ func checkOpenEndedFixtureSuccessor(t *testing.T, ctx context.Context, binding C
 	if output, err := exec.CommandContext(ctx, harness, append(approval, openEndedFixtureCheckFlags()...)...).CombinedOutput(); err != nil {
 		t.Fatalf("approve exact combined validator report: %v\n%s", err, output)
 	}
-	retireReviewer(review)
+	retireDeliveryReviewer(t, ctx, control, review)
+	completeDeliveryMission(t, ctx, control)
+	t.Log("A fresh software v2 validator read the exact combined revision after source cleanup, then settled, retired, and completed the disposable mission.")
+}
+func retireDeliveryReviewer(t *testing.T, ctx context.Context, control *productiveTaskObserver, review captureReviewRun) {
+	t.Helper()
+	var retired WorkerStatus
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", map[string]string{
+		"reservation_id": review.ReservationID,
+	}, &retired); err != nil || retired.Execution != "OBSERVED_ARCHIVED" {
+		t.Fatalf("retire exact reviewer: %+v, %v", retired, err)
+	}
+	var removed store.Workspace
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup", map[string]any{
+		"workspace_id": review.Workspace.ID, "expected_version": review.Workspace.Version,
+	}, &removed); err != nil || removed.State != "REMOVED" {
+		t.Fatalf("remove exact archived review snapshot: %+v, %v", removed, err)
+	}
+	if _, err := os.Lstat(review.Workspace.Directory); !os.IsNotExist(err) {
+		t.Fatalf("retired review snapshot directory must be absent: %v", err)
+	}
+}
+
+func retireDeliveryWriter(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, capture store.WorkspaceArtifactCapture,
+) string {
+	t.Helper()
+	var inventory NativeAssignmentInventory
+	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]string{}, &inventory); err != nil {
+		t.Fatal(err)
+	}
+	var writer NativeAssignmentStatus
+	for _, assignment := range inventory.Assignments {
+		if assignment.WorkspaceID == capture.WorkspaceID && assignment.AssignmentID == capture.AssignmentID {
+			writer = assignment
+			break
+		}
+	}
+	if !writer.ArchiveRequired || writer.SettledTurnID == "" {
+		t.Fatalf("source archive inventory lost the exact settled writer: %+v", inventory)
+	}
+	sourceWorkspace, err := db.Workspace(grant.ProjectID, capture.WorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retired struct {
+		WorkerStatus
+		Cleanup struct{ State string } `json:"workspace_cleanup"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_completed_managed_writer", map[string]any{
+		"reservation_id": writer.ReservationID, "cleanup_workspace": true,
+	}, &retired); err != nil || retired.Execution != "OBSERVED_ARCHIVED" || retired.Cleanup.State != "REMOVED" {
+		t.Fatalf("retire and clean the exact integrated writer: %+v, %v", retired, err)
+	}
+	if _, err := os.Lstat(sourceWorkspace.Directory); !os.IsNotExist(err) {
+		t.Fatalf("retired writer directory must be absent: %v", err)
+	}
+	return writer.NativeSessionID
+}
+
+func launchDeliveryValidator(t *testing.T, ctx context.Context, control *productiveTaskObserver,
+	capture store.WorkspaceArtifactCapture, integrated store.IntegrationCandidate, validatorTask, previousReviewer, previousWriter string,
+) captureReviewRun {
+	t.Helper()
+	var next struct {
+		Work store.FreshWork `json:"fresh_work"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &next); err != nil ||
+		len(next.Work.Tasks) != 1 || next.Work.Tasks[0].TaskID != validatorTask || next.Work.Tasks[0].SourceWorkspaceID != capture.WorkspaceID ||
+		next.Work.Tasks[0].BaseRevision != integrated.Revision {
+		t.Fatalf("expected the software v2 validator to select the retained combined revision: %+v, %v", next.Work, err)
+	}
+	var snapshot store.Workspace
+	if err := callProductiveCoordinator(ctx, control, "coordinator_prepare_capture_snapshot", map[string]string{
+		"request_id": "delivery-validator-snapshot", "source_workspace_id": capture.WorkspaceID, "review_task_id": validatorTask,
+	}, &snapshot); err != nil || snapshot.State != "READY" || snapshot.BaseRevision != integrated.Revision {
+		t.Fatalf("prepare validator snapshot after writer cleanup: %+v, %v", snapshot, err)
+	}
+	var launch struct {
+		Reservation store.NativeWorkerReservation
+		Delivery    map[string]string
+		Turn        string `json:"started_turn_id"`
+		Generation  int
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", map[string]any{
+		"request_id": "delivery-validator-launch", "workspace_id": snapshot.ID, "task_id": validatorTask,
+		"expected_version": next.Work.Tasks[0].ExpectedVersion,
+	}, &launch); err != nil || launch.Turn == "" || launch.Reservation.NativeSessionID == previousReviewer ||
+		launch.Reservation.NativeSessionID == previousWriter {
+		t.Fatalf("fresh independent validator failed to start: %+v, %v", launch, err)
+	}
+	assignment := core.Assignment{ID: launch.Delivery["assignment_id"], TaskID: validatorTask, SessionID: launch.Reservation.NativeSessionID, Generation: launch.Generation}
+	return captureReviewRun{Workspace: snapshot, Assignment: assignment, ReservationID: launch.Reservation.ID, TurnID: launch.Turn, OutboxID: launch.Delivery["outbox_id"]}
+}
+
+func completeDeliveryMission(t *testing.T, ctx context.Context, control *productiveTaskObserver) {
+	t.Helper()
 	var view struct {
 		Version  int                   `json:"mission_version"`
 		Progress store.MissionProgress `json:"mission_progress"`
@@ -322,8 +344,8 @@ func checkOpenEndedFixtureSuccessor(t *testing.T, ctx context.Context, binding C
 	}, &completed); err != nil || completed["completion_state"] != core.MissionCompleted {
 		t.Fatalf("complete the disposable mission after exact retirement and cleanup: %+v, %v (prior progress %+v)", completed, err, view.Progress)
 	}
-	t.Log("A fresh software v2 validator read the exact combined revision after source cleanup, then settled, retired, and completed the disposable mission.")
 }
+
 func fixtureObjective(mode string) string {
 	if mode == freshOpenEndedIntegration {
 		return "Provide Add for two signed integers and Sum for a batch. Empty batches return zero. Use separate source files, test negative and empty inputs, and document the usage example."

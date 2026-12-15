@@ -40,7 +40,7 @@ func productiveTaskWriterEnabled() bool {
 
 func productiveWorktreeWriters() bool {
 	mode := os.Getenv(productiveTaskWriter)
-	return mode == "worktrees" || mode == "worktree-blocker" || mode == "worktree-interrupt" || mode == "worktree-repair" || mode == "worktree-coordinator-replacement" || mode == productiveThreeWorkstreams || mode == productiveReviewSuccessor || mode == productiveReplacementSuccessor || mode == productiveCaptureReview || mode == productiveFreshWriter || mode == productiveFreshHandoff
+	return mode == "worktrees" || mode == "worktree-blocker" || mode == "worktree-interrupt" || mode == "worktree-repair" || mode == "worktree-coordinator-replacement" || mode == productiveThreeWorkstreams || mode == productiveReviewSuccessor || mode == productiveReplacementSuccessor || mode == productiveCaptureReview || productiveFreshWriterMode(mode)
 }
 
 func checkProductiveWriterHandoff(t *testing.T, ctx context.Context, socket, profile string, binding CoordinatorBinding,
@@ -1067,8 +1067,13 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	}
 	writerMode := os.Getenv(productiveTaskWriter)
 	if os.Getenv(snapshotReviewerPolicyProbe) == "capture" || os.Getenv(freshWriterProbe) != "" ||
-		writerMode == productiveFreshWriter || writerMode == productiveFreshHandoff {
+		productiveFreshWriterMode(writerMode) {
 		args = append(args, "--allow-team-artifact-admission")
+	}
+	if writerMode == productiveFreshDelivery {
+		createAttendedIntegrationTarget(t, ctx, git, manifest.ProjectRoot, base)
+		args = append(args, "--integration-target", attendedDeliveryTarget, "--allow-integration-acceptance",
+			"--allow-managed-writer-retirement", "--allow-snapshot-cleanup")
 	}
 	writerProfile := ""
 	if productiveTaskWritableRecovery() || productiveTaskWriterEnabled() {
@@ -1079,7 +1084,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		args = append(args, "--workspace-writers")
 		if mode := os.Getenv(freshWriterProbe); os.Getenv(snapshotReviewerPolicyProbe) != "" || mode == "review" || mode == "recovery" ||
 			mode == "handoff" || isCaptureRepairFixture(mode) || mode == "replacement-handoff" || freshWriting || freshSteering || openEnded || parallelGit ||
-			writerMode == productiveCaptureReview || writerMode == productiveFreshHandoff {
+			writerMode == productiveCaptureReview || writerMode == productiveFreshHandoff || writerMode == productiveFreshDelivery {
 			args = append(args, "--snapshot-reviewer-profile", writerProfile)
 		}
 		if productiveWorktrees {
@@ -1087,7 +1092,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		} else {
 			args = append(args, "--allow-managed-goal-pause")
 		}
-		if os.Getenv(freshWriterProbe) != "" || writerMode == productiveFreshWriter || writerMode == productiveFreshHandoff ||
+		if os.Getenv(freshWriterProbe) != "" || productiveFreshWriterMode(writerMode) ||
 			os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE") == "1" || os.Getenv(productiveTaskWriter) == productiveReviewSuccessor ||
 			os.Getenv(snapshotReviewerPolicyProbe) == "capture" || os.Getenv(productiveTaskWriter) == productiveCaptureReview ||
 			os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" || os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" {

@@ -53,12 +53,17 @@ const freshPolicyMismatchProbe = "AGENT_HARNESS_FRESH_POLICY_MISMATCH_PROBE"
 const freshParallelGit = "parallel-git"
 const productiveFreshWriter = "fresh-writer"
 const productiveFreshHandoff = "fresh-handoff"
+const productiveFreshDelivery = "fresh-delivery"
 const productiveFreshApprovalTimeout = 6 * time.Minute
 
 // TestProductiveHarnessTask requires separate authorization for one reviewer
 // turn and trust for its one disposable generated project MCP registration.
 func productiveDirectFreshWriter(writerMode, approvalMode string) bool {
-	return approvalMode == "direct" && (writerMode == productiveFreshWriter || writerMode == productiveFreshHandoff)
+	return approvalMode == "direct" && productiveFreshWriterMode(writerMode)
+}
+
+func productiveFreshWriterMode(mode string) bool {
+	return mode == productiveFreshWriter || mode == productiveFreshHandoff || mode == productiveFreshDelivery
 }
 
 func TestProductiveHarnessTask(t *testing.T) {
@@ -91,6 +96,9 @@ func TestProductiveHarnessTask(t *testing.T) {
 		t.Fatal("fresh writer probe requires the isolated anonymous managed workspace fixture")
 	}
 	freshWriterApproval := productiveDirectFreshWriter(os.Getenv(productiveTaskWriter), trialSetting)
+	if os.Getenv(productiveTaskWriter) == productiveFreshDelivery && !freshWriterApproval {
+		t.Fatal("fresh delivery requires an explicitly selected direct attended trial")
+	}
 	if writerTrial && ((approvalTrial && !freshWriterApproval) || preflight != "" || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("productive writer test requires a signed-in isolated profile and artifact Git")
 	}
@@ -478,7 +486,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		return
 	}
 	if productiveTaskWriterEnabled() {
-		if mode := os.Getenv(productiveTaskWriter); mode == productiveFreshWriter || mode == productiveFreshHandoff {
+		if mode := os.Getenv(productiveTaskWriter); productiveFreshWriterMode(mode) {
 			checkNativeFreshWriter(t, ctx, binding, grant, control, lab, appData, false)
 			return
 		}
@@ -1701,7 +1709,7 @@ func (o *productiveTaskObserver) readback(ctx context.Context, workspace, projec
 }
 
 func TestProductiveDirectFreshWriterSelection(t *testing.T) {
-	for _, mode := range []string{productiveFreshWriter, productiveFreshHandoff} {
+	for _, mode := range []string{productiveFreshWriter, productiveFreshHandoff, productiveFreshDelivery} {
 		if !productiveDirectFreshWriter(mode, "direct") || productiveDirectFreshWriter(mode, "") ||
 			productiveDirectFreshWriter(mode, "1") {
 			t.Fatalf("unexpected direct approval selection for %s", mode)
