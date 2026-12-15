@@ -16,6 +16,8 @@ The signed-in diagnostic checks effective Codex configuration at the lab reposit
 
 The anonymous capacity-one `handoff` fixture with the claim-policy opt-in passed in 9.59 seconds. The installed App Server reported the exact effective policy from the prepared Git worktree and the prepared read-only snapshot before each worker provision. The fixture captured revision `0d91056fcf41b2b6064cda3d432075fe56ad3c29`, kept its synthetic reviewer report `c7e6a518-5f60-43e6-bce1-f681c0d2497a` at `FAIL/CLAIM`, and started a peer after exact settlement freed the reviewer slot. The lab used fixture outputs and did not exercise model-requested tool approvals. The signed-in headless handoff and connected delivery gates remain open.
 
+If the headless probe stops on a confirmed approval wait, it attempts to correlate the original request without answering it. A known request identifies whether an ordinary worker MCP operation or a native permission blocked progress. A wait whose request cannot be recovered remains unclassified.
+
 ## Team and graph extension
 
 The design package reviewed `844d173`. This increment starts at `dea9abd` and keeps the intervening restore, team retirement, blocker reporting and wake registration work. Software v2 still requires the independently expected SHA-256 at admission. Writing v3 shares exact draft and editorial inputs. The current schema already indexes both dependency directions and stores workflow and ordinary task pins separately. The extension adds one evidence index to serve the current assignment lookup. It adds no graph tables, writes, worker instructions or eligibility rules.

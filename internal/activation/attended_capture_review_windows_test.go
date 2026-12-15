@@ -97,7 +97,7 @@ func settleProductiveCaptureReview(t *testing.T, ctx context.Context, db *store.
 				t.Fatal("productive review is waiting on a different interaction")
 			}
 			if !allowTerminal {
-				t.Fatalf("headless reviewer stopped on a native approval wait on the original turn %s", turn)
+				stopOnHeadlessApproval(t, ctx, grant, review.Workspace, thread, turn, core.RoleReviewer)
 			}
 			if terminal == 0 {
 				approvedRequest, err = observeFreshApproval(ctx, grant, review.Workspace, thread, turn, core.RoleReviewer)

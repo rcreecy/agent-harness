@@ -272,7 +272,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 				t.Fatal("native approval wait did not match the original fresh turn")
 			}
 			if headlessHandoff {
-				t.Fatalf("headless writer stopped on a native approval wait on the original turn %s", observed.Turn.ID)
+				stopOnHeadlessApproval(t, ctx, grant, workspace, worker, outcome.StartedTurn, core.RoleImplementation)
 			}
 			if !inspectedApproval {
 				kind, err := observeFreshApproval(ctx, grant, workspace, worker, outcome.StartedTurn, core.RoleImplementation)
@@ -561,6 +561,15 @@ func TestFreshWriterApprovalMarkerRequiresExactLiveHandoff(t *testing.T) {
 	}
 }
 
+func stopOnHeadlessApproval(t *testing.T, ctx context.Context, grant store.CoordinatorGrant, workspace store.Workspace, thread, turn, role string) {
+	t.Helper()
+	kind, err := observeFreshApproval(ctx, grant, workspace, thread, turn, role)
+	if err != nil {
+		t.Fatalf("headless %s stopped on a confirmed native approval wait on turn %s. Request kind unconfirmed: %v", role, turn, err)
+	}
+	t.Fatalf("headless %s stopped on native approval for %q on turn %s. No approval response was sent.", role, kind, turn)
+}
+
 func observeFreshApproval(ctx context.Context, grant store.CoordinatorGrant, workspace store.Workspace, thread, turn, role string) (string, error) {
 	profile, sandbox := grant.WritableCodexProfile, "workspaceWrite"
 	if role == core.RoleReviewer {
@@ -623,12 +632,16 @@ func observeFreshApproval(ctx context.Context, grant store.CoordinatorGrant, wor
 		}
 		ready = true
 	}
+	return classifyFreshApproval(observer, request)
+}
+
+func classifyFreshApproval(observer *productiveTaskObserver, request productiveTaskRPCFrame) (string, error) {
 	if request.Method == "mcpServer/elicitation/request" {
 		_, tool, err := observer.productiveApprovalRequest(request)
 		return tool, err
 	}
 	var target struct{ ThreadID, TurnID string }
-	if json.Unmarshal(request.Params, &target) != nil || target.ThreadID != thread || target.TurnID != turn {
+	if json.Unmarshal(request.Params, &target) != nil || target.ThreadID != observer.threadID || target.TurnID != observer.turnID {
 		return "", errors.New("native approval request did not match the fresh worker's exact turn")
 	}
 	switch request.Method {
@@ -640,6 +653,26 @@ func observeFreshApproval(ctx context.Context, grant store.CoordinatorGrant, wor
 		return "permissions", nil
 	default:
 		return "", errors.New("native approval request kind was unclassified")
+	}
+}
+
+func TestFreshApprovalClassifiesExactRequest(t *testing.T) {
+	t.Setenv(productiveTaskWriter, productiveFreshHandoff)
+	const turn = "55555555-5555-4555-8555-555555555555"
+	observer := &productiveTaskObserver{threadID: "fixture-thread", turnID: turn}
+	for _, tc := range []struct {
+		name, method, params, kind string
+	}{
+		{"worker claim", "mcpServer/elicitation/request", `{"threadId":"fixture-thread","turnId":"` + turn + `","serverName":"agent_harness","mode":"form","_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":"task_complete_native_handoff"}}`, productiveFreshHandoffTool},
+		{"native command", "item/commandExecution/requestApproval", `{"threadId":"fixture-thread","turnId":"` + turn + `"}`, "command execution"},
+		{"stale command", "item/commandExecution/requestApproval", `{"threadId":"fixture-thread","turnId":"old-turn"}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kind, err := classifyFreshApproval(observer, productiveTaskRPCFrame{Method: tc.method, Params: json.RawMessage(tc.params)})
+			if kind != tc.kind || (err != nil) != (tc.kind == "") {
+				t.Fatalf("unexpected approval classification %q, %v", kind, err)
+			}
+		})
 	}
 }
 
