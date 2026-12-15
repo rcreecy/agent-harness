@@ -148,7 +148,12 @@ func runCloseCaptureRepair(args []string) error {
 				}
 				if observed.State != nativecontrol.Observed || observed.Goal != nil || observed.Turn == nil ||
 					observed.Turn.ID != old.StartedTurnID || observed.Turn.Status == "inProgress" {
-					return errors.New("repair closeout requires quiescence on each bound terminal turn")
+					reason := observed.Reason
+					if reason == "" {
+						reason = "bound_terminal_turn_or_goal_did_not_match"
+					}
+					return fmt.Errorf("repair closeout requires quiescence on each bound terminal turn: %s turn %s: %s (%s)",
+						old.Role, old.StartedTurnID, observed.State, reason)
 				}
 				return nil
 			}, func(source, corrected store.WorkspaceArtifactCapture, finish func(func() error) (store.CaptureRepairCloseout, error)) (store.CaptureRepairCloseout, error) {
