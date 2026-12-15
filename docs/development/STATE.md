@@ -6,6 +6,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-15. Scoped recovery completed both interrupted reviewer snapshot removals after the native clients exited. Both retained reports matched their exact stored digests. The cleanup preview now identifies an empty original root after a recorded cleanup attempt. The guide repair and headless delivery gates remain open. [Connected software trial checkpoint](CONTROL-PLANE-ACCEPTANCE.md#connected-software-trial-checkpoint)
+
 2026-12-15. The Director requires one coordinator, headless routine execution and no routine worker-by-worker approvals or management. The terminal-assisted software trial established individual execution gates and falls short of this operating model. DR-05 is the next connected delivery gate. [Headless coordinator delivery](CONTROL-PLANE-ACCEPTANCE.md#headless-coordinator-delivery)
 
 2026-12-15. The connected software trial verified both one-time activation canaries and observed three signed-in implementation turns active together. It closed one independently reproduced validation defect and promoted the verified behavior and formatting locally at `2ca251ef9a4c78cd14a03a0149ffa2ed31b2afb8`. The combined guide failed the pinned verifier because its equivalent prose omitted the required literal `[-10, 10]`. The mission remains open with its authorized repair spent. [Connected software trial checkpoint](CONTROL-PLANE-ACCEPTANCE.md#connected-software-trial-checkpoint)

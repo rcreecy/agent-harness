@@ -133,7 +133,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	}
 	if s.Coordinator.ArtifactGitExecutable != "" && s.PreviewWorkspaceCleanup != nil {
 		available = append(available, map[string]interface{}{
-			"name": "coordinator_workspace_cleanup_preview", "description": "Inspect the current cleanup disposition for one workspace in this mission. Read-only observation. Does not establish writer custody or authorize cleanup.",
+			"name": "coordinator_workspace_cleanup_preview", "description": "Inspect one workspace in this mission. EMPTY_SNAPSHOT_AFTER_CLEANUP means the original snapshot directory is empty after a recorded attempt. Read-only observation. Does not establish custody or authorize cleanup.",
 			"inputSchema": objectSchemaRequired(map[string]string{"workspace_id": "string"}, "workspace_id"),
 		})
 	}

@@ -23,6 +23,49 @@ func TestBaseSnapshotCleanupRequiresRetainedCommit(t *testing.T) {
 	}
 }
 
+func TestSnapshotPreviewIdentifiesEmptyRootAfterRecordedCleanup(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	w := f.workspace(t, "prepare-snapshot", "--mission", f.mission, "--workspace-root", f.parent,
+		"--base", f.base, "--request-id", "cleanup-preview", "--confirm")
+	git := committedArtifactGit{executable: f.git, root: f.repo}
+	expect := func(want string) {
+		t.Helper()
+		got, err := previewRevisionSnapshot(git, w)
+		if err != nil || got != want {
+			t.Fatalf("preview = %q, %v, want %q", got, err, want)
+		}
+	}
+	const file = "verified artifact.txt"
+	if err := os.Remove(filepath.Join(w.Directory, file)); err != nil {
+		t.Fatal(err)
+	}
+	expect("SNAPSHOT_CONTENTS_UNCONFIRMED")
+	var err error
+	w, err = f.db.TransitionWorkspace(w, "CLEANUP_PENDING", w.AdminID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = f.db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "fixture: directory remained after file removal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect("EMPTY_SNAPSHOT_AFTER_CLEANUP")
+	if err := os.WriteFile(filepath.Join(w.Directory, "foreign.txt"), []byte("preserve"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	expect("SNAPSHOT_CONTENTS_UNCONFIRMED")
+	if err := os.Rename(w.Directory, filepath.Join(f.parent, "original")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(w.Directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	expect("SNAPSHOT_DIRECTORY_IDENTITY_UNCONFIRMED")
+	if got, err := f.db.Workspace(w.ProjectID, w.ID); err != nil || got != w {
+		t.Fatalf("preview changed cleanup state: %+v, %v", got, err)
+	}
+}
+
 func TestWorkspaceRevisionSnapshotLifecycle(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	prepare := func(request string) []string {

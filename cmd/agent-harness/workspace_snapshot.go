@@ -306,7 +306,33 @@ func previewRevisionSnapshot(g committedArtifactGit, w store.Workspace) (string,
 		}
 		return "QUARANTINED", nil
 	}
-	return inspectRevisionSnapshot(g, w)
+	disposition, err := inspectRevisionSnapshot(g, w)
+	if err != nil || disposition != "SNAPSHOT_CONTENTS_UNCONFIRMED" || w.Attempts < 1 ||
+		(w.State != "CLEANUP_PENDING" && w.State != "CLEANUP_RETRY") {
+		return disposition, err
+	}
+	// A prior cleanup may have removed every file before a Windows handle
+	// blocked final directory removal. Report the empty root without
+	// granting custody or changing the requirements of the cleanup call.
+	empty := false
+	err = nativecontrol.WithDirectoryIdentity(w.Directory, w.AdminID, func() error {
+		dir, err := os.Open(w.Directory)
+		if err != nil {
+			return err
+		}
+		_, readErr := dir.Readdirnames(1)
+		closeErr := dir.Close()
+		if errors.Is(readErr, io.EOF) && closeErr == nil {
+			named, err := hasNamedWorkspaceStream(w.Directory)
+			empty = err == nil && !named
+			return err
+		}
+		return errors.Join(readErr, closeErr)
+	})
+	if err == nil && empty {
+		return "EMPTY_SNAPSHOT_AFTER_CLEANUP", nil
+	}
+	return disposition, nil
 }
 
 func manageRevisionSnapshot(db *store.Store, g committedArtifactGit, w store.Workspace, operation string, confirm bool) (store.Workspace, error) {
