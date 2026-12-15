@@ -149,6 +149,29 @@ The connected run card assigns validation and formatting as ordinary open-ended 
 
 Go 1.27.4 passed the calculator fixture's unit tests. Anonymous Windows MXC on Codex 0.177.4 ran the pinned recipe on four separate snapshots. The planted upper-bound defect and incomplete guide exited 7. The repaired behavior pair and complete guide exited 0. The guide check verifies literal examples. The exact-revision reviewer must establish editorial correctness and the retained guide must be retrieved after cleanup. Before attendance, the project-local MCP returned Manual activation with zero missions, tasks and assignments and no recurring wake. The connected three-workstream and replacement gates remain open.
 
+### Connected calculator timing baseline
+
+A read-only SQLite snapshot of the completed disposable connected calculator mission was selected by the exact promoted revision `4b9998bd7f7c847f9a7b0ab008af70ae1c51e7e1`. It recorded three accepted tasks and four observed fresh worker provisions between first task admission and mission completion. The following intervals use the persisted UTC timestamps from that one run.
+
+| Interval | Elapsed |
+|---|---:|
+| First task admission to mission completion | 26 min 16.31 s |
+| Writer claim to native handoff | 60.18 s |
+| Writer handoff to preserved Git capture | 52.95 s |
+| Original reviewer claim to repair-required record | 288.10 s |
+| Repair authorization to replacement reviewer claim | 84.46 s |
+| Replacement reviewer claim to handoff | 493.79 s |
+| Replacement reviewer handoff to protected acceptance | 78.35 s |
+| Final validator claim to handoff | 71.82 s |
+| Final validator handoff to protected acceptance | 110.47 s |
+| Final task acceptance to mission completion | 24.32 s |
+
+The promoted candidate's pinned recipe recorded 941 ms of execution at exit 0. The mission retained one removed Git worktree and two removed read-only snapshots. Their cleanup records show four total attempts. There were two protected review attestations, one repair authorization and one protected integration attestation. Grant issuance occurred three times. These durable records give a lower bound on protected decisions. Desktop prompts and routine supervisor interventions require separate observation.
+
+To reproduce, open the database referenced by the disposable calculator's project-local MCP declaration in read-only mode. Select the promoted `integration_candidates` row by project and exact revision. Restrict `events` to the resulting mission via task membership or the event's top-level mission ID. Pair `TASK_CLAIMED` and `CHECKPOINT_HANDOFF` by assignment ID. Pair `REVIEW_ATTESTED` with the same assignment, and read the check duration from `integration_check_evidence` for the promoted candidate and revision. Use the workspace rows scoped to that project and mission for physical dispositions.
+
+These intervals include application, worker, and operator latency. The records leave per-assignment inference, native approval wait time, idle time, peak disk use, and the complete operator-intervention count unknown. Capture those separately during the attended run. Sustained continuation, coordination savings and cost savings remain unmeasured.
+
 ### Terminal worker retirement after runtime restart
 
 During connected calculator closeout, the restarted private App Server could read the terminal writer and reviewer turns but could not list their background terminals while the threads were unloaded. An operator loaded the exact native threads without starting another turn. Scoped retirement then verified archive.
