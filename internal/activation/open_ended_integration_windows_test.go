@@ -184,6 +184,8 @@ func checkOpenEndedFixtureIntegration(t *testing.T, ctx context.Context, binding
 		t.Fatalf("completed mission lost exact accepted predecessor evidence: %+v", retainedGraph)
 	}
 
+	checkCoordinatorAcceptedOpenEndedFiles(t, ctx, control, capture, firstAcceptance)
+
 	if replay, err := accept(); err != nil || replay != firstAcceptance {
 		t.Fatalf("integration replay after cleanup and completion changed evidence: %+v, %v", replay, err)
 	}
@@ -532,4 +534,37 @@ func acceptKnownFixtureConsumer(t *testing.T, ctx context.Context, binding Coord
 	}, &accepted); err != nil || accepted.LeftEvidence == "" || accepted.Revision != c.Revision {
 		t.Fatalf("accept known-answer consumer output: %+v, %v", accepted, err)
 	}
+}
+
+func checkCoordinatorAcceptedOpenEndedFiles(t *testing.T, ctx context.Context, control *productiveTaskObserver, capture store.WorkspaceArtifactCapture, accepted store.IntegrationAcceptance) {
+	t.Helper()
+	manifest, err := capture.OpenEndedMeasurement()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const read = "coordinator_read_committed_artifact"
+	args := map[string]string{"task_id": capture.TaskID, "evidence_id": accepted.LeftEvidence}
+	var result store.AcceptedCommittedArtifact
+	if err := callProductiveCoordinator(ctx, control, read, args, &result); err == nil {
+		t.Fatal("coordinator open-ended read accepted an omitted file selector")
+	}
+	args["relative_path"] = "../calculator.go"
+	if err := callProductiveCoordinator(ctx, control, read, args, &result); err == nil {
+		t.Fatal("coordinator read a path outside the measured files")
+	}
+	for _, measured := range manifest.Files {
+		args["relative_path"] = measured.Path
+		err := callProductiveCoordinator(ctx, control, read, args, &result)
+		body, decodeErr := base64.StdEncoding.DecodeString(result.Base64)
+		if err != nil || decodeErr != nil || result.TaskID != capture.TaskID || result.EvidenceID != accepted.LeftEvidence ||
+			result.Revision != accepted.Revision || result.Path != measured.Path || result.SHA256 != measured.SHA256 ||
+			int64(len(body)) != measured.Size || fmt.Sprintf("%x", sha256.Sum256(body)) != measured.SHA256 {
+			t.Fatalf("coordinator lost the exact accepted file %q after cleanup: %+v, %v", measured.Path, result, err)
+		}
+	}
+	args["evidence_id"] = core.NewID()
+	if err := callProductiveCoordinator(ctx, control, read, args, &result); err == nil {
+		t.Fatal("coordinator read the measured file without its accepted evidence")
+	}
+	t.Logf("Coordinator read all %d original measured files after mission completion, even after promotion advanced the target.", len(manifest.Files))
 }

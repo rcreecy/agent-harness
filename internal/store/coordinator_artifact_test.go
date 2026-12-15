@@ -137,6 +137,16 @@ func TestCoordinatorCommittedArtifactReadFencesEvidenceAndGrantChanges(t *testin
 	}); err == nil || artifact.Base64 != "" {
 		t.Fatalf("read accepted Git bytes with the wrong digest: %+v, %v", artifact, err)
 	}
+	if _, err := s.db.Exec("UPDATE committed_artifact_policies SET open_ended_scope='',expected_sha256=? WHERE task_id=?", strings.Repeat("a", 64), target.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CoordinatorReadCommittedArtifact(grant, target.TaskID, evidence, denyGit); err == nil {
+		t.Fatal("malformed open-ended scope bypassed the known-answer digest pin")
+	}
+	if _, err := s.db.Exec("UPDATE committed_artifact_policies SET open_ended_scope=NULL,expected_sha256=? WHERE task_id=?", digest, target.TaskID); err != nil {
+		t.Fatal(err)
+	}
+
 	if artifact, err := s.CoordinatorReadCommittedArtifact(grant, target.TaskID, evidence, func(revision, path string, size int64) ([]byte, error) {
 		if _, err := s.RevokeCoordinatorGrant(project, grant.Version); err != nil {
 			t.Fatal(err)

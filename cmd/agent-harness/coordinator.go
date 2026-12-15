@@ -371,12 +371,12 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			server.CaptureWorkspaceArtifact = func(workspace, task string, version int) (store.WorkspaceArtifactCapture, error) {
 				return prepareCoordinatorWorkspaceArtifact(db, binding, grant, workspace, task, version)
 			}
-			server.ReadAcceptedCommittedArtifact = func(task, evidence string) (store.AcceptedCommittedArtifact, error) {
+			server.ReadAcceptedCommittedArtifact = func(task, evidence, path string) (store.AcceptedCommittedArtifact, error) {
 				if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
 					return store.AcceptedCommittedArtifact{}, err
 				}
 				git := committedArtifactGit{root: binding.Manifest.ProjectRoot, executable: grant.ArtifactGitExecutable}
-				artifact, err := db.CoordinatorReadCommittedArtifact(grant, task, evidence, git.readArtifactBlob)
+				artifact, err := db.CoordinatorReadCommittedArtifactFile(grant, task, evidence, path, git.root, git.readArtifactBlobWithMode)
 				if err != nil {
 					return store.AcceptedCommittedArtifact{}, err
 				}

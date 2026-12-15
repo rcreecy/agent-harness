@@ -62,7 +62,7 @@ type Server struct {
 	ProjectRuntime                func() (string, activation.SchedulerObservation)
 	ReviewArtifactRoot            func() (string, error)
 	ReadCommittedPrerequisite     func(store.CommittedPrerequisiteTarget) ([]byte, error)
-	ReadAcceptedCommittedArtifact func(taskID, evidenceID string) (store.AcceptedCommittedArtifact, error)
+	ReadAcceptedCommittedArtifact func(taskID, evidenceID, path string) (store.AcceptedCommittedArtifact, error)
 	RuntimeID                     string
 	ProcessID                     int
 	ProcessStartedAt              string

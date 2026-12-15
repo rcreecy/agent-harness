@@ -138,7 +138,10 @@ func (s *Store) committedPrerequisiteTarget(project string, assignment core.Assi
 		return proof, errors.New("committed prerequisite acceptance changed since delivery")
 	}
 	if frozenScope != "" {
-		file, err := readAcceptedOpenEndedPrerequisite(tx, grant, proof, generation, verifiedSHA, path, frozenScope)
+		file, err := readAcceptedOpenEndedFile(tx, grant, openEndedArtifactRead{
+			TaskID: proof.TaskID, EvidenceID: evidence, Revision: proof.Revision, Repository: proof.Repository,
+			Generation: generation, Scope: frozenScope, SHA256: verifiedSHA, Size: proof.Size,
+		}, path)
 		if err != nil {
 			return proof, err
 		}
@@ -149,32 +152,36 @@ func (s *Store) committedPrerequisiteTarget(project string, assignment core.Assi
 	return proof, nil
 }
 
-func readAcceptedOpenEndedPrerequisite(tx *sql.Tx, grant CoordinatorGrant, proof CommittedPrerequisiteTarget, generation int,
-	verifiedSHA, path, frozenScope string,
-) (OpenEndedGitMeasuredFile, error) {
+type openEndedArtifactRead struct {
+	TaskID, EvidenceID, Revision, Repository, Scope, SHA256 string
+	Generation                                              int
+	Size                                                    int64
+}
+
+func readAcceptedOpenEndedFile(tx *sql.Tx, grant CoordinatorGrant, accepted openEndedArtifactRead, path string) (OpenEndedGitMeasuredFile, error) {
 	if !grant.AllowOpenEndedGit {
-		return OpenEndedGitMeasuredFile{}, errors.New("open-ended prerequisite read requires the current disposable delegation")
+		return OpenEndedGitMeasuredFile{}, errors.New("open-ended artifact read requires the current disposable delegation")
 	}
 	source := Workspace{ProjectID: grant.ProjectID, MissionID: grant.MissionID}
 	err := tx.QueryRow(`SELECT c.workspace_id FROM workspace_artifact_captures c
 		JOIN evidence e ON e.id=? AND e.task_id=c.task_id AND e.assignment_id=c.assignment_id AND e.generation=c.generation
 		JOIN workspaces w ON w.id=c.workspace_id AND w.project_id=? AND w.mission_id=? AND w.repository=?
-		WHERE c.task_id=? AND c.generation=? AND c.sha256=?`, proof.EvidenceID, source.ProjectID, source.MissionID, proof.Repository,
-		proof.TaskID, generation, verifiedSHA).Scan(&source.ID)
+		WHERE c.task_id=? AND c.generation=? AND c.sha256=?`, accepted.EvidenceID, source.ProjectID, source.MissionID, accepted.Repository,
+		accepted.TaskID, accepted.Generation, accepted.SHA256).Scan(&source.ID)
 	if err != nil {
 		return OpenEndedGitMeasuredFile{}, errors.New("accepted Git evidence has no exact retained source capture")
 	}
 	capture, found, err := readWorkspaceArtifactCapture(tx, source)
-	if err != nil || !found || capture.State != "PRESERVED" || capture.ScopeJSON != frozenScope || capture.SHA256 != verifiedSHA {
+	if err != nil || !found || capture.State != "PRESERVED" || capture.ScopeJSON != accepted.Scope || capture.SHA256 != accepted.SHA256 {
 		return OpenEndedGitMeasuredFile{}, errors.New("accepted Git source capture differs from the delivered scope")
 	}
-	if proof.Revision != capture.Revision {
-		if _, err := readCaptureIntegrationID(tx, source, capture, proof.Revision); err != nil {
+	if accepted.Revision != capture.Revision {
+		if _, err := readCaptureIntegrationID(tx, source, capture, accepted.Revision); err != nil {
 			return OpenEndedGitMeasuredFile{}, errors.New("accepted combined revision has no exact integration linkage")
 		}
 	}
 	manifest, err := capture.OpenEndedMeasurement()
-	if err != nil || manifest.totalBytes() != proof.Size {
+	if err != nil || manifest.totalBytes() != accepted.Size {
 		return OpenEndedGitMeasuredFile{}, errors.New("accepted Git manifest differs from the recorded verification")
 	}
 	for _, file := range manifest.Files {
