@@ -155,9 +155,10 @@ func TestTaskNeighborhoodBoundsAndEvidence(t *testing.T) {
 		t.Fatal(err)
 	}
 	view, err = s.CoordinatorTaskNeighborhood(grant, args)
-	if err != nil || !slices.ContainsFunc(view.Edges, func(edge neighborhoodEdge) bool {
-		return edge.Relation == "ACCEPTED_WITH" && edge.To == "evidence:"+accepted && edge.SourceID != ""
-	}) {
+	if err != nil || len(view.Nodes) == 0 || view.Nodes[0].AcceptanceStatus != "RECORDED" ||
+		!slices.ContainsFunc(view.Edges, func(edge neighborhoodEdge) bool {
+			return edge.Relation == "ACCEPTED_WITH" && edge.To == "evidence:"+accepted && edge.SourceID != ""
+		}) {
 		t.Fatalf("exact acceptance missing: %s, %v", Marshal(view), err)
 	}
 	for i := 0; i < 72; i++ {

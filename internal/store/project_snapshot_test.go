@@ -248,6 +248,20 @@ func TestProjectSnapshotShowsAcceptanceDecisionAndCurrentBlocker(t *testing.T) {
 	if legacy.Status != "EVIDENCE_UNATTRIBUTED" || legacy.EventID == "" || legacy.EvidenceID != "" || legacyStatus["state"] != core.Accepted {
 		t.Fatalf("legacy decision misattributed: %+v", legacy)
 	}
+	graph, err := s.CoordinatorTaskNeighborhood(replacement, TaskNeighborhoodInput{TaskID: acceptedTask.ID})
+	if err != nil || graph.Truncated || len(graph.Nodes) == 0 || graph.Nodes[0].State != core.Accepted ||
+		graph.Nodes[0].AcceptanceStatus != legacy.Status || len(graph.Nodes) < 3 {
+		t.Fatalf("graph lost the historical acceptance attribution gap or its evidence attachments: %+v, %v", graph, err)
+	}
+	for _, edge := range graph.Edges {
+		if edge.Relation == "ACCEPTED_WITH" {
+			t.Fatalf("graph promoted a legacy evidence attachment to acceptance: %+v", edge)
+		}
+	}
+	dependencies, err := s.CoordinatorTaskNeighborhood(replacement, TaskNeighborhoodInput{TaskID: acceptedTask.ID, Relations: []string{"DEPENDS_ON"}})
+	if err != nil || len(dependencies.Nodes) != 1 || dependencies.Nodes[0].AcceptanceStatus != "" {
+		t.Fatalf("graph included unrequested acceptance details: %+v, %v", dependencies, err)
+	}
 }
 
 func TestProjectSnapshotBoundsRecentRecords(t *testing.T) {

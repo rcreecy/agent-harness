@@ -27,15 +27,16 @@ type TaskNeighborhoodInput struct {
 }
 
 type neighborhoodNode struct {
-	ID         string `json:"id"`
-	Kind       string `json:"kind"`
-	State      string `json:"state,omitempty"`
-	Version    int    `json:"version,omitempty"`
-	Generation int    `json:"generation,omitempty"`
-	Role       string `json:"role,omitempty"`
-	Assurance  string `json:"assurance,omitempty"`
-	Source     string `json:"source,omitempty"`
-	Outcome    string `json:"outcome,omitempty"`
+	ID               string `json:"id"`
+	Kind             string `json:"kind"`
+	State            string `json:"state,omitempty"`
+	Version          int    `json:"version,omitempty"`
+	Generation       int    `json:"generation,omitempty"`
+	Role             string `json:"role,omitempty"`
+	Assurance        string `json:"assurance,omitempty"`
+	Source           string `json:"source,omitempty"`
+	Outcome          string `json:"outcome,omitempty"`
+	AcceptanceStatus string `json:"acceptance_status,omitempty"`
 }
 
 type neighborhoodEdge struct {
@@ -97,10 +98,25 @@ const neighborhoodTaskColumns = `CASE WHEN t.state IN ('PENDING','READY','ASSIGN
 type neighborhoodTask struct {
 	ID, State, Gate               string
 	Version, Generation, Distance int
+	Acceptance                    taskAcceptance
 }
 
 func (t neighborhoodTask) node() neighborhoodNode {
-	return neighborhoodNode{ID: "task:" + t.ID, Kind: "task", State: t.State, Version: t.Version, Generation: t.Generation}
+	return neighborhoodNode{ID: "task:" + t.ID, Kind: "task", State: t.State, Version: t.Version,
+		Generation: t.Generation, AcceptanceStatus: t.Acceptance.Status}
+}
+
+func (t *neighborhoodTask) readAcceptance(tx *sql.Tx, requested bool) error {
+	if !requested || t.State != core.Accepted {
+		return nil
+	}
+	if t.Gate == "" {
+		t.Acceptance.Status = "EVIDENCE_UNATTRIBUTED"
+		return nil
+	}
+	var err error
+	t.Acceptance, err = readTaskAcceptance(tx, t.ID, t.Generation, t.Gate)
+	return err
 }
 
 type neighborhoodBuilder struct {
@@ -174,6 +190,10 @@ func (s *Store) CoordinatorTaskNeighborhood(grant CoordinatorGrant, in TaskNeigh
 		return TaskNeighborhood{}, err
 	}
 
+	includeAcceptance := slices.Contains(in.Relations, "ACCEPTED_WITH")
+	if err := anchor.readAcceptance(tx, includeAcceptance); err != nil {
+		return TaskNeighborhood{}, err
+	}
 	root := anchor.node()
 	b := neighborhoodBuilder{view: TaskNeighborhood{Schema: 1, MissionID: grant.MissionID, Anchor: root.ID,
 		TaskVersion: anchor.Version, Coverage: "current", NativeActivity: "not_observed", Enrichment: "disabled",
@@ -195,12 +215,17 @@ func (s *Store) CoordinatorTaskNeighborhood(grant CoordinatorGrant, in TaskNeigh
 					return TaskNeighborhood{}, err
 				}
 				for _, peer := range neighbors {
+					seen := b.nodes["task:"+peer.ID]
+					if !seen {
+						if err := peer.readAcceptance(tx, includeAcceptance); err != nil {
+							return TaskNeighborhood{}, err
+						}
+					}
 					node := peer.node()
 					from, to := task.node().ID, node.ID
 					if reverse {
 						from, to = to, from
 					}
-					seen := b.nodes[node.ID]
 					if !b.add(node, neighborhoodEdge{From: from, Relation: "DEPENDS_ON", To: to, Source: "task_dependencies", Basis: "recorded"}) {
 						break
 					}
@@ -284,20 +309,14 @@ func (b *neighborhoodBuilder) readTaskRelations(ctx context.Context, tx *sql.Tx,
 		node := neighborhoodNode{ID: "assignment:" + assignment, Kind: "assignment", Generation: task.Generation, State: state}
 		b.add(node, neighborhoodEdge{From: node.ID, Relation: "EXECUTES", To: id, Source: "assignments", Basis: "recorded"})
 	}
-	if task.State == core.Accepted && task.Gate != "" && slices.Contains(relations, "ACCEPTED_WITH") {
-		acceptance, err := readTaskAcceptance(tx, task.ID, task.Generation, task.Gate)
-		if err != nil {
-			return err
+	if acceptance := task.Acceptance; acceptance.Status == "RECORDED" {
+		node := neighborhoodNode{ID: "evidence:" + acceptance.EvidenceID, Kind: "evidence", Generation: task.Generation,
+			Assurance: acceptance.EvidenceAssurance, Source: acceptance.Source, Outcome: "PASS"}
+		if node.Assurance == "" {
+			node.Assurance = acceptance.Assurance
 		}
-		if acceptance.Status == "RECORDED" {
-			node := neighborhoodNode{ID: "evidence:" + acceptance.EvidenceID, Kind: "evidence", Generation: task.Generation,
-				Assurance: acceptance.EvidenceAssurance, Source: acceptance.Source, Outcome: "PASS"}
-			if node.Assurance == "" {
-				node.Assurance = acceptance.Assurance
-			}
-			b.add(node, neighborhoodEdge{From: id, Relation: "ACCEPTED_WITH", To: node.ID, Source: "events", SourceID: acceptance.EventID,
-				Basis: "recorded", Revision: acceptance.Revision, Assurance: acceptance.Assurance})
-		}
+		b.add(node, neighborhoodEdge{From: id, Relation: "ACCEPTED_WITH", To: node.ID, Source: "events", SourceID: acceptance.EventID,
+			Basis: "recorded", Revision: acceptance.Revision, Assurance: acceptance.Assurance})
 	}
 	if assignment == "" || !slices.Contains(relations, "SUPPORTS") {
 		return nil

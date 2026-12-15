@@ -124,6 +124,8 @@ The team and graph extension adds four sample profiles bound through the existin
 
 The replacement graph probe now observes the original assignment while its start receipt is missing and after exact native receipt recovery. Graph readback neither changes the unknown directive nor advances the protected acceptance gate. The post-snapshot grant check uses the graph deadline. [G06 evidence](CONTROL-PLANE-ACCEPTANCE.md#installed-extension-probes)
 
+The graph now reports an accepted task's evidence attribution when requested. Legacy acceptance without attributable evidence stays visible as `EVIDENCE_UNATTRIBUTED`. The mixed Windows probe still matched exact acceptance and retained artifact readback after cleanup. [Attribution evidence](CONTROL-PLANE-ACCEPTANCE.md#installed-extension-probes)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.
