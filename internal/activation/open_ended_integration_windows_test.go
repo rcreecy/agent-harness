@@ -43,9 +43,11 @@ func openEndedFixtureRecipe(t *testing.T, codex string, manifest Manifest) []str
 		t.Fatal(err)
 	}
 	script := "$ErrorActionPreference='Stop'; $dir=$env:AGENT_HARNESS_CHECK_SNAPSHOT; $source=[IO.File]::ReadAllText([IO.Path]::Combine($dir,'calculator.go')); if ($source.Contains('return a + b') -and [IO.File]::Exists([IO.Path]::Combine($dir,'calculator_test.go')) -and [IO.File]::Exists([IO.Path]::Combine($dir,'totals.go')) -and [IO.File]::Exists([IO.Path]::Combine($dir,'calculator-usage.md'))) { exit 0 }; exit 7"
-	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" {
+	if mixedOpenEndedFixture() {
 		peer := "$peer=[IO.File]::ReadAllText([IO.Path]::Combine($dir,'integration-peer.txt')); if ($peer -cne ('Independent integration fixture.'+[char]10)) { exit 7 }; exit 0"
+		guide := "$guide=[IO.Path]::Combine($dir,'GUIDE.md'); if ([IO.File]::Exists($guide) -and -not ([IO.File]::ReadAllText($guide).Contains('adds 13 and -6 to get 7'))) { exit 7 }; exit 0"
 		script = strings.Replace(script, "exit 0", peer, 1)
+		script = strings.Replace(script, "exit 0", guide, 1)
 	}
 	data := store.Marshal(map[string]any{
 		"codex": codex, "codex_sha256": digest(codex), "executable": exe, "executable_sha256": digest(exe),
@@ -658,5 +660,5 @@ func checkCoordinatorAcceptedOpenEndedFiles(t *testing.T, ctx context.Context, c
 	if err := callProductiveCoordinator(ctx, control, read, args, &result); err == nil {
 		t.Fatal("coordinator read the measured file without its accepted evidence")
 	}
-	t.Logf("Coordinator read all %d original measured files after mission completion, even after promotion advanced the target.", len(manifest.Files))
+	t.Logf("Coordinator read all %d original measured files from accepted evidence.", len(manifest.Files))
 }

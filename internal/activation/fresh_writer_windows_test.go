@@ -1760,7 +1760,11 @@ func prepareFreshFixturePeer(t *testing.T, ctx context.Context, control *product
 		}
 		scope.Paths = []store.OpenEndedGitPath{{Path: capture.Path, Mode: "100644"}}
 		scope.MaxFiles = 1
-		scope.Checks = []store.OpenEndedGitCheck{{ID: "peer-content", Requirement: "The file identifies the independent integration fixture."}}
+		check := store.OpenEndedGitCheck{ID: "peer-content", Requirement: "The file identifies the independent integration fixture."}
+		if capture.Path == mixedGuidePath {
+			check = store.OpenEndedGitCheck{ID: "guide-example", Requirement: "Explain signed addition and show that adding 13 and -6 yields 7."}
+		}
+		scope.Checks = []store.OpenEndedGitCheck{check}
 		artifact = store.TeamStageArtifact{OpenEnded: &scope}
 	}
 	admit := map[string]any{"request_id": name, "objective": "Exercise the released slot in an independent worktree",

@@ -67,6 +67,10 @@ func productiveFreshWriterMode(mode string) bool {
 	return mode == productiveFreshWriter || mode == productiveFreshHandoff || productiveFreshDeliveryMode(mode)
 }
 
+func mixedOpenEndedFixture() bool {
+	return os.Getenv(freshWriterProbe) == freshOpenEndedRepair && os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed"
+}
+
 func productiveFreshDeliveryMode(mode string) bool {
 	return mode == productiveFreshDelivery || mode == productiveFreshOpenEnded
 }
@@ -142,6 +146,9 @@ func TestProductiveHarnessTask(t *testing.T) {
 		timeout := 90 * time.Second
 		if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" || (os.Getenv(freshWriterProbe) == freshOpenEndedIntegration || os.Getenv(freshWriterProbe) == freshOpenEndedRepair) {
 			timeout = 145 * time.Second
+		}
+		if mixedOpenEndedFixture() {
+			timeout = 240 * time.Second
 		}
 		if approvalTrial {
 			timeout = 190 * time.Second
@@ -277,6 +284,9 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	timeout := 82 * time.Second
 	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" || (os.Getenv(freshWriterProbe) == freshOpenEndedIntegration || os.Getenv(freshWriterProbe) == freshOpenEndedRepair) {
 		timeout = 135 * time.Second
+	}
+	if mixedOpenEndedFixture() {
+		timeout = 230 * time.Second
 	}
 	if approvalTrial {
 		timeout = 180 * time.Second

@@ -1117,7 +1117,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 			if mode == "mixed" {
 				budget := "5"
 				if openEnded {
-					budget = "6"
+					budget = "8"
 				}
 				args = append(args, "--max-provision-attempts", budget)
 			}

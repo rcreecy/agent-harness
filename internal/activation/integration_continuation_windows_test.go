@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -56,52 +57,11 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 	t.Helper()
 	const path, contents = mixedPeerPath, mixedPeerBytes
 	const successorPath, successorBytes = mixedSuccessorPath, mixedSuccessorBytes
-	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(contents)))
 	successorDigest := fmt.Sprintf("%x", sha256.Sum256([]byte(successorBytes)))
-	workspace, err := db.Workspace(grant.ProjectID, args["workspace_id"].(string))
-	if err != nil {
-		t.Fatal(err)
-	}
-	var launch struct {
-		Reservation store.NativeWorkerReservation
-		Turn        string `json:"started_turn_id"`
-		Delivery    map[string]string
-		Generation  int
-	}
-	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", args, &launch); err != nil ||
-		launch.Turn == "" || launch.Reservation.State != store.NativeWorkerObserved {
-		t.Fatalf("integration peer did not start a fresh turn: %+v, %v", launch, err)
-	}
-	assignment := core.Assignment{ID: launch.Delivery["assignment_id"], TaskID: args["task_id"].(string),
-		SessionID: launch.Reservation.NativeSessionID, Generation: launch.Generation}
-	stopCaptureFixtureTurn(t, ctx, grant, control, workspace, launch.Reservation.ID, assignment.SessionID, launch.Turn, "coordinator_interrupt_writer")
-	if err := os.WriteFile(filepath.Join(workspace.Directory, path), []byte(contents), 0600); err != nil {
-		t.Fatal(err)
-	}
+	delivered := captureMixedFixtureInput(t, ctx, db, grant, control, args, path, contents, revised.ScopeJSON != "")
+	workspace, peer := delivered.workspace, delivered.capture
 	if revised.ScopeJSON != "" {
-		submitOpenEndedFixtureHandoff(t, ctx, grant, assignment, launch.Delivery["outbox_id"], launch.Turn)
-	} else if _, err := db.CompleteNativeHandoff(store.NativeHandoff{ProjectID: grant.ProjectID, Assignment: assignment,
-		OutboxID: launch.Delivery["outbox_id"], QueueID: launch.Turn, Payload: "Fixture file after confirmed interruption",
-		Kind: store.CommittedArtifactGate, Outcome: "UNKNOWN", Digest: "sha256:" + digest}); err != nil {
-		t.Fatal(err)
-	}
-	target, err := db.CommittedArtifactTarget(grant.ProjectID, assignment.TaskID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var peer store.WorkspaceArtifactCapture
-	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_capture_artifact", map[string]any{
-		"workspace_id": workspace.ID, "task_id": target.TaskID, "expected_version": target.Version,
-	}, &peer); err != nil || peer.State != "PRESERVED" {
-		t.Fatalf("integration peer capture failed: %+v, %v", peer, err)
-	}
-	if revised.ScopeJSON != "" {
-		var found bool
-		peer, found, err = db.WorkspaceArtifactCapture(workspace)
-		if err != nil || !found || peer.ScopeJSON == "" {
-			t.Fatalf("could not reload the exact peer manifest: %+v %v", peer, err)
-		}
-		checkMixedOpenEndedIntegration(t, ctx, db, grant, control, root, repairedReview, revised, closed, peer, assignment.SessionID, team.Stages[0].TaskID)
+		checkMixedOpenEndedIntegration(t, ctx, db, grant, control, root, repairedReview, revised, closed, peer, delivered.assignment.SessionID, team.Stages[0].TaskID)
 		return
 	}
 	dependent := team.Stages[0]
@@ -216,7 +176,7 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 		Generation  int
 	}
 	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", launchArgs, &successor); err != nil ||
-		successor.Reservation.State != store.NativeWorkerObserved || successor.Turn == "" || successor.Reservation.NativeSessionID == assignment.SessionID {
+		successor.Reservation.State != store.NativeWorkerObserved || successor.Turn == "" || successor.Reservation.NativeSessionID == delivered.assignment.SessionID {
 		t.Fatalf("could not continue with a distinct fresh writer: %+v, %v", successor, err)
 	}
 	t.Logf("fresh successor turn %s reused unbound worktree %s prepared before coordinator replacement", successor.Turn, preparedSuccessorID)
@@ -303,7 +263,7 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 		len(contents), result.Acceptance.LeftEvidence); err != nil {
 		t.Fatal(err)
 	}
-	receipt["outbox_id"] = launch.Delivery["outbox_id"]
+	receipt["outbox_id"] = delivered.outbox
 	if err := callProductiveMCP(ctx, worker, "agent_harness", readTool, receipt, &shared); err == nil {
 		t.Fatal("worker read its prerequisite using another assignment's outbox")
 	}
@@ -321,7 +281,7 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 		Kind: store.CommittedArtifactGate, Outcome: "UNKNOWN", Digest: "sha256:" + successorDigest}); err != nil {
 		t.Fatal(err)
 	}
-	target, err = db.CommittedArtifactTarget(grant.ProjectID, successorAssignment.TaskID)
+	target, err := db.CommittedArtifactTarget(grant.ProjectID, successorAssignment.TaskID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -499,7 +459,7 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 		integration       store.IntegrationCandidate
 		accepted          store.IntegrationAcceptance
 	}{
-		{launch.Reservation.ID, launch.Turn, workspace, peer, candidate, result.Acceptance},
+		{delivered.reservation, delivered.turn, workspace, peer, candidate, result.Acceptance},
 		{successor.Reservation.ID, successor.Turn, successorWorkspace, successorCapture, combined, successorAccepted},
 	} {
 		item := obligations[writer.workspace.ID]
@@ -884,37 +844,71 @@ func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harne
 	t.Logf("integration %s with %d input(s) preserved acceptance %s and one successor queue %s across interrupted bookkeeping", c.ID, len(inputs), evidence, queue)
 }
 
+type mixedFixtureDelivery struct {
+	workspace                 store.Workspace
+	capture                   store.WorkspaceArtifactCapture
+	assignment                core.Assignment
+	reservation, turn, outbox string
+}
+
+func captureMixedFixtureInput(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, args map[string]any, path, contents string, openEnded bool,
+) mixedFixtureDelivery {
+	t.Helper()
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(contents)))
+	workspace, err := db.Workspace(grant.ProjectID, args["workspace_id"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var launch struct {
+		Reservation store.NativeWorkerReservation
+		Turn        string `json:"started_turn_id"`
+		Delivery    map[string]string
+		Generation  int
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", args, &launch); err != nil ||
+		launch.Turn == "" || launch.Reservation.State != store.NativeWorkerObserved {
+		t.Fatalf("integration peer did not start a fresh turn: %+v, %v", launch, err)
+	}
+	assignment := core.Assignment{ID: launch.Delivery["assignment_id"], TaskID: args["task_id"].(string),
+		SessionID: launch.Reservation.NativeSessionID, Generation: launch.Generation}
+	stopCaptureFixtureTurn(t, ctx, grant, control, workspace, launch.Reservation.ID, assignment.SessionID, launch.Turn, "coordinator_interrupt_writer")
+	if err := os.WriteFile(filepath.Join(workspace.Directory, path), []byte(contents), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if openEnded {
+		submitOpenEndedFixtureHandoff(t, ctx, grant, assignment, launch.Delivery["outbox_id"], launch.Turn)
+	} else if _, err := db.CompleteNativeHandoff(store.NativeHandoff{ProjectID: grant.ProjectID, Assignment: assignment,
+		OutboxID: launch.Delivery["outbox_id"], QueueID: launch.Turn, Payload: "Fixture file after confirmed interruption",
+		Kind: store.CommittedArtifactGate, Outcome: "UNKNOWN", Digest: "sha256:" + digest}); err != nil {
+		t.Fatal(err)
+	}
+	target, err := db.CommittedArtifactTarget(grant.ProjectID, assignment.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var peer store.WorkspaceArtifactCapture
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_capture_artifact", map[string]any{
+		"workspace_id": workspace.ID, "task_id": target.TaskID, "expected_version": target.Version,
+	}, &peer); err != nil || peer.State != "PRESERVED" {
+		t.Fatalf("integration peer capture failed: %+v, %v", peer, err)
+	}
+	if openEnded {
+		var found bool
+		peer, found, err = db.WorkspaceArtifactCapture(workspace)
+		if err != nil || !found || peer.ScopeJSON == "" {
+			t.Fatalf("could not reload the exact peer manifest: %+v %v", peer, err)
+		}
+	}
+	return mixedFixtureDelivery{workspace: workspace, capture: peer, assignment: assignment,
+		reservation: launch.Reservation.ID, turn: launch.Turn, outbox: launch.Delivery["outbox_id"]}
+}
+
 func checkMixedOpenEndedIntegration(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
 	control *productiveTaskObserver, root string, repairedReview store.NativeReviewArtifact,
 	repair store.WorkspaceArtifactCapture, closed store.CaptureRepairCloseout, peer store.WorkspaceArtifactCapture, writer, dependent string,
 ) {
 	t.Helper()
-	review := checkFreshCapturedReview(t, ctx, db, grant, control, writer, peer, "", "mixed-open-ended-peer", false, false)
-	checkProductiveWriterFile(t, filepath.Join(review.Workspace.Directory, mixedPeerPath), mixedPeerBytes)
-	claim, err := db.CompleteNativeHandoff(store.NativeHandoff{
-		ProjectID: grant.ProjectID, Assignment: review.Assignment, OutboxID: review.OutboxID, QueueID: review.TurnID,
-		Payload: "Peer fixture review", Kind: store.IndependentReviewGate, Outcome: "PASS",
-		ReviewText: "Read the independent integration fixture file and verified the exact peer content.",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	report, err := db.CoordinatorNativeReviewArtifact(grant, review.Assignment.TaskID, claim["review_artifact_id"])
-	if err != nil || report.SnapshotRevision != peer.Revision {
-		t.Fatalf("could not bind the peer report: %+v %v", report, err)
-	}
-	stopCaptureFixtureTurn(t, ctx, grant, control, review.Workspace, review.ReservationID,
-		review.Assignment.SessionID, review.TurnID, "coordinator_interrupt_reviewer")
-	var settled map[string]string
-	if err := callProductiveCoordinator(ctx, control, "coordinator_settle_capture_review", map[string]string{
-		"reservation_id": review.ReservationID, "evidence_id": report.EvidenceID,
-	}, &settled); err != nil {
-		t.Fatal(err)
-	}
-	attester := core.NewID()
-	if err := db.EnrollSessionForProjectRole(attester, grant.ProjectID, core.RoleReviewer); err != nil {
-		t.Fatal(err)
-	}
 	harness, git, base := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"), grant.ArtifactGitExecutable, grant.WorkspacePrepareBase
 	run := func(exe string, args ...string) {
 		t.Helper()
@@ -922,10 +916,7 @@ func checkMixedOpenEndedIntegration(t *testing.T, ctx context.Context, db *store
 			t.Fatalf("disposable command %s: %v %s", args[0], err, output)
 		}
 	}
-	run(harness, "task", "approve-review", "--project-root", root, "--git", git, "--task", report.TaskID,
-		"--expected-version", fmt.Sprint(report.Version), "--reviewer", attester, "--revision", peer.Revision,
-		"--evidence", report.EvidenceID, "--review-sha256", report.SHA256,
-		"--submitted-artifact", "--explanation", "Independently checked the exact peer file", "--passed-git-check", "peer-content", "--confirm")
+	review := approveMixedOpenEndedFixture(t, ctx, db, grant, control, peer, writer, root, "mixed-open-ended-peer", mixedPeerPath, mixedPeerBytes, "peer-content", run)
 	run(git, "-C", root, "update-ref", grant.IntegrationTarget, base)
 	var prepared struct{ Candidate store.IntegrationCandidate }
 	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_prepare", map[string]string{
@@ -975,4 +966,116 @@ func checkMixedOpenEndedIntegration(t *testing.T, ctx context.Context, db *store
 		t.Fatalf("original protected repaired review is no longer readable: %v", err)
 	}
 	t.Logf("Combined open-ended candidate %s kept protected repair evidence and accepted the pending peer at %s", accepted.CandidateID, accepted.Revision)
+	retireDeliveryReviewer(t, ctx, control, review)
+	retireDeliveryWriter(t, ctx, db, grant, control, peer)
+	retireDeliveryWriter(t, ctx, db, grant, control, repair)
+	checkOpenEndedGuideIntegration(t, ctx, db, grant, control, root, candidate, repair, peer, accepted, run)
+}
+
+func approveMixedOpenEndedFixture(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, capture store.WorkspaceArtifactCapture, writer, root, request, path, content, check string,
+	run func(string, ...string),
+) captureReviewRun {
+	t.Helper()
+	review := checkFreshCapturedReview(t, ctx, db, grant, control, writer, capture, "", request, false, false)
+	checkProductiveWriterFile(t, filepath.Join(review.Workspace.Directory, path), content)
+	claim, err := db.CompleteNativeHandoff(store.NativeHandoff{
+		ProjectID: grant.ProjectID, Assignment: review.Assignment, OutboxID: review.OutboxID, QueueID: review.TurnID,
+		Payload: "Exact file fixture review", Kind: store.IndependentReviewGate, Outcome: "PASS",
+		ReviewText: "Read the pinned snapshot and verified the reviewed file's exact content.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := db.CoordinatorNativeReviewArtifact(grant, review.Assignment.TaskID, claim["review_artifact_id"])
+	if err != nil || report.SnapshotRevision != capture.Revision {
+		t.Fatalf("could not bind the peer report: %+v %v", report, err)
+	}
+	stopCaptureFixtureTurn(t, ctx, grant, control, review.Workspace, review.ReservationID,
+		review.Assignment.SessionID, review.TurnID, "coordinator_interrupt_reviewer")
+	var settled map[string]string
+	if err := callProductiveCoordinator(ctx, control, "coordinator_settle_capture_review", map[string]string{
+		"reservation_id": review.ReservationID, "evidence_id": report.EvidenceID,
+	}, &settled); err != nil {
+		t.Fatal(err)
+	}
+	attester := core.NewID()
+	if err := db.EnrollSessionForProjectRole(attester, grant.ProjectID, core.RoleReviewer); err != nil {
+		t.Fatal(err)
+	}
+	run(os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"), "task", "approve-review", "--project-root", root, "--git", grant.ArtifactGitExecutable, "--task", report.TaskID,
+		"--expected-version", fmt.Sprint(report.Version), "--reviewer", attester, "--revision", capture.Revision,
+		"--evidence", report.EvidenceID, "--review-sha256", report.SHA256,
+		"--submitted-artifact", "--explanation", "Independently checked the exact fixture file", "--passed-git-check", check, "--confirm")
+	return review
+}
+
+const mixedGuidePath = "GUIDE.md"
+const mixedGuideContent = "Use Add for signed integers. The fixture example adds 13 and -6 to get 7.\n"
+
+func checkOpenEndedGuideIntegration(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, root string, pair store.IntegrationCandidate, repair, peer store.WorkspaceArtifactCapture,
+	acceptedPair store.IntegrationAcceptance, run func(string, ...string),
+) {
+	t.Helper()
+	source := repair
+	source.Path = mixedGuidePath
+	args := prepareFreshFixturePeer(t, ctx, control, "mixed-open-ended-guide", source)
+	delivered := captureMixedFixtureInput(t, ctx, db, grant, control, args, mixedGuidePath, mixedGuideContent, true)
+	workspace, guide := delivered.workspace, delivered.capture
+	if workspace.BaseRevision != pair.TargetRevision || workspace.BaseRevision == pair.Revision {
+		t.Fatalf("guide did not preserve its original base: %+v", workspace)
+	}
+	var inputs struct {
+		TargetRevision  string                   `json:"target_revision"`
+		OtherBaseInputs []store.IntegrationInput `json:"other_base_inputs"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_inputs", map[string]any{}, &inputs); err != nil ||
+		inputs.TargetRevision != pair.Revision || !slices.ContainsFunc(inputs.OtherBaseInputs, func(input store.IntegrationInput) bool {
+		return input.WorkspaceID == guide.WorkspaceID && input.Revision == guide.Revision && input.BaseRevision == workspace.BaseRevision
+	}) {
+		t.Fatalf("coordinator did not discover the guide against the advanced target: %+v, %v", inputs, err)
+	}
+	review := approveMixedOpenEndedFixture(t, ctx, db, grant, control, guide, delivered.assignment.SessionID, root,
+		"mixed-open-ended-guide-review", mixedGuidePath, mixedGuideContent, "guide-example", run)
+
+	var prepared struct{ Candidate store.IntegrationCandidate }
+	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_prepare", map[string]string{
+		"request_id": "prepare-open-ended-guide", "left_workspace_id": guide.WorkspaceID, "target_revision": pair.Revision,
+	}, &prepared); err != nil || prepared.Candidate.State != "READY" || prepared.Candidate.Revision == guide.Revision {
+		t.Fatalf("open-ended guide preparation on an advanced target: %+v, %v", prepared, err)
+	}
+	candidate := prepared.Candidate
+	request := map[string]string{"candidate_id": candidate.ID, "candidate_revision": candidate.Revision}
+	var checked struct{ Candidate store.IntegrationCandidate }
+	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_check", request, &checked); err != nil ||
+		checked.Candidate.State != "VERIFIED" {
+		t.Fatalf("pinned check on the three-lane revision: %+v, %v", checked, err)
+	}
+	run(os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"), "integration", "promote", "--project-root", root,
+		"--git", grant.ArtifactGitExecutable, "--id", candidate.ID, "--revision", candidate.Revision, "--target", candidate.TargetRef,
+		"--base", pair.Revision, "--passed-git-check", "guide-example", "--confirm-exclusive-git-custody", "--confirm")
+	var accepted store.IntegrationAcceptance
+	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_accept", request, &accepted); err != nil ||
+		accepted.LeftEvidence == "" || accepted.Revision != candidate.Revision {
+		t.Fatalf("protected guide acceptance lost the final revision: %+v, %v", accepted, err)
+	}
+	retireDeliveryReviewer(t, ctx, control, review)
+	retireDeliveryWriter(t, ctx, db, grant, control, guide)
+	checkCoordinatorAcceptedOpenEndedFiles(t, ctx, control, guide, accepted)
+	checkCoordinatorAcceptedOpenEndedFiles(t, ctx, control, peer, store.IntegrationAcceptance{LeftEvidence: acceptedPair.RightEvidence, Revision: pair.Revision})
+	checkCoordinatorAcceptedOpenEndedFiles(t, ctx, control, repair, store.IntegrationAcceptance{LeftEvidence: acceptedPair.LeftEvidence, Revision: repair.Revision})
+	for _, capture := range []store.WorkspaceArtifactCapture{repair, peer, guide} {
+		manifest, err := capture.OpenEndedMeasurement()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, file := range manifest.Files {
+			got, err := exec.CommandContext(ctx, grant.ArtifactGitExecutable, "-C", root, "show", candidate.Revision+":"+file.Path).Output()
+			if err != nil || fmt.Sprintf("%x", sha256.Sum256(got)) != file.SHA256 {
+				t.Fatalf("final integrated revision lost %q: %v", file.Path, err)
+			}
+		}
+	}
+	t.Logf("Advanced target %s to %s, preserved all three lanes, and retrieved each accepted artifact after worktree removal", pair.Revision, candidate.Revision)
 }
