@@ -64,11 +64,14 @@ func checkReboundValidatorFixtureIntegration(t *testing.T, ctx context.Context, 
 		t.Fatalf("protected closeout did not pin the rebound validator's target: %+v, %+v, %v", closeout, teams, err)
 	}
 	validator := teams.Teams[0].Stages[1]
-	work, err := db.CoordinatorFreshWork(grant, false, true)
-	if err != nil || !slices.ContainsFunc(work.Blocked, func(item store.FreshWorkBlock) bool {
-		return item.TaskID == validator.TaskID && item.Cause == "ACCEPTED_ARTIFACT_REVISION_UNAVAILABLE"
-	}) {
-		t.Fatalf("unpromoted repair unexpectedly released the final validator: %+v, %v", work, err)
+	var planning struct {
+		Work store.FreshWork `json:"fresh_work"`
+	}
+	block := store.FreshWorkBlock{TaskID: validator.TaskID, Cause: "REPAIR_INTEGRATION_REQUIRED",
+		RepairTaskID: corrected.TaskID, IntegrationTargetRef: grant.IntegrationTarget}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &planning); err != nil ||
+		!slices.Contains(planning.Work.Blocked, block) {
+		t.Fatalf("fresh work did not identify the exact pending repair integration: %+v, %v", planning.Work, err)
 	}
 	target, err := exec.CommandContext(ctx, grant.ArtifactGitExecutable, "-C", root, "rev-parse", grant.IntegrationTarget).Output()
 	if err != nil {

@@ -150,6 +150,14 @@ func reserveFreshExecutionContext(tx *sql.Tx, grant CoordinatorGrant, reservatio
 
 var errFreshReviewArtifactUnavailable = errors.New("fresh review requires its exact accepted artifact revision")
 
+type repairIntegrationRequired struct {
+	taskID    string
+	targetRef string
+}
+
+func (e *repairIntegrationRequired) Error() string { return errFreshReviewArtifactUnavailable.Error() }
+func (e *repairIntegrationRequired) Unwrap() error { return errFreshReviewArtifactUnavailable }
+
 func freshReviewArtifactRevision(tx *sql.Tx, task string, stage *TeamStage) (revision, sourceTask string, sourceGeneration int, err error) {
 	if stage == nil || stage.AcceptedArtifactFrom == "" {
 		return "", "", 0, nil
@@ -200,7 +208,8 @@ func freshReviewArtifactRevision(tx *sql.Tx, task string, stage *TeamStage) (rev
 // validator waiting for a promoted replacement on the same local target.
 func reboundValidatorIntegrationRevision(tx *sql.Tx, target, repair string, acceptance taskAcceptance) (string, error) {
 	var revision sql.NullString
-	err := tx.QueryRow(`SELECT CASE WHEN count(*)=1 THEN max(i.candidate_revision) END FROM workspace_artifact_captures c
+	var matches int
+	err := tx.QueryRow(`SELECT count(*),max(i.candidate_revision) FROM workspace_artifact_captures c
 			JOIN tasks t ON t.id=c.task_id AND t.generation=c.generation
 			JOIN missions m ON m.id=t.mission_id
 			JOIN workspace_candidates w ON w.workspace_id=c.workspace_id AND w.revision=?3 AND w.state='PRESERVED'
@@ -210,11 +219,17 @@ func reboundValidatorIntegrationRevision(tx *sql.Tx, target, repair string, acce
 			WHERE t.id=?2 AND i.evidence<>''
 				AND ((i.left_workspace=c.workspace_id AND i.left_revision=w.revision AND a.left_evidence=?4)
 				OR (i.right_workspace=c.workspace_id AND i.right_revision=w.revision AND a.right_repair_evidence=?4))`,
-		target, repair, acceptance.Revision, acceptance.EvidenceID).Scan(&revision)
-	if err == nil && !reviewRevisionPattern.MatchString(revision.String) {
+		target, repair, acceptance.Revision, acceptance.EvidenceID).Scan(&matches, &revision)
+	if err != nil {
+		return "", err
+	}
+	if matches == 0 {
+		return "", &repairIntegrationRequired{taskID: repair, targetRef: target}
+	}
+	if matches != 1 || !reviewRevisionPattern.MatchString(revision.String) {
 		return "", errFreshReviewArtifactUnavailable
 	}
-	return revision.String, err
+	return revision.String, nil
 }
 
 var errFreshInputsUnavailable = errors.New("fresh execution requires a compatible pinned profile and bounded prerequisites")

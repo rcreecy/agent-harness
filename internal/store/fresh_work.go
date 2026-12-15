@@ -35,8 +35,10 @@ type FreshWorkSnapshot struct {
 }
 
 type FreshWorkBlock struct {
-	TaskID string `json:"task_id"`
-	Cause  string `json:"cause"`
+	TaskID               string `json:"task_id"`
+	Cause                string `json:"cause"`
+	RepairTaskID         string `json:"repair_task_id,omitempty"`
+	IntegrationTargetRef string `json:"integration_target_ref,omitempty"`
 }
 
 type FreshWork struct {
@@ -147,9 +149,9 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 	}
 	candidates := make([]candidate, 0, scanLimit)
 	result := FreshWork{State: "NONE"}
-	block := func(task, cause string) {
+	block := func(entry FreshWorkBlock) {
 		if len(result.Blocked) < pageSize {
-			result.Blocked = append(result.Blocked, FreshWorkBlock{TaskID: task, Cause: cause})
+			result.Blocked = append(result.Blocked, entry)
 		} else {
 			result.Truncated = true
 		}
@@ -189,44 +191,50 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 		}
 		context, stage, err := readFreshTaskInputs(tx, item.TaskID, item.Role)
 		if errors.Is(err, errFreshInputsUnavailable) {
-			block(item.TaskID, "PINNED_INPUTS_UNAVAILABLE")
+			block(FreshWorkBlock{TaskID: item.TaskID, Cause: "PINNED_INPUTS_UNAVAILABLE"})
 			continue
 		}
 		if errors.Is(err, errFreshShareUnavailable) {
-			block(item.TaskID, "REQUIRED_SHARE_UNAVAILABLE")
+			block(FreshWorkBlock{TaskID: item.TaskID, Cause: "REQUIRED_SHARE_UNAVAILABLE"})
 			continue
 		}
 		if err != nil {
 			return FreshWork{}, err
 		}
 		if stage != nil && stage.FreshWorkspace != "" && stage.FreshWorkspace != item.WorkspaceStrategy {
-			block(item.TaskID, "WORKFLOW_WORKSPACE_UNAVAILABLE")
+			block(FreshWorkBlock{TaskID: item.TaskID, Cause: "WORKFLOW_WORKSPACE_UNAVAILABLE"})
 			continue
 		}
 		item.Profile, item.Objective = context.AgentDefinition.AgentDefinitionRef, context.Objective
 		switch item.WorkspaceStrategy {
 		case "GIT_WORKTREE":
 			if context.Artifact == nil {
-				block(item.TaskID, "ARTIFACT_POLICY_UNAVAILABLE")
+				block(FreshWorkBlock{TaskID: item.TaskID, Cause: "ARTIFACT_POLICY_UNAVAILABLE"})
 				continue
 			}
 			if context.Artifact.OpenEnded != nil && grant.authorizeOpenEndedGit(context.Artifact) != nil {
-				block(item.TaskID, "OPEN_ENDED_SCOPE_UNAVAILABLE")
+				block(FreshWorkBlock{TaskID: item.TaskID, Cause: "OPEN_ENDED_SCOPE_UNAVAILABLE"})
 				continue
 			}
 			item.BaseRevision = grant.WorkspacePrepareBase
 			if context.CaptureRepair != nil {
 				source, _, err := captureRepairSource(tx, grant, *context.CaptureRepair)
 				if err != nil {
-					block(item.TaskID, "REPAIR_SOURCE_UNAVAILABLE")
+					block(FreshWorkBlock{TaskID: item.TaskID, Cause: "REPAIR_SOURCE_UNAVAILABLE"})
 					continue
 				}
 				item.BaseRevision = source.BaseRevision
 			}
 		case "READ_ONLY_SNAPSHOT":
 			revision, producer, generation, err := freshReviewArtifactRevision(tx, item.TaskID, stage)
+			var integration *repairIntegrationRequired
+			if errors.As(err, &integration) {
+				block(FreshWorkBlock{TaskID: item.TaskID, Cause: "REPAIR_INTEGRATION_REQUIRED",
+					RepairTaskID: integration.taskID, IntegrationTargetRef: integration.targetRef})
+				continue
+			}
 			if errors.Is(err, errFreshReviewArtifactUnavailable) {
-				block(item.TaskID, "ACCEPTED_ARTIFACT_REVISION_UNAVAILABLE")
+				block(FreshWorkBlock{TaskID: item.TaskID, Cause: "ACCEPTED_ARTIFACT_REVISION_UNAVAILABLE"})
 				continue
 			}
 			if err != nil {
@@ -259,7 +267,7 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 			}
 			if snapshot != nil {
 				if revision != "" && revision != snapshot.Revision {
-					block(item.TaskID, "SNAPSHOT_ACCEPTANCE_REVISION_MISMATCH")
+					block(FreshWorkBlock{TaskID: item.TaskID, Cause: "SNAPSHOT_ACCEPTANCE_REVISION_MISMATCH"})
 					continue
 				}
 				context.SnapshotRevision = snapshot.Revision
@@ -291,7 +299,7 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 		if _, err := encodeFreshExecutionManifest(freshExecutionManifest{TaskID: item.TaskID, TaskVersion: item.ExpectedVersion,
 			Generation: item.Generation, Context: context}); err != nil {
 			if errors.Is(err, errFreshContextTooLarge) {
-				block(item.TaskID, "CONTEXT_TOO_LARGE")
+				block(FreshWorkBlock{TaskID: item.TaskID, Cause: "CONTEXT_TOO_LARGE"})
 				continue
 			}
 			return FreshWork{}, err
