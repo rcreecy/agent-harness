@@ -123,14 +123,19 @@ func TestFreshSnapshotReviewerPinAndCapacity(t *testing.T) {
 	if _, err := f.db.db.Exec(`UPDATE fresh_writer_contexts SET observed_runtime=NULL WHERE reservation_id=?`, reservation.ID); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, _, err := f.db.ClaimFreshExecution(grant, observed, task.ID, task.Version); err == nil {
+	render := func(core.Assignment, string, string) string { return "exact source directive" }
+	if _, _, _, err := f.db.ClaimFreshExecution(grant, observed, task.ID, task.Version, render); err == nil {
 		t.Fatal("fresh claim bypassed the missing runtime observation")
 	}
 	if _, err := f.db.db.Exec(`UPDATE fresh_writer_contexts SET observed_runtime=? WHERE reservation_id=?`, recordedRuntime, reservation.ID); err != nil {
 		t.Fatal(err)
 	}
-	assignment, outbox, _, err := f.db.ClaimFreshExecution(grant, observed, task.ID, task.Version)
+	assignment, outbox, directive, err := f.db.ClaimFreshExecution(grant, observed, task.ID, task.Version, render)
 	if err != nil {
+		t.Fatal(err)
+	}
+	// Exercise an old launch for which no digest was persisted.
+	if _, err := f.db.db.Exec(`UPDATE fresh_writer_contexts SET start_directive_digest=NULL WHERE reservation_id=?`, reservation.ID); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.db.db.Exec(`ALTER TABLE fresh_writer_contexts DROP COLUMN started_turn_id`); err != nil {
@@ -140,11 +145,9 @@ func TestFreshSnapshotReviewerPinAndCapacity(t *testing.T) {
 	if _, err := f.db.FreshRecoveryTarget(grant, reservation.ID); err == nil {
 		t.Fatal("pre-digest launch was eligible for recovery")
 	}
-	if err := f.db.RecordFreshStartIntent(grant, reservation.ID, outbox, "exact source directive"); err != nil {
+	if _, err := f.db.db.Exec(`UPDATE fresh_writer_contexts SET start_directive_digest=? WHERE reservation_id=?`,
+		freshExecutionDigest([]byte(directive)), reservation.ID); err != nil {
 		t.Fatal(err)
-	}
-	if err := f.db.RecordFreshStartIntent(grant, reservation.ID, outbox, "changed directive"); err == nil {
-		t.Fatal("fresh start intent could be overwritten")
 	}
 	pending, err := f.db.FreshRecoveryTarget(grant, reservation.ID)
 	if err != nil || pending.DeliveryState != "PENDING" {

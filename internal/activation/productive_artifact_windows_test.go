@@ -1196,7 +1196,7 @@ func callProductiveMCP(ctx context.Context, control *productiveTaskObserver, ser
 	}
 	if frame.Error != nil && (os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" || os.Getenv(freshWriterProbe) == "repair" ||
 		os.Getenv(freshWriterProbe) == "writing" || os.Getenv(freshWriterProbe) == "steering" || os.Getenv(freshWriterProbe) == "replacement-handoff" ||
-		os.Getenv(freshWriterProbe) == freshParallelGit) {
+		os.Getenv(freshWriterProbe) == freshParallelGit || os.Getenv(freshWriterProbe) == freshPreclaimProbe) {
 		return fmt.Errorf("native MCP %s: %.500s", tool, frame.Error)
 	}
 	if frame.Error != nil || json.Unmarshal(frame.Result, &result) != nil {

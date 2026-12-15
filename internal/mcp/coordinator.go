@@ -422,8 +422,8 @@ func (s *Server) coordinatorTools() []interface{} {
 	if mission.MutationsAvailable && s.Coordinator.SnapshotReviewerProfile != "" && s.LaunchFreshSnapshotReviewer != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_launch_fresh_reviewer",
-			"description": "Reserve and launch one READY independent review task with a pinned reviewer profile on its exact prepared read-only snapshot. Repeat the exact request for readback only.",
-			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "workspace_id": "string", "task_id": "string", "expected_version": "integer"},
+			"description": "Reserve and launch one READY independent review task with a pinned reviewer profile on its exact prepared read-only snapshot. Replay reads back the attempt. Set resume_unclaimed only to continue the original unused native allocation under the same grant.",
+			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "workspace_id": "string", "task_id": "string", "expected_version": "integer", "resume_unclaimed": "boolean"},
 				"request_id", "workspace_id", "task_id", "expected_version"),
 		})
 	}
@@ -445,8 +445,8 @@ func (s *Server) coordinatorTools() []interface{} {
 	if mission.MutationsAvailable && s.Coordinator.FreshWriterDelegated() && s.LaunchFreshWriter != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_launch_fresh_writer",
-			"description": "Reserve and launch one READY task in its delegated Git worktree or artifact directory with a pinned implementation profile. Creates one fresh native thread and submits its first directive. Repeat the exact request for readback only.",
-			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "workspace_id": "string", "task_id": "string", "expected_version": "integer"},
+			"description": "Reserve and launch one READY task in its delegated Git worktree or artifact directory with a pinned implementation profile. Replay reads back the attempt. Set resume_unclaimed only to continue the original unused native allocation under the same grant.",
+			"inputSchema": objectSchemaRequired(map[string]string{"request_id": "string", "workspace_id": "string", "task_id": "string", "expected_version": "integer", "resume_unclaimed": "boolean"},
 				"request_id", "workspace_id", "task_id", "expected_version"),
 		})
 	}
@@ -1561,6 +1561,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			WorkspaceID string `json:"workspace_id"`
 			TaskID      string `json:"task_id"`
 			Version     int    `json:"expected_version"`
+			Resume      *bool  `json:"resume_unclaimed"`
 		}
 		if err := decoder.Decode(&args); err != nil || args.RequestID == "" || args.WorkspaceID == "" || args.TaskID == "" || args.Version < 1 {
 			return nil, errors.New("workspace writer provisioning requires request, workspace, task and current task version")
@@ -1569,12 +1570,15 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			if !grant.FreshWriterDelegated() || s.LaunchFreshWriter == nil {
 				return nil, errors.New("fresh writer launch is unavailable on this coordinator connection")
 			}
-			outcome, err := s.LaunchFreshWriter(args.RequestID, args.WorkspaceID, args.TaskID, args.Version)
+			outcome, err := s.LaunchFreshWriter(args.RequestID, args.WorkspaceID, args.TaskID, args.Version, args.Resume != nil && *args.Resume)
 			if err != nil {
 				return nil, err
 			}
 			result = outcome
 			break
+		}
+		if args.Resume != nil {
+			return nil, errors.New("resume_unclaimed requires a fresh writer launch")
 		}
 		if !grant.WorkspaceWriters || s.ProvisionWorkspaceWriter == nil {
 			return nil, errors.New("workspace writer provisioning is unavailable on this coordinator connection")
@@ -1605,6 +1609,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			Workspace string `json:"workspace_id"`
 			Task      string `json:"task_id"`
 			Version   int    `json:"expected_version"`
+			Resume    *bool  `json:"resume_unclaimed"`
 		}
 		if err := decoder.Decode(&args); err != nil || args.Request == "" || args.Workspace == "" || args.Task == "" || args.Version < 1 {
 			return nil, errors.New("snapshot reviewer provisioning requires a request ID, workspace ID, task ID and version")
@@ -1613,12 +1618,15 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			if s.LaunchFreshSnapshotReviewer == nil {
 				return nil, errors.New("fresh reviewer launch is unavailable on this coordinator connection")
 			}
-			outcome, err := s.LaunchFreshSnapshotReviewer(args.Request, args.Workspace, args.Task, args.Version)
+			outcome, err := s.LaunchFreshSnapshotReviewer(args.Request, args.Workspace, args.Task, args.Version, args.Resume != nil && *args.Resume)
 			if err != nil {
 				return nil, err
 			}
 			result = outcome
 			break
+		}
+		if args.Resume != nil {
+			return nil, errors.New("resume_unclaimed requires a fresh reviewer launch")
 		}
 		if s.ProvisionSnapshotReviewer == nil {
 			return nil, errors.New("snapshot reviewer provisioning is unavailable on this connection")

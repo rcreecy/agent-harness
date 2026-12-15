@@ -46,6 +46,7 @@ const productiveTaskRecovery = "AGENT_HARNESS_PRODUCTIVE_MCP_RECOVERY"
 const productiveTaskWriter = "AGENT_HARNESS_PRODUCTIVE_MCP_WRITER"
 const snapshotReviewerPolicyProbe = "AGENT_HARNESS_SNAPSHOT_REVIEWER_POLICY_PROBE"
 const freshWriterProbe = "AGENT_HARNESS_MXC_FRESH_WRITER_PROBE"
+const freshPreclaimProbe = "preclaim"
 const freshParallelGit = "parallel-git"
 const productiveFreshWriter = "fresh-writer"
 const productiveFreshHandoff = "fresh-handoff"
@@ -434,7 +435,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 			checkNativeFreshReviewer(t, ctx, harness, artifactGit, binding, db, grant, control, artifactRevision)
 			return
 		}
-		if mode := os.Getenv(freshWriterProbe); mode == "1" || mode == "handoff" || mode == "repair" || mode == "replacement-handoff" {
+		if mode := os.Getenv(freshWriterProbe); mode == "1" || mode == "handoff" || mode == "repair" || mode == "replacement-handoff" || mode == freshPreclaimProbe {
 			checkNativeFreshWriter(t, ctx, binding, grant, control, lab, appData, true)
 			return
 		}

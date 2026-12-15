@@ -85,12 +85,19 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		SettledTurn string `json:"settled_turn_id"`
 		Reason      string
 	}
+	var resumedTurn string
+	if anonymous && os.Getenv(freshWriterProbe) == freshPreclaimProbe {
+		resumedTurn = resumeFreshClaimFixture(t, ctx, binding.Database, db, grant, control, "coordinator_launch_fresh_writer", args)
+	}
 	var outcome launchResult
 	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", args, &outcome); err != nil ||
 		outcome.Reservation.State != store.NativeWorkerObserved ||
 		(outcome.Delivery["state"] != "SUBMITTED_UNKNOWN" && outcome.Delivery["state"] != "DELIVERED") ||
 		outcome.Delivery["queued_message_id"] == "" || outcome.Generation != 1 || outcome.StartedTurn == "" {
 		t.Fatalf("fresh launch did not bind a native thread and queue: %+v, %v", outcome, err)
+	}
+	if resumedTurn != "" && outcome.StartedTurn != resumedTurn {
+		t.Fatalf("readback lost the resumed writer turn: %+v", outcome)
 	}
 	worker := outcome.Reservation.NativeSessionID
 	observed, err := nativecontrol.InspectWithTurn(ctx, grant.NativeSocket, workspace.Directory, worker)
@@ -1302,10 +1309,17 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 		Reason      string
 	}
 	var outcome launchResult
+	var resumedTurn string
+	if os.Getenv(freshWriterProbe) == "review" {
+		resumedTurn = resumeFreshClaimFixture(t, ctx, binding.Database, db, grant, control, "coordinator_launch_fresh_reviewer", args)
+	}
 	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", args, &outcome); err != nil ||
 		outcome.Reservation.State != store.NativeWorkerObserved || outcome.Delivery["queued_message_id"] == "" || outcome.Generation != 1 ||
 		outcome.StartedTurn == "" || outcome.Runtime == nil || outcome.Runtime.Model == "" || !required.Matches(*outcome.Runtime) {
 		t.Fatalf("fresh review could not launch at capacity %d: %+v, %v", capacity, outcome, err)
+	}
+	if resumedTurn != "" && outcome.StartedTurn != resumedTurn {
+		t.Fatalf("readback lost the resumed reviewer turn: %+v", outcome)
 	}
 	reviewer := outcome.Reservation.NativeSessionID
 	observed, err := nativecontrol.InspectWithTurn(ctx, grant.NativeSocket, snapshot.Directory, reviewer)
@@ -1381,6 +1395,65 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 	}
 	t.Logf("profile %s v%d launched distinct reviewer %s with turn %s; incompatible v%d failed before allocation",
 		profile.Name, profile.Version, second.Reservation.NativeSessionID, second.StartedTurn, updated.Version)
+}
+
+func resumeFreshClaimFixture(t *testing.T, ctx context.Context, database string, db *store.Store, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, launch string, args map[string]any,
+) string {
+	t.Helper()
+	fixture, err := sql.Open("sqlite", database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Close()
+	if _, err := fixture.Exec(`CREATE TRIGGER interrupt_fresh_claim BEFORE UPDATE OF start_directive_digest ON fresh_writer_contexts
+		BEGIN SELECT RAISE(ABORT,'fixture interrupts first intent persistence'); END`); err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		Reservation store.NativeWorkerReservation
+		Delivery    map[string]string
+		StartedTurn string `json:"started_turn_id"`
+		Reason      string
+		Unclaimed   bool `json:"unclaimed_allocation"`
+	}
+	var paused result
+	if err := callProductiveCoordinator(ctx, control, launch, args, &paused); err != nil ||
+		paused.Reservation.State != store.NativeWorkerObserved || paused.Reservation.NativeSessionID == "" ||
+		!paused.Unclaimed || paused.Delivery != nil || !strings.Contains(paused.Reason, "fixture interrupts first intent persistence") {
+		t.Fatalf("failed intent did not retain one unclaimed native allocation: %+v, %v", paused, err)
+	}
+	if _, err := fixture.Exec(`DROP TRIGGER interrupt_fresh_claim`); err != nil {
+		t.Fatal(err)
+	}
+	var readback result
+	if err := callProductiveCoordinator(ctx, control, launch, args, &readback); err != nil ||
+		!readback.Unclaimed || readback.Delivery != nil || readback.Reservation.ID != paused.Reservation.ID {
+		t.Fatalf("ordinary replay changed preclaim custody: %+v, %v", readback, err)
+	}
+	wrong := map[string]any{"request_id": "unrelated-resume", "workspace_id": args["workspace_id"], "task_id": args["task_id"],
+		"expected_version": args["expected_version"], "resume_unclaimed": true}
+	if err := callProductiveCoordinator(ctx, control, launch, wrong, &readback); err == nil {
+		t.Fatal("resume accepted an unrelated launch request")
+	}
+	args["resume_unclaimed"] = true
+	defer delete(args, "resume_unclaimed")
+	var resumed result
+	if err := callProductiveCoordinator(ctx, control, launch, args, &resumed); err != nil ||
+		resumed.Reservation.ID != paused.Reservation.ID || resumed.Reservation.NativeSessionID != paused.Reservation.NativeSessionID ||
+		resumed.Unclaimed || resumed.StartedTurn == "" {
+		t.Fatalf("resuming did not start the original native allocation: %+v, %v", resumed, err)
+	}
+	budget, err := db.CoordinatorNativeWorkerProvisionBudget(grant)
+	if err != nil || budget.Used != 1 {
+		t.Fatalf("resuming the allocation spent another provision attempt: %+v, %v", budget, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, launch, args, &readback); err == nil {
+		t.Fatal("resume accepted a previously claimed allocation")
+	}
+	t.Logf("exact resume used original %s reservation %s, thread %s and turn %s with one provision attempt",
+		resumed.Reservation.Role, resumed.Reservation.ID, resumed.Reservation.NativeSessionID, resumed.StartedTurn)
+	return resumed.StartedTurn
 }
 
 func readNativeFreshTaskProfile(t *testing.T, ctx context.Context, socket, home, project string, assignment core.Assignment, outbox string, profile store.AgentDefinition) {

@@ -68,6 +68,8 @@ R5 DR-02 now has installed fixture evidence for selecting an unused worktree acr
 
 R4 TM-06 and R5 DR-02 now have installed fixture evidence for three overlapping fresh Git writers in distinct workstreams. The fourth waited at capacity. After replacement, the original two peer turns remained active while capture released the first writer's slot and the coordinator started the fourth. Replacement interruption of a prior writer stayed fenced. Inventory now uses a matching observed in-progress fresh turn when the thread summary reports idle. Signed-in edits and connected approval remain open. [Parallel Git evidence](CONTROL-PLANE-ACCEPTANCE.md#parallel-fresh-git-workstreams-and-slot-release)
 
+R2 EX-03 and EX-05 have installed fixture evidence for an aborted fresh claim and explicit resume before any start intent commits. Writer and reviewer claims roll back with the intent when persistence fails. Ordinary replay retains custody. Exact resume under the current provisioning grant uses the original idle worker, rechecks its history and runtime on the send connection, and applies the scoped native policy. The lost-receipt probe still recovered an acknowledged turn under replacement. Signed-in recovery remains open. [Fresh preclaim recovery evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-claim-intent-and-unclaimed-allocation-recovery)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

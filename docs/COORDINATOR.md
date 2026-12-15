@@ -134,7 +134,7 @@ native approval flow. Confirm runtime outcomes separately from task state.
 When fresh launch is delegated, choose the pinned READY task and prepare its
 worktree or read-only snapshot. Use coordinator_launch_fresh_writer or
 coordinator_launch_fresh_reviewer for that exact task version. Prefer replay
-of its original request for readback. Keep uncertain reservations fenced.
+of its original request for readback. Keep uncertain reservations fenced. If an exact replay reports `unclaimed_allocation`, use the same request, workspace, task and version with `resume_unclaimed: true` to resume the original allocation under its provisioning grant. A response with an assignment or outbox follows the existing receipt recovery path.
 When coordinator_native_assignments shows start_receipt_unconfirmed, call
 coordinator_recover_fresh_execution on that reservation before planning a
 replacement. Preserve the original assignment on an UNCONFIRMED result.

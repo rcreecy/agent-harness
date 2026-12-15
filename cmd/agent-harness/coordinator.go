@@ -540,11 +540,11 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		}
 		if grant.CodexExecutable != "" && grant.WorkspaceWriters {
 			if grant.FreshWriterDelegated() {
-				server.LaunchFreshWriter = func(request, workspaceID, taskID string, version int) (map[string]any, error) {
+				server.LaunchFreshWriter = func(request, workspaceID, taskID string, version int, resume bool) (map[string]any, error) {
 					if !workspaceIDPattern.MatchString(workspaceID) {
 						return nil, errors.New("fresh writer requires an exact workspace UUID")
 					}
-					return activation.LaunchFreshWriter(binding, grant, request, workspaceID, taskID, version,
+					return activation.LaunchFreshWriter(binding, grant, request, workspaceID, taskID, version, resume,
 						func(m activation.Manifest, w store.Workspace) error {
 							if w.Strategy == "ARTIFACT_DIRECTORY" {
 								return checkDirectoryWriterProvisioningSource(m, grant, w)
@@ -709,14 +709,14 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 					return activation.SettleCaptureReview(binding, grant, reservation, evidence, failedOnly)
 				}
 			}
-			server.LaunchFreshSnapshotReviewer = func(request, workspace, task string, version int) (map[string]any, error) {
+			server.LaunchFreshSnapshotReviewer = func(request, workspace, task string, version int, resume bool) (map[string]any, error) {
 				if !workspaceIDPattern.MatchString(workspace) {
 					return nil, errors.New("fresh reviewer requires an exact workspace UUID")
 				}
 				if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
 					return nil, err
 				}
-				return activation.LaunchFreshSnapshotReviewer(binding, grant, request, workspace, task, version, verifySnapshot)
+				return activation.LaunchFreshSnapshotReviewer(binding, grant, request, workspace, task, version, resume, verifySnapshot)
 			}
 			server.ProvisionSnapshotReviewer = func(request, workspace, task string, version int) (store.NativeWorkerReservation, error) {
 				if !workspaceIDPattern.MatchString(workspace) {

@@ -230,6 +230,23 @@ func (s *Store) FreshExecutionRuntime(grant CoordinatorGrant, reservationID stri
 	return manifest.Context.AgentDefinition.Runtime, nil
 }
 
+// FreshObservedRuntime recovers the exact effective configuration validated
+// at allocation. Resume requires all of its runtime selectors.
+func (s *Store) FreshObservedRuntime(grant CoordinatorGrant, reservationID string) (core.ProfileRuntime, error) {
+	var raw sql.NullString
+	if err := s.db.QueryRow(`SELECT f.observed_runtime FROM fresh_writer_contexts f
+		JOIN native_worker_provisions p ON p.id=f.reservation_id
+		WHERE p.id=? AND p.project_id=? AND p.mission_id=? AND p.grant_version=? AND p.coordinator_session_id=?`,
+		reservationID, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID).Scan(&raw); err != nil {
+		return core.ProfileRuntime{}, err
+	}
+	runtime, err := decodeObservedRuntime(raw)
+	if err != nil || runtime == nil || runtime.Provider == "" || runtime.Model == "" || runtime.ReasoningEffort == "" {
+		return core.ProfileRuntime{}, errors.New("unclaimed execution requires the complete originally observed runtime settings")
+	}
+	return *runtime, nil
+}
+
 func requireFreshExecutionClaim(tx *sql.Tx, project, session, task string, version, generation int, reservation string) error {
 	var bound, body, digest string
 	var observed sql.NullString
@@ -297,8 +314,40 @@ func decodeObservedRuntime(raw sql.NullString) (*core.ProfileRuntime, error) {
 	return &runtime, nil
 }
 
-func (s *Store) ClaimFreshExecution(grant CoordinatorGrant, reservation NativeWorkerReservation, task string, version int) (core.Assignment, string, string, error) {
-	return s.claimAndQueueNativeExecution(task, reservation.NativeSessionID, grant.ProjectID, version, reservation.RequestID, &grant, nil, reservation.ID)
+// ClaimFreshExecution commits assignment, outbox and exact first-send intent
+// together. The renderer must only construct the directive bytes.
+func (s *Store) ClaimFreshExecution(grant CoordinatorGrant, reservation NativeWorkerReservation, task string, version int,
+	render func(core.Assignment, string, string) string,
+) (core.Assignment, string, string, error) {
+	if reservation.ID == "" || render == nil {
+		return core.Assignment{}, "", "", errors.New("fresh claim requires a reservation and first-directive renderer")
+	}
+	return s.claimAndQueueNativeExecution(task, reservation.NativeSessionID, grant.ProjectID, version, reservation.RequestID, &grant, nil, reservation.ID, render)
+}
+
+// FreshAllocationUnclaimed checks the durable preclaim boundary. Native
+// quiescence and current workspace authority are checked by the launcher.
+func (s *Store) FreshAllocationUnclaimed(grant CoordinatorGrant, reservation NativeWorkerReservation) (bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return false, err
+	}
+	defer tx.Rollback()
+	if err := requireNativeWorkerGrant(tx, grant); err != nil {
+		return false, err
+	}
+	var unused bool
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM native_worker_provisions p
+		JOIN fresh_writer_contexts f ON f.reservation_id=p.id
+		JOIN sessions s ON s.id=p.native_session_id AND s.project_id=p.project_id AND s.role=p.role
+		WHERE p.id=?1 AND p.project_id=?2 AND p.mission_id=?3 AND p.grant_version=?4 AND p.coordinator_session_id=?5
+		AND p.native_session_id=?6 AND p.state='OBSERVED' AND s.status='ENROLLED'
+		AND f.outbox_id IS NULL AND f.start_directive_digest IS NULL AND f.started_turn_id IS NULL AND f.settled_turn_id IS NULL
+		AND NOT EXISTS(SELECT 1 FROM assignments a WHERE a.session_id=p.native_session_id)
+		AND NOT EXISTS(SELECT 1 FROM writable_worker_retirements r WHERE r.reservation_id=p.id)
+		AND NOT EXISTS(SELECT 1 FROM snapshot_reviewer_archive_attempts r WHERE r.reservation_id=p.id))`,
+		reservation.ID, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, reservation.NativeSessionID).Scan(&unused)
+	return unused, err
 }
 
 func (s *Store) FreshExecutionReadback(grant CoordinatorGrant, reservation NativeWorkerReservation) (map[string]any, error) {
@@ -327,6 +376,16 @@ func (s *Store) FreshExecutionReadback(grant CoordinatorGrant, reservation Nativ
 	if !outbox.Valid {
 		if reservation.State != NativeWorkerFailedDefinite {
 			result["next"] = "Reconcile the original native allocation before any replacement"
+		}
+		if reservation.State == NativeWorkerObserved && reservation.GrantVersion == grant.Version {
+			unclaimed, err := s.FreshAllocationUnclaimed(grant, reservation)
+			if err != nil {
+				return nil, err
+			}
+			if unclaimed {
+				result["unclaimed_allocation"] = true
+				result["next"] = "Use resume_unclaimed with the original launch inputs to check and resume this allocation"
+			}
 		}
 		return result, nil
 	}

@@ -2564,10 +2564,12 @@ func (s *Store) ClaimAndQueueDelegatedTaskDirective(grant CoordinatorGrant, task
 }
 
 func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, expectedVersion int, requestID string, grant *CoordinatorGrant, continuation *MissionDispatch) (core.Assignment, string, string, error) {
-	return s.claimAndQueueNativeExecution(taskID, sessionID, projectID, expectedVersion, requestID, grant, continuation, "")
+	return s.claimAndQueueNativeExecution(taskID, sessionID, projectID, expectedVersion, requestID, grant, continuation, "", nil)
 }
 
-func (s *Store) claimAndQueueNativeExecution(taskID, sessionID, projectID string, expectedVersion int, requestID string, grant *CoordinatorGrant, continuation *MissionDispatch, freshReservation string) (core.Assignment, string, string, error) {
+func (s *Store) claimAndQueueNativeExecution(taskID, sessionID, projectID string, expectedVersion int, requestID string, grant *CoordinatorGrant,
+	continuation *MissionDispatch, freshReservation string, renderFreshDirective func(core.Assignment, string, string) string,
+) (core.Assignment, string, string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return core.Assignment{}, "", "", err
@@ -2703,8 +2705,18 @@ func (s *Store) claimAndQueueNativeExecution(taskID, sessionID, projectID string
 		return core.Assignment{}, "", "", err
 	}
 	if freshReservation != "" {
-		if _, err := tx.Exec(`UPDATE fresh_writer_contexts SET outbox_id=? WHERE reservation_id=?`, outboxID, freshReservation); err != nil {
+		objective = renderFreshDirective(a, outboxID, objective)
+		if len(objective) == 0 || len(objective) > 2000 {
+			return core.Assignment{}, "", "", errors.New("fresh start requires a bounded directive")
+		}
+		intent, err := tx.Exec(`UPDATE fresh_writer_contexts SET outbox_id=?,start_directive_digest=?
+			WHERE reservation_id=? AND outbox_id IS NULL AND start_directive_digest IS NULL AND started_turn_id IS NULL`,
+			outboxID, freshExecutionDigest([]byte(objective)), freshReservation)
+		if err != nil {
 			return core.Assignment{}, "", "", err
+		}
+		if count, err := intent.RowsAffected(); err != nil || count != 1 {
+			return core.Assignment{}, "", "", errors.New("fresh claim lost its unused start intent")
 		}
 	}
 	if continuation != nil {

@@ -5,7 +5,95 @@ import (
 	"crypto/sha256"
 	"errors"
 	"fmt"
+	"strings"
+
+	"agent-harness/internal/core"
 )
+
+// ResumeFreshSubmission rechecks the original unused thread and applies its
+// original scoped policy in the first-turn request. The callback commits the
+// claim and exact start intent before this function can send.
+func ResumeFreshSubmission(ctx context.Context, socket, workspace, profile, thread string, writable bool, required core.ProfileRuntime,
+	claim func() (outbox, directive string, err error),
+) (TurnState, error) {
+	if !validTurnIdentifier(thread) {
+		return TurnState{}, errors.New("fresh allocation recovery requires an exact native thread")
+	}
+	if err := ValidateControlSocket(socket); err != nil {
+		return TurnState{}, err
+	}
+	ctx, cancel := context.WithTimeout(ctx, inspectLimit)
+	defer cancel()
+	conn, err := dialControlSocket(ctx, socket)
+	if err != nil {
+		return TurnState{}, errors.New("fresh allocation recovery control socket unavailable")
+	}
+	defer conn.CloseNow()
+	client := newSocketRPC(ctx, conn)
+	home, err := client.initializeWithExperimental(true)
+	if err != nil || !cleanLocalPath(home) || !sameLocalPath(home, profile) {
+		return TurnState{}, errors.New("fresh allocation recovery runtime profile unconfirmed")
+	}
+	settings, reason := inspectMXCWorkspace(client, workspace)
+	if reason != "" || settings.Provider != "" && settings.Provider != required.Provider {
+		return TurnState{}, errors.New("fresh allocation recovery workspace policy or profile settings unconfirmed")
+	}
+	if err := checkUnusedFreshThread(client, workspace, thread); err != nil {
+		return TurnState{}, err
+	}
+	if !checkWorkspaceHandoffTools(client, thread) {
+		return TurnState{}, errors.New("fresh allocation recovery requires confirmed handoff tools")
+	}
+	checkProvider := func() error {
+		var result struct {
+			Thread struct {
+				pausedThreadMetadata
+				ModelProvider string `json:"modelProvider"`
+			}
+		}
+		if err := client.call("thread/read", map[string]any{"threadId": thread, "includeTurns": false}, &result); err != nil ||
+			!strings.EqualFold(result.Thread.ID, thread) || !result.Thread.matchesWorkspace(workspace) ||
+			!result.Thread.isIdlePersistentThread() || result.Thread.ModelProvider != required.Provider {
+			return errors.New("fresh allocation recovery cannot verify the original idle thread and provider")
+		}
+		return nil
+	}
+	if err := checkProvider(); err != nil {
+		return TurnState{}, err
+	}
+	outbox, directive, err := claim()
+	if err != nil {
+		return TurnState{}, err
+	}
+	if err := checkUnusedFreshThread(client, workspace, thread); err != nil {
+		return TurnState{}, err
+	}
+	if err := checkProvider(); err != nil {
+		return TurnState{}, err
+	}
+	// The installed App Server cannot resume a thread without a materialized
+	// conversation. Apply the bounded policies through turn/start itself.
+	sandbox := map[string]any{"type": "readOnly", "networkAccess": false}
+	if writable {
+		sandbox = map[string]any{"type": "workspaceWrite", "networkAccess": false, "writableRoots": []string{workspace},
+			"excludeTmpdirEnvVar": true, "excludeSlashTmp": true}
+	}
+	parameters := map[string]any{"cwd": workspace, "approvalPolicy": "on-request", "approvalsReviewer": "user",
+		"sandboxPolicy": sandbox, "model": required.Model, "effort": required.ReasoningEffort}
+	return startFreshTurn(client, thread, outbox, directive, parameters)
+}
+
+func checkUnusedFreshThread(client *rpcClient, workspace, thread string) error {
+	view := inspectThread(client, workspace, thread)
+	if view.State != Observed || view.Thread.Ephemeral || view.Thread.Status != "idle" || len(view.Thread.ActiveFlags) != 0 || view.Goal != nil {
+		return errors.New("fresh allocation recovery requires the exact idle thread without a Goal")
+	}
+	turn, err := readLatestTurn(client, thread)
+	if turn != nil || err != nil && !errors.Is(err, errUnmaterializedTurnList) || outstandingArchiveActivity(client, thread) != "" {
+		return errors.New("fresh allocation recovery requires confirmed unused thread activity")
+	}
+	return nil
+}
 
 // StartFreshSubmission requests the first turn on the verified thread. The
 // caller must persist the outbox before invoking native work.
@@ -35,11 +123,20 @@ func StartFreshSubmission(ctx context.Context, socket, workspace, profile, threa
 	if view.State != Observed || view.Thread.Ephemeral || view.Thread.Status != "idle" || len(view.Thread.ActiveFlags) != 0 || view.Goal != nil {
 		return TurnState{}, errors.New("fresh submission requires the exact idle thread without a Goal")
 	}
+	return startFreshTurn(client, thread, outbox, directive, nil)
+}
+
+func startFreshTurn(client *rpcClient, thread, outbox, directive string, parameters map[string]any) (TurnState, error) {
+	if !validTurnIdentifier(outbox) || len(directive) == 0 || len(directive) > 2000 {
+		return TurnState{}, errors.New("fresh first turn requires its exact outbox and bounded directive")
+	}
+	if parameters == nil {
+		parameters = make(map[string]any, 3)
+	}
+	parameters["threadId"], parameters["clientUserMessageId"] = thread, outbox
+	parameters["input"] = []map[string]any{{"type": "text", "text": directive, "text_elements": []any{}}}
 	var response struct{ Turn TurnState }
-	if err := client.call("turn/start", map[string]any{
-		"threadId": thread, "clientUserMessageId": outbox,
-		"input": []map[string]any{{"type": "text", "text": directive, "text_elements": []any{}}},
-	}, &response); err != nil ||
+	if err := client.call("turn/start", parameters, &response); err != nil ||
 		!validTurnIdentifier(response.Turn.ID) {
 		return TurnState{}, errors.New("fresh native turn start unconfirmed")
 	}

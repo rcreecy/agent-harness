@@ -107,9 +107,27 @@ func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
 	if _, _, _, err := f.db.ClaimAndQueueDelegatedTaskDirective(grant, task.TaskID, workerFixtureUUID, task.Version, "legacy"); err == nil {
 		t.Fatal("legacy dispatch could claim a fresh-only worker")
 	}
-	assignment, outbox, _, err := f.db.ClaimFreshExecution(grant, observed, task.TaskID, task.Version)
+	if _, err := f.db.db.Exec(`CREATE TRIGGER fresh_intent_fault BEFORE UPDATE OF start_directive_digest ON fresh_writer_contexts
+		BEGIN SELECT RAISE(ABORT,'fixture start intent failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	render := func(core.Assignment, string, string) string { return "fixture first directive" }
+	if _, _, _, err := f.db.ClaimFreshExecution(grant, observed, task.TaskID, task.Version, render); err == nil {
+		t.Fatal("claim committed without the first-send intent")
+	}
+	if unclaimed, err := f.db.FreshAllocationUnclaimed(grant, observed); err != nil || !unclaimed {
+		t.Fatalf("failed claim did not preserve the original allocation: %t, %v", unclaimed, err)
+	}
+	if _, err := f.db.db.Exec(`DROP TRIGGER fresh_intent_fault`); err != nil {
+		t.Fatal(err)
+	}
+	assignment, outbox, directive, err := f.db.ClaimFreshExecution(grant, observed, task.TaskID, task.Version, render)
 	if err != nil || assignment.Generation != 1 {
 		t.Fatalf("claim could not transfer its own prelaunch capacity: %+v, %v", assignment, err)
+	}
+	if target, err := f.db.FreshRecoveryTarget(grant, observed.ID); err != nil || target.Assignment.ID != assignment.ID ||
+		target.OutboxID != outbox || target.Digest != freshExecutionDigest([]byte(directive)) || target.DeliveryState != "PENDING" {
+		t.Fatalf("claim did not atomically bind the exact first-send intent: %+v, %v", target, err)
 	}
 	status, err := f.db.DirectiveStatusForWorker(grant.ProjectID, assignment, outbox)
 	pinned, ok := status["task_context"].(DirectiveTaskContext)

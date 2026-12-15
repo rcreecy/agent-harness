@@ -21,36 +21,6 @@ type FreshRecoveryTarget struct {
 	Digest        string
 }
 
-// RecordFreshStartIntent binds the exact native input before the first send.
-// The historical task objective or a reconstructed prompt cannot substitute.
-func (s *Store) RecordFreshStartIntent(grant CoordinatorGrant, reservationID, outboxID, directive string) error {
-	if len(directive) == 0 || len(directive) > 2000 {
-		return errors.New("fresh start requires a bounded directive")
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if _, err := requireCoordinatorGrant(tx, grant); err != nil {
-		return err
-	}
-	updated, err := tx.Exec(`UPDATE fresh_writer_contexts SET start_directive_digest=?
-		WHERE reservation_id=? AND outbox_id=? AND start_directive_digest IS NULL AND started_turn_id IS NULL
-		AND EXISTS(SELECT 1 FROM outbox o WHERE o.id=? AND o.kind='TASK_DIRECTIVE' AND o.state='PENDING')
-		AND EXISTS(SELECT 1 FROM native_worker_provisions p WHERE p.id=? AND p.project_id=? AND p.mission_id=?
-			AND p.grant_version=? AND p.coordinator_session_id=? AND p.state='OBSERVED')`,
-		freshExecutionDigest([]byte(directive)), reservationID, outboxID, outboxID, reservationID,
-		grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID)
-	if err != nil {
-		return err
-	}
-	if count, err := updated.RowsAffected(); err != nil || count != 1 {
-		return errors.New("fresh start requires its original pending outbox and current launch grant")
-	}
-	return tx.Commit()
-}
-
 func (s *Store) FreshRecoveryTarget(grant CoordinatorGrant, reservationID string) (FreshRecoveryTarget, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
