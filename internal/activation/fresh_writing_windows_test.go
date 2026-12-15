@@ -28,6 +28,22 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 			t.Fatal(err)
 		}
 	}
+	type progressView struct {
+		Version               int `json:"mission_version"`
+		store.MissionProgress `json:"mission_progress"`
+	}
+	readProgress := func() progressView {
+		t.Helper()
+		var view progressView
+		call("coordinator_context", map[string]string{}, &view)
+		return view
+	}
+	complete := func(version int) map[string]any {
+		t.Helper()
+		var result map[string]any
+		call("coordinator_mission_complete", map[string]int{"expected_version": version}, &result)
+		return result
+	}
 	run := func(args ...string) []byte {
 		t.Helper()
 		out, err := exec.CommandContext(ctx, harness, args...).CombinedOutput()
@@ -58,6 +74,9 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 		"definition_version": definition.Version, "objective": "Document the disposable calculator and verify its example."}, &team)
 	if limit["limit"] != 1 || len(team.Stages) != 4 {
 		t.Fatalf("writing fixture did not establish four stages at capacity one: %+v, %+v", limit, team)
+	}
+	if result := complete(readProgress().Version); result["completion_state"] != "WORK_REMAINS" || result["dispatch"] != nil {
+		t.Fatalf("closeout acted on an unfinished writing mission: %+v", result)
 	}
 	var attester store.NativeWorkerReservation
 	call("coordinator_provision_reviewer", map[string]string{"request_id": "writing-fixture-attester"}, &attester)
@@ -235,6 +254,16 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 				!inventory.Assignments[0].ArchiveRequired {
 				t.Fatalf("accepted editor's reserved slot is missing its archive obligation: %+v", inventory)
 			}
+			if stage.StageID == "validate" {
+				progress := readProgress()
+				if progress.CompletionState != "BLOCKED" || progress.CompletionBlockers["unarchived_snapshot_reviewers"] != 1 ||
+					progress.TaskStates[core.Accepted] != 4 {
+					t.Fatalf("mission completion did not report the exact final archive obligation: %+v", progress)
+				}
+				if result := complete(progress.Version); result["completion_state"] != "BLOCKED" {
+					t.Fatalf("closeout bypassed the final archive obligation: %+v", result)
+				}
+			}
 			var retired WorkerStatus
 			call("coordinator_retire_reviewer", map[string]string{"reservation_id": launch.Reservation.ID}, &retired)
 			if retired.Execution != "OBSERVED_ARCHIVED" {
@@ -244,23 +273,41 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 		}
 		t.Logf("writing stage %s used thread %s turn %s handoff %s", stage.StageID, session, launch.Turn, evidence)
 	}
-	var contextView struct {
-		Progress store.MissionProgress `json:"mission_progress"`
-	}
-	call("coordinator_context", map[string]string{}, &contextView)
+	progress := readProgress()
 	var retainedWorkspace string
-	for _, item := range contextView.Progress.AcceptedTasks.Items {
+	for _, item := range progress.AcceptedTasks.Items {
 		if item.ID == team.Stages[2].TaskID && item.Acceptance.Status == "RECORDED" {
 			retainedWorkspace = item.DirectoryWorkspaceID
 		}
 	}
-	if retainedWorkspace != revised.id || contextView.Progress.TaskStates[core.Accepted] != 4 || contextView.Progress.AcceptedTasks.Truncated {
-		t.Fatalf("mission progress did not locate the accepted guide: %+v", contextView.Progress)
+	if retainedWorkspace != revised.id || progress.TaskStates[core.Accepted] != 4 || progress.AcceptedTasks.Truncated || progress.CompletionState != "READY" {
+		t.Fatalf("mission progress did not locate the accepted guide or confirm readiness: %+v", progress)
+	}
+	var stale map[string]any
+	if err := callProductiveCoordinator(ctx, control, "coordinator_mission_complete", map[string]int{"expected_version": progress.Version + 1}, &stale); err == nil {
+		t.Fatal("closeout accepted another mission version")
+	}
+	closeout := complete(progress.Version)
+	if closeout["completion_state"] != "COMPLETED" || closeout["mission_state"] != core.MissionCompleted || closeout["dispatch"] != nil {
+		t.Fatalf("coordinator did not close the ready fresh mission: %+v", closeout)
+	}
+	control = connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
+	var catalog productiveTaskCatalog
+	if err := control.call(ctx, "mcpServerStatus/list", map[string]any{
+		"threadId": control.threadID, "serverName": "agent_harness_control", "detail": "toolsAndAuthOnly", "limit": 10,
+	}, &catalog); err != nil || len(catalog.Data) != 1 || catalog.Data[0].Tools["coordinator_mission_complete"] == nil {
+		t.Fatalf("replacement connection could not discover completed closeout readback: %+v, %v", catalog, err)
+	}
+	if replay := complete(progress.Version); replay["completion_state"] != "COMPLETED" || replay["mission_version"] != closeout["mission_version"] {
+		t.Fatalf("closeout replay changed the completion version: %+v", replay)
+	}
+	if closed := readProgress(); closed.CompletionState != "COMPLETED" || closed.TaskStates[core.Accepted] != 4 {
+		t.Fatalf("coordinator lost completed mission readback: %+v", closed)
 	}
 	var retained struct{ Base64 string }
 	call("coordinator_read_directory_deliverable", map[string]string{"workspace_id": retainedWorkspace}, &retained)
 	if len(sessions) != 4 || retained.Base64 != base64.StdEncoding.EncodeToString([]byte(revision)) {
 		t.Fatalf("accepted guide was unavailable after directory removal: %+v", retained)
 	}
-	t.Logf("writing team %s completed four fresh turns and retained final guide from %s after cleanup", team.ID, revised.id)
+	t.Logf("coordinator completed mission %s after four accepted fresh turns, final reviewer archive and retained guide from %s", grant.MissionID, revised.id)
 }

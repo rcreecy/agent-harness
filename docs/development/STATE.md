@@ -84,6 +84,8 @@ R2 MG-02 and MG-03 now have installed anonymous mixed-native restore evidence. T
 
 R2 MG-01 now has a reproducible upgrade probe across the pre-respec and current sources. A baseline fixture backup with a pending review and live writer assignment upgraded and reopened with the original grant, profile, receipts, report and workspace bindings. Distinct ready contenders were denied custody of the owned snapshot and worktree. [Baseline upgrade evidence](CONTROL-PLANE-ACCEPTANCE.md#upgrade-a-pre-respec-database)
 
+R4 TM-04 and R5 DR-04 have installed fixture evidence for closing a completed writing mission from coordinator MCP. The closeout readback exposed the final reviewer archive blocker, then a versioned completion operation recorded the terminal state. The final guide remained readable after cleanup. [Writing mission closeout evidence](CONTROL-PLANE-ACCEPTANCE.md#complete-a-fresh-writing-mission-through-the-coordinator)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

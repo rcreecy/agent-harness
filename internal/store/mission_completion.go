@@ -1,8 +1,12 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
+	"math"
+
+	"agent-harness/internal/core"
 )
 
 var errUnattributedMissionDirective = errors.New("unresolved native directive scope could not be verified")
@@ -105,6 +109,79 @@ func hasMissionCompletionBlockers(blockers map[string]int) bool {
 		}
 	}
 	return false
+}
+
+// CoordinatorCompleteMission is the closeout route for a coordinator that has
+// current dispatch delegation. It cannot select or submit a directive.
+func (s *Store) CoordinatorCompleteMission(grant CoordinatorGrant, expectedVersion int) (map[string]any, error) {
+	if expectedVersion < 1 || grant.CodexExecutable == "" || grant.WorkspaceCleanupOnly() || grant.WriterArchiveRecoveryOnly() {
+		return nil, errors.New("mission completion requires dispatch delegation and the expected mission version")
+	}
+	var result map[string]any
+	err := s.WithDispatchLock(func() error {
+		var err error
+		result, err = s.completeMissionLocked(grant, expectedVersion)
+		return err
+	})
+	return result, err
+}
+
+func (s *Store) completeMissionLocked(grant CoordinatorGrant, expectedVersion int) (map[string]any, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	mission, err := requireCoordinatorGrantBinding(tx, grant)
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]any{"project_id": grant.ProjectID, "mission_id": grant.MissionID,
+		"mission_state": mission.status, "mission_version": mission.version, "completion_state": "COMPLETED"}
+	if mission.status == core.MissionCompleted {
+		return result, nil
+	}
+	if mission.version != expectedVersion {
+		return nil, core.ErrStaleVersion
+	}
+	if err := ensureDispatchEnabled(tx); err != nil {
+		return nil, err
+	}
+	tasks, _, err := snapshotTaskStates(context.Background(), tx, grant.ProjectID, grant.MissionID)
+	if err != nil {
+		return nil, err
+	}
+	state, blockers := missionCompletionReadback(tx, grant, mission.status, tasks)
+	if state != "READY" {
+		result["completion_state"] = state
+		if len(blockers) > 0 {
+			result["completion_blockers"] = blockers
+		}
+		return result, nil
+	}
+	if err := recordMissionCompletion(tx, grant.MissionID, mission.status, mission.version, tasks[core.Superseded] > 0, result); err != nil {
+		return nil, err
+	}
+	return result, tx.Commit()
+}
+
+func recordMissionCompletion(tx *sql.Tx, missionID, state string, version int, superseded bool, result map[string]any) error {
+	if version == math.MaxInt {
+		return errors.New("mission version is exhausted")
+	}
+	updated, err := tx.Exec(`UPDATE missions SET status='COMPLETED',version=version+1 WHERE id=? AND status=? AND version=?`, missionID, state, version)
+	if err != nil {
+		return err
+	}
+	if count, err := updated.RowsAffected(); err != nil || count != 1 {
+		return core.ErrStaleVersion
+	}
+	result["action"], result["reason"] = "COMPLETE", "all mission tasks are accepted"
+	if superseded {
+		result["reason"] = "all mission tasks are accepted or superseded by an accepted repair"
+	}
+	result["mission_state"], result["mission_version"] = core.MissionCompleted, version+1
+	return insertMissionEvent(tx, missionID, "MISSION_COMPLETED", result)
 }
 
 func countUnresolvedDirectives(tx *sql.Tx, projectID, missionID, taskID string) (int, error) {

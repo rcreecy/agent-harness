@@ -6,6 +6,8 @@ For a progress report, read mission capacity and the provision budget from `coor
 
 Read `mission_progress` in `coordinator_context` for mission task-state counts, accepted tasks with recorded evidence, and open blocking findings. Use the counts to show how much of each bounded list is displayed. When an accepted task includes `directory_workspace_id`, use it with `coordinator_read_directory_deliverable` to verify and retrieve the retained file after workspace cleanup.
 
+When `mission_progress.completion_state` is `READY` and `mission_completion_delegated` is true, call `coordinator_mission_complete` with `mission_version` as `expected_version`. If closeout reports blockers, reconcile those obligations under their existing gates. Read `coordinator_context` after an uncertain closeout response.
+
 ## Start a fresh implementation task
 
 Publish an implementation profile and pin its revision in a workflow stage with a committed-artifact policy. Instantiate the workflow, prepare the worktree in the task's workstream and read the current READY task version. Call `coordinator_launch_fresh_writer` with `request_id`, `workspace_id`, `task_id` and `expected_version`. The action uses the existing verified activation, private runtime, managed writer grant and capture delegation.

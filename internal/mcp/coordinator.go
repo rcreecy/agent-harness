@@ -253,6 +253,15 @@ func (s *Server) coordinatorTools() []interface{} {
 			}, "task_id", "expected_version"),
 		})
 	}
+	if s.Coordinator.CodexExecutable != "" && s.DispatchMission != nil &&
+		!s.Coordinator.WorkspaceCleanupOnly() && !s.Coordinator.WriterArchiveRecoveryOnly() &&
+		(mission.MutationsAvailable || mission.State == core.MissionCompleted) {
+		available = append(available, map[string]interface{}{
+			"name":        "coordinator_mission_complete",
+			"description": "Recheck completion predicates for the exact mission version and close it when eligible. This operation never dispatches work.",
+			"inputSchema": objectSchemaRequired(map[string]string{"expected_version": "integer"}, "expected_version"),
+		})
+	}
 	if !mission.InitializationPending && !mission.MutationsAvailable {
 		return available
 	}
@@ -933,6 +942,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"mutations_available":                  available && mission.MutationsAvailable,
 			"dispatch_delegated":                   dispatchDelegated,
 			"mission_pause_delegated":              dispatchDelegated,
+			"mission_completion_delegated":         dispatchDelegated,
 			"mission_dispatch_paused":              available && mission.State == core.MissionPaused,
 			"reviewer_provisioning_delegated":      available && mission.MutationsAvailable && grant.NativeSocket != "" && s.ProvisionReviewer != nil,
 			"snapshot_reviewer_delegated":          dispatchDelegated && grant.SnapshotReviewerProfile != "" && s.ProvisionSnapshotReviewer != nil,
@@ -1464,6 +1474,21 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, errors.New("capacity fill requires a request ID and limit within delegation")
 		}
 		outcome, err := s.FillCapacity(args.RequestID, args.Limit)
+		if err != nil {
+			return nil, err
+		}
+		result = outcome
+	case "coordinator_mission_complete":
+		if grant.CodexExecutable == "" || s.DispatchMission == nil {
+			return nil, errors.New("mission completion is unavailable on this coordinator connection")
+		}
+		var args struct {
+			ExpectedVersion int `json:"expected_version"`
+		}
+		if err := decoder.Decode(&args); err != nil || args.ExpectedVersion < 1 {
+			return nil, errors.New("mission completion requires the current mission version")
+		}
+		outcome, err := s.Store.CoordinatorCompleteMission(grant, args.ExpectedVersion)
 		if err != nil {
 			return nil, err
 		}

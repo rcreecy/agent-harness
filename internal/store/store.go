@@ -1485,17 +1485,7 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 				result["completion_blockers"] = blockers
 				break
 			}
-			result["action"] = "COMPLETE"
-			result["reason"] = "all mission tasks are accepted"
-			if superseded > 0 {
-				result["reason"] = "all mission tasks are accepted or superseded by an accepted repair"
-			}
-			if _, err := tx.Exec(`UPDATE missions SET status='COMPLETED',version=version+1 WHERE id=? AND status=?`, missionID, missionState); err != nil {
-				return nil, err
-			}
-			result["mission_state"] = core.MissionCompleted
-			result["mission_version"] = missionVersion + 1
-			if err := insertMissionEvent(tx, missionID, "MISSION_COMPLETED", result); err != nil {
+			if err := recordMissionCompletion(tx, missionID, missionState, missionVersion, superseded > 0, result); err != nil {
 				return nil, err
 			}
 		}

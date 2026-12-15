@@ -212,7 +212,7 @@ func TestProjectSnapshotShowsAcceptanceDecisionAndCurrentBlocker(t *testing.T) {
 		t.Fatal("displaced coordinator retained mission progress access")
 	}
 	progress, err := s.CoordinatorMissionProgress(replacement)
-	if err != nil || len(progress.AcceptedTasks.Items) != 1 || progress.AcceptedTasks.Items[0].Acceptance.EvidenceID != winner ||
+	if err != nil || progress.CompletionState != "WORK_REMAINS" || len(progress.AcceptedTasks.Items) != 1 || progress.AcceptedTasks.Items[0].Acceptance.EvidenceID != winner ||
 		progress.TaskStates[core.Accepted] != 1 || progress.TaskStates[core.Blocked] != 1 || progress.TaskStates[core.Ready] != 0 ||
 		progress.BlockingFindingCount != 1 || len(progress.BlockingFindings.Items) != 1 || progress.BlockingFindings.Items[0].ID != open["finding_id"] {
 		t.Fatalf("replacement progress lost exact acceptance or mission scope: %+v, %v", progress, err)

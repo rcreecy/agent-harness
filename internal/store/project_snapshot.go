@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"time"
 	"unicode/utf8"
+
+	"agent-harness/internal/core"
 )
 
 const projectSnapshotLimit = 10
@@ -376,6 +378,8 @@ type MissionProgress struct {
 	AcceptedTasks        projectSnapshotPage[missionAcceptedTask] `json:"accepted_tasks"`
 	BlockingFindingCount int                                      `json:"blocking_finding_count"`
 	BlockingFindings     projectSnapshotPage[missionFinding]      `json:"blocking_findings"`
+	CompletionState      string                                   `json:"completion_state"`
+	CompletionBlockers   map[string]int                           `json:"completion_blockers,omitempty"`
 }
 
 // CoordinatorMissionProgress reads the granted mission independently of its
@@ -391,7 +395,8 @@ func (s *Store) CoordinatorMissionProgress(grant CoordinatorGrant) (MissionProgr
 		return MissionProgress{}, err
 	}
 	defer tx.Rollback()
-	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+	mission, err := requireCoordinatorGrantBinding(tx, grant)
+	if err != nil {
 		return MissionProgress{}, err
 	}
 	var view MissionProgress
@@ -399,6 +404,7 @@ func (s *Store) CoordinatorMissionProgress(grant CoordinatorGrant) (MissionProgr
 	if err != nil {
 		return MissionProgress{}, err
 	}
+	view.CompletionState, view.CompletionBlockers = missionCompletionReadback(tx, grant, mission.status, view.TaskStates)
 	view.BlockingFindings, err = readSnapshotPage(ctx, tx, `SELECT substr(CAST(f.id AS BLOB),1,?3),
 		COALESCE(substr(CAST(f.task_id AS BLOB),1,?3),''),substr(CAST(f.source_revision AS BLOB),1,?3),f.impact,
 		substr(CAST(f.invariant AS BLOB),1,?3),count(*) OVER () FROM findings f WHERE `+missionBlockingFindings+
@@ -449,6 +455,34 @@ func (s *Store) CoordinatorMissionProgress(grant CoordinatorGrant) (MissionProgr
 		item.DetailsOmitted = omitLongSnapshotFields(&item.DirectoryWorkspaceID) || item.DetailsOmitted
 	}
 	return view, nil
+}
+
+func missionCompletionReadback(tx *sql.Tx, grant CoordinatorGrant, state string, tasks map[string]int) (string, map[string]int) {
+	switch state {
+	case core.MissionCompleted:
+		return "COMPLETED", nil
+	case core.MissionPaused:
+		return "PAUSED", nil
+	case core.MissionActive, core.MissionBlocked:
+	default:
+		return "UNAVAILABLE", nil
+	}
+	if len(tasks) == 0 {
+		return "NO_TASKS", nil
+	}
+	for taskState := range tasks {
+		if taskState != core.Accepted && taskState != core.Superseded {
+			return "WORK_REMAINS", nil
+		}
+	}
+	blockers, err := missionCompletionBlockers(tx, grant.ProjectID, grant.MissionID)
+	if err != nil {
+		return "UNCONFIRMED", nil
+	}
+	if hasMissionCompletionBlockers(blockers) {
+		return "BLOCKED", blockers
+	}
+	return "READY", nil
 }
 
 func projectSnapshotDelivery(ctx context.Context, tx *sql.Tx, projectID string) (snapshotDelivery, error) {

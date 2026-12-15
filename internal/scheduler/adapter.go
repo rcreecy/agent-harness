@@ -221,7 +221,7 @@ func directive(s TriggerSpec) string {
 		next = "run one bounded mission continuation. Read coordinator_context and confirm this project and mission match the current grant. Stop if available=false, mutations_available=false, or the mission is paused. " +
 			"Inspect coordinator_native_assignments when available. Take at most one delegated state-changing action. For start_receipt_unconfirmed use its reservation_id with coordinator_recover_fresh_execution. " +
 			"Use resume_unclaimed only with an exact original launch and a true hint in recent_worker_requests[].unclaimed_fresh. Otherwise use recorded handoffs and fresh_work to preserve a handoff, settle a review, prepare a required workspace or snapshot, or launch one pinned READY task. " +
-			"Call coordinator_reconcile at most once for legacy work if delegated and fresh_work is absent or fresh_work.state is NONE. " +
+			"If mission_completion_delegated and mission_progress.completion_state is READY, call coordinator_mission_complete with the current mission_version. Use coordinator_reconcile for legacy work only if delegated and fresh_work is absent or fresh_work.state is NONE. " +
 			"Keep original request IDs for replay and use distinct IDs for new operations. Leave native approvals and protected decisions to the operator and report them. Never resend an uncertain effect from a wake"
 	}
 	return "AGENT-HARNESS v1;kind=RECONCILE_WAKE;instance=" + s.Instance + ";project=" + s.Project + ";mission=" + s.Mission + ";trigger=" + s.TriggerID + ";generation=" + fmt.Sprint(s.Generation) + ";next=" + next + ";do not dispatch from this message"

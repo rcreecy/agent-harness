@@ -248,6 +248,10 @@ Store fault tests established that a failed outbox update, silently ignored paus
 
 To reproduce, copy `internal/store/respec_upgrade_test.go` into an isolated archive or checkout of the baseline. There, set `AGENT_HARNESS_RESPEC_SEED` to a new fixture database path and run `go test ./internal/store -run '^TestRespecUpgradeFromBaseline$' -count=1 -v`. In the current checkout set `AGENT_HARNESS_RESPEC_VERIFY` to the seeded database path and run the same test. Keep the generated expected record beside the backup. The test upgrades a disposable copy of the seed.
 
+### Complete a fresh writing mission through the coordinator
+
+The Windows Codex 0.177.4 anonymous writing probe completed mission `bc5c0d9e-4189-4fa1-8558-7d8f199c7215` through the installed scoped MCP. Before execution, closeout reported remaining work. After all four tasks were accepted, closeout reported the final unarchived snapshot reviewer. Following archive, mission progress reported `READY`. Closeout refused a stale mission version and recorded `COMPLETED` at the current version. A new MCP connection discovered the completion tool and returned the same completed version. The retained guide at `b853ce97-cd1b-418c-8c54-06202e1cd6d8` remained readable. The lab used fixture writing and protected attestations and removed its App Server and repository. This advances TM-04 and DR-04 through durable mission completion. Connected writing, approval behavior and sustained native continuation remain open.
+
 This ledger tracks the operator's completion goal. [VERIFICATION](../VERIFICATION.md) defines the underlying AH and V gates. [STATE](STATE.md) preserves earlier observations and their scope. A passing fixture or a historical single native wake does not pass an operational scenario. Use PASS only when the complete operation sequence is observed and the evidence is available for review.
 
 ## Baseline
