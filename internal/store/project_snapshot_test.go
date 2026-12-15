@@ -186,6 +186,37 @@ func TestProjectSnapshotShowsAcceptanceDecisionAndCurrentBlocker(t *testing.T) {
 		strings.Contains(Marshal(view), "internal detail") {
 		t.Fatalf("blocker readback lost needed fields or exposed detail: %+v", blocker)
 	}
+	_, otherTask, err := s.AdmitProjectTask(project, "separate mission", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := s.IssueCoordinatorGrant(project, mission.MissionID, "coordinator", 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnrollSessionForProject("replacement", project); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := s.IssueCoordinatorGrant(project, mission.MissionID, "replacement", grant.Version, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	open, err := s.RecordFinding(project, blockedTask.ID, "blocked-revision", "must be resolved", "P1", "high")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RecordFinding(project, otherTask.ID, "other-revision", "separate mission", "P0", "high"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CoordinatorMissionProgress(grant); err == nil {
+		t.Fatal("displaced coordinator retained mission progress access")
+	}
+	progress, err := s.CoordinatorMissionProgress(replacement)
+	if err != nil || len(progress.AcceptedTasks.Items) != 1 || progress.AcceptedTasks.Items[0].Acceptance.EvidenceID != winner ||
+		progress.TaskStates[core.Accepted] != 1 || progress.TaskStates[core.Blocked] != 1 || progress.TaskStates[core.Ready] != 0 ||
+		progress.BlockingFindingCount != 1 || len(progress.BlockingFindings.Items) != 1 || progress.BlockingFindings.Items[0].ID != open["finding_id"] {
+		t.Fatalf("replacement progress lost exact acceptance or mission scope: %+v, %v", progress, err)
+	}
 	if _, err := s.db.Exec(`UPDATE events SET payload='{"state":"ACCEPTED"}' WHERE kind='TASK_ACCEPTED' AND task_id=?`, acceptedTask.ID); err != nil {
 		t.Fatal(err)
 	}

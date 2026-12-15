@@ -8,6 +8,12 @@ import (
 var errUnattributedMissionDirective = errors.New("unresolved native directive scope could not be verified")
 var errBlockingTaskFindings = errors.New("task or project has an unresolved P0 or P1 finding")
 
+const missionBlockingFindings = `f.project_id=?1 AND f.impact IN ('P0','P1') AND f.status<>'DISPOSED'
+	AND (f.task_id IS NULL OR f.task_id='' OR EXISTS (
+		SELECT 1 FROM tasks t JOIN missions m ON m.id=t.mission_id
+		WHERE t.id=f.task_id AND m.project_id=f.project_id AND m.id=?2
+	))`
+
 func requireTaskFindingsResolved(tx *sql.Tx, taskID string) error {
 	var blocked bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks t JOIN missions m ON m.id=t.mission_id
@@ -31,12 +37,7 @@ func missionCompletionBlockers(tx *sql.Tx, projectID, missionID string) (map[str
 		return nil, err
 	}
 	var findings int
-	err = tx.QueryRow(`SELECT count(*) FROM findings f
-		WHERE f.project_id=?1 AND f.impact IN ('P0','P1') AND f.status<>'DISPOSED'
-		AND (f.task_id IS NULL OR f.task_id='' OR EXISTS (
-			SELECT 1 FROM tasks t JOIN missions m ON m.id=t.mission_id
-			WHERE t.id=f.task_id AND m.project_id=f.project_id AND m.id=?2
-		))`, projectID, missionID).Scan(&findings)
+	err = tx.QueryRow(`SELECT count(*) FROM findings f WHERE `+missionBlockingFindings, projectID, missionID).Scan(&findings)
 	if err != nil {
 		return nil, err
 	}

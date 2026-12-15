@@ -341,8 +341,27 @@ func TestCoordinatorVerifiesCommittedArtifactThroughMCP(t *testing.T) {
 	if state, err := db.StatusForProject(next.ID, project); err != nil || state["state"] != core.Ready {
 		t.Fatalf("dependent state = %+v, %v", state, err)
 	}
-	if output := readContext(server); !strings.Contains(output, `\"artifact_handoffs_status\":\"NONE\"`) || strings.Contains(output, task.ID) || strings.Contains(output, foreignTask.ID) {
-		t.Fatalf("accepted or foreign handoff remained in coordinator context: %s", output)
+	output := readContext(server)
+	var response struct {
+		Result struct {
+			Content []struct{ Text string }
+		}
+	}
+	var progress struct {
+		HandoffStatus string                `json:"artifact_handoffs_status"`
+		Handoffs      []json.RawMessage     `json:"artifact_handoffs"`
+		Mission       store.MissionProgress `json:"mission_progress"`
+	}
+	if err := json.Unmarshal([]byte(output), &response); err != nil || len(response.Result.Content) != 1 {
+		t.Fatalf("invalid coordinator context response: %s, %v", output, err)
+	}
+	if err := json.Unmarshal([]byte(response.Result.Content[0].Text), &progress); err != nil ||
+		progress.HandoffStatus != "NONE" || len(progress.Handoffs) != 0 || strings.Contains(output, foreignTask.ID) {
+		t.Fatalf("pending handoffs included accepted or foreign work: %+v, %v", progress, err)
+	}
+	accepted := progress.Mission.AcceptedTasks.Items
+	if len(accepted) != 1 || accepted[0].ID != task.ID || accepted[0].Acceptance.Status != "RECORDED" || accepted[0].Acceptance.Revision != revision {
+		t.Fatalf("mission progress omitted the exact accepted revision: %+v", accepted)
 	}
 	if _, err := db.RevokeCoordinatorGrant(project, grant.Version); err != nil {
 		t.Fatal(err)

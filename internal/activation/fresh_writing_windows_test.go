@@ -244,8 +244,21 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 		}
 		t.Logf("writing stage %s used thread %s turn %s handoff %s", stage.StageID, session, launch.Turn, evidence)
 	}
+	var contextView struct {
+		Progress store.MissionProgress `json:"mission_progress"`
+	}
+	call("coordinator_context", map[string]string{}, &contextView)
+	var retainedWorkspace string
+	for _, item := range contextView.Progress.AcceptedTasks.Items {
+		if item.ID == team.Stages[2].TaskID && item.Acceptance.Status == "RECORDED" {
+			retainedWorkspace = item.DirectoryWorkspaceID
+		}
+	}
+	if retainedWorkspace != revised.id || contextView.Progress.TaskStates[core.Accepted] != 4 || contextView.Progress.AcceptedTasks.Truncated {
+		t.Fatalf("mission progress did not locate the accepted guide: %+v", contextView.Progress)
+	}
 	var retained struct{ Base64 string }
-	call("coordinator_read_directory_deliverable", map[string]string{"workspace_id": revised.id}, &retained)
+	call("coordinator_read_directory_deliverable", map[string]string{"workspace_id": retainedWorkspace}, &retained)
 	if len(sessions) != 4 || retained.Base64 != base64.StdEncoding.EncodeToString([]byte(revision)) {
 		t.Fatalf("accepted guide was unavailable after directory removal: %+v", retained)
 	}

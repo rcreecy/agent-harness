@@ -978,6 +978,13 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			context["mission_objective"] = mission.Objective
 			context["mission_version"] = mission.Version
 			context["mission_policy_version"] = mission.PolicyVersion
+			if !grant.WorkspaceCleanupOnly() && !grant.WriterArchiveRecoveryOnly() {
+				if progress, err := s.Store.CoordinatorMissionProgress(grant); err == nil {
+					context["mission_progress"] = progress
+				} else {
+					context["mission_progress_status"] = "UNKNOWN"
+				}
+			}
 			if s.LaunchFreshWriter != nil || s.LaunchFreshSnapshotReviewer != nil {
 				work, err := s.Store.CoordinatorFreshWork(grant, s.LaunchFreshWriter != nil, s.LaunchFreshSnapshotReviewer != nil)
 				if err != nil {
