@@ -1082,13 +1082,19 @@ func checkCaptureCleanupAfterReplacement(t *testing.T, ctx context.Context, db *
 	control = connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
 	var view struct {
 		Available          bool
-		WriterRetirement   bool `json:"managed_writer_retirement_delegated"`
-		ReviewerRetirement bool `json:"reviewer_retirement_delegated"`
-		WorkspaceCleanup   bool `json:"workspace_cleanup_delegated"`
+		WriterRetirement   bool                              `json:"managed_writer_retirement_delegated"`
+		ReviewerRetirement bool                              `json:"reviewer_retirement_delegated"`
+		WorkspaceCleanup   bool                              `json:"workspace_cleanup_delegated"`
+		Progress           store.MissionProgress             `json:"mission_progress"`
+		Budget             store.NativeWorkerProvisionBudget `json:"worker_provision_budget"`
 	}
 	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &view); err != nil ||
 		!view.Available || !view.WriterRetirement || !view.ReviewerRetirement || !view.WorkspaceCleanup {
 		t.Fatalf("replacement coordinator lost delegated retirement or cleanup: %+v, %v", view, err)
+	}
+	if view.Progress.NativeExecution != (store.MissionNativeExecution{ProvisionAttempts: 4, FreshProvisionAttempts: 4, FreshStartIntents: 4, FreshStartReceipts: 4}) ||
+		view.Budget.Limit == 0 || view.Budget.Used != 0 {
+		t.Fatalf("replacement conflated mission history with the new grant's budget: %+v", view)
 	}
 	var inventory NativeAssignmentInventory
 	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]string{}, &inventory); err != nil ||
@@ -1641,6 +1647,17 @@ func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git
 		"--snapshot-reviewer-profile", grant.SnapshotReviewerProfile)
 	current := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.SnapshotReviewerProfile,
 		binding.Workspace(replacement.Version), true)
+	checkCounts := func(intents, receipts int) {
+		t.Helper()
+		var view struct {
+			Progress store.MissionProgress `json:"mission_progress"`
+		}
+		want := store.MissionNativeExecution{ProvisionAttempts: 2, FreshProvisionAttempts: 1, FreshStartIntents: intents, FreshStartReceipts: receipts}
+		if err := callProductiveCoordinator(ctx, current, "coordinator_context", map[string]string{}, &view); err != nil || view.Progress.NativeExecution != want {
+			t.Fatalf("mission counters lost the exact mixed-mode receipt coverage: %+v, %v", view.Progress.NativeExecution, err)
+		}
+	}
+	checkCounts(1, 0)
 	name, err := windows.UTF16PtrFromString(snapshot.Directory)
 	if err != nil {
 		t.Fatal(err)
@@ -1668,6 +1685,17 @@ func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git
 	}
 	t.Logf("snapshot custody conflict held original receipt %s in UNKNOWN until handle release", outbox)
 	confirmNativeFreshReceiptRecovery(t, ctx, control, current, replacement.Version, reservation, outbox, turn)
+	checkCounts(1, 1)
+	// A pre-digest receipt survives migration with its original typed turn.
+	fixture, err := sql.Open("sqlite", binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Close()
+	if _, err := fixture.Exec(`UPDATE fresh_writer_contexts SET start_directive_digest=NULL WHERE reservation_id=?`, reservation); err != nil {
+		t.Fatal(err)
+	}
+	checkCounts(0, 1)
 }
 
 func checkMixedNativeRestore(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,

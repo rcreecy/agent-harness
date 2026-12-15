@@ -573,7 +573,9 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 		t.Fatalf("replacement connection lost the exact mission disposition: %+v", replay)
 	}
 	if final := readCompletion(); final.Progress.CompletionState != "COMPLETED" || final.Progress.TaskStates[core.Accepted] != 5 ||
-		final.Progress.TaskStates[core.Superseded] != 2 {
+		final.Progress.TaskStates[core.Superseded] != 2 || final.Progress.NativeExecution != (store.MissionNativeExecution{
+		ProvisionAttempts: 7, FreshProvisionAttempts: 7, FreshStartIntents: 7, FreshStartReceipts: 7,
+	}) {
 		t.Fatalf("software mission lost its final task outcomes: %+v", final)
 	}
 	t.Logf("coordinator completed software mission %s at version %v with five accepted and two superseded tasks", grant.MissionID, completed["mission_version"])

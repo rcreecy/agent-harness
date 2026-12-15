@@ -380,6 +380,14 @@ type MissionProgress struct {
 	BlockingFindings     projectSnapshotPage[missionFinding]      `json:"blocking_findings"`
 	CompletionState      string                                   `json:"completion_state"`
 	CompletionBlockers   map[string]int                           `json:"completion_blockers,omitempty"`
+	NativeExecution      MissionNativeExecution                   `json:"native_execution"`
+}
+
+type MissionNativeExecution struct {
+	ProvisionAttempts      int `json:"provision_attempts"`
+	FreshProvisionAttempts int `json:"fresh_provision_attempts"`
+	FreshStartIntents      int `json:"fresh_start_intents"`
+	FreshStartReceipts     int `json:"fresh_start_receipts"`
 }
 
 // CoordinatorMissionProgress reads the granted mission independently of its
@@ -402,6 +410,25 @@ func (s *Store) CoordinatorMissionProgress(grant CoordinatorGrant) (MissionProgr
 	var view MissionProgress
 	view.TaskStates, _, err = snapshotTaskStates(ctx, tx, grant.ProjectID, grant.MissionID)
 	if err != nil {
+		return MissionProgress{}, err
+	}
+	// Count each durable reservation once, with no grant-version filter.
+	// Adoption changes authority on the same row. A receipt is evidence of
+	// native acknowledgement, independent of execution or model usage.
+	counts := &view.NativeExecution
+	if err := tx.QueryRowContext(ctx, nativeDirectiveBindings+`
+		SELECT count(*),count(f.reservation_id),count(f.start_directive_digest),
+		count(CASE WHEN f.started_turn_id<>''
+			AND json_extract(receipt.payload,'$.receipt_kind')='native_turn'
+			AND json_extract(receipt.payload,'$.queued_message_id')=f.started_turn_id THEN 1 END)
+		FROM native_worker_provisions p
+		LEFT JOIN fresh_writer_contexts f ON f.reservation_id=p.id
+		LEFT JOIN directive_bindings d ON d.id=f.outbox_id AND d.project_id=p.project_id AND d.mission_id=p.mission_id
+			AND d.generation=f.generation
+		LEFT JOIN assignments a ON a.id=d.assignment_id AND a.session_id=p.native_session_id
+		LEFT JOIN directives receipt ON receipt.id=d.id AND a.id IS NOT NULL
+		WHERE p.project_id=? AND p.mission_id=?`, grant.ProjectID, grant.MissionID).
+		Scan(&counts.ProvisionAttempts, &counts.FreshProvisionAttempts, &counts.FreshStartIntents, &counts.FreshStartReceipts); err != nil {
 		return MissionProgress{}, err
 	}
 	view.CompletionState, view.CompletionBlockers = missionCompletionReadback(tx, grant, mission.status, view.TaskStates)

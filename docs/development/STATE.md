@@ -106,6 +106,8 @@ The coordinator can admit an ordinary Git implementation task with an exact prof
 
 The installed anonymous native retry probe observed interruption and archive of the original fresh writer. The authorized next generation received the original pinned task, workflow and artifact policy in a separate clean worktree. The old partial file remained under recorded custody. [Fresh retry evidence](CONTROL-PLANE-ACCEPTANCE.md#replace-an-interrupted-fresh-writer)
 
+Mission progress reports durable provisioning attempts, fresh start intents and exact fresh receipts across grant replacement and archive. The active grant's remaining allowance is reported separately. [Mission execution accounting evidence](CONTROL-PLANE-ACCEPTANCE.md#mission-execution-accounting-across-grants)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.
