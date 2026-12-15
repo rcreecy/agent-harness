@@ -85,11 +85,12 @@ func (s *Store) CoordinatorReserveWorkspace(grant CoordinatorGrant, workstream, 
 		return Workspace{}, errors.New("coordinator grant does not delegate worktree preparation")
 	}
 	base := grant.WorkspacePrepareBase
-	if strategy != "GIT_WORKTREE" {
-		if !grant.AllowsDirectoryWorkspace(strategy) {
-			return Workspace{}, errors.New("workspace strategy is unavailable under this coordinator grant")
-		}
+	switch {
+	case strategy == "GIT_WORKTREE", strategy == "READ_ONLY_SNAPSHOT" && grant.AllowsBaseSnapshot():
+	case grant.AllowsDirectoryWorkspace(strategy):
 		base = ""
+	default:
+		return Workspace{}, errors.New("workspace strategy is unavailable under this coordinator grant")
 	}
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -251,9 +252,10 @@ func (s *Store) CoordinatorUnfinishedWorkspacePreparations(grant CoordinatorGran
 		AND w.state IN ('RESERVED','PROVISIONING') AND length(CAST(r.request_id AS BLOB)) BETWEEN 1 AND 256
 		AND ((w.strategy='GIT_WORKTREE' AND w.base_revision=?3)
 			OR (w.strategy='SCRATCH_DIRECTORY' AND ?4 AND w.base_revision='')
-			OR (w.strategy='ARTIFACT_DIRECTORY' AND ?5 AND w.base_revision=''))
-		ORDER BY w.created_at,w.id LIMIT ?6`, grant.ProjectID, grant.MissionID, grant.WorkspacePrepareBase,
-		grant.AllowScratchWorkspace, grant.AllowArtifactWorkspace, instanceConcurrencyLimit)
+			OR (w.strategy='ARTIFACT_DIRECTORY' AND ?5 AND w.base_revision='')
+			OR (w.strategy='READ_ONLY_SNAPSHOT' AND ?6 AND w.base_revision=?3))
+		ORDER BY w.created_at,w.id LIMIT ?7`, grant.ProjectID, grant.MissionID, grant.WorkspacePrepareBase,
+		grant.AllowScratchWorkspace, grant.AllowArtifactWorkspace, grant.AllowsBaseSnapshot(), instanceConcurrencyLimit)
 	if err != nil {
 		return nil, err
 	}

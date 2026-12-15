@@ -86,6 +86,8 @@ R2 MG-01 now has a reproducible upgrade probe across the pre-respec and current 
 
 R4 TM-04 and R5 DR-04 have installed fixture evidence for closing a completed writing mission from coordinator MCP. The closeout readback exposed the final reviewer archive blocker, then a versioned completion operation recorded the terminal state. The final guide remained readable after cleanup. [Writing mission closeout evidence](CONTROL-PLANE-ACCEPTANCE.md#complete-a-fresh-writing-mission-through-the-coordinator)
 
+R4 TM-04 and R5 DR-02 have installed fixture evidence for coordinator preparation of standalone editorial snapshots on the approved base. Interrupted materialization recovered its original request and directory from coordinator context. Both fresh editorial stages used MCP-prepared snapshots. Standalone snapshot retirement still used the operator CLI. [Editorial snapshot evidence](CONTROL-PLANE-ACCEPTANCE.md#prepare-editorial-snapshots-through-the-coordinator)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

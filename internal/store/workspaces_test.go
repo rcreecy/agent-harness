@@ -118,6 +118,41 @@ func TestCoordinatorWorktreeReservationIsScopedReplayableAndBounded(t *testing.T
 	}
 }
 
+func TestCoordinatorBaseSnapshotRequiresCurrentReviewerPoolAndBase(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	grant := f.grant
+	grant.WorkspaceWriters = true
+	grant.WritableCodexProfile = t.TempDir()
+	grant.ArtifactGitExecutable = grant.CodexExecutable
+	grant.WorkspacePrepareRoot = t.TempDir()
+	grant.WorkspacePrepareBase = strings.Repeat("a", 40)
+	grant = issueNativeWorkerFixture(t, f.db, grant)
+	reserve := func(g CoordinatorGrant) (Workspace, error) {
+		return f.db.CoordinatorReserveWorkspace(g, "", "repo", "base-snapshot", "READ_ONLY_SNAPSHOT")
+	}
+	if _, err := reserve(grant); err == nil {
+		t.Fatal("base snapshot reservation lacked reviewer authority")
+	}
+	grant.SnapshotReviewerProfile = t.TempDir()
+	grant = issueNativeWorkerFixture(t, f.db, grant)
+	snapshot, err := reserve(grant)
+	if err != nil || snapshot.BaseRevision != grant.WorkspacePrepareBase || snapshot.Strategy != "READ_ONLY_SNAPSHOT" {
+		t.Fatalf("snapshot was not pinned to the delegated base: %+v, %v", snapshot, err)
+	}
+	replacement := issueNativeWorkerFixture(t, f.db, grant)
+	if replay, err := reserve(replacement); err != nil || replay != snapshot {
+		t.Fatalf("same-base replacement lost the reservation: %+v, %v", replay, err)
+	}
+	replacement.WorkspacePrepareBase = strings.Repeat("b", 40)
+	replacement = issueNativeWorkerFixture(t, f.db, replacement)
+	if _, err := reserve(replacement); err == nil {
+		t.Fatal("snapshot replay changed the approved base")
+	}
+	if pending, err := f.db.CoordinatorUnfinishedWorkspacePreparations(replacement); err != nil || len(pending) != 0 {
+		t.Fatalf("changed base exposed the earlier snapshot preparation: %+v, %v", pending, err)
+	}
+}
+
 func TestCoordinatorWorkspaceInventorySurvivesMissionCompletion(t *testing.T) {
 	db, err := Open(filepath.Join(t.TempDir(), "workspaces.db"))
 	if err != nil {

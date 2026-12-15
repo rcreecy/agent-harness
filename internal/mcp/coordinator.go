@@ -476,6 +476,10 @@ func (s *Server) coordinatorTools() []interface{} {
 			strategies["strategy"] = "string"
 			description += " Pass ARTIFACT_DIRECTORY as strategy for an isolated directory with one preserved deliverable."
 		}
+		if s.Coordinator.AllowsBaseSnapshot() {
+			strategies["strategy"] = "string"
+			description += " Pass READ_ONLY_SNAPSHOT to prepare the approved base revision for an independent review."
+		}
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_workspace_prepare",
 			"description": description,
@@ -953,6 +957,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"fresh_writer_delegated":               available && mission.MutationsAvailable && grant.FreshWriterDelegated() && s.LaunchFreshWriter != nil,
 			"workspace_preparation_delegated":      available && mission.State == core.MissionActive && grant.WorkspacePrepareRoot != "" && s.PrepareWorkspace != nil,
 			"scratch_workspace_delegated":          available && mission.State == core.MissionActive && grant.AllowScratchWorkspace && s.PrepareWorkspace != nil,
+			"base_snapshot_preparation_delegated":  available && mission.State == core.MissionActive && grant.AllowsBaseSnapshot() && s.PrepareWorkspace != nil,
 			"worker_status_available":              available && grant.NativeSocket != "" && s.InspectWorker != nil,
 			"native_assignments_available":         available && s.InspectNativeAssignments != nil,
 			"reviewer_retirement_delegated":        available && grant.NativeSocket != "" && s.RetireReviewer != nil,
@@ -1539,7 +1544,8 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		if args.Strategy == "" {
 			args.Strategy = "GIT_WORKTREE"
 		}
-		if args.Strategy != "GIT_WORKTREE" && !grant.AllowsDirectoryWorkspace(args.Strategy) {
+		if args.Strategy != "GIT_WORKTREE" && !grant.AllowsDirectoryWorkspace(args.Strategy) &&
+			!(args.Strategy == "READ_ONLY_SNAPSHOT" && grant.AllowsBaseSnapshot()) {
 			return nil, errors.New("workspace strategy is unavailable on this coordinator connection")
 		}
 		workspace, err := s.PrepareWorkspace(args.RequestID, args.WorkstreamID, args.Strategy)

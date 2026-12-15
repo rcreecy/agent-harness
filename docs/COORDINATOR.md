@@ -26,6 +26,8 @@ After acceptance, use the original reservation ID with `coordinator_retire_compl
 
 Admit a review task with `coordinator_task_admit`. Use role `reviewer`, gate `INDEPENDENT_REVIEW` and an `agent_definition` object containing the exact profile name and version. For a captured writer output, place the reviewer in the writer's workstream and prepare its read-only snapshot with `coordinator_prepare_capture_snapshot`. Call `coordinator_launch_fresh_reviewer` with the task's READY version, snapshot ID and stable request ID. A preserved handoff with a confirmed settled writer turn releases the writer's live slot while retaining the candidate and assignment. The reviewer can then use that slot under the existing snapshot grant. Wait for the exact-revision review attestation before accepting the bound writer handoff.
 
+For a standalone review of the approved base, use `coordinator_workspace_prepare` with strategy `READ_ONLY_SNAPSHOT` when `base_snapshot_preparation_delegated` is true. Use the review's workstream and reuse the request ID after interruption. Read `unfinished_workspace_preparations` if the original arguments were lost. After acceptance and confirmed archive, use the operator's snapshot retirement command for this standalone workspace.
+
 ## One-time setup
 
 Build Agent Harness on Windows with the Go version in `go.mod`. Start with an empty project folder and sign in to Codex Desktop through its native flow. Bootstrap the folder from the Agent Harness checkout. This writes a project-local MCP declaration and initializes a dedicated Agent Harness database. [Build instructions](../README.md#build) · [Activation gates](ACTIVATION.md)

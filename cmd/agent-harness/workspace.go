@@ -224,6 +224,7 @@ func checkCoordinatorWorktreePool(m activation.Manifest, pool, profile, socket s
 func prepareCoordinatorWorkspace(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant, request, workstream, strategy string) (store.Workspace, error) {
 	m := binding.Manifest
 	base := grant.WorkspacePrepareBase
+	snapshot := strategy == "READ_ONLY_SNAPSHOT"
 	if store.IsDirectoryWorkspace(strategy) {
 		base = ""
 	}
@@ -244,7 +245,13 @@ func prepareCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 		if !availability.MutationsAvailable || availability.State != "ACTIVE" {
 			return errors.New("worktree preparation requires an active mission")
 		}
-		return checkCoordinatorWorktreePool(m, grant.WorkspacePrepareRoot, grant.WritableCodexProfile, grant.NativeSocket)
+		if err := checkCoordinatorWorktreePool(m, grant.WorkspacePrepareRoot, grant.WritableCodexProfile, grant.NativeSocket); err != nil {
+			return err
+		}
+		if snapshot && grant.SnapshotReviewerProfile != grant.WritableCodexProfile {
+			return checkCoordinatorWorktreePool(m, grant.WorkspacePrepareRoot, grant.SnapshotReviewerProfile, grant.NativeSocket)
+		}
+		return nil
 	}
 	err := db.WithDispatchLock(func() error {
 		if err := authorize(); err != nil {
@@ -265,7 +272,7 @@ func prepareCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 			}
 			var err error
 			w, err = db.Workspace(grant.ProjectID, w.ID)
-			if err != nil || w.State != "RESERVED" && w.State != "PROVISIONING" {
+			if err != nil || w.State != "RESERVED" && w.State != "PROVISIONING" && !(snapshot && w.State == "READY") {
 				return err
 			}
 			if w.Repository != m.ProjectRoot || w.Directory != filepath.Join(grant.WorkspacePrepareRoot, w.ID) ||
@@ -276,6 +283,29 @@ func prepareCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 			if store.IsDirectoryWorkspace(strategy) {
 				w, err = manageScratchDirectory(db, m, w, "prepare-scratch", true)
 				return err
+			}
+			if snapshot {
+				return withIntegrationGitConfig(g, func() error {
+					return withReadOnlyFileCustody([]string{grant.WorkspacePrepareRoot}, func() error {
+						if err := authorize(); err != nil {
+							return err
+						}
+						if err := verifyWorkspaceBase(g, w.BaseRevision); err != nil {
+							return err
+						}
+						prepare := func() error {
+							if w.State == "READY" {
+								return snapshotRevisionVerifier(g.root, g.executable)(w)
+							}
+							w, err = manageRevisionSnapshot(db, g, w, "prepare-snapshot", true)
+							return err
+						}
+						if w.AdminID != "" {
+							return nativecontrol.WithDirectoryIdentity(w.Directory, w.AdminID, prepare)
+						}
+						return prepare()
+					})
+				})
 			}
 			return withWorktreePreparationCustody(g, grant.WorkspacePrepareRoot, func() error {
 				if err := authorize(); err != nil {

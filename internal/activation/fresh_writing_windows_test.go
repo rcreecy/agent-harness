@@ -3,8 +3,8 @@ package activation
 import (
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -106,11 +106,7 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 			tool, interrupt = "coordinator_launch_fresh_writer", "coordinator_interrupt_writer"
 			call("coordinator_workspace_prepare", map[string]string{"request_id": stage.StageID, "strategy": "ARTIFACT_DIRECTORY"}, &workspace)
 		} else {
-			out := run("workspace", "prepare-snapshot", "--project-root", root, "--workspace-root", grant.WorkspacePrepareRoot,
-				"--mission", grant.MissionID, "--git", git, "--base", base, "--request-id", stage.StageID, "--confirm")
-			if err := json.Unmarshal(out, &workspace); err != nil {
-				t.Fatalf("could not prepare editorial snapshot: %s, %v", out, err)
-			}
+			workspace = prepareWritingReviewSnapshot(t, ctx, binding.Database, control, stage.StageID, base)
 		}
 		args := map[string]any{"request_id": "write-guide-" + stage.StageID, "workspace_id": workspace.ID,
 			"task_id": stage.TaskID, "expected_version": version}
@@ -310,4 +306,52 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 		t.Fatalf("accepted guide was unavailable after directory removal: %+v", retained)
 	}
 	t.Logf("coordinator completed mission %s after four accepted fresh turns, final reviewer archive and retained guide from %s", grant.MissionID, revised.id)
+}
+
+func prepareWritingReviewSnapshot(t *testing.T, ctx context.Context, database string, control *productiveTaskObserver, request, base string,
+) store.Workspace {
+	t.Helper()
+	const tool = "coordinator_workspace_prepare"
+	args := map[string]string{"request_id": request, "strategy": "READ_ONLY_SNAPSHOT"}
+	var recovered string
+	if request == "edit" {
+		fixture, err := sql.Open("sqlite", database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fixture.Close()
+		if _, err := fixture.Exec(`CREATE TRIGGER interrupt_base_snapshot BEFORE UPDATE OF state ON workspaces
+			WHEN NEW.strategy='READ_ONLY_SNAPSHOT' AND NEW.state='READY'
+			BEGIN SELECT RAISE(ABORT,'fixture interrupts snapshot finalization'); END`); err != nil {
+			t.Fatal(err)
+		}
+		var first store.Workspace
+		if err := callProductiveCoordinator(ctx, control, tool, args, &first); err == nil ||
+			!strings.Contains(err.Error(), "fixture interrupts snapshot finalization") {
+			t.Fatalf("snapshot finalization did not hit the fixture interruption: %+v, %v", first, err)
+		}
+		var view struct {
+			Preparations []store.UnfinishedWorkspacePreparation `json:"unfinished_workspace_preparations"`
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &view); err != nil ||
+			len(view.Preparations) != 1 || view.Preparations[0].RequestID != request || view.Preparations[0].Strategy != args["strategy"] ||
+			view.Preparations[0].State != "PROVISIONING" {
+			t.Fatalf("snapshot preparation could not be recovered from context: %+v, %v", view, err)
+		}
+		recovered = view.Preparations[0].WorkspaceID
+		if _, err := fixture.Exec(`DROP TRIGGER interrupt_base_snapshot`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var workspace, replay store.Workspace
+	if err := callProductiveCoordinator(ctx, control, tool, args, &workspace); err != nil ||
+		workspace.State != "READY" || workspace.Strategy != args["strategy"] || workspace.BaseRevision != base || workspace.AdminID == "" ||
+		(recovered != "" && workspace.ID != recovered) {
+		t.Fatalf("coordinator did not prepare the exact approved-base snapshot: %+v, %v", workspace, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, tool, args, &replay); err != nil || replay != workspace {
+		t.Fatalf("snapshot replay did not preserve the original workspace: %+v, %v", replay, err)
+	}
+	t.Logf("coordinator prepared exact snapshot %s for %s at %s", workspace.ID, request, base)
+	return workspace
 }

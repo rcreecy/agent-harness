@@ -245,6 +245,10 @@ func (g CoordinatorGrant) AllowsDirectoryWorkspace(strategy string) bool {
 		(strategy == "ARTIFACT_DIRECTORY" && g.AllowArtifactWorkspace)
 }
 
+func (g CoordinatorGrant) AllowsBaseSnapshot() bool {
+	return g.SnapshotReviewerProfile != "" && g.WorkspacePrepareRoot != "" && validWorkspacePreparationGrant(g)
+}
+
 func IsDirectoryWorkspace(strategy string) bool {
 	return strategy == "SCRATCH_DIRECTORY" || strategy == "ARTIFACT_DIRECTORY"
 }
