@@ -90,6 +90,8 @@ R4 TM-04 and R5 DR-02 have installed fixture evidence for coordinator preparatio
 
 R4 TM-04 and R2 EX-12 now have installed fixture evidence for standalone snapshot retirement from coordinator MCP. Direct and bounded cleanup verified the accepted original turn and retained Git source, removed each editorial snapshot once, and kept both reports and the final guide readable. [Editorial retirement evidence](CONTROL-PLANE-ACCEPTANCE.md#retire-standalone-editorial-snapshots-through-the-coordinator)
 
+The installed mixed repair and integration fixture now retires the accepted peer and successor writers through the coordinator. Both worktrees are removed once and both capture refs and acceptance records remain available. The linked probe covers retained validation after Git workspace retirement. [Integrated writer retirement evidence](CONTROL-PLANE-ACCEPTANCE.md#retirement-of-integrated-git-writers)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

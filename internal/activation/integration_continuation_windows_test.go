@@ -430,11 +430,64 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup", cleanup, &removed); err != nil || removed.State != "REMOVED" {
 		t.Fatalf("could not clean up the archived combined snapshot: %+v, %v", removed, err)
 	}
+
+	for _, writer := range []struct {
+		reservation, turn string
+		workspace         store.Workspace
+		capture           store.WorkspaceArtifactCapture
+		integration       store.IntegrationCandidate
+		accepted          store.IntegrationAcceptance
+	}{
+		{launch.Reservation.ID, launch.Turn, workspace, peer, candidate, result.Acceptance},
+		{successor.Reservation.ID, successor.Turn, successorWorkspace, successorCapture, combined, successorAccepted},
+	} {
+		args := map[string]any{"reservation_id": writer.reservation, "cleanup_workspace": true}
+		for _, execution := range []string{"OBSERVED_ARCHIVED", "ARCHIVE_RECORDED"} {
+			var retired struct {
+				WorkerStatus
+				Cleanup struct {
+					State    string
+					Attempts int `json:"cleanup_attempts"`
+				} `json:"workspace_cleanup"`
+			}
+			if err := callProductiveCoordinator(ctx, control, "coordinator_retire_completed_managed_writer", args, &retired); err != nil ||
+				retired.Provision.ID != writer.reservation || retired.Provision.WorkspaceID != writer.workspace.ID ||
+				retired.Execution != execution || retired.Cleanup.State != "REMOVED" || retired.Cleanup.Attempts != 1 {
+				t.Fatalf("integrated writer %s did not retire and clean up once: %+v, %v", writer.turn, retired, err)
+			}
+			if execution == "OBSERVED_ARCHIVED" && (retired.Observation == nil || retired.Observation.Turn == nil || retired.Observation.Turn.ID != writer.turn) {
+				t.Fatalf("integrated writer archive did not observe the original turn %s: %+v", writer.turn, retired.Observation)
+			}
+		}
+		if _, err := os.Lstat(writer.workspace.Directory); !os.IsNotExist(err) {
+			t.Fatalf("integrated writer worktree still exists: %v", err)
+		}
+		for _, retained := range []struct{ ref, revision string }{
+			{writer.capture.Ref, writer.capture.Revision}, {writer.integration.Ref(), writer.accepted.Revision},
+		} {
+			revision, err := exec.CommandContext(ctx, git, "-C", root, "rev-parse", "--verify", retained.ref+"^{commit}").Output()
+			if err != nil || strings.TrimSpace(string(revision)) != retained.revision {
+				t.Fatalf("writer retirement lost retained Git ref %s: %s, %v", retained.ref, revision, err)
+			}
+			body, err := exec.CommandContext(ctx, git, "-C", root, "cat-file", "blob", retained.revision+":"+writer.capture.Path).Output()
+			if err != nil || fmt.Sprintf("%x", sha256.Sum256(body)) != writer.capture.SHA256 {
+				t.Fatalf("writer retirement lost %s on Git revision %s: %v", writer.capture.Path, retained.revision, err)
+			}
+		}
+		var replay store.IntegrationAcceptance
+		if err := callProductiveCoordinator(ctx, control, "coordinator_integration_accept", map[string]string{
+			"candidate_id": writer.accepted.CandidateID, "candidate_revision": writer.accepted.Revision,
+		}, &replay); err != nil || replay != writer.accepted {
+			t.Fatalf("writer retirement lost the original integration acceptance: %+v, %v", replay, err)
+		}
+		t.Logf("archived integrated writer turn %s, removed worktree %s once and retained capture %s and acceptance %s",
+			writer.turn, writer.workspace.ID, writer.capture.Revision, writer.accepted.LeftEvidence)
+	}
 	retained, err := db.CoordinatorNativeReviewArtifact(grant, validator.TaskID, report.EvidenceID)
 	if err != nil || retained.AttestedRevision != combined.Revision || retained.Text != report.Text {
-		t.Fatalf("combined snapshot cleanup lost the retained review: %+v, %v", retained, err)
+		t.Fatalf("integrated workspace cleanup lost the retained review: %+v, %v", retained, err)
 	}
-	t.Logf("combined validator retained attested report %s after exact archive and removal of snapshot %s", report.EvidenceID, snapshot.ID)
+	t.Logf("combined validator retained attested report %s after removal of snapshot %s and both integrated worktrees", report.EvidenceID, snapshot.ID)
 }
 
 func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,

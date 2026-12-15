@@ -121,6 +121,9 @@ func TestProductiveHarnessTask(t *testing.T) {
 			t.Fatal(err)
 		}
 		timeout := 90 * time.Second
+		if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" {
+			timeout = 120 * time.Second
+		}
 		if approvalTrial {
 			timeout = 190 * time.Second
 		}
@@ -248,6 +251,9 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		})
 	}
 	timeout := 82 * time.Second
+	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" {
+		timeout = 110 * time.Second
+	}
 	if approvalTrial {
 		timeout = 180 * time.Second
 		if os.Getenv(productiveTaskWriter) == productiveFreshWriter {
