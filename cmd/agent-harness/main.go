@@ -821,7 +821,7 @@ func runMCP(dbPath string) {
 				return nil, errors.New("committed prerequisite repository does not match the installed project")
 			}
 			g := committedArtifactGit{root: root, executable: target.GitExecutable}
-			return g.readArtifactBlob(target.Revision, target.Path, target.Size)
+			return g.readArtifactBlobWithMode(target.Revision, target.Path, target.Size, target.Mode)
 		}}
 	if err := server.Serve(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)

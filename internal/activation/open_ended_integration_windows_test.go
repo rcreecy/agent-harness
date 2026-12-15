@@ -5,6 +5,7 @@ package activation
 import (
 	"context"
 	"crypto/sha256"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"os"
@@ -165,7 +166,7 @@ func checkOpenEndedFixtureIntegration(t *testing.T, ctx context.Context, binding
 	if err != nil || linked != firstAcceptance {
 		t.Fatalf("read back durable combined acceptance: %+v, %v", linked, err)
 	}
-	checkOpenEndedFixtureSuccessor(t, ctx, binding, db, grant, control, capture, predecessorReview, c, validatorTask)
+	checkOpenEndedFixtureSuccessor(t, ctx, binding, db, grant, control, capture, predecessorReview, c, firstAcceptance, validatorTask)
 	var retainedGraph store.TaskNeighborhood
 	if err := callProductiveCoordinator(ctx, control, "coordinator_task_neighborhood", map[string]any{
 		"task_id": validatorTask, "direction": "inputs", "depth": 1,
@@ -192,7 +193,7 @@ func checkOpenEndedFixtureIntegration(t *testing.T, ctx context.Context, binding
 
 func checkOpenEndedFixtureSuccessor(t *testing.T, ctx context.Context, binding CoordinatorBinding, db *store.Store,
 	grant store.CoordinatorGrant, control *productiveTaskObserver, capture store.WorkspaceArtifactCapture,
-	predecessorReview captureReviewRun, integrated store.IntegrationCandidate, validatorTask string,
+	predecessorReview captureReviewRun, integrated store.IntegrationCandidate, accepted store.IntegrationAcceptance, validatorTask string,
 ) {
 	t.Helper()
 	retireDeliveryReviewer(t, ctx, control, predecessorReview)
@@ -235,6 +236,7 @@ func checkOpenEndedFixtureSuccessor(t *testing.T, ctx context.Context, binding C
 		t.Fatalf("approve exact combined validator report: %v\n%s", err, output)
 	}
 	retireDeliveryReviewer(t, ctx, control, review)
+	checkAcceptedOpenEndedWriterInput(t, ctx, binding, db, grant, control, capture, accepted)
 	completeDeliveryMission(t, ctx, control)
 	t.Log("A fresh software v2 validator read the exact combined revision after source cleanup, then settled, retired, and completed the disposable mission.")
 }
@@ -405,5 +407,129 @@ func checkOpenEndedBatchFiles(t *testing.T, ctx context.Context, read func(strin
 	check.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off")
 	if output, err := check.CombinedOutput(); err != nil {
 		t.Fatalf("independent batch behavior: %v\n%s", err, output)
+	}
+}
+
+func checkAcceptedOpenEndedWriterInput(t *testing.T, ctx context.Context, binding CoordinatorBinding, db *store.Store,
+	grant store.CoordinatorGrant, control *productiveTaskObserver, source store.WorkspaceArtifactCapture, acceptance store.IntegrationAcceptance,
+) {
+	t.Helper()
+	const outputPath = "prerequisite-check.txt"
+	const outputBytes = "Read the accepted calculator inputs.\n"
+	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(outputBytes)))
+	profile := store.AgentDefinitionRef{Name: "implementation-engineer", Version: 1}
+	artifact := store.TeamStageArtifact{Path: outputPath, ExpectedSHA256: digest}
+	task, err := db.CoordinatorAdmitTaskWithArtifact(grant, "read-accepted-open-git", "Read the retained prerequisite and report completion.",
+		store.CommittedArtifactGate, core.RoleImplementation, []string{source.TaskID}, "", &profile, &artifact)
+	if err != nil || task.State != core.Ready {
+		t.Fatalf("expected ordinary successor ready after accepted integration: %+v, %v", task, err)
+	}
+	var work store.Workspace
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", map[string]string{
+		"request_id": "retained-input-consumer-worktree",
+	}, &work); err != nil || work.State != "READY" || work.BaseRevision == acceptance.Revision {
+		t.Fatalf("prepare a fresh consumer at the original base: %+v, %v", work, err)
+	}
+	var launch struct {
+		Reservation store.NativeWorkerReservation
+		Delivery    map[string]string
+		Turn        string `json:"started_turn_id"`
+		Generation  int
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", map[string]any{
+		"request_id": "retained-input-consumer-launch", "workspace_id": work.ID, "task_id": task.ID, "expected_version": task.Version,
+	}, &launch); err != nil || launch.Turn == "" {
+		t.Fatalf("launch fresh consumer: %+v, %v", launch, err)
+	}
+	a := core.Assignment{ID: launch.Delivery["assignment_id"], TaskID: task.ID, SessionID: launch.Reservation.NativeSessionID, Generation: launch.Generation}
+	mcp, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, grant.WritableCodexProfile, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mcp.conn.CloseNow()
+	mcp.threadID = a.SessionID
+	inputs := map[string]string{"project_id": grant.ProjectID, "task_id": a.TaskID, "session_id": a.SessionID, "assignment_id": a.ID,
+		"generation": fmt.Sprint(a.Generation), "outbox_id": launch.Delivery["outbox_id"], "prerequisite_git_evidence_id": acceptance.LeftEvidence}
+	var blob store.CommittedPrerequisite
+	if err := callProductiveMCP(ctx, mcp, "agent_harness", "task_delivery_status", inputs, &blob); err == nil {
+		t.Fatal("open-ended input read did not require an exact path")
+	}
+	manifest, err := source.OpenEndedMeasurement()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range manifest.Files {
+		if _, err := os.Lstat(filepath.Join(work.Directory, filepath.FromSlash(file.Path))); !os.IsNotExist(err) {
+			t.Fatalf("consumer checkout unexpectedly contains %s: %v", file.Path, err)
+		}
+		inputs["prerequisite_git_path"] = file.Path
+		err := callProductiveMCP(ctx, mcp, "agent_harness", "task_delivery_status", inputs, &blob)
+		body, decodeErr := base64.StdEncoding.DecodeString(blob.Base64)
+		if err != nil || decodeErr != nil || blob.Revision != acceptance.Revision || blob.EvidenceID != acceptance.LeftEvidence ||
+			blob.TaskID != source.TaskID || blob.SHA256 != file.SHA256 || blob.Path != file.Path ||
+			int64(len(body)) != file.Size || fmt.Sprintf("%x", sha256.Sum256(body)) != file.SHA256 {
+			t.Fatalf("retained worker input %s differs from exact measured bytes: %+v, %v", file.Path, blob, err)
+		}
+	}
+	inputs["prerequisite_git_path"] = "../calculator.go"
+	if err := callProductiveMCP(ctx, mcp, "agent_harness", "task_delivery_status", inputs, &blob); err == nil {
+		t.Fatal("worker read outside the measured file paths")
+	}
+	inputs["prerequisite_git_path"] = manifest.Files[0].Path
+	inputs["outbox_id"] = core.NewID()
+	if err := callProductiveMCP(ctx, mcp, "agent_harness", "task_delivery_status", inputs, &blob); err == nil {
+		t.Fatal("worker read accepted input under an unrelated outbox")
+	}
+	t.Logf("Fresh writer read all %d measured files from the exact accepted combined revision after producer cleanup.", len(manifest.Files))
+	stopCaptureFixtureTurn(t, ctx, grant, control, work, launch.Reservation.ID, a.SessionID, launch.Turn, "coordinator_interrupt_writer")
+	if err := os.WriteFile(filepath.Join(work.Directory, outputPath), []byte(outputBytes), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.CompleteNativeHandoff(store.NativeHandoff{ProjectID: grant.ProjectID, Assignment: a, OutboxID: launch.Delivery["outbox_id"],
+		QueueID: launch.Turn, Payload: "Fixture successor acknowledgement after the observed interruption.", Kind: store.CommittedArtifactGate,
+		Outcome: "UNKNOWN", Digest: "sha256:" + digest}); err != nil {
+		t.Fatal(err)
+	}
+	target, err := db.CommittedArtifactTarget(grant.ProjectID, task.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var capture store.WorkspaceArtifactCapture
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_capture_artifact", map[string]any{
+		"workspace_id": work.ID, "task_id": a.TaskID, "expected_version": target.Version,
+	}, &capture); err != nil || capture.SHA256 != digest || capture.State != "PRESERVED" {
+		t.Fatalf("capture known-answer successor output: %+v, %v", capture, err)
+	}
+	acceptKnownFixtureConsumer(t, ctx, binding, grant, control, capture, acceptance.Revision)
+	retireDeliveryWriter(t, ctx, db, grant, control, capture)
+}
+
+func acceptKnownFixtureConsumer(t *testing.T, ctx context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, capture store.WorkspaceArtifactCapture, base string,
+) {
+	t.Helper()
+	var prepared struct{ Candidate store.IntegrationCandidate }
+	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_prepare", map[string]string{
+		"request_id": "retained-input-consumer-integration", "left_workspace_id": capture.WorkspaceID, "target_revision": base,
+	}, &prepared); err != nil || prepared.Candidate.State != "READY" {
+		t.Fatalf("prepare integration of the accepted-input consumer: %+v, %v", prepared, err)
+	}
+	c := prepared.Candidate
+	harness := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS")
+	run := func(operation string, options ...string) {
+		t.Helper()
+		args := []string{"integration", operation, "--project-root", binding.Manifest.ProjectRoot, "--git", grant.ArtifactGitExecutable,
+			"--id", c.ID, "--revision", c.Revision, "--confirm"}
+		if output, err := exec.CommandContext(ctx, harness, append(args, options...)...).CombinedOutput(); err != nil {
+			t.Fatalf("disposable known-answer integration %s: %v\n%s", operation, err, output)
+		}
+	}
+	run("verify", "--pass", "--evidence", "retained-prerequisite-fixture")
+	run("promote", "--target", c.TargetRef, "--base", c.TargetRevision, "--confirm-exclusive-git-custody")
+	var accepted store.IntegrationAcceptance
+	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_accept", map[string]string{
+		"candidate_id": c.ID, "candidate_revision": c.Revision,
+	}, &accepted); err != nil || accepted.LeftEvidence == "" || accepted.Revision != c.Revision {
+		t.Fatalf("accept known-answer consumer output: %+v, %v", accepted, err)
 	}
 }

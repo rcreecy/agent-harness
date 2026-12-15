@@ -161,9 +161,9 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			map[string]interface{}{"name": "reconcile_get", "description": "List bounded READY work for the registered session role.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "limit": "string"}, "project_id", "session_id", "limit")},
 			map[string]interface{}{"name": "task_claim", "description": "Claim one READY task for an explicitly registered session with version and role fencing. Apply any returned agent definition only within the task and authorized policies.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "session_id": "string", "expected_version": "string", "request_id": "string"}, "project_id", "task_id", "session_id", "expected_version", "request_id")},
 			map[string]interface{}{"name": "task_writer_heartbeat", "description": "Record a bounded heartbeat for the exact local MCP runtime that claimed an assignment; this never authorizes takeover.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id")},
-			map[string]interface{}{"name": "task_delivery_status", "description": "Read exact live delivery, required gate and prerequisite references. A submitted queue includes a cooperative receipt_digest for the exact binding. Request one direct prerequisite by prerequisite_artifact_id for an approved shared report, prerequisite_deliverable_id for an approved shared file, or prerequisite_git_evidence_id for an exact accepted Git blob in a fresh writer's context.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "prerequisite_artifact_id": "string", "prerequisite_deliverable_id": "string", "prerequisite_git_evidence_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id"), "annotations": map[string]bool{"readOnlyHint": true, "openWorldHint": false}},
+			map[string]interface{}{"name": "task_delivery_status", "description": "Read exact live delivery, required gate and prerequisite references. A submitted queue includes a cooperative receipt_digest for the exact binding. Request one direct prerequisite by prerequisite_artifact_id for an approved shared report, prerequisite_deliverable_id for an approved shared file, or prerequisite_git_evidence_id for an exact accepted Git blob in a fresh writer's context. For an open-ended Git prerequisite, also provide prerequisite_git_path to select one measured repository-relative file.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "prerequisite_artifact_id": "string", "prerequisite_deliverable_id": "string", "prerequisite_git_evidence_id": "string", "prerequisite_git_path": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id"), "annotations": map[string]bool{"readOnlyHint": true, "openWorldHint": false}},
 			map[string]interface{}{"name": "task_delivery_ack", "description": "Record a bounded observed native receipt for a submitted task directive; this is cooperative same-user evidence, not authentication.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "queued_message_id": "string", "receipt_digest": "string", "request_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id", "queued_message_id", "receipt_digest", "request_id")},
-			map[string]interface{}{"name": "task_complete_native_handoff", "description": "Record the exact delivery receipt, checkpoint and worker claim atomically. Omit receipt_digest to derive the cooperative receipt from the exact queue binding. For an INDEPENDENT_REVIEW PASS or FAIL claim with review_text up to 16 KiB, omit digest to have Harness compute SHA-256. Directory workspaces require review_text on PASS. For ARTIFACT_DIRECTORY, add one line 'deliverable-sha256: ' and the lowercase SHA-256 of the fixed deliverable file. Repeat the same inputs after a lost response. Independent acceptance is separate.", "inputSchema": nativeHandoffSchema(), "annotations": map[string]bool{"readOnlyHint": false, "idempotentHint": true, "openWorldHint": false}},
+			map[string]interface{}{"name": "task_complete_native_handoff", "description": "Record the exact delivery receipt, checkpoint and worker claim atomically. Omit receipt_digest to derive the cooperative receipt from the exact queue binding. For an INDEPENDENT_REVIEW PASS or FAIL claim with review_text up to 16 KiB, omit digest to have Harness compute SHA-256. For a fresh open-ended Git task, submit COMMITTED_ARTIFACT with UNKNOWN and omit digest. Harness measures candidate files separately. Directory workspaces require review_text on PASS. For ARTIFACT_DIRECTORY, add one line 'deliverable-sha256: ' and the lowercase SHA-256 of the fixed deliverable file. Repeat the same inputs after a lost response. Independent acceptance is separate.", "inputSchema": nativeHandoffSchema(), "annotations": map[string]bool{"readOnlyHint": false, "idempotentHint": true, "openWorldHint": false}},
 			map[string]interface{}{"name": "status_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "task_get", "description": "Read one task status and its exact profile pin, when present, in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "observation_get", "description": "Read the latest metadata-only hook observation for a registered session and project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string"}, "project_id", "session_id")},
@@ -372,7 +372,8 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 					if report || file {
 						return nil, errors.New("choose exactly one prerequisite input")
 					}
-					result, err := s.Store.ReadCommittedPrerequisite(project, assignment, outboxID, evidence, s.ReadCommittedPrerequisite)
+					path, _ := p.Arguments["prerequisite_git_path"].(string)
+					result, err := s.Store.ReadCommittedPrerequisite(project, assignment, outboxID, evidence, path, s.ReadCommittedPrerequisite)
 					if err != nil {
 						return nil, err
 					}
@@ -553,7 +554,8 @@ func validateArguments(tool string, args map[string]interface{}) error {
 		allowed["review_text"] = true
 		allowed["digest"] = true
 		allowed["receipt_digest"] = true
-		if args["review_text"] == nil || args["review_text"] == "" {
+		if (args["review_text"] == nil || args["review_text"] == "") &&
+			!(args["kind"] == store.CommittedArtifactGate && args["outcome"] == "UNKNOWN") {
 			required["digest"] = true
 		}
 		for _, key := range nativeHandoffFields {
@@ -568,6 +570,10 @@ func validateArguments(tool string, args map[string]interface{}) error {
 			allowed["prerequisite_artifact_id"] = true
 			allowed["prerequisite_deliverable_id"] = true
 			allowed["prerequisite_git_evidence_id"] = true
+			allowed["prerequisite_git_path"] = true
+			if _, selectsPath := args["prerequisite_git_path"]; selectsPath {
+				required["prerequisite_git_evidence_id"] = true
+			}
 		}
 		for _, key := range fields {
 			required[key] = true

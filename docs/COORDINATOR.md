@@ -292,6 +292,14 @@ If preparation reports ref drift, reconcile the Git custody before replaying the
 recorded request. Launch the pinned reviewer on the ready snapshot. An independent
 review decision is still required to accept validation.
 
+For an open-ended Git prerequisite, also specify `prerequisite_git_path` using
+the exact repository-relative path. For example, add
+`"prerequisite_git_evidence_id": "<accepted evidence ID>"` and
+`"prerequisite_git_path": "totals.go"` to the usual `task_delivery_status`
+request. The response includes the accepted revision, selected file's
+SHA-256 and up to 16 KiB of base64-encoded bytes. Read each file separately.
+Only files measured in the accepted manifest are eligible.
+
 For fresh writing, publish `technical-writing` reference version 3. Pin the
 writer profiles to `draft` and `revise` and the reviewer profiles to `edit`
 and `validate`. Use delegated artifact directories for the writers and

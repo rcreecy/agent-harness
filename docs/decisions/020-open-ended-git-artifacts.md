@@ -39,4 +39,44 @@ The disposable coordinator opt-in is `coordinator enable --allow-open-ended-git`
 
 The pre-acceptance capture reviewer observes the exact measured snapshot. Protected `task approve-review` requires one `--passed-git-check` for every frozen check ID on that revision. The separate software v2 validation stage retains its existing post-acceptance role.
 
-See the [acceptance ledger](../development/CONTROL-PLANE-ACCEPTANCE.md#adr-020-disposable-capture-and-review). Disposable integration supports a single open-ended source worktree. It MUST retain every measured file at the exact combined revision, pass the currently pinned independent recipe there, and record protected promotion with every approved `--passed-git-check`. A pending promotion fences direct acceptance of the source. Integration acceptance locks the source, combined and target refs while checking the exact files. A software v2 validator can consume the accepted combined revision in a fresh read-only snapshot after the source workspace is removed. Protected `task authorize-capture-repair --open-ended` reuses the rejected capture scope. It requires an exact settled failed review and admits one fresh repair without a predicted digest. Protected closeout requires changed measured bytes, a fresh review, the preserved original and corrected refs, and explicit permission to rebind pending dependents. Multiple-source open-ended integration and ordinary downstream Git byte retrieval remain open.
+See the [acceptance ledger](../development/CONTROL-PLANE-ACCEPTANCE.md#adr-020-disposable-capture-and-review). Disposable integration supports a single open-ended source worktree. It MUST retain every measured file at the exact combined revision, pass the currently pinned independent recipe there, and record protected promotion with every approved `--passed-git-check`. A pending promotion fences direct acceptance of the source. Integration acceptance locks the source, combined and target refs while checking the exact files. A software v2 validator can consume the accepted combined revision in a fresh read-only snapshot after the source workspace is removed. Protected `task authorize-capture-repair --open-ended` reuses the rejected capture scope. It requires an exact settled failed review and admits one fresh repair without a predicted digest. Protected closeout requires changed measured bytes, a fresh review, the preserved original and corrected refs, and explicit permission to rebind pending dependents. An ordinary fresh Git writer can retrieve one measured direct prerequisite file per delivery-status request using the accepted evidence ID and exact repository-relative path. Multiple-source open-ended integration remains open.
+
+## Disposable software v2 example
+
+Use the existing `implementation-engineer` and `code-reviewer` publications. Replace the base and profile versions below with the exact values from the disposable grant and profile catalog. Send this scope to `coordinator_team_publish_reference` under the open-ended delegation.
+
+```json
+{
+  "name": "batch-calculator",
+  "expected_version": 0,
+  "reference": "software-development",
+  "reference_version": 2,
+  "agents_by_stage": {
+    "implement": {"name": "implementation-engineer", "version": 1},
+    "validate": {"name": "code-reviewer", "version": 1}
+  },
+  "artifact": {
+    "open_ended": {
+      "version": 1,
+      "base_revision": "<approved disposable base>",
+      "max_files": 5,
+      "max_bytes": 4096,
+      "paths": [
+        {"path": "calculator.go", "mode": "100644"},
+        {"path": "calculator_test.go", "mode": "100644"},
+        {"path": "totals.go", "mode": "100644"},
+        {"path": "totals_test.go", "mode": "100644"},
+        {"path": "calculator-usage.md", "mode": "100644"}
+      ],
+      "checks": [
+        {"id": "integer-sum", "requirement": "Add(13, -6) returns 7 and is covered by a repeatable test."},
+        {"id": "batch-sum", "requirement": "Sum adds signed values, returns zero for an empty slice and has a usage example."}
+      ]
+    }
+  }
+}
+```
+
+Instantiate the returned definition revision with the objective to implement `Add` and `Sum` in separate source files, test signed and empty inputs, and document batch usage. The worker supplies a digest-free `COMMITTED_ARTIFACT` `UNKNOWN` handoff. Capture supplies the measured output. Independently test the exact snapshot using fixed inputs and assertions owned by the verifier. A passing worker-provided test alone cannot authorize approval. A failed report can supply the input to protected repair. Capture and review the repaired revision before closeout.
+
+After protected review, check the exact integration revision and promote it under the existing operator control. Prepare the workflow validator from the accepted revision. An ordinary fresh Git successor can retrieve `totals.go` by the accepted evidence ID after the source workspace is removed. The `open-ended-integration` and `open-ended-repair` anonymous probes exercise these routes with fixture inputs and attestation. Start signed-in work only under a separately attended authorization.

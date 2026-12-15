@@ -383,14 +383,17 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 				writeOpenEndedBatchFixture(t, workspace.Directory)
 			}
 		}
-		if claim, err := db.CompleteNativeHandoff(store.NativeHandoff{
+		if openEnded {
+			claim := submitOpenEndedFixtureHandoff(t, ctx, grant, assignment, outcome.Delivery["outbox_id"], outcome.StartedTurn)
+			if mode == freshOpenEndedRepair {
+				checkOpenEndedFixtureWrongClaim(t, ctx, binding, db, grant, control, workspace, assignment, claim["evidence_id"])
+			}
+		} else if claim, err := db.CompleteNativeHandoff(store.NativeHandoff{
 			ProjectID: grant.ProjectID, Assignment: assignment, OutboxID: outcome.Delivery["outbox_id"], QueueID: outcome.StartedTurn,
 			Payload: "Fixture bytes after the exact anonymous writer was interrupted. No model output or approval.",
 			Kind:    store.CommittedArtifactGate, Outcome: "UNKNOWN", Digest: claimDigest,
 		}); err != nil || claim["assurance"] != "CLAIM" {
 			t.Fatalf("anonymous fixture produced no bounded handoff claim: %+v, %v", claim, err)
-		} else if mode == freshOpenEndedRepair {
-			checkOpenEndedFixtureWrongClaim(t, ctx, binding, db, grant, control, workspace, assignment, claim["evidence_id"])
 		}
 	}
 	checkProductiveWriterFile(t, filepath.Join(workspace.Directory, path), content)
@@ -1093,7 +1096,9 @@ func checkAuthorizedCaptureRepair(t *testing.T, ctx context.Context, db *store.S
 			t.Fatal(err)
 		}
 	}
-	if _, err := db.CompleteNativeHandoff(store.NativeHandoff{
+	if openEnded {
+		submitOpenEndedFixtureHandoff(t, ctx, grant, a, launch.Delivery["outbox_id"], launch.Turn)
+	} else if _, err := db.CompleteNativeHandoff(store.NativeHandoff{
 		ProjectID: grant.ProjectID, Assignment: a, OutboxID: launch.Delivery["outbox_id"], QueueID: launch.Turn,
 		Payload: "Fixture repaired bytes after confirmed interruption. No model output or decision.",
 		Kind:    store.CommittedArtifactGate, Outcome: "UNKNOWN", Digest: digest,
@@ -2513,4 +2518,33 @@ func checkOpenEndedFixtureWrongClaim(t *testing.T, ctx context.Context, binding 
 	if _, found, err := db.WorkspaceCandidate(workspace); err != nil || found {
 		t.Fatalf("rejected claim left a durable candidate: %t, %v", found, err)
 	}
+}
+
+func submitOpenEndedFixtureHandoff(t *testing.T, ctx context.Context, grant store.CoordinatorGrant,
+	assignment core.Assignment, outbox, turn string,
+) map[string]string {
+	t.Helper()
+	worker, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, grant.WritableCodexProfile, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer worker.conn.CloseNow()
+	worker.threadID = assignment.SessionID
+	args := map[string]string{
+		"project_id": grant.ProjectID, "task_id": assignment.TaskID, "assignment_id": assignment.ID, "session_id": assignment.SessionID,
+		"generation": fmt.Sprint(assignment.Generation), "outbox_id": outbox, "queued_message_id": turn,
+		"payload": "Fixture files after the original anonymous writer turn ended. No model output or approval.",
+		"kind":    store.CommittedArtifactGate, "outcome": "UNKNOWN",
+	}
+	var claim map[string]string
+	if err := callProductiveMCP(ctx, worker, "agent_harness", productiveFreshHandoffTool, args, &claim); err != nil ||
+		claim["assurance"] != "CLAIM" || claim["evidence_id"] == "" {
+		t.Fatalf("installed worker MCP did not record a digest-free claim: %+v, %v", claim, err)
+	}
+	var replay map[string]string
+	if err := callProductiveMCP(ctx, worker, "agent_harness", productiveFreshHandoffTool, args, &replay); err != nil ||
+		replay["evidence_id"] != claim["evidence_id"] {
+		t.Fatalf("digest-free handoff replay changed the evidence: %+v, %v", replay, err)
+	}
+	return claim
 }
