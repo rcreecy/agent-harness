@@ -57,6 +57,10 @@ const productiveFreshApprovalTimeout = 6 * time.Minute
 
 // TestProductiveHarnessTask requires separate authorization for one reviewer
 // turn and trust for its one disposable generated project MCP registration.
+func productiveDirectFreshWriter(writerMode, approvalMode string) bool {
+	return approvalMode == "direct" && (writerMode == productiveFreshWriter || writerMode == productiveFreshHandoff)
+}
+
 func TestProductiveHarnessTask(t *testing.T) {
 	if mode := os.Getenv(productiveTaskConsoleHelper); mode == "anonymous" || mode == "visible" {
 		productiveReviewerConsoleHelper(t, mode)
@@ -86,7 +90,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 	if os.Getenv(freshWriterProbe) != "" && (preflight != "anonymous" || os.Getenv(productiveTaskRecovery) != "workspace-writers") {
 		t.Fatal("fresh writer probe requires the isolated anonymous managed workspace fixture")
 	}
-	freshWriterApproval := trialSetting == "direct" && os.Getenv(productiveTaskWriter) == productiveFreshWriter
+	freshWriterApproval := productiveDirectFreshWriter(os.Getenv(productiveTaskWriter), trialSetting)
 	if writerTrial && ((approvalTrial && !freshWriterApproval) || preflight != "" || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("productive writer test requires a signed-in isolated profile and artifact Git")
 	}
@@ -123,7 +127,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			t.Fatal(err)
 		}
 		timeout := 90 * time.Second
-		if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" {
+		if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" || (os.Getenv(freshWriterProbe) == freshOpenEndedIntegration || os.Getenv(freshWriterProbe) == freshOpenEndedRepair) {
 			timeout = 145 * time.Second
 		}
 		if approvalTrial {
@@ -258,12 +262,12 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		})
 	}
 	timeout := 82 * time.Second
-	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" {
+	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" || (os.Getenv(freshWriterProbe) == freshOpenEndedIntegration || os.Getenv(freshWriterProbe) == freshOpenEndedRepair) {
 		timeout = 135 * time.Second
 	}
 	if approvalTrial {
 		timeout = 180 * time.Second
-		if os.Getenv(productiveTaskWriter) == productiveFreshWriter {
+		if productiveDirectFreshWriter(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial)) {
 			timeout = productiveFreshApprovalTimeout
 		}
 	}
@@ -303,7 +307,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, coordinatorWorkspace)
 		if mode := os.Getenv(productiveTaskRecovery); mode == "coordinator-replacement" || mode == "writer-archive-recovery" ||
 			os.Getenv(productiveTaskWriter) == "worktree-coordinator-replacement" || os.Getenv(productiveTaskWriter) == productiveReplacementSuccessor ||
-			os.Getenv(freshWriterProbe) == "recovery" || os.Getenv(freshWriterProbe) == "repair" ||
+			os.Getenv(freshWriterProbe) == "recovery" || isCaptureRepairFixture(os.Getenv(freshWriterProbe)) ||
 			os.Getenv(freshWriterProbe) == "steering" || os.Getenv(freshWriterProbe) == "replacement-handoff" ||
 			os.Getenv(freshWriterProbe) == freshParallelGit {
 			replacementWorkspace := filepath.Join(manifest.StateRoot, "coordinator-4")
@@ -422,7 +426,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		grant = prepareProductiveArtifactGrant(t, ctx, harness, codex, socket, artifactGit, fixture, plan, artifactRevision)
 		control = connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), productiveTaskAnonymous(preflight))
 		t.Logf("native MCP caller %s accessed the workspace delegated to coordinator %s", control.threadID, grant.SessionID)
-		if approvalTrial && os.Getenv(productiveTaskWriter) != productiveFreshWriter {
+		if approvalTrial && !productiveDirectFreshWriter(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial)) {
 			statusControl = connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), false)
 		}
 	}
@@ -450,7 +454,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 			checkNativeFreshReviewer(t, ctx, harness, artifactGit, binding, db, grant, control, artifactRevision)
 			return
 		}
-		if mode := os.Getenv(freshWriterProbe); mode == "1" || mode == "handoff" || isOpenEndedFixture(mode) || mode == "repair" || mode == "replacement-handoff" || mode == freshPreclaimProbe || mode == freshNativeRetryProbe {
+		if mode := os.Getenv(freshWriterProbe); mode == "1" || mode == "handoff" || isOpenEndedFixture(mode) || isCaptureRepairFixture(mode) || mode == "replacement-handoff" || mode == freshPreclaimProbe || mode == freshNativeRetryProbe {
 			checkNativeFreshWriter(t, ctx, binding, grant, control, lab, appData, true)
 			return
 		}
@@ -1694,4 +1698,18 @@ func (o *productiveTaskObserver) readback(ctx context.Context, workspace, projec
 		return errors.New("native Goal readback did not remain paused after the exact worker turn")
 	}
 	return nil
+}
+
+func TestProductiveDirectFreshWriterSelection(t *testing.T) {
+	for _, mode := range []string{productiveFreshWriter, productiveFreshHandoff} {
+		if !productiveDirectFreshWriter(mode, "direct") || productiveDirectFreshWriter(mode, "") ||
+			productiveDirectFreshWriter(mode, "1") {
+			t.Fatalf("unexpected direct approval selection for %s", mode)
+		}
+	}
+	for _, mode := range []string{"", "interrupt", productiveReviewSuccessor, freshOpenEndedIntegration, freshOpenEndedRepair} {
+		if productiveDirectFreshWriter(mode, "direct") {
+			t.Fatalf("direct writer approval selected an unrelated probe: %q", mode)
+		}
+	}
 }

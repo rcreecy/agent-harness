@@ -16,6 +16,7 @@ type CaptureRepairInput struct {
 	Revision        string `json:"rejected_revision"`
 	ReportSHA256    string `json:"report_sha256"`
 	ExpectedSHA256  string `json:"repaired_sha256"`
+	OpenEnded       bool   `json:"open_ended,omitempty"`
 	Reason          string `json:"reason"`
 }
 
@@ -44,8 +45,9 @@ func (s *Store) AuthorizeCaptureRepairWithLockHeld(grant CoordinatorGrant, input
 	if validateBoundedIdentifier("review reservation", input.ReservationID) != nil ||
 		validateBoundedIdentifier("review evidence", input.EvidenceID) != nil || input.ExpectedVersion < 1 ||
 		!reviewRevisionPattern.MatchString(input.Revision) || !reviewDigestPattern.MatchString(input.ReportSHA256) ||
-		!reviewDigestPattern.MatchString(input.ExpectedSHA256) || verify == nil {
-		return result, errors.New("capture repair requires exact settled review, candidate and output digests")
+		(input.OpenEnded && input.ExpectedSHA256 != "") ||
+		(!input.OpenEnded && !reviewDigestPattern.MatchString(input.ExpectedSHA256)) || verify == nil {
+		return result, errors.New("capture repair requires exact settled review, candidate and selected output policy")
 	}
 	if err := validateBlockerText("capture repair reason", input.Reason, 400); err != nil {
 		return result, err
@@ -59,7 +61,8 @@ func (s *Store) AuthorizeCaptureRepairWithLockHeld(grant CoordinatorGrant, input
 	if err != nil {
 		return result, err
 	}
-	if !validWorkspaceWriterGrant(grant) || !grant.AllowWorkspaceCapture || grant.WorkspacePrepareRoot == "" {
+	if !validWorkspaceWriterGrant(grant) || !grant.AllowWorkspaceCapture || grant.WorkspacePrepareRoot == "" ||
+		(input.OpenEnded && !grant.AllowOpenEndedGit) {
 		return result, errors.New("capture repair requires managed worktree and capture authority")
 	}
 	var prior string
@@ -105,10 +108,22 @@ func (s *Store) AuthorizeCaptureRepairWithLockHeld(grant CoordinatorGrant, input
 		return result, err
 	}
 	source, err := readCommittedArtifactTarget(tx, mission.ProjectID, mission.MissionID, capture.TaskID)
-	if err != nil || source.Assignment.ID != capture.AssignmentID || source.Assignment.Generation != capture.Generation ||
-		source.Version != capture.TaskVersion || source.ExpectedSHA256 != capture.SHA256 || source.Path != capture.Path ||
-		capture.Revision != input.Revision || capture.SHA256 == input.ExpectedSHA256 || workspace.BaseRevision != grant.WorkspacePrepareBase {
+	if err != nil || !capture.MatchesTarget(source) || capture.Revision != input.Revision ||
+		input.OpenEnded != (capture.ScopeJSON != "") || capture.SHA256 == input.ExpectedSHA256 || workspace.BaseRevision != grant.WorkspacePrepareBase {
 		return result, errors.New("capture repair requires the current rejected handoff and changed output under its original base")
+	}
+	policy := committedArtifactPolicy{Path: capture.Path, ExpectedSHA256: input.ExpectedSHA256}
+	objective := "Repair the captured artifact using the pinned capture_repair context. Read the rejected file from its exact Git revision and path and confirm its SHA-256. "
+	if input.OpenEnded {
+		scope, err := ParseOpenEndedGitScope(capture.ScopeJSON)
+		if err != nil {
+			return result, err
+		}
+		policy.OpenEnded = &scope
+		if err := grant.authorizeOpenEndedGit(&policy); err != nil {
+			return result, err
+		}
+		objective = "Repair the behavior within the original pinned Git scope. Use capture_repair to inspect the rejected revision and measured files. Report the remediation and submit an UNKNOWN COMMITTED_ARTIFACT handoff without an output digest. "
 	}
 	if err := requireCoordinatorDispatch(tx, grant, capture.TaskID); err != nil {
 		return result, err
@@ -134,12 +149,12 @@ func (s *Store) AuthorizeCaptureRepairWithLockHeld(grant CoordinatorGrant, input
 	result.Profile = profile.AgentDefinitionRef
 	task := core.Task{ID: core.NewID(), MissionID: mission.MissionID, Version: 1, NativeRequired: true,
 		RequiredRole: core.RoleImplementation, RequiredGate: CommittedArtifactGate,
-		Objective: "Repair the captured artifact using the pinned capture_repair context. Read the rejected file from its exact Git revision and path and confirm its SHA-256. " + input.Reason}
+		Objective: objective + input.Reason}
 	if err := admitCoordinatorTask(tx, mission, grant, &task, workspace.WorkstreamID); err != nil {
 		return CaptureRepair{}, err
 	}
 	result.TaskID = task.ID
-	if err := insertCommittedArtifactPolicy(tx, task.ID, committedArtifactPolicy{Path: capture.Path, ExpectedSHA256: input.ExpectedSHA256}); err != nil {
+	if err := insertCommittedArtifactPolicy(tx, task.ID, policy); err != nil {
 		return CaptureRepair{}, err
 	}
 	if _, err := tx.Exec(`INSERT INTO task_profile_pins(task_id,project_id,name,version) VALUES(?,?,?,?)`,
@@ -188,7 +203,8 @@ func (s *Store) CaptureRepairSource(grant CoordinatorGrant, task string) (Worksp
 func captureRepairSource(tx *sql.Tx, grant CoordinatorGrant, context CaptureRepairContext) (Workspace, WorkspaceArtifactCapture, error) {
 	w, capture, err := captureSnapshotSource(tx, grant, context.SourceWorkspaceID)
 	if err != nil || capture.Revision != context.Revision || capture.TaskID != context.SourceTaskID ||
-		capture.Path != context.Path || capture.SHA256 != context.SHA256 || w.BaseRevision != grant.WorkspacePrepareBase {
+		capture.Path != context.Path || capture.SHA256 != context.SHA256 || capture.ScopeJSON != context.OpenEndedScope ||
+		capture.MeasurementJSON != context.OpenEndedMeasurement || w.BaseRevision != grant.WorkspacePrepareBase {
 		return Workspace{}, WorkspaceArtifactCapture{}, errors.New("repair input no longer matches the preserved rejected candidate")
 	}
 	return w, capture, nil
@@ -200,15 +216,23 @@ func readCaptureRepairContext(tx *sql.Tx, task string) (*CaptureRepairContext, e
 		return nil, err
 	}
 	var raw string
-	err := tx.QueryRow(`SELECT CASE WHEN length(CAST(context AS BLOB))<=4096 THEN context END FROM capture_repairs WHERE task_id=?`, task).Scan(&raw)
+	err := tx.QueryRow(`SELECT CASE WHEN length(CAST(context AS BLOB))<=16384 THEN context END FROM capture_repairs WHERE task_id=?`, task).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	var context CaptureRepairContext
 	if err != nil || json.Unmarshal([]byte(raw), &context) != nil || !reviewRevisionPattern.MatchString(context.Revision) ||
 		!reviewDigestPattern.MatchString(context.ReportSHA256) || !reviewDigestPattern.MatchString(context.SHA256) ||
-		validateBlockerText("capture repair reason", context.Reason, 400) != nil ||
-		(committedArtifactPolicy{Path: context.Path, ExpectedSHA256: context.SHA256}).validate() != nil {
+		validateBlockerText("capture repair reason", context.Reason, 400) != nil {
+		return nil, errors.New("stored capture repair context is invalid")
+	}
+	if context.OpenEndedScope != "" {
+		capture := WorkspaceArtifactCapture{ScopeJSON: context.OpenEndedScope, MeasurementJSON: context.OpenEndedMeasurement,
+			Revision: context.Revision, SHA256: context.SHA256}
+		if _, err := capture.OpenEndedMeasurement(); err != nil || context.Path != "" {
+			return nil, errors.New("stored capture repair has invalid measured file identities")
+		}
+	} else if (committedArtifactPolicy{Path: context.Path, ExpectedSHA256: context.SHA256}).validate() != nil {
 		return nil, errors.New("stored capture repair context is invalid")
 	}
 	return &context, nil

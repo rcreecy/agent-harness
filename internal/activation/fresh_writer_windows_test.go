@@ -52,9 +52,14 @@ func readSpecialistExample(t *testing.T, name string) specialistExample {
 
 const freshOpenEnded = "open-ended"
 const freshOpenEndedIntegration = "open-ended-integration"
+const freshOpenEndedRepair = "open-ended-repair"
+
+func isCaptureRepairFixture(mode string) bool {
+	return mode == "repair" || mode == freshOpenEndedRepair
+}
 
 func isOpenEndedFixture(mode string) bool {
-	return mode == freshOpenEnded || mode == freshOpenEndedIntegration
+	return mode == freshOpenEnded || mode == freshOpenEndedIntegration || mode == freshOpenEndedRepair
 }
 
 const openEndedCalculatorTest = `package calculator
@@ -79,7 +84,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	defer db.Close()
 	mode := os.Getenv(freshWriterProbe)
 	openEnded := isOpenEndedFixture(mode)
-	handoff := openEnded || mode == "handoff" || mode == "repair" || mode == "replacement-handoff" || os.Getenv(productiveTaskWriter) == productiveFreshHandoff
+	handoff := openEnded || mode == "handoff" || isCaptureRepairFixture(mode) || mode == "replacement-handoff" || os.Getenv(productiveTaskWriter) == productiveFreshHandoff
 	if handoff {
 		var limit map[string]int
 		if err := callProductiveCoordinator(ctx, control, "coordinator_set_concurrency",
@@ -108,10 +113,24 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		workspaceKind, claimDigest = "GIT_WORKTREE", ""
 	}
 
-	workflow, err := db.CoordinatorPublishTeamDefinition(grant, "fresh-team", 0, []store.TeamStage{{
-		ID: "write", Objective: objective, Role: core.RoleImplementation, Gate: store.CommittedArtifactGate,
-		AgentDefinition: &profile.AgentDefinitionRef, Artifact: artifact, FreshWorkspace: workspaceKind,
-	}})
+	var workflow store.TeamDefinition
+	if mode == freshOpenEndedIntegration {
+		example := readSpecialistExample(t, "code-reviewer")
+		reviewer, err := db.CoordinatorPublishAgentDefinition(grant, example.Name, example.ExpectedVersion, example.AgentDefinitionInput)
+		if err != nil {
+			t.Fatal(err)
+		}
+		workflow, err = db.CoordinatorPublishReferenceTeam(grant, "fresh-team", 0, "software-development", 2, artifact,
+			map[string]store.AgentDefinitionRef{"implement": profile.AgentDefinitionRef, "validate": reviewer.AgentDefinitionRef})
+		if err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		workflow, err = db.CoordinatorPublishTeamDefinition(grant, "fresh-team", 0, []store.TeamStage{{
+			ID: "write", Objective: objective, Role: core.RoleImplementation, Gate: store.CommittedArtifactGate,
+			AgentDefinition: &profile.AgentDefinitionRef, Artifact: artifact, FreshWorkspace: workspaceKind,
+		}})
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -400,9 +419,12 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	}
 	if handoff {
 		review := checkFreshCapturedReview(t, ctx, db, grant, control, worker, capture, content, "fresh-capture-review", anonymous,
-			anonymous && mode != "replacement-handoff" && !openEnded)
-		if openEnded {
+			anonymous && mode != "replacement-handoff" && (!openEnded || mode == freshOpenEndedRepair))
+		if openEnded && mode != freshOpenEndedRepair {
 			checkOpenEndedFixtureAcceptance(t, ctx, binding, db, grant, control, capture, review)
+		}
+		if mode == freshOpenEndedIntegration {
+			checkOpenEndedFixtureIntegration(t, ctx, binding, db, grant, control, capture, review, team.Stages[1].TaskID)
 		}
 	}
 }
@@ -836,6 +858,13 @@ func checkFailedCaptureReviewReadback(t *testing.T, ctx context.Context, db *sto
 	}
 	t.Logf("fixture review evidence %s digest %s remains FAIL/CLAIM on candidate %s", report.EvidenceID, report.SHA256, report.SnapshotRevision)
 	peerArtifact := capture
+	if capture.ScopeJSON != "" {
+		measured, err := capture.OpenEndedMeasurement()
+		if err != nil {
+			t.Fatal(err)
+		}
+		peerArtifact.Path, peerArtifact.SHA256 = measured.Files[0].Path, measured.Files[0].SHA256
+	}
 	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" {
 		peerArtifact.Path = mixedPeerPath
 		peerArtifact.SHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(mixedPeerBytes)))
@@ -872,7 +901,7 @@ func checkFailedCaptureReviewReadback(t *testing.T, ctx context.Context, db *sto
 		settlement["settlement"] != "ALREADY_RECORDED" || settlement["settled_turn_id"] != turn {
 		t.Fatalf("settlement did not replay exactly: %+v, %v", settlement, err)
 	}
-	if os.Getenv(freshWriterProbe) != "repair" {
+	if !isCaptureRepairFixture(os.Getenv(freshWriterProbe)) {
 		if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", peer, &launch); err != nil ||
 			launch.Reservation.State != store.NativeWorkerObserved || launch.Reservation.NativeSessionID == assignment.SessionID || launch.Turn == "" {
 			t.Fatalf("a ready peer did not get the released slot: %+v, %v", launch, err)
@@ -886,7 +915,7 @@ func checkFailedCaptureReviewReadback(t *testing.T, ctx context.Context, db *sto
 	for _, item := range inventory.Assignments {
 		if item.AssignmentID == assignment.ID && item.TaskState == core.Verifying && item.AssignmentState == "HANDOFF" && item.SettledTurnID == turn {
 			t.Logf("failed review %s settled original turn %s while retaining assignment %s and snapshot custody", report.EvidenceID, turn, assignment.ID)
-			if os.Getenv(freshWriterProbe) == "repair" {
+			if isCaptureRepairFixture(os.Getenv(freshWriterProbe)) {
 				checkAuthorizedCaptureRepair(t, ctx, db, grant, control, reservation, report, capture, peer)
 			}
 			return
@@ -909,7 +938,15 @@ func checkAuthorizedCaptureRepair(t *testing.T, ctx context.Context, db *store.S
 	harness := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS")
 	args := []string{"task", "authorize-capture-repair", "--project-root", source.Repository,
 		"--reservation", reservation, "--evidence", report.EvidenceID, "--expected-version", fmt.Sprint(report.Version),
-		"--revision", report.SnapshotRevision, "--review-sha256", report.SHA256, "--repaired-sha256", sha}
+		"--revision", report.SnapshotRevision, "--review-sha256", report.SHA256}
+	openEnded := capture.ScopeJSON != ""
+	path, digest := capture.Path, "sha256:"+sha
+	if openEnded {
+		args = append(args, "--open-ended")
+		path, digest = "calculator.go", ""
+	} else {
+		args = append(args, "--repaired-sha256", sha)
+	}
 	authorize := func(reason string, confirmed bool) (store.CaptureRepair, error) {
 		call := append(append([]string{}, args...), "--reason", reason)
 		if confirmed {
@@ -963,8 +1000,12 @@ func checkAuthorizedCaptureRepair(t *testing.T, ctx context.Context, db *store.S
 	if _, err := fixture.Exec(`UPDATE workspaces SET base_revision=? WHERE id=?`, capture.Revision, w.ID); err != nil {
 		t.Fatal(err)
 	}
+	baseError := "approved base and pool"
+	if openEnded {
+		baseError = "delegated base and managed pool"
+	}
 	if _, err := db.ReserveFreshWriter(grant, "wrong-repair-base", w.ID, repair.TaskID, 1); err == nil ||
-		!strings.Contains(err.Error(), "approved base and pool") {
+		!strings.Contains(err.Error(), baseError) {
 		t.Fatalf("durable repair reservation did not enforce its approved base: %v", err)
 	}
 	if _, err := fixture.Exec(`UPDATE workspaces SET base_revision=? WHERE id=?`, w.BaseRevision, w.ID); err != nil {
@@ -996,19 +1037,26 @@ func checkAuthorizedCaptureRepair(t *testing.T, ctx context.Context, db *store.S
 	directive, ok := receipt["task_context"].(store.DirectiveTaskContext)
 	if err != nil || !ok || directive.CaptureRepair == nil || *directive.CaptureRepair != repair.Rejected ||
 		directive.AgentDefinition == nil || directive.AgentDefinition.AgentDefinitionRef != repair.Profile ||
-		directive.Artifact == nil || directive.Artifact.ExpectedSHA256 != sha || directive.Artifact.Path != capture.Path {
+		directive.Artifact == nil || directive.Artifact.Path != capture.Path ||
+		(openEnded && store.Marshal(directive.Artifact.OpenEnded) != capture.ScopeJSON) ||
+		(!openEnded && directive.Artifact.ExpectedSHA256 != sha) {
 		t.Fatalf("fresh repair lost its exact finding, rejected candidate, profile or output policy: %+v, %v", receipt, err)
 	}
 	t.Logf("protected repair task %s finding %s rejected %s and started fresh session %s turn %s",
 		repair.TaskID, repair.Rejected.FindingID, capture.Revision, a.SessionID, launch.Turn)
 	stopCaptureFixtureTurn(t, ctx, grant, control, w, launch.Reservation.ID, a.SessionID, launch.Turn, "coordinator_interrupt_writer")
-	if err := os.WriteFile(filepath.Join(w.Directory, capture.Path), []byte(corrected), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(w.Directory, path), []byte(corrected), 0600); err != nil {
 		t.Fatal(err)
+	}
+	if openEnded {
+		if err := os.WriteFile(filepath.Join(w.Directory, "calculator_test.go"), []byte(openEndedCalculatorTest), 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := db.CompleteNativeHandoff(store.NativeHandoff{
 		ProjectID: grant.ProjectID, Assignment: a, OutboxID: launch.Delivery["outbox_id"], QueueID: launch.Turn,
 		Payload: "Fixture repaired bytes after confirmed interruption. No model output or decision.",
-		Kind:    store.CommittedArtifactGate, Outcome: "UNKNOWN", Digest: "sha256:" + sha,
+		Kind:    store.CommittedArtifactGate, Outcome: "UNKNOWN", Digest: digest,
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -1019,10 +1067,22 @@ func checkAuthorizedCaptureRepair(t *testing.T, ctx context.Context, db *store.S
 	var revised store.WorkspaceArtifactCapture
 	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_capture_artifact", map[string]any{
 		"workspace_id": w.ID, "task_id": a.TaskID, "expected_version": target.Version,
-	}, &revised); err != nil || revised.State != "PRESERVED" || revised.Revision == capture.Revision || revised.SHA256 != sha {
+	}, &revised); err != nil || revised.State != "PRESERVED" || revised.Revision == capture.Revision || (!openEnded && revised.SHA256 != sha) {
 		t.Fatalf("could not preserve the changed repair candidate: %+v, %v", revised, err)
 	}
-	if _, err := db.CoordinatorAcceptCommittedArtifact(grant, target, store.CommittedArtifactObservation{
+	if openEnded {
+		var found bool
+		revised, found, err = db.WorkspaceArtifactCapture(w)
+		if err != nil || !found || revised.ScopeJSON != capture.ScopeJSON || revised.SHA256 == capture.SHA256 {
+			t.Fatalf("repair modified the frozen scope or lost its new manifest: %+v, %v", revised, err)
+		}
+		var direct map[string]any
+		if err := callProductiveCoordinator(ctx, control, "coordinator_verify_artifact", map[string]any{
+			"task_id": revised.TaskID, "expected_version": revised.TaskVersion, "revision": revised.Revision,
+		}, &direct); err == nil || !strings.Contains(err.Error(), "requires protected closeout") {
+			t.Fatalf("direct acceptance did not enforce protected repair closeout: %+v, %v", direct, err)
+		}
+	} else if _, err := db.CoordinatorAcceptCommittedArtifact(grant, target, store.CommittedArtifactObservation{
 		Path: capture.Path, Revision: revised.Revision, SHA256: sha, Size: int64(len(corrected)),
 	}, func() error {
 		t.Fatal("unreviewed repair reached final Git confirmation")
@@ -1113,23 +1173,45 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 	if err != nil || report.SnapshotRevision != revised.Revision {
 		t.Fatalf("new report lost its corrected revision: %+v, %v", report, err)
 	}
-	if output, err := exec.CommandContext(ctx, harness, "task", "approve-review", "--project-root", root,
+	approval := []string{"task", "approve-review", "--project-root", root,
 		"--git", grant.ArtifactGitExecutable, "--task", report.TaskID, "--expected-version", fmt.Sprint(report.Version),
 		"--reviewer", rejected.WorkerSessionID, "--revision", revised.Revision, "--evidence", report.EvidenceID,
 		"--review-sha256", report.SHA256, "--submitted-artifact", "--explanation", "Disposable test attestation of exact fixture report",
-		"--confirm").CombinedOutput(); err != nil {
+		"--confirm"}
+	if revised.ScopeJSON != "" {
+		approval = append(approval, "--passed-git-check", "integer-sum")
+		source, err := os.ReadFile(filepath.Join(review.Workspace.Directory, "calculator.go"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkOpenEndedCalculator(t, ctx, source)
+		if output, err := exec.CommandContext(ctx, harness, approval...).CombinedOutput(); err == nil ||
+			!strings.Contains(string(output), "requires settlement of the exact fresh reviewer turn") {
+			t.Fatalf("open-ended approval did not require exact settlement: %s, %v", output, err)
+		}
+		stopCaptureFixtureTurn(t, ctx, grant, control, review.Workspace, review.ReservationID, review.Assignment.SessionID, review.TurnID, "coordinator_interrupt_reviewer")
+		var settled map[string]string
+		if err := callProductiveCoordinator(ctx, control, "coordinator_settle_capture_review", map[string]string{
+			"reservation_id": review.ReservationID, "evidence_id": report.EvidenceID,
+		}, &settled); err != nil || settled["settled_turn_id"] != review.TurnID {
+			t.Fatalf("settle open-ended re-review: %+v, %v", settled, err)
+		}
+	}
+	if output, err := exec.CommandContext(ctx, harness, approval...).CombinedOutput(); err != nil {
 		t.Fatalf("protected fixture re-review failed: %s, %v", output, err)
 	}
-	current, err := nativecontrol.InspectWithTurn(ctx, grant.NativeSocket, review.Workspace.Directory, review.Assignment.SessionID)
-	if err != nil || current.State != nativecontrol.Observed || current.Turn == nil || current.Turn.ID != review.TurnID || current.Turn.Status != "inProgress" {
-		t.Fatalf("corrected review fixture did not retain an active turn after attestation: %+v, %v", current, err)
-	}
 	withRebind := append(append([]string{}, closeArgs...), "--rebind-dependents")
-	if output, err := exec.CommandContext(ctx, harness, withRebind...).CombinedOutput(); err == nil ||
-		!strings.Contains(string(output), "requires quiescence on each bound terminal turn") {
-		t.Fatalf("repair closeout accepted an active corrected review: %s, %v", output, err)
+	if revised.ScopeJSON == "" {
+		current, err := nativecontrol.InspectWithTurn(ctx, grant.NativeSocket, review.Workspace.Directory, review.Assignment.SessionID)
+		if err != nil || current.State != nativecontrol.Observed || current.Turn == nil || current.Turn.ID != review.TurnID || current.Turn.Status != "inProgress" {
+			t.Fatalf("corrected review fixture did not retain an active turn after attestation: %+v, %v", current, err)
+		}
+		if output, err := exec.CommandContext(ctx, harness, withRebind...).CombinedOutput(); err == nil ||
+			!strings.Contains(string(output), "requires quiescence on each bound terminal turn") {
+			t.Fatalf("repair closeout accepted an active corrected review: %s, %v", output, err)
+		}
+		stopCaptureFixtureTurn(t, ctx, grant, control, review.Workspace, review.ReservationID, review.Assignment.SessionID, review.TurnID, "coordinator_interrupt_reviewer")
 	}
-	stopCaptureFixtureTurn(t, ctx, grant, control, review.Workspace, review.ReservationID, review.Assignment.SessionID, review.TurnID, "coordinator_interrupt_reviewer")
 	if output, err := exec.CommandContext(ctx, harness, closeArgs...).CombinedOutput(); err == nil ||
 		!strings.Contains(string(output), "requires explicit approval to rebind dependent tasks") {
 		t.Fatalf("repair closeout silently rewired the dependent: %s, %v", output, err)
@@ -1146,6 +1228,53 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 			t.Fatalf("repair closeout failed: %s, %v", output, err)
 		}
 		return result
+	}
+	if revised.ScopeJSON != "" {
+		binding, err := BindCoordinator(root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		move := func(ref, revision, old string) {
+			t.Helper()
+			if output, err := exec.CommandContext(ctx, grant.ArtifactGitExecutable, "-C", root, "update-ref", ref, revision, old).CombinedOutput(); err != nil {
+				t.Fatalf("inject or restore fixture ref drift: %s, %v", output, err)
+			}
+		}
+		for _, candidate := range [][3]string{
+			{"refs/agent-harness/candidates/" + repair.Rejected.SourceWorkspaceID, repair.Rejected.Revision, revised.Revision},
+			{revised.Ref, revised.Revision, repair.Rejected.Revision},
+		} {
+			move(candidate[0], candidate[2], candidate[1])
+			if output, err := exec.CommandContext(ctx, harness, withRebind...).CombinedOutput(); err == nil ||
+				!strings.Contains(string(output), "could not lock the exact Git refs") {
+				t.Fatalf("repair closeout accepted ref drift: %s, %v", output, err)
+			}
+			move(candidate[0], candidate[1], candidate[2])
+		}
+		faults, err := sql.Open("sqlite", binding.Database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer faults.Close()
+		if _, err := faults.Exec(`CREATE TRIGGER fail_repair_acceptance BEFORE INSERT ON events
+			WHEN NEW.kind='COMMITTED_ARTIFACT_VERIFIED' BEGIN SELECT RAISE(ABORT,'fixture verification write failure'); END `); err != nil {
+			t.Fatal(err)
+		}
+		if output, err := exec.CommandContext(ctx, harness, withRebind...).CombinedOutput(); err == nil ||
+			!strings.Contains(string(output), "fixture verification write failure") {
+			t.Fatalf("failed verification must abort the entire closeout: %s, %v", output, err)
+		}
+		var versions int
+		if err := faults.QueryRow("SELECT count(*) FROM committed_artifact_verifications WHERE task_id=?", repair.TaskID).Scan(&versions); err != nil || versions != 0 {
+			t.Fatalf("failed repair acceptance left a durable verification row: %d, %v", versions, err)
+		}
+		finding, err := db.Finding(repair.Rejected.FindingID, grant.ProjectID)
+		if err != nil || finding["status"] != "OPEN" {
+			t.Fatalf("failed repair acceptance disposed the original finding: %+v, %v", finding, err)
+		}
+		if _, err := faults.Exec("DROP TRIGGER fail_repair_acceptance"); err != nil {
+			t.Fatal(err)
+		}
 	}
 	result := closeRepair(withRebind)
 	if result.EvidenceID == "" || result.SourceTaskID != repair.Rejected.SourceTaskID ||
@@ -1205,6 +1334,10 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 	}
 	t.Logf("fixture repair accepted exact capture %s with evidence %s; superseded tasks %s and %s; disposed finding %s",
 		result.Revision, result.EvidenceID, result.SourceTaskID, result.ReviewTaskID, result.FindingID)
+	if revised.ScopeJSON != "" {
+		return
+	}
+
 	var preparedSuccessor store.Workspace
 	if mixed {
 		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", map[string]string{
@@ -2249,7 +2382,6 @@ func checkOpenEndedFixtureAcceptance(t *testing.T, ctx context.Context, binding 
 		t.Fatalf("approve fixture review: %v\n%s", err, output)
 	}
 	if os.Getenv(freshWriterProbe) == freshOpenEndedIntegration {
-		checkOpenEndedFixtureIntegration(t, ctx, binding, db, grant, control, capture)
 		return
 	}
 	verify := func(revision string) (map[string]any, error) {

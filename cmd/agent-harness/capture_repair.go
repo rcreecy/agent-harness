@@ -21,6 +21,7 @@ func runAuthorizeCaptureRepair(args []string) error {
 	f.StringVar(&input.Revision, "revision", "", "exact rejected capture revision")
 	f.StringVar(&input.ReportSHA256, "review-sha256", "", "failed review report digest")
 	f.StringVar(&input.ExpectedSHA256, "repaired-sha256", "", "expected repaired file digest")
+	f.BoolVar(&input.OpenEnded, "open-ended", false, "inherit the rejected open-ended capture scope without predicting repair bytes")
 	f.StringVar(&input.Reason, "reason", "", "operator-confirmed defect and bounded repair instruction")
 	root := f.String("project-root", "", "installed project root")
 	confirm := f.Bool("confirm", false, "operator confirms the blocking finding and one fresh repair")
@@ -33,6 +34,9 @@ func runAuthorizeCaptureRepair(args []string) error {
 	binding, err := activation.BindCoordinator(*root)
 	if err != nil {
 		return err
+	}
+	if input.OpenEnded && binding.Manifest.Profile != "disposable" {
+		return errors.New("open-ended repair requires an installed disposable project")
 	}
 	db, err := store.Open(binding.Database)
 	if err != nil {
@@ -122,7 +126,7 @@ func runCloseCaptureRepair(args []string) error {
 				if err := verifyPreservedCleanupArtifact(g, w, c); err != nil {
 					return store.CommittedArtifactObservation{}, err
 				}
-				return g.observe(c.Revision, c.Path)
+				return g.observeIntegratedCapture(c.Revision, c)
 			}, func(old store.FreshRecoveryTarget) error {
 				if old.Role == core.RoleReviewer {
 					err = activation.ValidateSnapshotReviewerRoute(binding.Manifest, old.Workspace, old.Profile)
@@ -142,6 +146,8 @@ func runCloseCaptureRepair(args []string) error {
 					return errors.New("repair closeout requires quiescence on each bound terminal turn")
 				}
 				return nil
+			}, func(source, corrected store.WorkspaceArtifactCapture, finish func(func() error) (store.CaptureRepairCloseout, error)) (store.CaptureRepairCloseout, error) {
+				return closeOpenEndedRepairWithRefs(g, source, corrected, finish)
 			})
 			return err
 		})
@@ -151,4 +157,30 @@ func runCloseCaptureRepair(args []string) error {
 	}
 	fmt.Println(store.Marshal(result))
 	return nil
+}
+
+func closeOpenEndedRepairWithRefs(g committedArtifactGit, source, corrected store.WorkspaceArtifactCapture,
+	finish func(func() error) (store.CaptureRepairCloseout, error),
+) (store.CaptureRepairCloseout, error) {
+	var result store.CaptureRepairCloseout
+	refs := make([]gitRefExpectation, 0, 2)
+	for _, capture := range []store.WorkspaceArtifactCapture{source, corrected} {
+		if !workspaceIDPattern.MatchString(capture.WorkspaceID) || capture.Ref != "refs/agent-harness/candidates/"+capture.WorkspaceID ||
+			!artifactGitOID.MatchString(capture.Revision) {
+			return result, errors.New("repair closeout requires the exact preserved source and corrected refs")
+		}
+		refs = append(refs, gitRefExpectation{ref: capture.Ref, revision: capture.Revision})
+	}
+	err := holdGitRefExpectations(g, refs, func(confirm func() error) error {
+		sourceScope, err := store.ParseOpenEndedGitScope(source.ScopeJSON)
+		if err != nil {
+			return err
+		}
+		if err := g.verifyCapturedWorkspaceCandidate(sourceScope.BaseRevision, source); err != nil {
+			return err
+		}
+		result, err = finish(confirm)
+		return err
+	})
+	return result, err
 }

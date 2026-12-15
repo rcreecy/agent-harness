@@ -45,6 +45,20 @@ For a measured collaboration comparison, use the same disposable base, profile v
 
 Keep accepted outcomes and escape rates at least as good as the baseline. Require zero observed scope leaks, false acceptance, dropped required inputs or duplicate dispatch. Consider a follow-up only when paired results show fewer incompatible handoffs or lower cost per accepted outcome. Inference tokens, collaboration benefit, judgment quality, intervention savings and cost per accepted outcome remain unmeasured.
 
+### Matched coordinator retrieval evaluation
+
+Run `go test ./internal/mcp -run '^TestCoordinatorGraphRetrievalEvaluation$' -count=1 -v`. Both routes read the same disposable mission before and after replacing the coordinator. The baseline calls `coordinator_context` and `project_status`. The assisted route adds one depth-two `coordinator_task_neighborhood` call. The fixture has a shared prerequisite across engineering and writing workstreams, observed acceptance and a seeded superseded generation with a failed claim. It scores exact directed dependency tuples and counts repeated occurrences of the shared task ID in normalized JSON. The benchmark includes in-process MCP dispatch and JSON handling.
+
+| Windows sample | Baseline | Added graph request |
+|---|---|---|
+| Response bytes | 7,237 | 2,464 |
+| Median elapsed time over seven reads before replacement | 14.7 ms | 3.2 ms |
+| Median elapsed time over seven reads after replacement | 15.0 ms | 3.2 ms |
+| Occurrences of the shared task ID | 7 | 6, with one graph node |
+| Missing explicit dependency tuples | 4 of 4 | 0 of 4 in the assisted result |
+
+The graph retained the exact upstream acceptance and prior assignment and returned byte-identical results after replacement. The superseded failed claim stays outside current evidence. An exact failed-review-to-finding-to-repair relationship would make remediation discovery possible from the same query. An accepted-output-to-combined-revision relationship would improve integration provenance when the coordinator starts from the successor. Measure each addition against a scenario where the existing task neighborhood cannot answer the question. Model performance, token use, coordination time and cost remain unmeasured.
+
 ### ADR-020 disposable capture and review
 
 | Gate | Evidence class | Observed result |
@@ -54,10 +68,12 @@ Keep accepted outcomes and escape rates at least as good as the baseline. Requir
 | Exact fresh capture and review | Installed Windows anonymous App Server and coordinator MCP with fixture inputs | At concurrency one, a fresh writer handed off to a distinct fresh reviewer. Capture measured two files and retained the exact revision on readback. The reviewer received the exact scope and measurement. Generic preservation was rejected before the scoped capture. |
 | Protected acceptance | Independent fixture Go test, anonymous runtime and local protected CLI | A trusted test checked the calculator snapshot. Approval rejected a missing check, a different revision and a stale review version. Acceptance rejected a modified manifest and the wrong revision, then accepted the exact capture after settled review and protected approval. |
 | Combined integration | Disposable Git, installed anonymous coordinator, independent MXC recipe and fixture operator confirmation | Single-source integration checked a combined revision distinct from the source. Target drift made the first attempt stale. The replacement combined revision required a fresh check. Generic promotion and direct source acceptance after promotion were denied. Source, combined and target ref drift each blocked acceptance. Exact replay returned the original acceptance. |
-| Scoped repair and downstream artifact readback | Open | Complete scoped failed-review remediation and retained multi-file consumption before crediting the full ADR matrix. |
+| Successor and workspace cleanup | Installed Windows anonymous App Server and coordinator MCP with authority and report fixtures | A fresh software v2 validator opened the exact combined snapshot after the writer worktree was removed. An independent fixture test checked the retained source. The fresh validator turn settled and received protected acceptance using a fixture report. Both reviewers retired and their snapshots were removed. The mission completed, and graph and integration readback retained the accepted evidence. |
+| Scoped failed-review remediation | Installed Windows anonymous App Server and coordinator MCP with fixture reports and operator actions | Protected authorization reused the frozen scope and finding. A distinct writer and reviewer settled before protected closeout. Drift on either capture ref and an injected SQLite write error blocked closeout. The write fault left the finding open and no verification row. Exact acceptance disposed the finding, preserved rejected evidence and released the explicitly rebound dependent. |
+| Ordinary Git prerequisite readback | Open | The software v2 validator consumes the retained multi-file snapshot. Ordinary fresh Git writers still need exact accepted per-file input readback. |
 | Productive signed-in delivery | Pending attendance | The anonymous probe observed native sessions and terminality. The files, report and protected attestation were fixture inputs. |
 
-Verified with Go 1.27.4 on Windows, Git 2.52.0.windows.1 and Codex CLI 0.177.4. The opt-in probe is `TestProductiveHarnessTask` with `AGENT_HARNESS_PRODUCTIVE_MCP_PREFLIGHT=anonymous`, `AGENT_HARNESS_PRODUCTIVE_MCP_RECOVERY=workspace-writers` and `AGENT_HARNESS_MXC_FRESH_WRITER_PROBE=open-ended`. Use the locally built Harness, installed Codex executable and Git in the existing disposable probe configuration. The probe rejects signed-in use. Select `open-ended-integration` in the same probe to exercise the protected combined route.
+Verified with Go 1.27.4 on Windows, Git 2.52.0.windows.1 and Codex CLI 0.177.4. The opt-in probe is `TestProductiveHarnessTask` with `AGENT_HARNESS_PRODUCTIVE_MCP_PREFLIGHT=anonymous`, `AGENT_HARNESS_PRODUCTIVE_MCP_RECOVERY=workspace-writers` and `AGENT_HARNESS_MXC_FRESH_WRITER_PROBE=open-ended`. Use the locally built Harness, installed Codex executable and Git in the existing disposable probe configuration. The probe rejects signed-in use. Select `open-ended-integration` in the same probe to exercise protected integration through completion. Select `open-ended-repair` to exercise failed review, remediation and rollback.
 
 Independent source review identified the generic preservation bypass. Reservation, confirmation and promotion fallback now fence specialized writers. Milestone statuses are unchanged.
 

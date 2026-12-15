@@ -15,7 +15,7 @@ $env:AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS = (Resolve-Path ./bin/agent-harness.e
 $env:AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX = (Get-Command codex.exe -CommandType Application -ErrorAction Stop).Source
 $env:AGENT_HARNESS_PRODUCTIVE_MCP_ARTIFACT_GIT = (Get-Command git.exe -CommandType Application -ErrorAction Stop).Source
 $env:AGENT_HARNESS_PRODUCTIVE_MCP_TEST = '1'
-$env:AGENT_HARNESS_PRODUCTIVE_MCP_WRITER = 'fresh-writer'
+$env:AGENT_HARNESS_PRODUCTIVE_MCP_WRITER = 'fresh-handoff'
 $env:AGENT_HARNESS_PRODUCTIVE_MCP_APPROVAL_TRIAL = 'direct'
 go test ./internal/activation -run '^TestProductiveHarnessTask$' -count=1 -v
 ```
@@ -24,6 +24,6 @@ go test ./internal/activation -run '^TestProductiveHarnessTask$' -count=1 -v
 2. Locate `Agent Harness calculator handoff <last eight characters of the turn ID>`. Review the exact `task_complete_native_handoff` request in that window. If you authorize it, select one-time **Allow** before the reported deadline. Leave chat input empty and report the decision. If the title, request or timing differs, stop and report what appeared. The run has a six-minute inner budget from probe startup. The marker reports the remaining deadline.
 3. A passing test must observe the original turn complete, bind its native handoff, verify the model-produced calculator bytes against the pinned digest, preserve the exact Git candidate, and read back settlement on the original turn. Record the actual turn, digest, revision and result before disposable cleanup.
 
-This direct mode stops after capture and settlement. The `fresh-handoff` mode can prepare a pinned snapshot and start a distinct reviewer, but it is a separate probe and currently has no direct attended approval path for its writer. Neither mode completes a signed-in independent review, records protected acceptance or launches a successor as part of this one command. Treat review, attestation and successor evidence as a later explicitly bounded trial. The direct probe uses fixture activation, so it does not prove connected writing, scheduler delivery or sustained continuation.
+This direct mode continues after writer capture and settlement. It prepares a read-only snapshot at the exact captured revision and starts a distinct fresh reviewer. The pass boundary is the original writer handoff and the fresh reviewer start receipt. Signed-in reviewer approval, protected acceptance and successor execution remain separate acceptance gates. The direct probe uses fixture activation, so it does not prove connected writing, scheduler delivery or sustained continuation.
 
 On timeout or client exit, record the last observation and let the probe clean up its disposable workspace. Close an expired tab without restarting it. An unresolved approval is not a denial. Check the original lab disposition before a fresh authorized attempt. Do not resubmit in the old tab or schedule a retry. [Writer capture boundary](../../internal/activation/fresh_writer_windows_test.go#L318) · [Terminal restart guard](../../internal/activation/reviewer_readiness_windows_test.go#L150)

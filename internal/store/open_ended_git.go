@@ -198,6 +198,9 @@ func (s *Store) AcceptCoordinatorOpenEndedCapture(grant CoordinatorGrant, target
 	if err != nil {
 		return "", err
 	}
+	if err := requireOpenEndedNonRepairCapture(tx, capture); err != nil {
+		return "", err
+	}
 	if err := requireUnusedOpenEndedPromotion(tx, grant, capture); err != nil {
 		return "", err
 	}
@@ -233,6 +236,17 @@ func (m OpenEndedGitMeasurement) totalBytes() int64 {
 		size += file.Size
 	}
 	return size
+}
+
+func requireOpenEndedNonRepairCapture(tx *sql.Tx, capture WorkspaceArtifactCapture) error {
+	repair, err := readCaptureRepairContext(tx, capture.TaskID)
+	if err != nil {
+		return err
+	}
+	if repair != nil {
+		return errors.New("open-ended repair requires protected closeout of the rejected handoffs")
+	}
+	return nil
 }
 
 func requireUnusedOpenEndedPromotion(tx *sql.Tx, grant CoordinatorGrant, capture WorkspaceArtifactCapture) error {
@@ -275,6 +289,9 @@ func requireOpenEndedCombinedCheck(tx *sql.Tx, grant CoordinatorGrant, c Integra
 }
 
 func authorizeOpenEndedIntegrationPromotion(tx *sql.Tx, grant CoordinatorGrant, c IntegrationCandidate, input WorkspaceArtifactCapture, proof openEndedPromotionProof) error {
+	if err := requireOpenEndedNonRepairCapture(tx, input); err != nil {
+		return err
+	}
 	if err := requireUnusedOpenEndedPromotion(tx, grant, input); err != nil {
 		return err
 	}

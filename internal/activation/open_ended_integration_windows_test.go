@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"agent-harness/internal/core"
 	"agent-harness/internal/store"
 )
 
@@ -54,7 +55,7 @@ func openEndedFixtureRecipe(t *testing.T, codex string, manifest Manifest) []str
 }
 
 func checkOpenEndedFixtureIntegration(t *testing.T, ctx context.Context, binding CoordinatorBinding, db *store.Store,
-	grant store.CoordinatorGrant, control *productiveTaskObserver, capture store.WorkspaceArtifactCapture,
+	grant store.CoordinatorGrant, control *productiveTaskObserver, capture store.WorkspaceArtifactCapture, predecessorReview captureReviewRun, validatorTask string,
 ) {
 	t.Helper()
 	harness, root := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"), binding.Manifest.ProjectRoot
@@ -167,5 +168,165 @@ func checkOpenEndedFixtureIntegration(t *testing.T, ctx context.Context, binding
 	if err != nil || linked != firstAcceptance {
 		t.Fatalf("read back durable combined acceptance: %+v, %v", linked, err)
 	}
+	checkOpenEndedFixtureSuccessor(t, ctx, binding, db, grant, control, capture, predecessorReview, c, validatorTask)
+	var retainedGraph store.TaskNeighborhood
+	if err := callProductiveCoordinator(ctx, control, "coordinator_task_neighborhood", map[string]any{
+		"task_id": validatorTask, "direction": "inputs", "depth": 1,
+	}, &retainedGraph); err != nil || retainedGraph.Truncated {
+		t.Fatalf("read completed task neighborhood after cleanup: %+v, %v", retainedGraph, err)
+	}
+	producer := "task:" + capture.TaskID
+	var linkedPredecessor, linkedEvidence bool
+	for _, edge := range retainedGraph.Edges {
+		linkedPredecessor = linkedPredecessor || (edge.Relation == "DEPENDS_ON" && edge.From == "task:"+validatorTask && edge.To == producer)
+		linkedEvidence = linkedEvidence || (edge.Relation == "ACCEPTED_WITH" && edge.From == producer &&
+			edge.To == "evidence:"+firstAcceptance.LeftEvidence && edge.Revision == c.Revision)
+	}
+	if !linkedPredecessor || !linkedEvidence {
+		t.Fatalf("completed mission lost exact accepted predecessor evidence: %+v", retainedGraph)
+	}
+
+	if replay, err := accept(); err != nil || replay != firstAcceptance {
+		t.Fatalf("integration replay after cleanup and completion changed evidence: %+v, %v", replay, err)
+	}
+
 	t.Log("Anonymous writer and reviewer fixture reached protected combined promotion, integration acceptance and exact replay after target drift required fresh verification.")
+}
+
+func checkOpenEndedFixtureSuccessor(t *testing.T, ctx context.Context, binding CoordinatorBinding, db *store.Store,
+	grant store.CoordinatorGrant, control *productiveTaskObserver, capture store.WorkspaceArtifactCapture,
+	predecessorReview captureReviewRun, integrated store.IntegrationCandidate, validatorTask string,
+) {
+	t.Helper()
+	retireReviewer := func(review captureReviewRun) {
+		t.Helper()
+		var retired WorkerStatus
+		if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", map[string]string{
+			"reservation_id": review.ReservationID,
+		}, &retired); err != nil || retired.Execution != "OBSERVED_ARCHIVED" {
+			t.Fatalf("retire exact reviewer: %+v, %v", retired, err)
+		}
+		var removed store.Workspace
+		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup", map[string]any{
+			"workspace_id": review.Workspace.ID, "expected_version": review.Workspace.Version,
+		}, &removed); err != nil || removed.State != "REMOVED" {
+			t.Fatalf("remove exact archived review snapshot: %+v, %v", removed, err)
+		}
+		if _, err := os.Lstat(review.Workspace.Directory); !os.IsNotExist(err) {
+			t.Fatalf("retired review snapshot directory must be absent: %v", err)
+		}
+	}
+	retireReviewer(predecessorReview)
+	var inventory NativeAssignmentInventory
+	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]string{}, &inventory); err != nil {
+		t.Fatal(err)
+	}
+	var writer NativeAssignmentStatus
+	for _, assignment := range inventory.Assignments {
+		if assignment.WorkspaceID == capture.WorkspaceID && assignment.AssignmentID == capture.AssignmentID {
+			writer = assignment
+			break
+		}
+	}
+	if !writer.ArchiveRequired || writer.SettledTurnID == "" {
+		t.Fatalf("source archive inventory lost the exact settled writer: %+v", inventory)
+	}
+	sourceWorkspace, err := db.Workspace(grant.ProjectID, capture.WorkspaceID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retired struct {
+		WorkerStatus
+		Cleanup struct{ State string } `json:"workspace_cleanup"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_completed_managed_writer", map[string]any{
+		"reservation_id": writer.ReservationID, "cleanup_workspace": true,
+	}, &retired); err != nil || retired.Execution != "OBSERVED_ARCHIVED" || retired.Cleanup.State != "REMOVED" {
+		t.Fatalf("retire and clean the exact open-ended writer: %+v, %v", retired, err)
+	}
+	if _, err := os.Lstat(sourceWorkspace.Directory); !os.IsNotExist(err) {
+		t.Fatalf("retired writer directory must be absent: %v", err)
+	}
+	var next struct {
+		Work store.FreshWork `json:"fresh_work"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &next); err != nil ||
+		len(next.Work.Tasks) != 1 || next.Work.Tasks[0].TaskID != validatorTask || next.Work.Tasks[0].SourceWorkspaceID != capture.WorkspaceID ||
+		next.Work.Tasks[0].BaseRevision != integrated.Revision {
+		t.Fatalf("expected the software v2 validator to select the retained combined revision: %+v, %v", next.Work, err)
+	}
+	var snapshot store.Workspace
+	if err := callProductiveCoordinator(ctx, control, "coordinator_prepare_capture_snapshot", map[string]string{
+		"request_id": "open-ended-validator-snapshot", "source_workspace_id": capture.WorkspaceID, "review_task_id": validatorTask,
+	}, &snapshot); err != nil || snapshot.State != "READY" || snapshot.BaseRevision != integrated.Revision {
+		t.Fatalf("prepare validator snapshot after writer cleanup: %+v, %v", snapshot, err)
+	}
+	source, err := os.ReadFile(filepath.Join(snapshot.Directory, "calculator.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkOpenEndedCalculator(t, ctx, source)
+	checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, "calculator_test.go"), openEndedCalculatorTest)
+	var launch struct {
+		Reservation store.NativeWorkerReservation
+		Delivery    map[string]string
+		Turn        string `json:"started_turn_id"`
+		Generation  int
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", map[string]any{
+		"request_id": "open-ended-validator-launch", "workspace_id": snapshot.ID, "task_id": validatorTask,
+		"expected_version": next.Work.Tasks[0].ExpectedVersion,
+	}, &launch); err != nil || launch.Turn == "" || launch.Reservation.NativeSessionID == predecessorReview.Assignment.SessionID ||
+		launch.Reservation.NativeSessionID == writer.NativeSessionID {
+		t.Fatalf("fresh independent validator failed to start: %+v, %v", launch, err)
+	}
+	assignment := core.Assignment{ID: launch.Delivery["assignment_id"], TaskID: validatorTask, SessionID: launch.Reservation.NativeSessionID, Generation: launch.Generation}
+	review := captureReviewRun{Workspace: snapshot, Assignment: assignment, ReservationID: launch.Reservation.ID, TurnID: launch.Turn, OutboxID: launch.Delivery["outbox_id"]}
+	report, err := db.CompleteNativeHandoff(store.NativeHandoff{
+		ProjectID: grant.ProjectID, Assignment: assignment, QueueID: review.TurnID, OutboxID: review.OutboxID,
+		Payload: "Disposable validator fixture", Kind: store.IndependentReviewGate, Outcome: "PASS",
+		ReviewText: "The retained combined source passed the independent integer sum test after workspace cleanup.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proof, err := db.CoordinatorNativeReviewArtifact(grant, validatorTask, report["review_artifact_id"])
+	if err != nil || proof.SnapshotRevision != integrated.Revision || proof.SnapshotCapture == nil ||
+		proof.SnapshotCapture.SHA256 != capture.SHA256 {
+		t.Fatalf("validator report lost evidence relationships: %+v, %v", proof, err)
+	}
+	stopCaptureFixtureTurn(t, ctx, grant, control, snapshot, review.ReservationID, assignment.SessionID, review.TurnID, "coordinator_interrupt_reviewer")
+	var receipt map[string]string
+	if err := callProductiveCoordinator(ctx, control, "coordinator_settle_capture_review", map[string]string{
+		"reservation_id": review.ReservationID, "evidence_id": proof.EvidenceID,
+	}, &receipt); err != nil || receipt["settled_turn_id"] != review.TurnID {
+		t.Fatalf("settle exact validator turn: %+v, %v", receipt, err)
+	}
+	attester := core.NewID()
+	if err := db.EnrollSessionForProjectRole(attester, grant.ProjectID, core.RoleReviewer); err != nil {
+		t.Fatal(err)
+	}
+	harness := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS")
+	if output, err := exec.CommandContext(ctx, harness, "task", "approve-review", "--project-root", binding.Manifest.ProjectRoot,
+		"--git", grant.ArtifactGitExecutable, "--task", validatorTask, "--expected-version", fmt.Sprint(proof.Version),
+		"--reviewer", attester, "--revision", integrated.Revision, "--evidence", proof.EvidenceID, "--review-sha256", proof.SHA256,
+		"--submitted-artifact", "--explanation", "Fixture attestation after independent verification of retained source",
+		"--passed-git-check", "integer-sum", "--confirm").CombinedOutput(); err != nil {
+		t.Fatalf("approve exact combined validator report: %v\n%s", err, output)
+	}
+	retireReviewer(review)
+	var view struct {
+		Version  int                   `json:"mission_version"`
+		Progress store.MissionProgress `json:"mission_progress"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &view); err != nil {
+		t.Fatal(err)
+	}
+	var completed map[string]any
+	if err := callProductiveCoordinator(ctx, control, "coordinator_mission_complete", map[string]int{
+		"expected_version": view.Version,
+	}, &completed); err != nil || completed["completion_state"] != core.MissionCompleted {
+		t.Fatalf("complete the disposable mission after exact retirement and cleanup: %+v, %v (prior progress %+v)", completed, err, view.Progress)
+	}
+	t.Log("A fresh software v2 validator read the exact combined revision after source cleanup, then settled, retired, and completed the disposable mission.")
 }

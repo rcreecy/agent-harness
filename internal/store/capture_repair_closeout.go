@@ -31,6 +31,7 @@ type CaptureRepairCloseout struct {
 // capture and a distinct disposition of the rejected handoffs.
 func (s *Store) CloseCaptureRepairWithLockHeld(grant CoordinatorGrant, input CaptureRepairCloseoutInput,
 	observe func(Workspace, WorkspaceArtifactCapture) (CommittedArtifactObservation, error), verifyOld func(FreshRecoveryTarget) error,
+	protectOpenEnded func(WorkspaceArtifactCapture, WorkspaceArtifactCapture, func(func() error) (CaptureRepairCloseout, error)) (CaptureRepairCloseout, error),
 ) (CaptureRepairCloseout, error) {
 	var result CaptureRepairCloseout
 	if validateTaskBlockerTarget(grant.ProjectID, input.TaskID, input.ExpectedVersion) != nil ||
@@ -101,9 +102,18 @@ func (s *Store) CloseCaptureRepairWithLockHeld(grant CoordinatorGrant, input Cap
 	}
 	workspace, corrected, err := captureSnapshotSource(tx, grant, input.WorkspaceID)
 	if err != nil || corrected.TaskID != input.TaskID || corrected.Revision != input.Revision ||
-		corrected.Revision == source.Revision || corrected.SHA256 != prior.ExpectedSHA256 || corrected.Path != source.Path ||
+		corrected.Revision == source.Revision || corrected.Path != source.Path || corrected.ScopeJSON != source.ScopeJSON ||
 		workspace.BaseRevision != grant.WorkspacePrepareBase {
 		return result, errors.New("repair closeout requires the exact changed capture at the granted base")
+	}
+	if prior.OpenEnded {
+		old, oldErr := source.OpenEndedMeasurement()
+		next, nextErr := corrected.OpenEndedMeasurement()
+		if !grant.AllowOpenEndedGit || oldErr != nil || nextErr != nil || openEndedDigest(old.Files) == openEndedDigest(next.Files) {
+			return result, errors.New("open-ended repair requires changed measured contents under its original scope")
+		}
+	} else if corrected.ScopeJSON != "" || corrected.SHA256 != prior.ExpectedSHA256 {
+		return result, errors.New("repair closeout requires the original known-answer digest")
 	}
 	var state string
 	var version, generation int
@@ -115,7 +125,7 @@ func (s *Store) CloseCaptureRepairWithLockHeld(grant CoordinatorGrant, input Cap
 		return result, core.ErrStaleVersion
 	}
 	proof := CommittedArtifactVerificationTarget{ProjectID: grant.ProjectID, MissionID: grant.MissionID, TaskID: input.TaskID,
-		Assignment: core.Assignment{ID: corrected.AssignmentID, Generation: corrected.Generation}}
+		Assignment: core.Assignment{ID: corrected.AssignmentID, Generation: corrected.Generation}, OpenEndedScope: corrected.ScopeJSON}
 	if err := requireCapturedArtifactReview(tx, proof); err != nil {
 		return result, err
 	}
@@ -146,64 +156,89 @@ func (s *Store) CloseCaptureRepairWithLockHeld(grant CoordinatorGrant, input Cap
 			return result, errors.New("corrected reviewer settlement changed before repair closeout")
 		}
 	}
-	observation, err := observe(workspace, corrected)
-	if err != nil {
-		return result, err
-	}
-	if observation.Revision != corrected.Revision || observation.Path != corrected.Path || observation.SHA256 != corrected.SHA256 {
-		return result, errors.New("Git observation does not match the exact corrected capture")
-	}
-	switch state {
-	case core.Verifying:
-		target, err := settledCaptureWriter(tx, grant, corrected)
+	finish := func(confirm func() error) (CaptureRepairCloseout, error) {
+		observation, err := observe(workspace, corrected)
 		if err != nil {
 			return result, err
 		}
-		result.EvidenceID, err = recordVerifiedCommittedArtifactAcceptance(tx, target, observation, &grant)
+		if observation.Revision != corrected.Revision || observation.Path != corrected.Path || observation.SHA256 != corrected.SHA256 {
+			return result, errors.New("Git observation does not match the exact corrected capture")
+		}
+		switch state {
+		case core.Verifying:
+			target, err := settledCaptureWriter(tx, grant, corrected)
+			if err != nil {
+				return result, err
+			}
+			if prior.OpenEnded {
+				measured, measurementErr := corrected.OpenEndedMeasurement()
+				if measurementErr != nil || observation.Size != measured.totalBytes() {
+					return result, errors.New("repair observation differs from the measured files")
+				}
+				if err := requireUnusedOpenEndedPromotion(tx, grant, corrected); err != nil {
+					return result, err
+				}
+				result.EvidenceID, err = recordArtifactVerification(tx, target, observation, &grant)
+			} else {
+				result.EvidenceID, err = recordVerifiedCommittedArtifactAcceptance(tx, target, observation, &grant)
+			}
+			if err != nil {
+				return result, err
+			}
+		case core.Accepted:
+			acceptance, err := readTaskAcceptance(tx, input.TaskID, generation, CommittedArtifactGate)
+			if err != nil || acceptance.Status != "RECORDED" || acceptance.Revision != observation.Revision {
+				return result, errors.New("existing repair acceptance does not match the corrected capture")
+			}
+			result.EvidenceID = acceptance.EvidenceID
+		default:
+			return result, errors.New("repair closeout requires a verifiable or accepted repair handoff")
+		}
+		result.CaptureRepairCloseoutInput = input
+		result.FindingID, result.SourceTaskID, result.ReviewTaskID = repair.FindingID, source.TaskID, review.Assignment.TaskID
+		now := time.Now().UTC().Format(time.RFC3339Nano)
+		result.ReboundEdges, err = rebindCaptureRepairDependents(tx, result, correctedReview.Assignment.TaskID, now)
 		if err != nil {
 			return result, err
 		}
-	case core.Accepted:
-		acceptance, err := readTaskAcceptance(tx, input.TaskID, generation, CommittedArtifactGate)
-		if err != nil || acceptance.Status != "RECORDED" || acceptance.Revision != observation.Revision {
-			return result, errors.New("existing repair acceptance does not match the corrected capture")
-		}
-		result.EvidenceID = acceptance.EvidenceID
-	default:
-		return result, errors.New("repair closeout requires a verifiable or accepted repair handoff")
-	}
-	result.CaptureRepairCloseoutInput = input
-	result.FindingID, result.SourceTaskID, result.ReviewTaskID = repair.FindingID, source.TaskID, review.Assignment.TaskID
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	result.ReboundEdges, err = rebindCaptureRepairDependents(tx, result, correctedReview.Assignment.TaskID, now)
-	if err != nil {
-		return result, err
-	}
-	ref := "revision=" + corrected.Revision + ";applies_to=" + source.Revision + ";ref=" + result.EvidenceID + ";assurance=OBSERVED"
-	update, err := tx.Exec(`UPDATE findings SET status='DISPOSED',disposition='VERIFIED',evidence=?,version=version+1,updated_at=?
-		WHERE id=? AND project_id=? AND task_id=? AND source_revision=? AND status='OPEN' AND version=?`,
-		ref, now, repair.FindingID, grant.ProjectID, source.TaskID, source.Revision, input.FindingVersion)
-	if err != nil {
-		return result, err
-	}
-	if count, err := update.RowsAffected(); err != nil || count != 1 {
-		return result, errors.New("repair finding version or provenance changed")
-	}
-	for _, old := range []core.Assignment{original.Assignment, review.Assignment} {
-		if err := supersedeCaptureHandoff(tx, old, result, now); err != nil {
+		ref := "revision=" + corrected.Revision + ";applies_to=" + source.Revision + ";ref=" + result.EvidenceID + ";assurance=OBSERVED"
+		update, err := tx.Exec(`UPDATE findings SET status='DISPOSED',disposition='VERIFIED',evidence=?,version=version+1,updated_at=?
+			WHERE id=? AND project_id=? AND task_id=? AND source_revision=? AND status='OPEN' AND version=?`,
+			ref, now, repair.FindingID, grant.ProjectID, source.TaskID, source.Revision, input.FindingVersion)
+		if err != nil {
 			return result, err
 		}
+		if count, err := update.RowsAffected(); err != nil || count != 1 {
+			return result, errors.New("repair finding version or provenance changed")
+		}
+		for _, old := range []core.Assignment{original.Assignment, review.Assignment} {
+			if err := supersedeCaptureHandoff(tx, old, result, now); err != nil {
+				return result, err
+			}
+		}
+		if _, err := tx.Exec(`INSERT INTO capture_repair_closeouts(task_id,source_task_id,review_task_id,request,response) VALUES(?,?,?,?,?)`,
+			input.TaskID, result.SourceTaskID, result.ReviewTaskID, Marshal(input), Marshal(result)); err != nil {
+			return result, err
+		}
+		if err := insertMissionEvent(tx, grant.MissionID, "CAPTURE_REPAIR_CLOSED", map[string]any{
+			"project_id": grant.ProjectID, "grant_version": grant.Version, "authority_source": "operator_cli", "result": result,
+		}); err != nil {
+			return result, err
+		}
+		if confirm != nil {
+			if err := confirm(); err != nil {
+				return result, err
+			}
+		}
+		return result, tx.Commit()
 	}
-	if _, err := tx.Exec(`INSERT INTO capture_repair_closeouts(task_id,source_task_id,review_task_id,request,response) VALUES(?,?,?,?,?)`,
-		input.TaskID, result.SourceTaskID, result.ReviewTaskID, Marshal(input), Marshal(result)); err != nil {
-		return result, err
+	if prior.OpenEnded {
+		if protectOpenEnded == nil {
+			return result, errors.New("open-ended repair closeout requires held preserved refs")
+		}
+		return protectOpenEnded(source, corrected, finish)
 	}
-	if err := insertMissionEvent(tx, grant.MissionID, "CAPTURE_REPAIR_CLOSED", map[string]any{
-		"project_id": grant.ProjectID, "grant_version": grant.Version, "authority_source": "operator_cli", "result": result,
-	}); err != nil {
-		return result, err
-	}
-	return result, tx.Commit()
+	return finish(nil)
 }
 
 func rebindCaptureRepairDependents(tx *sql.Tx, closeout CaptureRepairCloseout, revisedReview, now string) (int, error) {
@@ -284,8 +319,7 @@ func acceptedCaptureRepairReviewer(tx *sql.Tx, grant CoordinatorGrant, capture W
 func settledCaptureWriter(tx *sql.Tx, grant CoordinatorGrant, capture WorkspaceArtifactCapture) (CommittedArtifactVerificationTarget, error) {
 	var empty CommittedArtifactVerificationTarget
 	target, err := readCommittedArtifactTarget(tx, grant.ProjectID, grant.MissionID, capture.TaskID)
-	if err != nil || target.Assignment.ID != capture.AssignmentID || target.Assignment.Generation != capture.Generation ||
-		target.Version != capture.TaskVersion || target.Path != capture.Path || target.ExpectedSHA256 != capture.SHA256 {
+	if err != nil || !capture.MatchesTarget(target) {
 		return empty, errors.New("closeout requires the exact preserved writer handoff")
 	}
 	var reservation, settled string
