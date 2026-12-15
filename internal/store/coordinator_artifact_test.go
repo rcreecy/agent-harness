@@ -1,7 +1,10 @@
 package store
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +12,79 @@ import (
 
 	"agent-harness/internal/core"
 )
+
+func TestCoordinatorCommittedArtifactReadFencesEvidenceAndGrantChanges(t *testing.T) {
+	s := openCommittedArtifactFixture(t)
+	const project, coordinator = "lab", "coordinator"
+	if err := s.EnrollSessionForProject(coordinator, project); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("code")
+	digest := fmt.Sprintf("%x", sha256.Sum256(body))
+	accept := func(worker string) (CommittedArtifactVerificationTarget, string) {
+		t.Helper()
+		target, observed := coordinatorArtifactHandoff(t, s, project, worker)
+		if _, err := s.db.Exec(`UPDATE committed_artifact_policies SET expected_sha256=? WHERE task_id=?`, digest, target.TaskID); err != nil {
+			t.Fatal(err)
+		}
+		target.ExpectedSHA256, observed.SHA256 = digest, digest
+		evidence, err := s.AcceptCommittedArtifact(target, observed, func() error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return target, evidence
+	}
+	target, evidence := accept("writer-a")
+	other, otherEvidence := accept("writer-b")
+	planning, err := s.IssueCoordinatorGrant(project, target.MissionID, coordinator, 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant := planning
+	grant.AllowWorkspaceCapture = true
+	grant.WorkspaceWriters = true
+	grant.WritableCodexProfile = filepath.Join(t.TempDir(), "profile")
+	grant.ArtifactGitExecutable = artifactExecutableFixture(t)
+	grant.CodexExecutable = grant.ArtifactGitExecutable
+	grant = issueNativeWorkerFixture(t, s, grant)
+	read := func(revision, path string, size int64) ([]byte, error) {
+		t.Helper()
+		if revision != strings.Repeat("b", 40) || path != target.Path || size != int64(len(body)) {
+			t.Fatalf("unexpected Git read: %s %s size %d", revision, path, size)
+		}
+		return body, nil
+	}
+	denyGit := func(string, string, int64) ([]byte, error) {
+		t.Fatal("invalid binding reached the Git read")
+		return nil, nil
+	}
+	if _, err := s.CoordinatorReadCommittedArtifact(planning, target.TaskID, evidence, denyGit); err == nil {
+		t.Fatal("planning grant could read Git bytes")
+	}
+	if _, err := s.CoordinatorReadCommittedArtifact(grant, other.TaskID, otherEvidence, denyGit); err == nil {
+		t.Fatal("current grant could read another mission's Git bytes")
+	}
+	if _, err := s.CoordinatorReadCommittedArtifact(grant, target.TaskID, otherEvidence, denyGit); err == nil {
+		t.Fatal("current grant could substitute another task's evidence")
+	}
+	if artifact, err := s.CoordinatorReadCommittedArtifact(grant, target.TaskID, evidence, read); err != nil ||
+		artifact.Base64 != base64.StdEncoding.EncodeToString(body) || artifact.SHA256 != digest {
+		t.Fatalf("missing accepted readback: %+v, %v", artifact, err)
+	}
+	if artifact, err := s.CoordinatorReadCommittedArtifact(grant, target.TaskID, evidence, func(string, string, int64) ([]byte, error) {
+		return []byte("fake"), nil
+	}); err == nil || artifact.Base64 != "" {
+		t.Fatalf("read accepted Git bytes with the wrong digest: %+v, %v", artifact, err)
+	}
+	if artifact, err := s.CoordinatorReadCommittedArtifact(grant, target.TaskID, evidence, func(revision, path string, size int64) ([]byte, error) {
+		if _, err := s.RevokeCoordinatorGrant(project, grant.Version); err != nil {
+			t.Fatal(err)
+		}
+		return read(revision, path, size)
+	}); err == nil || artifact.Base64 != "" {
+		t.Fatalf("read returned bytes after the grant was revoked: %+v, %v", artifact, err)
+	}
+}
 
 func TestCoordinatorArtifactGrantVerifiesOnlyCurrentScopedHandoff(t *testing.T) {
 	s := openCommittedArtifactFixture(t)

@@ -100,6 +100,8 @@ Mission closeout now counts accepted and superseded fresh writers until recorded
 
 New recurring wakes now direct the coordinator through archive, separately previewed cleanup and versioned mission completion when no fresh execution step is eligible. The installed repair fixture verified the matching retirement delegation. Actual scheduler delivery remains open. [Recurring wake evidence](CONTROL-PLANE-ACCEPTANCE.md#recurring-wake-input-for-fresh-work)
 
+The coordinator can now retrieve a bounded accepted Git file by its task and recorded evidence after worktree cleanup and software mission completion. The installed mixed fixture returned both exact integration artifacts from their accepted revisions. [Accepted Git artifact evidence](CONTROL-PLANE-ACCEPTANCE.md#read-accepted-git-artifacts-after-mission-completion)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

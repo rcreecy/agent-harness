@@ -577,6 +577,43 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 		t.Fatalf("software mission lost its final task outcomes: %+v", final)
 	}
 	t.Logf("coordinator completed software mission %s at version %v with five accepted and two superseded tasks", grant.MissionID, completed["mission_version"])
+	const readArtifact = "coordinator_read_committed_artifact"
+	var capability struct {
+		ReadDelegated bool `json:"committed_artifact_read_delegated"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &capability); err != nil || !capability.ReadDelegated {
+		t.Fatalf("completed mission did not advertise accepted Git artifact readback: %+v, %v", capability, err)
+	}
+	for _, input := range []struct {
+		capture       store.WorkspaceArtifactCapture
+		evidence, rev string
+		contents      string
+	}{
+		{peer, result.Acceptance.LeftEvidence, candidate.Revision, contents},
+		{successorCapture, successorAccepted.LeftEvidence, combined.Revision, successorBytes},
+	} {
+		var artifact store.AcceptedCommittedArtifact
+		args := map[string]string{"task_id": input.capture.TaskID, "evidence_id": input.evidence}
+		err := callProductiveCoordinator(ctx, control, readArtifact, args, &artifact)
+		if err != nil || artifact.TaskID != input.capture.TaskID || artifact.EvidenceID != input.evidence ||
+			artifact.Path != input.capture.Path || artifact.Revision != input.rev || artifact.SHA256 != input.capture.SHA256 ||
+			artifact.Base64 != base64.StdEncoding.EncodeToString([]byte(input.contents)) {
+			t.Fatalf("coordinator lost accepted Git artifact after mission completion: %+v, %v", artifact, err)
+		}
+	}
+	var denied store.AcceptedCommittedArtifact
+	if err := callProductiveCoordinator(ctx, control, readArtifact, map[string]string{
+		"task_id": peer.TaskID, "evidence_id": successorAccepted.LeftEvidence,
+	}, &denied); err == nil {
+		t.Fatal("coordinator read another task's accepted Git blob")
+	}
+	if err := callProductiveCoordinator(ctx, control, readArtifact, map[string]string{
+		"task_id": successorCapture.TaskID, "evidence_id": successorAccepted.LeftEvidence, "revision": successorCapture.Revision,
+	}, &denied); err == nil {
+		t.Fatal("coordinator accepted a caller revision override")
+	}
+	t.Logf("completed mission returned both retained Git blobs at their exact integration acceptance revisions %s and %s",
+		candidate.Revision, combined.Revision)
 }
 
 func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
