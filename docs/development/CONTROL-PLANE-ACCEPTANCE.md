@@ -77,6 +77,10 @@ Verified with Go 1.27.4 on Windows, Git 2.52.0.windows.1 and Codex CLI 0.177.4. 
 
 Independent source review identified the generic preservation bypass. Reservation, confirmation and promotion fallback now fence specialized writers. Milestone statuses are unchanged.
 
+The attended `fresh-delivery` mode uses the known-answer calculator. The runner exposes exact report text and revision to the designated operator, and waits for protected review and promotion records before accepting the capture. It then starts the software v2 validator from the retained revision and waits for its separate protected review before completing the mission. The readiness marker, absolute launcher deadline, restart guard, and operator disposition predicate have deterministic tests. Native approval and the continuous signed-in path remain pending.
+
+The local [Windows Go workflow](../../.github/workflows/go.yml) runs tests, vet and build from `go.mod`, with read-only repository permission. It does not select opt-in native probes or depend on workstation authentication. Hosted execution remains unobserved.
+
 ## Task-first execution
 
 | Gate | Disposition | Evidence and remaining work |
