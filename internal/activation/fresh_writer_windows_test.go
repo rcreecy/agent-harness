@@ -260,7 +260,44 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			binding, grant, grant.WorkspacePrepareRoot, grant.WorkspacePrepareBase, "--allow-workspace-capture",
 			"--snapshot-reviewer-profile", grant.SnapshotReviewerProfile)
 		control = connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
-		confirmNativeFreshReceiptRecovery(t, ctx, previous, control, grant.Version, outcome.Reservation.ID, outcome.Delivery["outbox_id"], terminalTurn)
+		graphArgs := map[string]string{"task_id": assignment.TaskID}
+		const graphTool = "coordinator_task_neighborhood"
+		var graph store.TaskNeighborhood
+		if err := callProductiveCoordinator(ctx, previous, graphTool, graphArgs, &graph); err == nil {
+			t.Fatal("displaced coordinator could still read the graph")
+		}
+		readGraph := func() {
+			t.Helper()
+			if err := callProductiveCoordinator(ctx, control, graphTool, graphArgs, &graph); err != nil ||
+				graph.Anchor != "task:"+assignment.TaskID || graph.NativeActivity != "not_observed" || graph.Truncated {
+				t.Fatalf("replacement could not read the durable task neighborhood: %+v, %v", graph, err)
+			}
+			var owns, pinned bool
+			for _, edge := range graph.Edges {
+				owns = owns || (edge.Relation == "EXECUTES" && edge.From == "assignment:"+assignment.ID && edge.To == graph.Anchor)
+				pinned = pinned || (edge.Relation == "PINS" && edge.From == graph.Anchor && edge.To == fmt.Sprintf("profile:%s@%d", profile.Name, profile.Version))
+				if edge.Relation == "ACCEPTED_WITH" {
+					t.Fatal("graph advanced the writer's acceptance gate")
+				}
+			}
+			if !owns || !pinned {
+				t.Fatalf("replacement graph lost its assignment or profile pin: %+v", graph)
+			}
+		}
+		outbox := outcome.Delivery["outbox_id"]
+		readGraph()
+		if receipt, err := db.HistoricalDirectiveStatus(grant.ProjectID, assignment, outbox); err != nil ||
+			receipt["state"] != "UNKNOWN" || receipt["queued_message_id"] != "" {
+			t.Fatalf("graph read changed the uncertain directive: %+v, %v", receipt, err)
+		}
+		confirmNativeFreshReceiptRecovery(t, ctx, previous, control, grant.Version, outcome.Reservation.ID, outbox, terminalTurn)
+		readGraph()
+		if receipt, err := db.HistoricalDirectiveStatus(grant.ProjectID, assignment, outbox); err != nil ||
+			receipt["queued_message_id"] != terminalTurn || receipt["receipt_kind"] != "native_turn" {
+			t.Fatalf("graph read after recovery lost the exact native receipt: %+v, %v", receipt, err)
+		}
+		t.Logf("graph read kept task %s assignment %s pinned before and after normal recovery of outbox %s",
+			assignment.TaskID, assignment.ID, outbox)
 	}
 	if anonymous {
 		// The anonymous model cannot produce work. Supply exact bytes only after

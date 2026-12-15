@@ -122,6 +122,8 @@ A recurring wake now registers in the scheduler namespace used by the verified c
 
 The team and graph extension adds four sample profiles bound through the existing reference workflow stages and a coordinator-only current task neighborhood. The installed anonymous software fixture matched retained Git acceptance after cleanup and found three exact prerequisite edges on the successor. The writing and replacement probes passed independently. The latest signed-in trial remains expired at native handoff approval, and connected acceptance remains open. [Extension ledger](CONTROL-PLANE-ACCEPTANCE.md#team-and-graph-extension)
 
+The replacement graph probe now observes the original assignment while its start receipt is missing and after exact native receipt recovery. Graph readback neither changes the unknown directive nor advances the protected acceptance gate. The post-snapshot grant check uses the graph deadline. [G06 evidence](CONTROL-PLANE-ACCEPTANCE.md#installed-extension-probes)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

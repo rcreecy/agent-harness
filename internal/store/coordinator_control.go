@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -446,7 +447,11 @@ func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason stri
 // remains discoverable. Every mutation must recheck the grant in its own
 // transaction and require an eligible mission state.
 func (s *Store) ValidateCoordinatorGrant(grant CoordinatorGrant) error {
-	tx, err := s.db.Begin()
+	return s.validateCoordinatorGrant(context.Background(), grant)
+}
+
+func (s *Store) validateCoordinatorGrant(ctx context.Context, grant CoordinatorGrant) error {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}

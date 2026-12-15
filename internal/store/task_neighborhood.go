@@ -219,7 +219,7 @@ func (s *Store) CoordinatorTaskNeighborhood(grant CoordinatorGrant, in TaskNeigh
 	if err := tx.Rollback(); err != nil {
 		return TaskNeighborhood{}, err
 	}
-	if err := s.ValidateCoordinatorGrant(grant); err != nil {
+	if err := s.validateCoordinatorGrant(ctx, grant); err != nil {
 		return TaskNeighborhood{}, err
 	}
 	return b.view, nil
