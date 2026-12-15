@@ -133,7 +133,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 
 	missionObjective := fixtureObjective(mode)
 	if attendedDelivery {
-		missionObjective = fmt.Sprintf("Deliver the known-answer calculator. The implementation task writes %s with exact bytes %q and hands it off with the admitted SHA-256 prefixed by sha256:. Review tasks inspect the exact read-only snapshot and submit independent findings. Each task follows its own handoff instructions.", path, content)
+		missionObjective = fmt.Sprintf("Deliver the known-answer calculator. The implementation task writes %s with exact bytes %q and hands it off with the admitted SHA-256 prefixed by sha256:. Review tasks inspect calculator.go in their exact read-only snapshot. Use read-only file inspection or Get-Content and Get-FileHash. Report whether Add returns a + b and cite the observed file digest. Do not run a compiler, tests, Git, or commands that write files. If inspection is blocked, report the limitation without requesting command approval. Each task follows its own native handoff instructions.", path, content)
 	}
 	var workflow store.TeamDefinition
 	if mode == freshOpenEndedIntegration || attendedDelivery {
