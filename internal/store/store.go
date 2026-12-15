@@ -310,13 +310,18 @@ func (s *Store) ReconcileReport(projectID, artifactRoot string) (map[string]any,
 	if err != nil {
 		return nil, err
 	}
+	restorePending, restoredAssignments, err := readRestoreCustody(s.db)
+	if err != nil {
+		return nil, err
+	}
 	orphans, orphanBytes, orphanTruncated, err := s.findOrphanArtifactsBounded(artifactRoot, 100, 1<<20)
 	if err != nil {
 		return nil, err
 	}
 	action := "NO_ACTIONABLE_EXTERNAL_EFFECTS"
 	if unknownNative > 0 || deliveredUnknown > 0 || submitted > 0 || pendingNative > 0 ||
-		unresolvedProvisionCount > 0 || unresolvedGoalCount > 0 || unresolvedInterruptCount > 0 || unresolvedRetirementCount > 0 || len(orphans) > 0 {
+		unresolvedProvisionCount > 0 || unresolvedGoalCount > 0 || unresolvedInterruptCount > 0 || unresolvedRetirementCount > 0 ||
+		restoredAssignments > 0 || len(orphans) > 0 {
 		action = "MANUAL_RECONCILE_REQUIRED"
 	} else if definiteFailureCount > 0 {
 		action = "REVIEW_DEFINITE_NATIVE_DISPATCH_FAILURE"
@@ -326,6 +331,8 @@ func (s *Store) ReconcileReport(projectID, artifactRoot string) (map[string]any,
 		"read_only":                          true,
 		"dispatch_mode":                      mode,
 		"generation":                         generation,
+		"restore_pending":                    restorePending,
+		"restored_active_assignments":        restoredAssignments,
 		"task_count":                         projectTasks,
 		"task_states":                        counts,
 		"pending_outbox":                     pending,
@@ -683,6 +690,10 @@ func markRestoredPaused(db *sql.DB) error {
 	if _, err := tx.Exec(`UPDATE outbox SET state='UNKNOWN' WHERE state='PENDING'`); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`INSERT INTO runtime_state(key,value) VALUES('restore_pending','1')
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`); err != nil {
+		return err
+	}
 	var mode string
 	var pending bool
 	if err := tx.QueryRow(`SELECT (SELECT value FROM runtime_state WHERE key='dispatch_mode'),
@@ -693,7 +704,11 @@ func markRestoredPaused(db *sql.DB) error {
 	if err != nil {
 		return err
 	}
-	if mode != "PAUSED" || pending || pausedGeneration != generation+1 {
+	restorePending, _, err := readRestoreCustody(tx)
+	if err != nil {
+		return err
+	}
+	if mode != "PAUSED" || pending || pausedGeneration != generation+1 || !restorePending {
 		return errors.New("restored database did not retain the pause fence")
 	}
 	return tx.Commit()

@@ -463,6 +463,19 @@ func TestRestoreDoesNotPublishBeforePauseSucceeds(t *testing.T) {
 	if _, err := source.db.Exec(`DROP TRIGGER fixture_ignore_pause`); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := source.db.Exec(`CREATE TRIGGER fixture_ignore_restore_custody BEFORE INSERT ON runtime_state
+		WHEN NEW.key='restore_pending' BEGIN SELECT RAISE(IGNORE); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Restore(backup, destination); err == nil || !strings.Contains(err.Error(), "did not retain the pause fence") {
+		t.Fatalf("restore accepted an absent custody marker: %v", err)
+	}
+	if _, err := os.Stat(destination); !os.IsNotExist(err) {
+		t.Fatalf("restore exposed a destination without its custody marker: %v", err)
+	}
+	if _, err := source.db.Exec(`DROP TRIGGER fixture_ignore_restore_custody`); err != nil {
+		t.Fatal(err)
+	}
 	journal := destination + "-journal"
 	if err := os.WriteFile(journal, []byte("stale destination journal"), 0600); err != nil {
 		t.Fatal(err)

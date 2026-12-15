@@ -62,7 +62,7 @@ Transport supplies its observed caller/session binding separately from payload; 
 | `agent-harness outbox reconcile ... --confirm` | Explicit operator disposition for an unresolved effect. Records `RECONCILED_UNKNOWN` and preserves its prior state. The disposition supplies neither a delivery receipt nor native repair clearance. |
 | `agent-harness hook <event>` | Read documented hook input from stdin, bounded parse, validate and emit event; return native documented response shape; no arbitrary command execution |
 | `agent-harness mcp --project <id>` | stdio MCP server with local IPC client; scoped to explicit project, no TCP |
-| `agent-harness backup/restore ...` | Explicit local operator workflow, verify backup and dry-run restore; destructive restore requires authorization |
+| `agent-harness backup/restore ...` | Explicit local operator workflow. Restore MUST publish to a separate destination with paused dispatch and a durable restore marker. Resume MUST require reconciliation of unresolved effects and copied `CLAIMED` or `ACTIVE` assignments across the instance. It MUST advance generation and clear the marker in the same transaction before projecting activation. Copied handoffs retain their normal acceptance and workspace obligations. |
 | `agent-harness scheduler inspect` | Report discovered adapter capability, schedules created by this instance only; no live job mutation |
 
 `doctor` and `status` must not start threads or perform side effects beyond unavoidable local diagnostics. Host config generation is a preview; do not automatically install hooks/plugins or alter active config. Implement only commands needed by a milestone; later commands may be absent rather than stubbed as working.

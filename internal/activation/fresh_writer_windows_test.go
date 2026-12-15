@@ -1773,13 +1773,57 @@ func checkMixedNativeRestore(t *testing.T, ctx context.Context, db *store.Store,
 		!strings.Contains(err.Error(), "unresolved native directives") {
 		t.Fatalf("restore allowed dispatch before mixed receipts were reconciled: %v", err)
 	}
+	for _, id := range []string{legacyOutbox, fresh.OutboxID} {
+		if _, err := restored.ReconcileUnknownOutbox(grant.ProjectID, id, "dispose-"+id,
+			"fixture disposition of copied delivery, with no native call from restored database"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	report, err := restored.ReconcileReport(grant.ProjectID, "")
+	if err != nil || report["restore_pending"] != true || report["restored_active_assignments"] != 2 || report["action"] != "MANUAL_RECONCILE_REQUIRED" {
+		t.Fatalf("restore lost copied ownership after delivery disposition: %+v, %v", report, err)
+	}
+	if err := restored.ResumeDispatchWithManifest(grant.ProjectID, grant.SessionID, restoredGeneration, nil); err == nil ||
+		!strings.Contains(err.Error(), "active assignments retained by restore") {
+		t.Fatalf("restore allowed dispatch while copied assignments retained custody: %v", err)
+	}
+	for _, item := range []core.Assignment{legacyAssignment, fresh.Assignment} {
+		if result, err := restored.RecoverStaleAssignment(grant.ProjectID, item.TaskID, item.Generation,
+			"fixture quarantined copied assignment in the isolated restore; runtime left untouched"); err != nil || result["state"] != core.Blocked {
+			t.Fatalf("restore failed to quarantine the copied assignment: %+v, %v", result, err)
+		}
+	}
+	manifestErr := errors.New("fixture failed to project restored activation")
+	if err := restored.ResumeDispatchWithManifest(grant.ProjectID, grant.SessionID, restoredGeneration, func() (func() error, error) {
+		return nil, manifestErr
+	}); !errors.Is(err, manifestErr) {
+		t.Fatalf("restore resume did not propagate the manifest failure: %v", err)
+	}
+	report, err = restored.ReconcileReport(grant.ProjectID, "")
+	if err != nil || report["restore_pending"] != true || report["restored_active_assignments"] != 0 || report["generation"] != strconv.Itoa(restoredGeneration) ||
+		report["dispatch_mode"] != "PAUSED" {
+		t.Fatalf("failed resume changed the restored dispatch fence: %+v, %v", report, err)
+	}
+	if err := restored.ResumeDispatchWithManifest(grant.ProjectID, grant.SessionID, restoredGeneration, nil); err != nil {
+		t.Fatalf("fixture restore could not advance its local dispatch generation after quarantine: %v", err)
+	}
+	report, err = restored.ReconcileReport(grant.ProjectID, "")
+	if err != nil || report["restore_pending"] != false || report["generation"] != strconv.Itoa(restoredGeneration+1) || report["dispatch_mode"] != "ENABLED" {
+		t.Fatalf("restored dispatch did not advance and retire its fence: %+v, %v", report, err)
+	}
+	for _, item := range []core.Assignment{legacyAssignment, fresh.Assignment} {
+		if task, err := restored.StatusForProject(item.TaskID, grant.ProjectID); err != nil || task["state"] != core.Blocked {
+			t.Fatalf("local resume changed a quarantined task's disposition: %+v, %v", task, err)
+		}
+	}
 	sourceGeneration, err := db.DispatchGeneration()
 	sourceView, viewErr := db.ProjectSnapshot(grant.ProjectID)
-	if err != nil || viewErr != nil || sourceGeneration != generation || sourceView.DispatchMode != "ENABLED" {
+	if err != nil || viewErr != nil || sourceGeneration != generation || sourceView.DispatchMode != "ENABLED" ||
+		sourceView.AssignmentCapacity["live_assignments"] != 2 {
 		t.Fatalf("restore changed source dispatch: %d, %v, %v, %v", sourceGeneration, sourceView.DispatchMode, err, viewErr)
 	}
-	t.Logf("paused generation %d preserved legacy queue %s and fresh UNKNOWN outbox %s without using the restored runtime route",
-		restoredGeneration, legacyQueue, fresh.OutboxID)
+	t.Logf("restored generation %d retained legacy queue %s and fresh UNKNOWN outbox %s; the isolated store advanced to generation %d only after fixture quarantine, with no native calls from the clone",
+		restoredGeneration, legacyQueue, fresh.OutboxID, restoredGeneration+1)
 }
 
 func rewindFreshReceiptFixture(t *testing.T, database, reservation, outbox, turn string) {

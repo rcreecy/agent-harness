@@ -112,6 +112,8 @@ The next direct approval trial will advertise the verified live window and UTC d
 
 Director decision pending for Git tasks with unknown output bytes at admission. The proposed opt-in path would establish the digest at verified capture and require protected independent attestation of the exact revision before acceptance or promotion. Current Git admission still requires the predeclared digest.
 
+New database restores retain a custody marker until copied active assignments and native effects are resolved and the resumed generation is verified. The mixed native fixture confirmed local resume after quarantine and retained the source bindings. The restored copy issued no native action. [Mixed restore evidence](CONTROL-PLANE-ACCEPTANCE.md#paused-restore-of-mixed-native-work)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.
