@@ -49,38 +49,40 @@ func (b *boundedOutput) Write(p []byte) (int, error) {
 }
 
 type Manifest struct {
-	SchemaVersion          int      `json:"schema_version"`
-	ProjectID              string   `json:"project_id"`
-	ProjectRoot            string   `json:"project_root"`
-	Profile                string   `json:"profile"`
-	StateRoot              string   `json:"state_root"`
-	ArtifactRoot           string   `json:"artifact_root"`
-	CoordinatorSession     string   `json:"coordinator_session,omitempty"`
-	ApprovedSessions       []string `json:"approved_sessions"`
-	RollbackOwner          string   `json:"rollback_owner,omitempty"`
-	DispatchMode           string   `json:"dispatch_mode"`
-	Autostart              bool     `json:"autostart"`
-	NativeDelivery         string   `json:"native_delivery,omitempty"`
-	Scheduler              string   `json:"scheduler,omitempty"`
-	CanaryVerified         bool     `json:"canary_verified"`
-	CanaryScheduleID       string   `json:"canary_schedule_id,omitempty"`
-	CanaryProjectNamespace bool     `json:"canary_project_namespace,omitempty"`
-	CanaryNamespacePinned  bool     `json:"canary_namespace_pinned,omitempty"`
-	CanaryEvidence         string   `json:"canary_evidence,omitempty"`
-	TaskCanaryTaskID       string   `json:"task_canary_task_id,omitempty"`
-	TaskCanaryAssignID     string   `json:"task_canary_assignment_id,omitempty"`
-	TaskCanaryOutboxID     string   `json:"task_canary_outbox_id,omitempty"`
-	TaskCanaryQueueID      string   `json:"task_canary_queue_id,omitempty"`
-	TaskCanaryWakeID       string   `json:"task_canary_wake_id,omitempty"`
-	TaskCanaryVerified     bool     `json:"task_canary_verified"`
-	LoopScheduleID         string   `json:"loop_schedule_id,omitempty"`
-	LoopScheduleRevision   int      `json:"loop_schedule_revision,omitempty"`
-	LoopMissionID          string   `json:"loop_mission_id,omitempty"`
-	LoopEveryMinutes       int      `json:"loop_every_minutes,omitempty"`
-	LoopExpiresAt          string   `json:"loop_expires_at,omitempty"`
-	PolicyVersion          int      `json:"policy_version"`
-	Revision               int      `json:"revision"`
-	UpdatedAt              string   `json:"updated_at"`
+	SchemaVersion           int      `json:"schema_version"`
+	ProjectID               string   `json:"project_id"`
+	ProjectRoot             string   `json:"project_root"`
+	Profile                 string   `json:"profile"`
+	StateRoot               string   `json:"state_root"`
+	ArtifactRoot            string   `json:"artifact_root"`
+	CoordinatorSession      string   `json:"coordinator_session,omitempty"`
+	ApprovedSessions        []string `json:"approved_sessions"`
+	RollbackOwner           string   `json:"rollback_owner,omitempty"`
+	DispatchMode            string   `json:"dispatch_mode"`
+	Autostart               bool     `json:"autostart"`
+	NativeDelivery          string   `json:"native_delivery,omitempty"`
+	Scheduler               string   `json:"scheduler,omitempty"`
+	CanaryVerified          bool     `json:"canary_verified"`
+	CanaryScheduleID        string   `json:"canary_schedule_id,omitempty"`
+	CanaryProjectNamespace  bool     `json:"canary_project_namespace,omitempty"`
+	CanaryNamespacePinned   bool     `json:"canary_namespace_pinned,omitempty"`
+	CanaryEvidence          string   `json:"canary_evidence,omitempty"`
+	TaskCanaryTaskID        string   `json:"task_canary_task_id,omitempty"`
+	TaskCanaryAssignID      string   `json:"task_canary_assignment_id,omitempty"`
+	TaskCanaryOutboxID      string   `json:"task_canary_outbox_id,omitempty"`
+	TaskCanaryQueueID       string   `json:"task_canary_queue_id,omitempty"`
+	TaskCanaryWakeID        string   `json:"task_canary_wake_id,omitempty"`
+	TaskCanaryVerified      bool     `json:"task_canary_verified"`
+	LoopScheduleID          string   `json:"loop_schedule_id,omitempty"`
+	LoopScheduleRevision    int      `json:"loop_schedule_revision,omitempty"`
+	LoopProjectNamespace    bool     `json:"loop_project_namespace,omitempty"`
+	LoopRegistrationPending bool     `json:"loop_registration_pending,omitempty"`
+	LoopMissionID           string   `json:"loop_mission_id,omitempty"`
+	LoopEveryMinutes        int      `json:"loop_every_minutes,omitempty"`
+	LoopExpiresAt           string   `json:"loop_expires_at,omitempty"`
+	PolicyVersion           int      `json:"policy_version"`
+	Revision                int      `json:"revision"`
+	UpdatedAt               string   `json:"updated_at"`
 }
 
 type Enrollment struct {
@@ -335,7 +337,7 @@ func approveEnrollment(m Manifest, code string, inspectWake func(context.Context
 		}
 		var replacedCoordinator string
 		if e.Role == core.RoleCoordinator {
-			if current.CoordinatorSession != e.SessionID && current.LoopScheduleID != "" {
+			if current.CoordinatorSession != e.SessionID && current.hasOutstandingMissionWake() {
 				return errors.New("stop the recorded mission wake before replacing its coordinator")
 			}
 			if current.CoordinatorSession != e.SessionID {
@@ -579,8 +581,12 @@ func StartProjectCanary(m Manifest, confirm bool) (Manifest, scheduler.Result, e
 }
 
 func activationCanaryAdapter(m Manifest, session string) (scheduler.Adapter, error) {
-	if m.CanaryProjectNamespace {
-		return scheduler.NewProjectAdapter(session, m.ProjectID)
+	return activationSchedulerAdapter(session, m.ProjectID, m.CanaryProjectNamespace)
+}
+
+func activationSchedulerAdapter(session, project string, projectNamespace bool) (scheduler.Adapter, error) {
+	if projectNamespace {
+		return scheduler.NewProjectAdapter(session, project)
 	}
 	return scheduler.NewVerifiedAdapter(session), nil
 }
@@ -770,7 +776,10 @@ func StartMissionLoop(m Manifest, missionID string, everyMinutes, durationHours 
 		if mode != "ENABLED" {
 			return errors.New("mission wake registration requires enabled runtime dispatch")
 		}
-		adapter := scheduler.NewVerifiedAdapter(current.CoordinatorSession)
+		adapter, err := activationCanaryAdapter(current, current.CoordinatorSession)
+		if err != nil {
+			return err
+		}
 		updated, result, err = startMissionLoop(db, current, missionID, everyMinutes, durationHours, checkDefaultSchedulerRoute, adapter.EnsureWake, adapter.Cancel)
 		return err
 	})
@@ -791,8 +800,8 @@ func startMissionLoop(db *store.Store, m Manifest, missionID string, everyMinute
 	if strings.TrimSpace(missionID) == "" || everyMinutes < 1 || everyMinutes > 1440 || durationHours < 1 || durationHours > 168 {
 		return m, scheduler.Result{}, errors.New("mission, interval and bounded duration are invalid")
 	}
-	if m.LoopScheduleID != "" {
-		return m, scheduler.Result{}, errors.New("mission loop is already registered; stop it before replacing it")
+	if m.hasOutstandingMissionWake() {
+		return m, scheduler.Result{}, errors.New("mission wake is already recorded; stop it before replacing it")
 	}
 	coordinatorSession, err := (CoordinatorBinding{Manifest: m}).ApprovedSession()
 	if err != nil {
@@ -831,34 +840,52 @@ func startMissionLoop(db *store.Store, m Manifest, missionID string, everyMinute
 	}
 	nowUTC := time.Now().UTC()
 	spec := scheduler.TriggerSpec{Instance: filepath.Base(m.ProjectRoot), Project: m.ProjectID, Mission: missionID, TriggerID: "mission-loop-" + missionID, Generation: m.Revision + 1, Thread: coordinatorSession, Earliest: nowUTC.Add(10 * time.Second), Expires: nowUTC.Add(time.Duration(durationHours) * time.Hour), EveryMinutes: everyMinutes}
+	manifestPath := filepath.Join(m.StateRoot, "manifest.json")
+	if _, err := currentActivationManifest(manifestPath, m); err != nil {
+		return m, scheduler.Result{}, err
+	}
+	pending := m
+	pending.LoopRegistrationPending = true
+	pending.LoopProjectNamespace = m.CanaryProjectNamespace
+	pending.LoopMissionID = missionID
+	pending.LoopEveryMinutes = everyMinutes
+	pending.LoopExpiresAt = spec.Expires.Format(time.RFC3339Nano)
+	pending.Revision = spec.Generation
+	pending.UpdatedAt = now()
+	if err := writeManifest(manifestPath, pending); err != nil {
+		return m, scheduler.Result{}, err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	result, err := ensureWake(ctx, spec)
 	if err != nil {
-		return m, result, err
+		return pending, result, fmt.Errorf("recurring wake registration is unconfirmed through %s: %w", pending.LoopExpiresAt, err)
 	}
+	m = pending
+	m.LoopRegistrationPending = false
 	m.LoopScheduleID = result.ID
 	m.LoopScheduleRevision = result.Revision
-	m.LoopMissionID = missionID
-	m.LoopEveryMinutes = everyMinutes
-	m.LoopExpiresAt = spec.Expires.Format(time.RFC3339Nano)
 	m.Revision++
 	m.UpdatedAt = now()
-	manifestPath := filepath.Join(m.StateRoot, "manifest.json")
-	current, err := readManifest(manifestPath)
-	if err == nil && (current.ProjectID != m.ProjectID || current.Revision != m.Revision-1 || current.CoordinatorSession != coordinatorSession) {
-		err = errors.New("activation manifest changed during mission wake registration")
-	}
-	if err == nil {
+	if _, err = currentActivationManifest(manifestPath, pending); err == nil {
 		err = writeManifest(manifestPath, m)
 	}
 	if err != nil {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cleanupCancel()
 		if _, cleanupErr := cancelWake(cleanupCtx, result.ID, result.Revision); cleanupErr != nil {
-			return m, result, fmt.Errorf("manifest persistence failed and loop cancellation is unresolved: %w; cleanup: %v", err, cleanupErr)
+			return pending, result, fmt.Errorf("manifest persistence failed and loop cancellation is unresolved through %s: %w (cleanup: %v)", pending.LoopExpiresAt, err, cleanupErr)
 		}
-		return m, result, fmt.Errorf("manifest persistence failed; recurring loop was canceled: %w", err)
+		// Clear the intent only after exact cancellation and a matching manifest.
+		if _, matchErr := currentActivationManifest(manifestPath, pending); matchErr == nil {
+			cleared := clearMissionLoop(pending)
+			cleared.Revision++
+			cleared.UpdatedAt = now()
+			if writeErr := writeManifest(manifestPath, cleared); writeErr == nil {
+				return cleared, result, fmt.Errorf("manifest persistence failed; recurring loop was canceled: %w", err)
+			}
+		}
+		return pending, result, fmt.Errorf("recurring loop was canceled; intent still requires reconciliation: %w", err)
 	}
 	return m, result, nil
 }
@@ -892,12 +919,29 @@ func StopMissionLoop(m Manifest, confirm bool) (Manifest, scheduler.Result, erro
 	if !confirm {
 		return m, scheduler.Result{}, errors.New("explicit confirmation is required")
 	}
+	if m.LoopRegistrationPending {
+		expires, err := time.Parse(time.RFC3339Nano, m.LoopExpiresAt)
+		if err != nil || !time.Now().After(expires) {
+			return m, scheduler.Result{}, fmt.Errorf("recurring wake registration is unconfirmed; stop can reconcile it after the recorded lease expires (%s)", m.LoopExpiresAt)
+		}
+		updated, err := finalizeMissionLoopStop(m)
+		if err != nil {
+			return updated, scheduler.Result{}, err
+		}
+		if updated.hasOutstandingMissionWake() {
+			return updated, scheduler.Result{}, errors.New("mission wake changed before lease reconciliation")
+		}
+		return updated, scheduler.Result{Status: "registration_lease_expired"}, nil
+	}
 	if m.LoopScheduleID == "" || m.LoopScheduleRevision < 1 {
 		return m, scheduler.Result{}, errors.New("mission loop is not registered")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	adapter := scheduler.NewVerifiedAdapter(m.CoordinatorSession)
+	adapter, err := activationSchedulerAdapter(m.CoordinatorSession, m.ProjectID, m.LoopProjectNamespace)
+	if err != nil {
+		return m, scheduler.Result{}, err
+	}
 	result, err := adapter.InspectWake(ctx, m.LoopScheduleID)
 	if err != nil {
 		return m, result, err
@@ -933,7 +977,9 @@ func finalizeMissionLoopStop(m Manifest) (Manifest, error) {
 		}
 		updated = current
 		if current.LoopScheduleID != m.LoopScheduleID || current.LoopScheduleRevision != m.LoopScheduleRevision ||
-			current.LoopMissionID != m.LoopMissionID || current.CoordinatorSession != m.CoordinatorSession {
+			current.LoopMissionID != m.LoopMissionID || current.LoopProjectNamespace != m.LoopProjectNamespace ||
+			current.LoopRegistrationPending != m.LoopRegistrationPending || current.LoopExpiresAt != m.LoopExpiresAt ||
+			current.CoordinatorSession != m.CoordinatorSession {
 			return nil
 		}
 		updated = clearMissionLoop(current)
@@ -944,9 +990,15 @@ func finalizeMissionLoopStop(m Manifest) (Manifest, error) {
 	return updated, err
 }
 
+func (m Manifest) hasOutstandingMissionWake() bool {
+	return m.LoopRegistrationPending || m.LoopScheduleID != ""
+}
+
 func clearMissionLoop(m Manifest) Manifest {
+	m.LoopRegistrationPending = false
 	m.LoopScheduleID = ""
 	m.LoopScheduleRevision = 0
+	m.LoopProjectNamespace = false
 	m.LoopMissionID = ""
 	m.LoopEveryMinutes = 0
 	m.LoopExpiresAt = ""
@@ -1570,7 +1622,7 @@ func pauseWithLoopStop(m Manifest, stop func(Manifest, bool) (Manifest, schedule
 	if closeErr != nil {
 		return paused, closeErr
 	}
-	if paused.LoopScheduleID == "" {
+	if !paused.hasOutstandingMissionWake() {
 		return paused, nil
 	}
 	updated, _, err := stop(paused, true)

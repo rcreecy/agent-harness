@@ -46,7 +46,11 @@ func ObservedProjectRuntime(database, projectID string) (string, SchedulerObserv
 	}
 	result.Registration = "NONE_RECORDED"
 	result.AutonomousContinuation = "NO_RECURRING_WAKE_RECORDED"
-	if manifest.LoopScheduleID != "" {
+	if manifest.LoopRegistrationPending {
+		result.Registration = "WAKE_REGISTRATION_UNCONFIRMED"
+		result.AutonomousContinuation = "WAKE_REGISTRATION_REQUIRES_RECONCILIATION"
+		result.WakeExpiresAt = manifest.LoopExpiresAt
+	} else if manifest.LoopScheduleID != "" {
 		result.Registration = "WAKE_RECORDED"
 		result.AutonomousContinuation = "COORDINATOR_WAKE_REQUIRES_MODEL_TURN"
 		if expires, err := time.Parse(time.RFC3339Nano, manifest.LoopExpiresAt); err == nil {

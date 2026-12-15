@@ -314,6 +314,7 @@ func TestWakeFinalizerPreservesNewerRegistration(t *testing.T) {
 	old.LoopMissionID, old.CoordinatorSession = "mission", "fixture-coordinator"
 	current := old
 	current.DispatchMode, current.LoopScheduleID = "ACTIVE", "new-wake"
+	current.LoopProjectNamespace = true
 	current.Revision += 3
 	path := filepath.Join(old.StateRoot, "manifest.json")
 	if err := writeManifest(path, current); err != nil {
@@ -326,8 +327,13 @@ func TestWakeFinalizerPreservesNewerRegistration(t *testing.T) {
 	if stored, err := readManifest(path); err != nil || stored.LoopScheduleID != current.LoopScheduleID || stored.Revision != current.Revision {
 		t.Fatalf("stale finalizer changed the registration: %+v, %v", stored, err)
 	}
+	legacyRoute := current
+	legacyRoute.LoopProjectNamespace = false
+	if unchanged, err := finalizeMissionLoopStop(legacyRoute); err != nil || !unchanged.LoopProjectNamespace || unchanged.Revision != current.Revision {
+		t.Fatalf("default namespace finalizer cleared the matching project registration: %+v, %v", unchanged, err)
+	}
 	cleared, err := finalizeMissionLoopStop(current)
-	if err != nil || cleared.LoopScheduleID != "" || cleared.DispatchMode != "ACTIVE" || cleared.Revision != current.Revision+1 {
+	if err != nil || cleared.LoopScheduleID != "" || cleared.LoopProjectNamespace || cleared.DispatchMode != "ACTIVE" || cleared.Revision != current.Revision+1 {
 		t.Fatalf("matching finalizer did not clear the exact wake: %+v, %v", cleared, err)
 	}
 	if replay, err := finalizeMissionLoopStop(current); err != nil || replay.Revision != cleared.Revision {
@@ -1173,7 +1179,7 @@ func TestMissionLoopRegistersOnlyForCurrentNativeDispatchGrant(t *testing.T) {
 		}
 		return scheduler.Result{ID: "fixture-schedule", Revision: 1}, nil
 	}, cancel)
-	if err != nil || result.LoopScheduleID != "fixture-schedule" || result.LoopMissionID != grant.MissionID {
+	if err != nil || result.LoopScheduleID != "fixture-schedule" || result.LoopMissionID != grant.MissionID || result.LoopProjectNamespace {
 		t.Fatalf("authorized wake was not recorded: %+v, %v", result, err)
 	}
 	_, status := ObservedProjectRuntime(filepath.Join(m.StateRoot, "agent-harness.db"), m.ProjectID)
@@ -1188,6 +1194,58 @@ func TestMissionLoopRegistersOnlyForCurrentNativeDispatchGrant(t *testing.T) {
 	_, status = ObservedProjectRuntime(filepath.Join(m.StateRoot, "agent-harness.db"), m.ProjectID)
 	if status.AutonomousContinuation != "RECORDED_WAKE_LEASE_EXPIRED" || status.Registration != "WAKE_RECORDED" {
 		t.Fatalf("expired lease was not kept distinct from historical registration: %+v", status)
+	}
+	projectCanary := clearMissionLoop(expired)
+	projectCanary.CanaryProjectNamespace, projectCanary.CanaryNamespacePinned = true, true
+	path := filepath.Join(m.StateRoot, "manifest.json")
+	if err := writeManifest(path, projectCanary); err != nil {
+		t.Fatal(err)
+	}
+	projectLoop, _, err := startMissionLoop(db, projectCanary, mission.MissionID, 5, 1, confirmed, func(_ context.Context, spec scheduler.TriggerSpec) (scheduler.Result, error) {
+		if spec.Thread != grant.SessionID || spec.Mission != grant.MissionID || spec.EveryMinutes != 5 {
+			t.Fatalf("unexpected project wake scope: %+v", spec)
+		}
+		return scheduler.Result{ID: "project-schedule", Revision: 1}, nil
+	}, cancel)
+	stored, readErr := readManifest(path)
+	if err != nil || readErr != nil || !projectLoop.LoopProjectNamespace || !stored.LoopProjectNamespace ||
+		stored.LoopScheduleID != "project-schedule" || stored.LoopScheduleRevision != 1 {
+		t.Fatalf("isolated wake route was not persisted: %+v, start=%v, read=%v", stored, err, readErr)
+	}
+	next := clearMissionLoop(stored)
+	next.Revision++
+	if err := writeManifest(path, next); err != nil {
+		t.Fatal(err)
+	}
+	lostReply := errors.New("fixture lost registration reply")
+	pending, _, err := startMissionLoop(db, next, mission.MissionID, 5, 1, confirmed, func(_ context.Context, spec scheduler.TriggerSpec) (scheduler.Result, error) {
+		intent, err := readManifest(path)
+		if err != nil || !intent.LoopRegistrationPending || !intent.LoopProjectNamespace || intent.LoopMissionID != mission.MissionID ||
+			intent.Revision != spec.Generation || intent.LoopExpiresAt != spec.Expires.Format(time.RFC3339Nano) {
+			t.Fatalf("submission ran without a durable scoped registration intent: %+v, %v", intent, err)
+		}
+		return scheduler.Result{}, lostReply
+	}, cancel)
+	if !errors.Is(err, lostReply) || !pending.LoopRegistrationPending || pending.LoopScheduleID != "" {
+		t.Fatalf("unknown recurring registration lost its intent: %+v, %v", pending, err)
+	}
+	_, status = ObservedProjectRuntime(filepath.Join(m.StateRoot, "agent-harness.db"), m.ProjectID)
+	if status.Registration != "WAKE_REGISTRATION_UNCONFIRMED" || status.WakeExpiresAt != pending.LoopExpiresAt {
+		t.Fatalf("unknown recurring registration was hidden: %+v", status)
+	}
+	if _, _, err := startMissionLoop(db, pending, mission.MissionID, 5, 1, confirmed, ensure, cancel); err == nil {
+		t.Fatal("unconfirmed registration allowed another scheduler call")
+	}
+	if _, _, err := StopMissionLoop(pending, true); err == nil || !strings.Contains(err.Error(), "recorded lease expires") {
+		t.Fatalf("unconfirmed registration cleared before expiry: %v", err)
+	}
+	pending.LoopExpiresAt = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+	if err := writeManifest(path, pending); err != nil {
+		t.Fatal(err)
+	}
+	cleared, stopped, err := StopMissionLoop(pending, true)
+	if err != nil || stopped.Status != "registration_lease_expired" || cleared.hasOutstandingMissionWake() || cleared.LoopProjectNamespace {
+		t.Fatalf("expired unconfirmed registration was not reconciled: %+v, %+v, %v", cleared, stopped, err)
 	}
 	if _, err := db.RevokeCoordinatorGrant(m.ProjectID, grant.Version); err != nil {
 		t.Fatal(err)
@@ -1233,6 +1291,15 @@ func TestEnrollmentApprovalReadsCurrentManifestBeforeUpdatingCoordinator(t *test
 	defer db.Close()
 	if err := db.RequireEnrolledRole(m.ProjectID, enrollment.SessionID, core.RoleCoordinator); err == nil {
 		t.Fatal("rejected replacement obtained coordinator enrollment")
+	}
+	current.LoopScheduleID = ""
+	current.LoopRegistrationPending = true
+	current.Revision++
+	if err := writeManifest(path, current); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Approve(current, enrollment.Code); err == nil || !strings.Contains(err.Error(), "stop the recorded mission wake") {
+		t.Fatalf("coordinator replacement bypassed the pending registration: %v", err)
 	}
 	current = clearMissionLoop(current)
 	current.RollbackOwner = "fixture operator;procedure=preserve current manifest"

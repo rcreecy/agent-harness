@@ -118,6 +118,8 @@ The original software team can retire after verified repair supersedes its rejec
 
 The coordinator now reads current task blockers in mission progress, including the task version and release condition for resuming after replacement. The installed steering probe observed the hold and its disappearance on resolution. The store test rejected the displaced grant and excluded another mission's blocker. [Task blocker evidence](CONTROL-PLANE-ACCEPTANCE.md#current-task-blockers-after-coordinator-replacement)
 
+A recurring wake now registers in the scheduler namespace used by the verified canary. Pause and stop use the recorded loop namespace, and earlier loop records retain their default route. Windows fixtures checked isolated arguments and finalization. A lost registration reply now retains a prewritten intent and lease. The fixture refused resubmission and early stop, then cleared the intent after the fixture lease expired. Connected recurring delivery remains open. [Recurring wake namespace evidence](CONTROL-PLANE-ACCEPTANCE.md#recurring-wake-registration-in-the-verified-scheduler-namespace)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

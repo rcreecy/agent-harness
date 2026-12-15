@@ -12,7 +12,7 @@ import (
 	"time"
 )
 
-func TestProjectAdapterUsesExactNamespaceForReadback(t *testing.T) {
+func TestProjectAdapterUsesExactNamespaceAcrossWakeLifecycle(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("Windows scheduler directory")
 	}
@@ -22,14 +22,26 @@ func TestProjectAdapterUsesExactNamespaceForReadback(t *testing.T) {
 		t.Fatalf("scheduler scope followed the lab environment: %v", err)
 	}
 	want := filepath.Join(a.localAppData, "CodexAgentScheduler", "agent-harness-project-1")
+	var operations []string
 	a.run = func(_ context.Context, args []string) ([]byte, error) {
 		if args[len(args)-2] != "-DataRoot" || args[len(args)-1] != want {
 			t.Fatalf("wrong scheduler namespace: %v", args)
 		}
-		return []byte(`{"ok":true,"schedule":{"id":"sch_1","status":"canceled","revision":1}}`), nil
+		operations = append(operations, args[5])
+		return []byte(`{"ok":true,"schedule":{"id":"sch_1","status":"registered","revision":1}}`), nil
 	}
-	if _, err := a.InspectWake(t.Context(), "sch_1"); err != nil {
+	now := time.Now().UTC()
+	spec := TriggerSpec{Instance: "i", Project: "project-1", Mission: "mission", TriggerID: "loop", Thread: "thread-1", Generation: 1,
+		Earliest: now.Add(10 * time.Second), Expires: now.Add(time.Hour), EveryMinutes: 1}
+	result, err := a.EnsureWake(t.Context(), spec)
+	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := a.Cancel(t.Context(), result.ID, result.Revision); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(operations, []string{"schedule", "status", "cancel"}) {
+		t.Fatalf("unexpected scheduler operations: %v", operations)
 	}
 }
 
