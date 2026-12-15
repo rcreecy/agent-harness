@@ -171,6 +171,8 @@ func finishAttendedDelivery(t *testing.T, ctx context.Context, binding Coordinat
 		integrated.VerificationEvidence != report.EvidenceID || integrated.LeftEvidence == "" {
 		t.Fatalf("attended acceptance lost the protected integration evidence: %+v, %v", integrated, err)
 	}
+	t.Logf("accepted attended calculator revision %s with artifact evidence %s and review evidence %s",
+		integrated.Revision, integrated.LeftEvidence, integrated.VerificationEvidence)
 	retireDeliveryReviewer(t, ctx, control, review)
 	writer := retireDeliveryWriter(t, ctx, db, grant, control, capture)
 	validator := launchDeliveryValidator(t, ctx, control, capture, candidate, validatorTask, review.Assignment.SessionID, writer)
