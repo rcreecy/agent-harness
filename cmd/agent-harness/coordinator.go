@@ -878,7 +878,7 @@ func cleanupCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 			}
 		}
 		if w.Strategy == "READ_ONLY_SNAPSHOT" {
-			result, err = cleanupCoordinatorSnapshot(db, binding, grant, w, version)
+			result, err = cleanupCoordinatorSnapshot(db, binding, grant, w, version, !confirmOnly)
 			return err
 		}
 		if store.IsDirectoryWorkspace(w.Strategy) {

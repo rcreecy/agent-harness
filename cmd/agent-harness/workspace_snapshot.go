@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -14,10 +15,11 @@ import (
 	"agent-harness/internal/store"
 )
 
-// The caller holds the workspace lock. Keep the first effect and its custody
-// checks under the dispatch fence, with subsequent calls limited to readback.
+// The caller holds the workspace lock. Keep removal and its custody checks
+// under the dispatch fence. After the first attempt, only the empty root of
+// that exact snapshot may be removed by an explicit cleanup call.
 func cleanupCoordinatorSnapshot(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant,
-	w store.Workspace, version int,
+	w store.Workspace, version int, allowEmptyCompletion bool,
 ) (store.Workspace, error) {
 	m := binding.Manifest
 	pool := filepath.Dir(w.Directory)
@@ -75,15 +77,45 @@ func cleanupCoordinatorSnapshot(db *store.Store, binding activation.CoordinatorB
 				if w.State != "QUARANTINED" && w.Attempts < 1 {
 					return errors.New("snapshot has no recorded cleanup attempt")
 				}
-				if _, err := root.Lstat(w.ID); !errors.Is(err, os.ErrNotExist) {
+				info, err := root.Lstat(w.ID)
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
 					return err
+				}
+				if err == nil && (!allowEmptyCompletion || w.State == "QUARANTINED" || !info.IsDir() || w.AdminID == "") {
+					return nil
 				}
 				return withPreservedSource(func(stillHeld func() error) error {
 					if err := stillHeld(); err != nil {
 						return err
 					}
+					if info != nil {
+						dir, err := root.Open(w.ID)
+						if err != nil {
+							return err
+						}
+						_, readErr := dir.Readdirnames(1)
+						closeErr := dir.Close()
+						if readErr == nil && closeErr == nil {
+							return nil
+						}
+						if !errors.Is(readErr, io.EOF) || closeErr != nil {
+							return errors.Join(readErr, closeErr)
+						}
+						if err := nativecontrol.RemoveEmptyDirectory(w.Directory, w.AdminID, func() error {
+							named, err := hasNamedWorkspaceStream(w.Directory)
+							if err != nil || named {
+								return errors.New("snapshot directory has unconfirmed streams")
+							}
+							return stillHeld()
+						}); err != nil {
+							return err
+						}
+					}
 					if _, err := root.Lstat(w.ID); !errors.Is(err, os.ErrNotExist) {
 						return errors.New("snapshot path reappeared or absence could not be confirmed")
+					}
+					if err := stillHeld(); err != nil {
+						return err
 					}
 					w, err = db.TransitionWorkspace(w, "REMOVED", w.AdminID, "exact snapshot directory is absent and source is preserved")
 					return err

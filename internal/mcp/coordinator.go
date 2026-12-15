@@ -919,7 +919,8 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			w, err := s.CleanupWorkspace(item.ID, item.Version)
 			if err != nil {
 				// A previous attempt may have advanced the pinned item. The
-				// exact cleanup tool only observes absence in these states.
+				// exact cleanup tool can confirm absence or finish removing
+				// an empty snapshot directory under its original custody.
 				current, _, _, readErr := s.Store.CoordinatorWorkspaceCleanup(grant, item.ID)
 				if readErr == nil && current.Version > item.Version && (current.State == "CLEANUP_PENDING" || current.State == "CLEANUP_RETRY") {
 					w, err = s.CleanupWorkspace(current.ID, current.Version)
