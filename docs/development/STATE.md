@@ -72,6 +72,8 @@ R2 EX-03 and EX-05 have installed fixture evidence for an aborted fresh claim an
 
 R5 DR-02 has installed fixture evidence for rediscovering the original launch inputs in coordinator context. The same grant recovered both fresh roles after an interrupted claim. A mission pause and a reviewer hold each withheld the resume hint. Clearing the controls restored the hint. After claim the inventory cleared the unclaimed launch entry. Signed-in supervision remains open. [Coordinator readback evidence](CONTROL-PLANE-ACCEPTANCE.md#discover-unclaimed-fresh-launches-in-coordinator-context)
 
+R2 EX-04 now has installed fixture evidence for common preflight before the initial or resumed claim. A provider mismatch left the original writer allocation unclaimed, with the reason visible to the coordinator and no outbox. Correcting the fixture observation let the same thread start, including an inherited optional effort setting. The reviewer and four-stage writing labs passed on the common path. [First-turn preflight evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-first-turn-preflight)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

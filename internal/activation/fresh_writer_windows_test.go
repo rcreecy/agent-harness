@@ -1406,8 +1406,26 @@ func resumeFreshClaimFixture(t *testing.T, ctx context.Context, database string,
 		t.Fatal(err)
 	}
 	defer fixture.Close()
-	if _, err := fixture.Exec(`CREATE TRIGGER interrupt_fresh_claim BEFORE UPDATE OF start_directive_digest ON fresh_writer_contexts
-		BEGIN SELECT RAISE(ABORT,'fixture interrupts first intent persistence'); END`); err != nil {
+	setup := `CREATE TRIGGER interrupt_fresh_claim BEFORE UPDATE OF start_directive_digest ON fresh_writer_contexts
+		BEGIN SELECT RAISE(ABORT,'fixture interrupts first intent persistence'); END`
+	restore := `DROP TRIGGER interrupt_fresh_claim`
+	reason := "fixture interrupts first intent persistence"
+	if os.Getenv(freshPolicyMismatchProbe) == "1" {
+		setup = `CREATE TABLE fixture_fresh_runtime (id TEXT PRIMARY KEY, observed_runtime TEXT NOT NULL);
+			CREATE TRIGGER change_fresh_runtime AFTER UPDATE OF observed_runtime ON fresh_writer_contexts
+			BEGIN
+				INSERT INTO fixture_fresh_runtime VALUES (NEW.reservation_id, NEW.observed_runtime);
+				UPDATE fresh_writer_contexts SET observed_runtime=json_set(NEW.observed_runtime,'$.provider','fixture-mismatch')
+				WHERE reservation_id=NEW.reservation_id;
+			END`
+		restore = `DROP TRIGGER change_fresh_runtime;
+			UPDATE fresh_writer_contexts SET observed_runtime=(SELECT json_remove(observed_runtime,'$.reasoning_effort')
+				FROM fixture_fresh_runtime WHERE id=reservation_id)
+			WHERE reservation_id IN (SELECT id FROM fixture_fresh_runtime);
+			DROP TABLE fixture_fresh_runtime`
+		reason = "provider"
+	}
+	if _, err := fixture.Exec(setup); err != nil {
 		t.Fatal(err)
 	}
 	type result struct {
@@ -1420,10 +1438,11 @@ func resumeFreshClaimFixture(t *testing.T, ctx context.Context, database string,
 	var paused result
 	if err := callProductiveCoordinator(ctx, control, launch, args, &paused); err != nil ||
 		paused.Reservation.State != store.NativeWorkerObserved || paused.Reservation.NativeSessionID == "" ||
-		!paused.Unclaimed || paused.Delivery != nil || !strings.Contains(paused.Reason, "fixture interrupts first intent persistence") {
-		t.Fatalf("failed intent did not retain one unclaimed native allocation: %+v, %v", paused, err)
+		!paused.Unclaimed || paused.Delivery != nil || !strings.Contains(paused.Reason, reason) {
+		t.Fatalf("failed first submission did not retain one unclaimed native allocation: %+v, %v", paused, err)
 	}
-	if _, err := fixture.Exec(`DROP TRIGGER interrupt_fresh_claim`); err != nil {
+	t.Logf("original allocation %s stopped before claim: %s", paused.Reservation.ID, paused.Reason)
+	if _, err := fixture.Exec(restore); err != nil {
 		t.Fatal(err)
 	}
 	var readback result

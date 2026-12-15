@@ -170,6 +170,17 @@ func submitFreshExecution(db *store.Store, m Manifest, grant store.CoordinatorGr
 func claimAndStartFreshExecution(db *store.Store, grant store.CoordinatorGrant, reservation store.NativeWorkerReservation,
 	workspace store.Workspace, profile, taskID string, version int, resume, writable bool,
 ) (map[string]any, error) {
+	runtime, err := db.FreshObservedRuntime(grant, reservation.ID)
+	if err != nil {
+		return nil, err
+	}
+	if resume && (runtime == nil || runtime.Provider == "") {
+		return nil, errors.New("resuming an unclaimed execution requires its original provider observation")
+	}
+	var observed core.ProfileRuntime
+	if runtime != nil {
+		observed = *runtime
+	}
 	var outbox string
 	claim := func() (string, string, error) {
 		_, id, directive, err := db.ClaimFreshExecution(grant, reservation, taskID, version,
@@ -180,23 +191,8 @@ func claimAndStartFreshExecution(db *store.Store, grant store.CoordinatorGrant, 
 		outbox = id
 		return id, directive, err
 	}
-	var turn nativecontrol.TurnState
-	var startErr error
-	if resume {
-		required, err := db.FreshObservedRuntime(grant, reservation.ID)
-		if err != nil {
-			return nil, err
-		}
-		turn, startErr = nativecontrol.ResumeFreshSubmission(context.Background(), grant.NativeSocket, workspace.Directory, profile,
-			reservation.NativeSessionID, writable, required, claim)
-	} else {
-		id, directive, err := claim()
-		startErr = err
-		if err == nil {
-			turn, startErr = nativecontrol.StartFreshSubmission(context.Background(), grant.NativeSocket, workspace.Directory, profile,
-				reservation.NativeSessionID, id, directive)
-		}
-	}
+	turn, startErr := nativecontrol.StartFreshSubmission(context.Background(), grant.NativeSocket, workspace.Directory, profile,
+		reservation.NativeSessionID, writable, observed, claim)
 	if outbox == "" {
 		result, readErr := db.FreshExecutionReadback(grant, reservation)
 		if readErr != nil {

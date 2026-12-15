@@ -230,21 +230,17 @@ func (s *Store) FreshExecutionRuntime(grant CoordinatorGrant, reservationID stri
 	return manifest.Context.AgentDefinition.Runtime, nil
 }
 
-// FreshObservedRuntime recovers the exact effective configuration validated
-// at allocation. Resume requires all of its runtime selectors.
-func (s *Store) FreshObservedRuntime(grant CoordinatorGrant, reservationID string) (core.ProfileRuntime, error) {
+// FreshObservedRuntime returns the effective selectors reported at allocation.
+// An older unclaimed allocation may lack an observation entirely.
+func (s *Store) FreshObservedRuntime(grant CoordinatorGrant, reservationID string) (*core.ProfileRuntime, error) {
 	var raw sql.NullString
 	if err := s.db.QueryRow(`SELECT f.observed_runtime FROM fresh_writer_contexts f
 		JOIN native_worker_provisions p ON p.id=f.reservation_id
 		WHERE p.id=? AND p.project_id=? AND p.mission_id=? AND p.grant_version=? AND p.coordinator_session_id=?`,
 		reservationID, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID).Scan(&raw); err != nil {
-		return core.ProfileRuntime{}, err
+		return nil, err
 	}
-	runtime, err := decodeObservedRuntime(raw)
-	if err != nil || runtime == nil || runtime.Provider == "" || runtime.Model == "" || runtime.ReasoningEffort == "" {
-		return core.ProfileRuntime{}, errors.New("unclaimed execution requires the complete originally observed runtime settings")
-	}
-	return *runtime, nil
+	return decodeObservedRuntime(raw)
 }
 
 func requireFreshExecutionClaim(tx *sql.Tx, project, session, task string, version, generation int, reservation string) error {
@@ -426,10 +422,7 @@ func readUnclaimedFreshLaunch(tx *sql.Tx, grant CoordinatorGrant, mission coordi
 		return &launch, nil
 	}
 	runtime, err := decodeObservedRuntime(observed)
-	if err != nil || runtime == nil || runtime.Provider == "" || runtime.Model == "" || runtime.ReasoningEffort == "" {
-		return &launch, nil
-	}
-	if !manifest.Context.AgentDefinition.Runtime.Matches(*runtime) {
+	if err != nil || runtime == nil || runtime.Provider == "" || !manifest.Context.AgentDefinition.Runtime.Matches(*runtime) {
 		return &launch, nil
 	}
 	launch.ResumeUnclaimed, err = freshAllocationUnclaimed(tx, grant, reservation)

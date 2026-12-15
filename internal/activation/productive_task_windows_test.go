@@ -47,6 +47,7 @@ const productiveTaskWriter = "AGENT_HARNESS_PRODUCTIVE_MCP_WRITER"
 const snapshotReviewerPolicyProbe = "AGENT_HARNESS_SNAPSHOT_REVIEWER_POLICY_PROBE"
 const freshWriterProbe = "AGENT_HARNESS_MXC_FRESH_WRITER_PROBE"
 const freshPreclaimProbe = "preclaim"
+const freshPolicyMismatchProbe = "AGENT_HARNESS_FRESH_POLICY_MISMATCH_PROBE"
 const freshParallelGit = "parallel-git"
 const productiveFreshWriter = "fresh-writer"
 const productiveFreshHandoff = "fresh-handoff"
@@ -139,6 +140,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			productiveTaskRecovery+"="+os.Getenv(productiveTaskRecovery),
 			snapshotReviewerPolicyProbe+"="+os.Getenv(snapshotReviewerPolicyProbe),
 			freshWriterProbe+"="+os.Getenv(freshWriterProbe),
+			freshPolicyMismatchProbe+"="+os.Getenv(freshPolicyMismatchProbe),
 			"AGENT_HARNESS_MXC_RETIREMENT_PROBE="+os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE"),
 			"AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE="+os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE"),
 			"AGENT_HARNESS_MXC_CAPTURE_REPLACEMENT_PROBE="+os.Getenv("AGENT_HARNESS_MXC_CAPTURE_REPLACEMENT_PROBE"),
