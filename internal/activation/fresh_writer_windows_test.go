@@ -1352,7 +1352,7 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 	t.Logf("fresh reviewer profile %s v%d observed provider %s, model %s, reasoning effort %s; exact launch replay preserved all three",
 		profile.Name, profile.Version, outcome.Runtime.Provider, outcome.Runtime.Model, outcome.Runtime.ReasoningEffort)
 	if os.Getenv(freshWriterProbe) == "recovery" {
-		checkNativeLostFreshReceipt(t, ctx, harness, git, binding, grant, control, outcome.Reservation.ID, outcome.Delivery["outbox_id"], outcome.StartedTurn)
+		checkNativeLostFreshReceipt(t, ctx, harness, git, binding, grant, control, snapshot, outcome.Reservation.ID, outcome.Delivery["outbox_id"], outcome.StartedTurn)
 		return
 	}
 	incompatible := required
@@ -1555,7 +1555,7 @@ func readNativeFreshTaskProfile(t *testing.T, ctx context.Context, socket, home,
 }
 
 func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, grant store.CoordinatorGrant,
-	control *productiveTaskObserver, reservation, outbox, turn string,
+	control *productiveTaskObserver, snapshot store.Workspace, reservation, outbox, turn string,
 ) {
 	t.Helper()
 	rewindFreshReceiptFixture(t, binding.Database, reservation, outbox, turn)
@@ -1563,6 +1563,32 @@ func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git
 		"--snapshot-reviewer-profile", grant.SnapshotReviewerProfile)
 	current := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.SnapshotReviewerProfile,
 		binding.Workspace(replacement.Version), true)
+	name, err := windows.UTF16PtrFromString(snapshot.Directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Allow identity readback while denying an exclusive custody check.
+	handle, err := windows.CreateFile(name, windows.DELETE,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS|windows.FILE_FLAG_OPEN_REPARSE_POINT, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var blocked struct {
+		Recovery      string
+		DeliveryState string `json:"delivery_state"`
+		StartedTurnID string `json:"started_turn_id"`
+		Reason        string
+	}
+	err = callProductiveCoordinator(ctx, current, "coordinator_recover_fresh_execution", map[string]string{"reservation_id": reservation}, &blocked)
+	if closeErr := windows.CloseHandle(handle); closeErr != nil {
+		t.Fatal(closeErr)
+	}
+	if err != nil || blocked.Recovery != "UNCONFIRMED" || blocked.DeliveryState != "UNKNOWN" || blocked.StartedTurnID != "" ||
+		!strings.Contains(blocked.Reason, windows.ERROR_SHARING_VIOLATION.Error()) {
+		t.Fatalf("conflicting snapshot handle did not preserve the unresolved receipt: %+v, %v", blocked, err)
+	}
+	t.Logf("snapshot custody conflict held original receipt %s in UNKNOWN until handle release", outbox)
 	confirmNativeFreshReceiptRecovery(t, ctx, control, current, replacement.Version, reservation, outbox, turn)
 }
 

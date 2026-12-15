@@ -42,28 +42,36 @@ func RecoverFreshExecution(binding CoordinatorBinding, grant store.CoordinatorGr
 		if err != nil {
 			return err
 		}
-		var turn nativecontrol.TurnState
-		observe := func() error {
-			var err error
-			turn, err = nativecontrol.InspectFreshSubmission(context.Background(), grant.NativeSocket, target.Workspace.Directory,
+		observeAndRecord := func() error {
+			turn, err := nativecontrol.InspectFreshSubmission(context.Background(), grant.NativeSocket, target.Workspace.Directory,
 				target.Profile, target.Assignment.SessionID, target.OutboxID, target.Digest)
-			return err
+			if err != nil {
+				result["recovery"], result["reason"] = "UNCONFIRMED", err.Error()
+				return nil
+			}
+			if _, err := checkFreshCoordinatorBinding(binding, grant); err != nil {
+				return err
+			}
+			if err := db.RecordRecoveredFreshStart(grant, target, turn.ID); err != nil {
+				return err
+			}
+			result["recovery"], result["started_turn_id"] = "OBSERVED", turn.ID
+			result["delivery_state"], result["turn_status"] = "SUBMITTED_UNKNOWN", turn.Status
+			return nil
 		}
-		if target.Workspace.Strategy == "ARTIFACT_DIRECTORY" {
-			err = nativecontrol.WithDirectoryIdentity(target.Workspace.Directory, target.Workspace.AdminID, observe)
-		} else {
-			err = observe()
+		if target.Workspace.Strategy == "GIT_WORKTREE" {
+			return observeAndRecord()
 		}
-		if err != nil {
+		var observationStarted bool
+		err = nativecontrol.WithDirectoryIdentity(target.Workspace.Directory, target.Workspace.AdminID, func() error {
+			observationStarted = true
+			return observeAndRecord()
+		})
+		if err != nil && !observationStarted {
 			result["recovery"], result["reason"] = "UNCONFIRMED", err.Error()
 			return nil
 		}
-		if err := db.RecordRecoveredFreshStart(grant, target, turn.ID); err != nil {
-			return err
-		}
-		result["recovery"], result["started_turn_id"] = "OBSERVED", turn.ID
-		result["delivery_state"], result["turn_status"] = "SUBMITTED_UNKNOWN", turn.Status
-		return nil
+		return err
 	})
 	return result, err
 }

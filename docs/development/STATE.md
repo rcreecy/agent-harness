@@ -74,6 +74,8 @@ R5 DR-02 has installed fixture evidence for rediscovering the original launch in
 
 R2 EX-04 now has installed fixture evidence for common preflight before the initial or resumed claim. A provider mismatch left the original writer allocation unclaimed, with the reason visible to the coordinator and no outbox. Correcting the fixture observation let the same thread start, including an inherited optional effort setting. The reviewer and four-stage writing labs passed on the common path. [First-turn preflight evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-first-turn-preflight)
 
+R2 EX-03 and R5 DR-02 have installed fixture evidence that a replacement cannot record a fresh snapshot receipt while a conflicting Windows directory handle prevents stable custody. After handle release, native input readback recovered the exact original turn and replay returned the recorded receipt. Directory-based recovery now holds custody through the receipt commit. [Directory custody evidence](CONTROL-PLANE-ACCEPTANCE.md#directory-custody-during-fresh-receipt-recovery)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.
