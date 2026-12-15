@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -235,6 +236,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	}
 	var terminalTurn string
 	var approvalTerminal windows.Handle
+	var closeApprovalTerminal func()
 	var approvalTitle, observedRequest string
 	var announcedApproval bool
 	var inspectedApproval bool
@@ -297,7 +299,8 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 					workspace.Directory, grant.WritableCodexProfile, appData, lab, worker,
 					strconv.FormatInt(productiveFreshApprovalTimeout.Milliseconds(), 10), approvalTitle,
 					"Review the disposable fresh writer's native request. Use the native prompt if you authorize it. Leave the chat input empty.")
-				defer closeTerminal()
+				closeApprovalTerminal = sync.OnceFunc(closeTerminal)
+				defer closeApprovalTerminal()
 				approvalTerminal = terminal
 				continue
 			}
@@ -328,6 +331,11 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			t.Fatalf("fresh writer terminal turn observation timed out: state %s, reason %s, unavailable %t", latest.State, latest.Reason, latest.TurnUnavailable)
 		case <-time.After(250 * time.Millisecond):
 		}
+	}
+	if closeApprovalTerminal != nil {
+		// The disposable client runs from the writer worktree. Release its
+		// current directory before protected retirement attempts Windows cleanup.
+		closeApprovalTerminal()
 	}
 	if mode == "replacement-handoff" {
 		rewindFreshReceiptFixture(t, binding.Database, outcome.Reservation.ID, outcome.Delivery["outbox_id"], terminalTurn)
