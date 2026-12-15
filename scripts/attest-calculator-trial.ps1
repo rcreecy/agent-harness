@@ -29,8 +29,14 @@ try {
         & $harness activate approve --project-root $gate.project_root --code $enrollment.approval_code | Out-Null
         if ($LASTEXITCODE -ne 0) { throw 'Reviewer enrollment approval failed.' }
     }
-    $reason = Read-Host 'Independent verification observed on this exact revision'
+    $reason = Read-Host "Independent verification observed on revision $($gate.revision)"
     if (-not $reason -or [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$gate.deadline_unix_ms) { throw 'The operator gate is incomplete or expired.' }
+    $mentionedRevisions = [regex]::Matches($reason, '(?i)(?<![0-9a-f])(?:[0-9a-f]{64}|[0-9a-f]{40})(?![0-9a-f])')
+    foreach ($mentioned in $mentionedRevisions) {
+        if ($mentioned.Value -ne $gate.revision) {
+            throw 'The explanation names a different revision. Verify the current report and candidate before attesting.'
+        }
+    }
     & $harness task approve-review --project-root $gate.project_root --git $gate.git --task $gate.task_id --expected-version $gate.expected_version --evidence $gate.evidence_id --reviewer $reviewer --revision $gate.revision --review-sha256 $gate.report_sha256 --submitted-artifact --explanation $reason --confirm
     if ($LASTEXITCODE -ne 0) { throw 'Review approval failed.' }
     if ($gate.integration) {
