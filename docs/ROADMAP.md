@@ -18,6 +18,18 @@ The [task-first acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md#task-
 
 R5 also exposes the exact request, workspace, task and version for an unclaimed fresh allocation. Same-grant recovery MUST recheck dispatch eligibility and the original native thread before submitting the first turn.
 
+## Team and graph extension
+
+| Slice | Existing milestones | Scope and exit |
+|---|---|---|
+| A | R1–R2 | Complete the attended fresh known-answer handoff and gated disposition before crediting productive acceptance. |
+| B | R3–R4 | Publish and pin the four specialist examples through the existing software v2 and writing v3 references. Exercise profile retention, one-slot handoff and replacement. |
+| C | R5 | Project a bounded current task neighborhood for the coordinator. Verify direct and reverse dependencies, exact evidence after cleanup, scope and read-only failure isolation. |
+| D | R4–R6 | Complete connected development, writing and sustained continuation. Keep native and operator gates open until observed. |
+| E–F | Follow-up evaluation | Require a measured gap before adding worker context, history, technical indexing, UI or shared catalog import. |
+
+The [extension evidence](development/CONTROL-PLANE-ACCEPTANCE.md#team-and-graph-extension) preserves the existing R0–R6 gates. The known-answer Git reference still pins expected bytes at admission. Open-ended Git work needs its own reviewed capture and acceptance policy.
+
 ## Historical milestones
 
 | Milestone | Objective and scope | Exit gate |

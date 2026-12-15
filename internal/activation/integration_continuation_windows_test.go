@@ -28,8 +28,8 @@ func admitMixedIntegrationSuccessor(t *testing.T, ctx context.Context, control *
 	t.Helper()
 	var definition store.TeamDefinition
 	profiles := map[string]store.AgentDefinitionRef{
-		"implement": {Name: "fresh-engineer", Version: 1},
-		"validate":  {Name: "capture-reviewer", Version: 1},
+		"implement": {Name: "implementation-engineer", Version: 1},
+		"validate":  {Name: "code-reviewer", Version: 1},
 	}
 	if err := callProductiveCoordinator(ctx, control, "coordinator_team_publish_reference", map[string]any{
 		"name": "integration-successor", "expected_version": 0, "reference": "software-development", "reference_version": 2,
@@ -187,7 +187,7 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 
 	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &view); err != nil ||
 		view.Work.State != "READY" || len(view.Work.Tasks) == 0 || view.Work.Tasks[0].TaskID != dependent.TaskID ||
-		view.Work.Tasks[0].Profile != (store.AgentDefinitionRef{Name: "fresh-engineer", Version: 1}) || view.Work.Tasks[0].WorkspaceStrategy != "GIT_WORKTREE" ||
+		view.Work.Tasks[0].Profile != (store.AgentDefinitionRef{Name: "implementation-engineer", Version: 1}) || view.Work.Tasks[0].WorkspaceStrategy != "GIT_WORKTREE" ||
 		view.Work.Tasks[0].PreparedWorkspaceID != preparedSuccessorID {
 		t.Fatalf("integration did not surface its fresh successor: %+v, %v", view.Work, err)
 	}
@@ -602,6 +602,32 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 			artifact.Base64 != base64.StdEncoding.EncodeToString([]byte(input.contents)) {
 			t.Fatalf("coordinator lost accepted Git artifact after mission completion: %+v, %v", artifact, err)
 		}
+		var graph store.TaskNeighborhood
+		if err := callProductiveCoordinator(ctx, control, "coordinator_task_neighborhood", map[string]any{
+			"task_id": input.capture.TaskID, "direction": "both", "depth": 1,
+		}, &graph); err != nil || graph.Truncated || graph.Anchor != "task:"+artifact.TaskID {
+			t.Fatalf("invalid graph after cleanup: %+v, %v", graph, err)
+		}
+		accepted, consumers := false, 0
+		inputs := make(map[string]bool)
+		for _, edge := range graph.Edges {
+			if edge.Relation == "ACCEPTED_WITH" && edge.From == graph.Anchor &&
+				edge.To == "evidence:"+artifact.EvidenceID && edge.Revision == artifact.Revision {
+				accepted = true
+			}
+			if edge.Relation == "DEPENDS_ON" && edge.From == graph.Anchor {
+				inputs[edge.To] = true
+			}
+			if edge.Relation == "DEPENDS_ON" && edge.To == graph.Anchor {
+				consumers++
+			}
+		}
+		if !accepted || consumers == 0 || (artifact.Path == successorPath &&
+			(len(inputs) != 3 || !inputs["task:"+peer.TaskID] || !inputs["task:"+revised.TaskID] || !inputs["task:"+repairedReview.TaskID])) {
+			t.Fatalf("graph and accepted artifact read disagree: %+v, %+v", graph, artifact)
+		}
+		t.Logf("retained artifact graph task %s matched evidence %s and revision %s, prerequisites=%d consumers=%d",
+			artifact.TaskID, artifact.EvidenceID, artifact.Revision, len(inputs), consumers)
 	}
 	var denied store.AcceptedCommittedArtifact
 	if err := callProductiveCoordinator(ctx, control, readArtifact, map[string]string{

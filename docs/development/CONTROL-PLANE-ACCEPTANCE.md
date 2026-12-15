@@ -1,5 +1,36 @@
 # Autonomous control plane acceptance ledger
 
+## Team and graph extension
+
+The design package reviewed `844d173`. This increment starts at `dea9abd` and keeps the intervening restore, team retirement, blocker reporting and wake registration work. Software v2 still requires the independently expected SHA-256 at admission. Writing v3 shares exact draft and editorial inputs. The current schema already indexes both dependency directions and stores workflow and ordinary task pins separately. The extension adds one evidence index to serve the current assignment lookup. It adds no graph tables, writes, worker instructions or eligibility rules.
+
+| Gate | Evidence class and result |
+|---|---|
+| A / R1–R2 | Productive signed-in output only. The latest attended calculator turn `01a276a2-f492-7332-9041-7e3de6f42831` reached `task_complete_native_handoff`. The 360-second trial ended without a terminal turn or observed approval and removed its lab. No trial is active from that run. Resume with a fresh bounded attended trial once the Director can respond to the verified live prompt. |
+| B / R3–R4 | Store fixtures published the four exact examples, replayed them, rejected role mismatch, duplicate stages and a thirteenth stage, and recovered v1 pins after update, reopen and grant replacement. Existing profile and team regressions check runtime policy, unsupported gates and cycles. The installed anonymous writing run used the example guidance with a lab-specific runtime pin and completed four distinct fresh turns at capacity one. The installed software run pinned the example engineer and reviewer, recovered across coordinator replacement and validated the combined revision. Fixture artifacts and attestations. |
+| C / G01, G03–G05 | SQLite and MCP fixtures verified the diamond's four edges, shared input once, reverse traversal, worker and maintenance exclusion, stale grant rejection, foreign anchor equivalence, an injected cross-mission edge, concurrent uncommitted write isolation, rollback and subsequent committed visibility. The fixture uses a second SQLite connection for the writer. Mid-request grant rotation was checked in source through the final revalidation. No concurrent rotation timing claim. The 72-consumer fixture truncated at 61 nodes and 60 edges with 16,149 encoded bytes and stable order. Malformed anchor state became UNKNOWN. |
+| C / G02 and retained evidence | The graph distinguishes a worker PASS claim from the recorded acceptance event. Installed mixed repair preserved a FAIL/CLAIM report and returned both accepted Git artifact evidence IDs and accepted revisions after cleanup. The successor graph returned its three exact prerequisites and one consumer. The validator used the combined revision. This is current-generation evidence. Prior-generation graph history remains deferred. |
+| C / G06, G10 | The replacement handoff probe recovered the same start receipt without resend and kept protected acceptance pending after a one-slot handoff. It ran without calling the graph. The graph tests ran on a read-only connection with zero provisions and showed that a claim edge could not satisfy acceptance. The original workflow and recovery commands keep their existing entry points. |
+| D / R4–R6 | Connected productive software and writing, supervision across replacement and scheduled continuation remain open. The fixtures do not close these gates. |
+| E–F | Deferred. No frozen worker packets, historical reconstruction, inferred relations, code indexing, UI or shared catalog import. |
+
+### Installed extension probes
+
+Baseline `dea9abd` with the extension changes. Windows Codex CLI 0.177.4, Go 1.27.4 and Git 2.52.0.windows.1. All three used anonymous disposable runtimes with fixture content and protected attestations. They used no signed-in model turns or scheduler changes.
+
+- Writing with `AGENT_HARNESS_MXC_FRESH_WRITER_PROBE=writing` passed in 19.79 seconds. Mission `7eca9415-9a62-4814-8b64-3767da305462` completed and guide workspace `d910a2bb-fcaf-41a7-ace2-67003a883fbd` remained readable after cleanup.
+- Mixed software with `AGENT_HARNESS_MXC_FRESH_WRITER_PROBE=repair` and `AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE=mixed` passed in 89.12 seconds. Mission `c4b01088-2321-4c38-8166-542d5dedeeda` completed. The graph and exact artifact read agreed on successor evidence `9e97372e-95e4-4ce9-bcbd-1c86c288ec32` at combined revision `2c8911c0ed9406a6acb407d90cba95b16d4d3c15`. The first attempt exposed an incorrect fixture expectation of two prerequisites. The stored third edge to the corrected independent review was verified and the test now asserts all three IDs.
+- Replacement handoff with `AGENT_HARNESS_MXC_FRESH_WRITER_PROBE=replacement-handoff` passed in 20.53 seconds. Grant 4 recovered turn `01a277b3-9b12-7282-8397-07d0c800cffc` for outbox `20cc8994-cb5d-430b-9be1-297493bf7389`. Grant 6 recovered the prepared snapshot and the reviewer ran at capacity one on the preserved writer revision.
+- Independent review found an unbounded malformed state on the anchor. Readback now bounds the initial response and allowlists stored labels. Independent re-review confirmed the fixes. The anonymous tests publish the same sample profile bodies as the store test. Writing adds a pinned lab runtime setting.
+
+### Evaluation baseline and next checks
+
+Run `go test ./internal/store ./internal/mcp -run 'Test(TaskNeighborhood|CoordinatorTaskNeighborhood|ReferenceSpecialist)' -count=1 -v` for the local baseline. Record output bytes, read durations and provision count. The first bounded sample recorded 16,149 bytes and a median near 2.05 ms across five reads on the 72-consumer fixture. This is a local observation, with no cross-host latency claim. The same fixture confirmed zero provisions from graph reads. The writing and replacement probes provide an installed comparison with no graph calls. Use the [native probe command](#probe-commands) with the mode values above for repeatable runtime checks.
+
+For a measured collaboration comparison, use the same disposable base, profile versions, mission grants and budget for both arms. Start with the diamond plus the known-answer Git and guide fixtures. Freeze compatibility checks for one interface change, a deliberate incompatible consumer and a harmless shared-file edit. In the first arm use only the existing pinned prerequisite readers. In the second arm permit the coordinator graph. Reset the disposable mission between arms. Record exact inputs and revisions, pass count at the integration gate, omitted required references, graph latency and bytes, provision attempts, routine interventions, protected approvals and wall time. Repeat in reverse order. Use three paired repetitions only when installed-runtime budget and attendance allow.
+
+Keep accepted outcomes and escape rates at least as good as the baseline. Require zero observed scope leaks, false acceptance, dropped required inputs or duplicate dispatch. Consider a follow-up only when paired results show fewer incompatible handoffs or lower cost per accepted outcome. Inference tokens, collaboration benefit, judgment quality, intervention savings and cost per accepted outcome remain unmeasured.
+
 ## Task-first execution
 
 | Gate | Disposition | Evidence and remaining work |

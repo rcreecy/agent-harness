@@ -273,6 +273,8 @@ role and pin it to `edit` in the writing reference. Use
 `coordinator_agent_definition` to recover an exact revision. A later publication
 affects a team only when a new team definition pins it and is instantiated.
 
+Use the [specialist and task neighborhood examples](../examples/README.md#publish-and-pin-four-specialists) to bind the four reference profiles or reuse equivalent published definitions. Use `coordinator_task_neighborhood` for upstream and downstream task relationships and exact evidence references. For scheduling, recovery and cleanup continue to read the corresponding command's state and current version.
+
 For fresh development, publish `software-development` reference version 2.
 Pin an implementation profile to `implement` and a reviewer profile to
 `validate`. Provide the independently expected artifact path and digest.

@@ -1059,6 +1059,7 @@ CREATE TABLE IF NOT EXISTS assignment_writers (assignment_id TEXT PRIMARY KEY RE
 CREATE TABLE IF NOT EXISTS checkpoints (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evidence (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, kind TEXT NOT NULL, assurance TEXT NOT NULL, outcome TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'LEGACY' CHECK(source IN ('LEGACY','WORKER','LOCAL')));
 CREATE TABLE IF NOT EXISTS committed_artifact_policies (task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id), repo_path TEXT NOT NULL, expected_sha256 TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS evidence_assignment_scope ON evidence(task_id,generation,assignment_id,id);
 CREATE TABLE IF NOT EXISTS committed_artifact_verifications (task_id TEXT PRIMARY KEY NOT NULL REFERENCES committed_artifact_policies(task_id), evidence_id TEXT NOT NULL UNIQUE REFERENCES evidence(id), revision TEXT NOT NULL, blob_sha256 TEXT NOT NULL, blob_size INTEGER NOT NULL, verified_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS committed_artifact_continuations (task_id TEXT PRIMARY KEY REFERENCES committed_artifact_verifications(task_id),
   evidence_id TEXT NOT NULL REFERENCES evidence(id), coordinator_session_id TEXT NOT NULL, grant_version INTEGER NOT NULL);

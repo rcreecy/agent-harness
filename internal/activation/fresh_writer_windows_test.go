@@ -25,6 +25,31 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+type specialistExample struct {
+	Name            string `json:"name"`
+	ExpectedVersion int    `json:"expected_version"`
+	store.AgentDefinitionInput
+}
+
+func readSpecialistExample(t *testing.T, name string) specialistExample {
+	t.Helper()
+	data, err := os.ReadFile(os.Getenv(productiveSpecialistExamples))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var examples []specialistExample
+	if err := json.Unmarshal(data, &examples); err != nil {
+		t.Fatal(err)
+	}
+	for _, example := range examples {
+		if example.Name == name {
+			return example
+		}
+	}
+	t.Fatalf("specialist example %q is missing", name)
+	return specialistExample{}
+}
+
 func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant,
 	control *productiveTaskObserver, lab, appData string, anonymous bool,
 ) {
@@ -43,10 +68,8 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			t.Fatalf("could not set handoff lab capacity to one: %+v, %v", limit, err)
 		}
 	}
-	profile, err := db.CoordinatorPublishAgentDefinition(grant, "fresh-engineer", 0, store.AgentDefinitionInput{
-		Role: core.RoleImplementation, Description: "Fixture engineer", Instructions: "Apply the exact task scope and output policy.",
-		Capabilities: "Git worktree implementation", Outputs: "Exact candidate file and verification handoff",
-	})
+	engineer := readSpecialistExample(t, "implementation-engineer")
+	profile, err := db.CoordinatorPublishAgentDefinition(grant, engineer.Name, engineer.ExpectedVersion, engineer.AgentDefinitionInput)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -370,11 +393,8 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 ) captureReviewRun {
 	t.Helper()
 	var profile store.AgentDefinition
-	if err := callProductiveCoordinator(ctx, control, "coordinator_agent_publish", map[string]any{
-		"name": "capture-reviewer", "expected_version": 0, "role": core.RoleReviewer,
-		"description": "Review preserved candidate bytes", "instructions": "Check only the pinned revision in the read-only snapshot.",
-		"outputs": "Exact-revision observations, findings and verdict",
-	}, &profile); err != nil || profile.Name != "capture-reviewer" {
+	reviewer := readSpecialistExample(t, "code-reviewer")
+	if err := callProductiveCoordinator(ctx, control, "coordinator_agent_publish", reviewer, &profile); err != nil || profile.Name != reviewer.Name {
 		t.Fatalf("could not publish the independent reviewer: %+v, %v", profile, err)
 	}
 	var task struct {
@@ -758,7 +778,7 @@ func checkAuthorizedCaptureRepair(t *testing.T, ctx context.Context, db *store.S
 		t.Fatal("unconfirmed operator command admitted a repair")
 	}
 	repair, err := authorize(reason, true)
-	if err != nil || repair.TaskID == "" || repair.Rejected.EvidenceID != report.EvidenceID || repair.Profile.Name != "fresh-engineer" {
+	if err != nil || repair.TaskID == "" || repair.Rejected.EvidenceID != report.EvidenceID || repair.Profile.Name != "implementation-engineer" {
 		t.Fatalf("could not authorize the exact capture repair: %+v, %v", repair, err)
 	}
 	if again, err := authorize(reason, true); err != nil || again != repair {
@@ -1362,7 +1382,7 @@ func prepareFreshFixturePeer(t *testing.T, ctx context.Context, control *product
 	name string, capture store.WorkspaceArtifactCapture,
 ) map[string]any {
 	t.Helper()
-	profile := store.AgentDefinitionRef{Name: "fresh-engineer", Version: 1}
+	profile := store.AgentDefinitionRef{Name: "implementation-engineer", Version: 1}
 	artifact := store.TeamStageArtifact{Path: capture.Path, ExpectedSHA256: capture.SHA256}
 	admit := map[string]any{"request_id": name, "objective": "Exercise the released slot in an independent worktree",
 		"role": core.RoleImplementation, "required_gate": store.CommittedArtifactGate, "agent_definition": profile, "artifact": artifact}

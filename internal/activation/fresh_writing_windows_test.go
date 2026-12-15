@@ -57,14 +57,15 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 	}
 	var limit map[string]int
 	call("coordinator_set_concurrency", map[string]int{"expected_version": 1, "limit": 1}, &limit)
-	publish := func(name, role, instructions string) store.AgentDefinitionRef {
+	publish := func(name string) store.AgentDefinitionRef {
 		var profile store.AgentDefinition
-		call("coordinator_agent_publish", map[string]any{"name": name, "expected_version": 0, "role": role,
-			"description": name, "instructions": instructions, "runtime": core.ProfileRuntime{Provider: "openai", ReasoningEffort: "low"}}, &profile)
+		example := readSpecialistExample(t, name)
+		example.Runtime = core.ProfileRuntime{Provider: "openai", ReasoningEffort: "low"}
+		call("coordinator_agent_publish", example, &profile)
 		return profile.AgentDefinitionRef
 	}
-	writer := publish("guide-writer", core.RoleImplementation, "Write the disposable operator guide from exact sources.")
-	editor := publish("guide-editor", core.RoleReviewer, "Review the exact shared text or file without making edits.")
+	writer := publish("technical-writer")
+	editor := publish("technical-editor")
 	pins := map[string]store.AgentDefinitionRef{"draft": writer, "edit": editor, "revise": writer, "validate": editor}
 	var definition store.TeamDefinition
 	call("coordinator_team_publish_reference", map[string]any{"name": "operator-guide", "reference": "technical-writing",

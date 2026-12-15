@@ -43,6 +43,7 @@ const productiveTaskReadyFile = "AGENT_HARNESS_PRODUCTIVE_MCP_READY_FILE"
 const productiveTaskApprovalBoundary = "AGENT_HARNESS_PRODUCTIVE_MCP_APPROVAL_BOUNDARY"
 const productiveTaskArtifactGit = "AGENT_HARNESS_PRODUCTIVE_MCP_ARTIFACT_GIT"
 const productiveTaskRecovery = "AGENT_HARNESS_PRODUCTIVE_MCP_RECOVERY"
+const productiveSpecialistExamples = "AGENT_HARNESS_PRODUCTIVE_SPECIALIST_EXAMPLES"
 const productiveTaskWriter = "AGENT_HARNESS_PRODUCTIVE_MCP_WRITER"
 const snapshotReviewerPolicyProbe = "AGENT_HARNESS_SNAPSHOT_REVIEWER_POLICY_PROBE"
 const freshWriterProbe = "AGENT_HARNESS_MXC_FRESH_WRITER_PROBE"
@@ -133,6 +134,10 @@ func TestProductiveHarnessTask(t *testing.T) {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
+		examples, err := filepath.Abs(filepath.Join("..", "..", "examples", "specialist-profiles.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
 		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestProductiveHarnessTask$", "-test.v", "-test.count=1")
 		cmd.Env = append(productiveTaskOSEnv(), productiveTaskProcess+"=1", "AGENT_HARNESS_PRODUCTIVE_MCP_TEST=1",
 			"TEMP="+os.TempDir(), "TMP="+os.TempDir(),
@@ -155,6 +160,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			"AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE="+os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE"),
 			"AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE="+os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE"),
 			productiveTaskWriter+"="+os.Getenv(productiveTaskWriter),
+			productiveSpecialistExamples+"="+examples,
 			"AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE="+profile,
 			"AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX="+os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX"),
 			"AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS="+os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"))

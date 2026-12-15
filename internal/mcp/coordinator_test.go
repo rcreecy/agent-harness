@@ -192,3 +192,46 @@ func TestCoordinatorInitializesObjectiveBeforeAdmittingWork(t *testing.T) {
 		t.Fatalf("startup catalog's concurrency tool remained unavailable: %v", err)
 	}
 }
+func TestCoordinatorTaskNeighborhoodIsReadOnlyAndScoped(t *testing.T) {
+	db := newTestStore(t)
+	defer db.Close()
+	mission, task, err := db.AdmitProjectTask("lab", "graph anchor", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnrollSessionForProject("graph-coordinator", "lab"); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorGrant("lab", mission.MissionID, "graph-coordinator", 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "coordinator_task_neighborhood"
+	args := map[string]any{"task_id": task.ID, "direction": "both", "relations": []string{"DEPENDS_ON", "PINS"}}
+	coordinator := &Server{Store: db, Project: "lab", Coordinator: &grant}
+	worker := &Server{Store: db, Project: "lab"}
+	for server, want := range map[*Server]bool{coordinator: true, worker: false} {
+		catalog, err := server.dispatch("tools/list", nil)
+		if err != nil || strings.Contains(store.Marshal(catalog), name) != want {
+			t.Fatalf("graph catalog registration: %v", err)
+		}
+	}
+	if _, err := callCoordinatorTaskFixture(t, worker, name, args); err == nil {
+		t.Fatal("worker used coordinator graph")
+	}
+	body, err := callCoordinatorTaskFixture(t, coordinator, name, args)
+	if err != nil || body["anchor"] != "task:"+task.ID || body["enrichment"] != "disabled" {
+		t.Fatalf("graph MCP envelope: %+v, %v", body, err)
+	}
+	args["mission_id"] = "foreign"
+	if _, err := callCoordinatorTaskFixture(t, coordinator, name, args); err == nil {
+		t.Fatal("graph accepted client scope")
+	}
+	delete(args, "mission_id")
+	if _, err := db.RevokeCoordinatorGrant(grant.ProjectID, grant.Version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callCoordinatorTaskFixture(t, coordinator, name, args); err == nil {
+		t.Fatal("revoked coordinator read graph")
+	}
+}
