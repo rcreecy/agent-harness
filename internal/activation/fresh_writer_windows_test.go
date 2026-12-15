@@ -652,7 +652,12 @@ func checkFailedCaptureReviewReadback(t *testing.T, ctx context.Context, db *sto
 		t.Fatalf("failed review did not remain a claim awaiting disposition: %+v, %v", status, err)
 	}
 	t.Logf("fixture review evidence %s digest %s remains FAIL/CLAIM on candidate %s", report.EvidenceID, report.SHA256, report.SnapshotRevision)
-	peer := prepareFreshFixturePeer(t, ctx, db, grant, control, "settlement-peer", capture)
+	peerArtifact := capture
+	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" {
+		peerArtifact.Path = mixedPeerPath
+		peerArtifact.SHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(mixedPeerBytes)))
+	}
+	peer := prepareFreshFixturePeer(t, ctx, db, grant, control, "settlement-peer", peerArtifact)
 	settle := map[string]string{"reservation_id": reservation, "evidence_id": report.EvidenceID}
 	var settlement map[string]string
 	if err := callProductiveCoordinator(ctx, control, "coordinator_settle_failed_capture_review", settle, &settlement); err == nil {
@@ -699,7 +704,7 @@ func checkFailedCaptureReviewReadback(t *testing.T, ctx context.Context, db *sto
 		if item.AssignmentID == assignment.ID && item.TaskState == core.Verifying && item.AssignmentState == "HANDOFF" && item.SettledTurnID == turn {
 			t.Logf("failed review %s settled original turn %s while retaining assignment %s and snapshot custody", report.EvidenceID, turn, assignment.ID)
 			if os.Getenv(freshWriterProbe) == "repair" {
-				checkAuthorizedCaptureRepair(t, ctx, db, grant, control, reservation, report, capture)
+				checkAuthorizedCaptureRepair(t, ctx, db, grant, control, reservation, report, capture, peer)
 			}
 			return
 		}
@@ -708,7 +713,7 @@ func checkFailedCaptureReviewReadback(t *testing.T, ctx context.Context, db *sto
 }
 
 func checkAuthorizedCaptureRepair(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
-	control *productiveTaskObserver, reservation string, report store.NativeReviewArtifact, capture store.WorkspaceArtifactCapture,
+	control *productiveTaskObserver, reservation string, report store.NativeReviewArtifact, capture store.WorkspaceArtifactCapture, peer map[string]any,
 ) {
 	t.Helper()
 	source, err := db.Workspace(grant.ProjectID, capture.WorkspaceID)
@@ -843,7 +848,7 @@ func checkAuthorizedCaptureRepair(t *testing.T, ctx context.Context, db *store.S
 		t.Fatalf("generic repair acceptance bypassed protected closeout: %v", err)
 	}
 	reviewer := checkFreshCapturedReview(t, ctx, db, grant, control, a.SessionID, revised, corrected, "repaired-capture-review", true, false)
-	checkCaptureRepairCloseout(t, ctx, db, grant, control, source.Repository, report, repair, revised, reviewer)
+	checkCaptureRepairCloseout(t, ctx, db, grant, control, source.Repository, report, repair, revised, reviewer, peer)
 }
 
 func stopCaptureFixtureTurn(t *testing.T, ctx context.Context, grant store.CoordinatorGrant, control *productiveTaskObserver,
@@ -878,7 +883,7 @@ func stopCaptureFixtureTurn(t *testing.T, ctx context.Context, grant store.Coord
 }
 
 func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
-	root string, rejected store.NativeReviewArtifact, repair store.CaptureRepair, revised store.WorkspaceArtifactCapture, review captureReviewRun,
+	root string, rejected store.NativeReviewArtifact, repair store.CaptureRepair, revised store.WorkspaceArtifactCapture, review captureReviewRun, peer map[string]any,
 ) {
 	t.Helper()
 	harness := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS")
@@ -890,10 +895,21 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 	for _, item := range inventory {
 		reservations[item.TaskID] = item.ReservationID
 	}
-	dependent, err := db.CoordinatorAdmitTask(grant, "closeout-dependent", "Consume the approved candidate and review",
-		"TEST", core.RoleImplementation, []string{repair.Rejected.SourceTaskID, rejected.TaskID})
-	if err != nil || dependent.State != core.Pending {
-		t.Fatalf("could not admit a dependent on the original handoffs: %+v, %v", dependent, err)
+	mixed := os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed"
+	prerequisites := []string{repair.Rejected.SourceTaskID, rejected.TaskID}
+	var dependentID string
+	var successor store.TeamInstance
+	if mixed {
+		prerequisites = append(prerequisites, peer["task_id"].(string))
+		successor = admitMixedIntegrationSuccessor(t, ctx, control, prerequisites)
+		dependentID = successor.Stages[0].TaskID
+	} else {
+		dependent, err := db.CoordinatorAdmitTask(grant, "closeout-dependent", "Consume the approved candidate and review",
+			"TEST", core.RoleImplementation, prerequisites)
+		if err != nil || dependent.State != core.Pending {
+			t.Fatalf("could not admit a dependent on the original handoffs: %+v, %v", dependent, err)
+		}
+		dependentID = dependent.ID
 	}
 	closeArgs := []string{"task", "close-capture-repair", "--project-root", root,
 		"--task", repair.TaskID, "--workspace", revised.WorkspaceID, "--expected-version", fmt.Sprint(revised.TaskVersion),
@@ -980,11 +996,18 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 			State  string
 		}
 	}
-	if err := callProductiveCoordinator(ctx, control, "task_get", map[string]string{"project_id": grant.ProjectID, "task_id": dependent.ID}, &next); err != nil ||
-		next.State != core.Ready || len(next.Prerequisites) != 2 {
-		t.Fatalf("explicit rebind did not release the dependent on accepted replacements: %+v, %v", next, err)
+	wantState := core.Ready
+	if mixed {
+		wantState = core.Pending
+	}
+	if err := callProductiveCoordinator(ctx, control, "task_get", map[string]string{"project_id": grant.ProjectID, "task_id": dependentID}, &next); err != nil ||
+		next.State != wantState || len(next.Prerequisites) != len(prerequisites) {
+		t.Fatalf("explicit rebind did not preserve the dependent's prerequisites: %+v, %v", next, err)
 	}
 	for _, prerequisite := range next.Prerequisites {
+		if mixed && prerequisite.TaskID == peer["task_id"] && prerequisite.State == core.Ready {
+			continue
+		}
 		if prerequisite.State != core.Accepted || (prerequisite.TaskID != repair.TaskID && prerequisite.TaskID != report.TaskID) {
 			t.Fatalf("dependent has a prerequisite outside the accepted repair pair: %+v", prerequisite)
 		}
@@ -999,9 +1022,17 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 	}
 	t.Logf("fixture repair accepted exact capture %s with evidence %s; superseded tasks %s and %s; disposed finding %s",
 		result.Revision, result.EvidenceID, result.SourceTaskID, result.ReviewTaskID, result.FindingID)
+	var preparedSuccessor store.Workspace
+	if mixed {
+		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", map[string]string{
+			"request_id": "mixed-successor-worktree",
+		}, &preparedSuccessor); err != nil || preparedSuccessor.State != "READY" {
+			t.Fatalf("could not prepare the unbound successor worktree: %+v, %v", preparedSuccessor, err)
+		}
+	}
 	grant, control = checkCaptureCleanupAfterReplacement(t, ctx, db, grant, control, root, rejected, revised, report, review.TurnID, reservations)
-	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" {
-		checkMixedRepairIntegration(t, ctx, db, grant, control, root, revised, result)
+	if mixed {
+		checkMixedRepairIntegration(t, ctx, db, grant, control, root, revised, result, peer, successor, preparedSuccessor.ID, report)
 	}
 }
 

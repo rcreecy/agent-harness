@@ -17,18 +17,47 @@ import (
 	"agent-harness/internal/store"
 )
 
+const (
+	mixedPeerPath       = "integration-peer.txt"
+	mixedPeerBytes      = "Independent integration fixture.\n"
+	mixedSuccessorPath  = "successor.txt"
+	mixedSuccessorBytes = "Fresh integration successor fixture.\n"
+)
+
+func admitMixedIntegrationSuccessor(t *testing.T, ctx context.Context, control *productiveTaskObserver, prerequisites []string) store.TeamInstance {
+	t.Helper()
+	var definition store.TeamDefinition
+	profiles := map[string]store.AgentDefinitionRef{
+		"implement": {Name: "fresh-engineer", Version: 1},
+		"validate":  {Name: "capture-reviewer", Version: 1},
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_team_publish_reference", map[string]any{
+		"name": "integration-successor", "expected_version": 0, "reference": "software-development", "reference_version": 2,
+		"agents_by_stage": profiles, "artifact": store.TeamStageArtifact{Path: mixedSuccessorPath, ExpectedSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(mixedSuccessorBytes)))},
+	}, &definition); err != nil || len(definition.Stages) != 2 || definition.Stages[0].FreshWorkspace != "GIT_WORKTREE" ||
+		definition.Stages[1].FreshWorkspace != "READ_ONLY_SNAPSHOT" {
+		t.Fatalf("could not publish the fresh development reference: %+v, %v", definition, err)
+	}
+	var team store.TeamInstance
+	if err := callProductiveCoordinator(ctx, control, "coordinator_team_instantiate", map[string]any{
+		"request_id": "mixed-integration-consumer", "name": definition.Name, "definition_name": definition.Name,
+		"definition_version": definition.Version, "objective": "Consume both integrated fixture outputs",
+		"prerequisites": prerequisites,
+	}, &team); err != nil || len(team.Stages) != 2 || team.Stages[0].State != core.Pending {
+		t.Fatalf("integration dependent did not wait for pending peer: %+v, %v", team, err)
+	}
+	return team
+}
+
 func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
-	root string, revised store.WorkspaceArtifactCapture, closed store.CaptureRepairCloseout,
+	root string, revised store.WorkspaceArtifactCapture, closed store.CaptureRepairCloseout, args map[string]any, team store.TeamInstance,
+	preparedSuccessorID string, repairedReview store.NativeReviewArtifact,
 ) {
 	t.Helper()
-	const path = "integration-peer.txt"
-	const contents = "Independent integration fixture.\n"
-	const successorPath, successorBytes = "successor.txt", "Fresh integration successor fixture.\n"
+	const path, contents = mixedPeerPath, mixedPeerBytes
+	const successorPath, successorBytes = mixedSuccessorPath, mixedSuccessorBytes
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(contents)))
 	successorDigest := fmt.Sprintf("%x", sha256.Sum256([]byte(successorBytes)))
-	args := prepareFreshFixturePeer(t, ctx, db, grant, control, "mixed-integration-peer", store.WorkspaceArtifactCapture{
-		Path: path, SHA256: digest,
-	})
 	workspace, err := db.Workspace(grant.ProjectID, args["workspace_id"].(string))
 	if err != nil {
 		t.Fatal(err)
@@ -64,34 +93,7 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 	}, &peer); err != nil || peer.State != "PRESERVED" {
 		t.Fatalf("integration peer capture failed: %+v, %v", peer, err)
 	}
-	var definition store.TeamDefinition
-	profiles := map[string]store.AgentDefinitionRef{
-		"implement": {Name: "fresh-engineer", Version: 1},
-		"validate":  {Name: "capture-reviewer", Version: 1},
-	}
-	if err := callProductiveCoordinator(ctx, control, "coordinator_team_publish_reference", map[string]any{
-		"name": "integration-successor", "expected_version": 0, "reference": "software-development", "reference_version": 2,
-		"agents_by_stage": profiles, "artifact": store.TeamStageArtifact{Path: successorPath, ExpectedSHA256: successorDigest},
-	}, &definition); err != nil || len(definition.Stages) != 2 || definition.Stages[0].FreshWorkspace != "GIT_WORKTREE" ||
-		definition.Stages[1].FreshWorkspace != "READ_ONLY_SNAPSHOT" {
-		t.Fatalf("could not publish the fresh development reference: %+v, %v", definition, err)
-	}
-	var team store.TeamInstance
-	if err := callProductiveCoordinator(ctx, control, "coordinator_team_instantiate", map[string]any{
-		"request_id": "mixed-integration-consumer", "name": definition.Name, "definition_name": definition.Name,
-		"definition_version": definition.Version, "objective": "Consume both integrated fixture outputs",
-		"prerequisites": []string{revised.TaskID, peer.TaskID},
-	}, &team); err != nil || len(team.Stages) != 2 || team.Stages[0].State != core.Pending {
-		t.Fatalf("integration dependent did not wait for pending peer: %+v, %v", team, err)
-	}
 	dependent := team.Stages[0]
-	for _, stage := range team.Stages {
-		if err := callProductiveCoordinator(ctx, control, "coordinator_task_set_priority", map[string]any{
-			"task_id": stage.TaskID, "expected_version": stage.Version, "priority": 10,
-		}, &stage); err != nil {
-			t.Fatalf("could not prioritize the fresh successor stages: %v", err)
-		}
-	}
 	run := func(exe string, arguments ...string) {
 		t.Helper()
 		if output, err := exec.CommandContext(ctx, exe, arguments...).CombinedOutput(); err != nil {
@@ -182,16 +184,11 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 	var view struct {
 		Work store.FreshWork `json:"fresh_work"`
 	}
-	var preparedPeerID string
-	if err := fixtureDB.QueryRow(`SELECT workspace_id FROM coordinator_worktree_requests
-		WHERE project_id=? AND mission_id=? AND request_id='settlement-peer-worktree'`,
-		grant.ProjectID, grant.MissionID).Scan(&preparedPeerID); err != nil {
-		t.Fatal(err)
-	}
+
 	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &view); err != nil ||
 		view.Work.State != "READY" || len(view.Work.Tasks) == 0 || view.Work.Tasks[0].TaskID != dependent.TaskID ||
-		view.Work.Tasks[0].Profile != profiles["implement"] || view.Work.Tasks[0].WorkspaceStrategy != "GIT_WORKTREE" ||
-		view.Work.Tasks[0].PreparedWorkspaceID != preparedPeerID {
+		view.Work.Tasks[0].Profile != (store.AgentDefinitionRef{Name: "fresh-engineer", Version: 1}) || view.Work.Tasks[0].WorkspaceStrategy != "GIT_WORKTREE" ||
+		view.Work.Tasks[0].PreparedWorkspaceID != preparedSuccessorID {
 		t.Fatalf("integration did not surface its fresh successor: %+v, %v", view.Work, err)
 	}
 	pick := view.Work.Tasks[0]
@@ -211,7 +208,7 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 		successor.Reservation.State != store.NativeWorkerObserved || successor.Turn == "" || successor.Reservation.NativeSessionID == assignment.SessionID {
 		t.Fatalf("could not continue with a distinct fresh writer: %+v, %v", successor, err)
 	}
-	t.Logf("fresh successor turn %s reused unbound worktree %s prepared before coordinator replacement", successor.Turn, preparedPeerID)
+	t.Logf("fresh successor turn %s reused unbound worktree %s prepared before coordinator replacement", successor.Turn, preparedSuccessorID)
 	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_writer", launchArgs, &launchReplay); err != nil ||
 		launchReplay.Reservation.ID != successor.Reservation.ID || launchReplay.Turn != successor.Turn {
 		t.Fatalf("fresh successor changed on replay: %+v, %v", launchReplay, err)
@@ -220,11 +217,18 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 		SessionID: successor.Reservation.NativeSessionID, Generation: successor.Generation}
 	status, err := db.DirectiveStatusForWorker(grant.ProjectID, successorAssignment, successor.Delivery["outbox_id"])
 	pinned, ok := status["task_context"].(store.DirectiveTaskContext)
-	if err != nil || !ok || pinned.Execution == nil || pinned.Execution.Workflow != definition.Name ||
-		pinned.Execution.WorkflowVersion != definition.Version || len(pinned.Prerequisites) != 2 {
+	if err != nil || !ok || pinned.Execution == nil || pinned.Execution.Workflow != team.DefinitionName ||
+		pinned.Execution.WorkflowVersion != team.DefinitionVersion || len(pinned.Prerequisites) != 3 {
 		t.Fatalf("fresh successor lost the workflow or accepted inputs: %+v, %v", status, err)
 	}
 	for _, input := range pinned.Prerequisites {
+		if input.TaskID == repairedReview.TaskID {
+			if input.State != core.Accepted || input.Review == nil || input.Review.ID != repairedReview.EvidenceID ||
+				input.Review.SHA256 != repairedReview.SHA256 {
+				t.Fatalf("fresh successor lost the rebound accepted review: %+v", input)
+			}
+			continue
+		}
 		revision, evidence, expected := "", "", ""
 		switch input.TaskID {
 		case revised.TaskID:
@@ -259,6 +263,9 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 	}
 	run(git, "-C", root, "update-ref", grant.IntegrationTarget, base, candidate.Revision)
 	for _, input := range pinned.Prerequisites {
+		if input.TaskID == repairedReview.TaskID {
+			continue
+		}
 		receipt[inputKey] = input.Acceptance.EvidenceID
 		err := callProductiveMCP(ctx, worker, "agent_harness", readTool, receipt, &shared)
 		body, decodeErr := base64.StdEncoding.DecodeString(shared.Base64)
@@ -413,6 +420,27 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 		"--expected-version", fmt.Sprint(report.Version), "--reviewer", fixtureAttester, "--revision", combined.Revision,
 		"--evidence", report.EvidenceID, "--review-sha256", report.SHA256, "--submitted-artifact",
 		"--explanation", "Disposable attestation of the combined snapshot fixture", "--confirm")
+	type completionView struct {
+		Version  int                   `json:"mission_version"`
+		Progress store.MissionProgress `json:"mission_progress"`
+	}
+	readCompletion := func() completionView {
+		t.Helper()
+		var view completionView
+		if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &view); err != nil {
+			t.Fatal(err)
+		}
+		return view
+	}
+	blocked := readCompletion()
+	if blocked.Progress.CompletionState != "BLOCKED" || blocked.Progress.CompletionBlockers["unarchived_snapshot_reviewers"] != 1 {
+		t.Fatalf("software closeout did not surface the final reviewer before archive: %+v", blocked)
+	}
+	var premature map[string]any
+	if err := callProductiveCoordinator(ctx, control, "coordinator_mission_complete", map[string]int{"expected_version": blocked.Version}, &premature); err != nil ||
+		premature["completion_state"] != "BLOCKED" || premature["mission_version"] != float64(blocked.Version) {
+		t.Fatalf("closeout advanced while the final reviewer still required archive: %+v, %v", premature, err)
+	}
 	var archived WorkerStatus
 	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", map[string]string{
 		"reservation_id": validation.Reservation.ID,
@@ -510,6 +538,33 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 		t.Fatalf("integrated workspace cleanup lost the retained review: %+v, %v", retained, err)
 	}
 	t.Logf("combined validator retained attested report %s after removal of snapshot %s and both integrated worktrees", report.EvidenceID, snapshot.ID)
+	ready := readCompletion()
+	if ready.Progress.CompletionState != "READY" || ready.Progress.TaskStates[core.Accepted] != 5 ||
+		ready.Progress.TaskStates[core.Superseded] != 2 || ready.Progress.BlockingFindingCount != 0 {
+		t.Fatalf("software mission did not settle all seven tasks: %+v", ready)
+	}
+	complete := func() map[string]any {
+		t.Helper()
+		var result map[string]any
+		if err := callProductiveCoordinator(ctx, control, "coordinator_mission_complete", map[string]int{"expected_version": ready.Version}, &result); err != nil {
+			t.Fatal(err)
+		}
+		return result
+	}
+	completed := complete()
+	if completed["mission_state"] != core.MissionCompleted || completed["completion_state"] != "COMPLETED" ||
+		completed["mission_id"] != grant.MissionID || completed["mission_version"] != float64(ready.Version+1) {
+		t.Fatalf("coordinator could not complete the software mission: %+v", completed)
+	}
+	control = connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
+	if replay := complete(); replay["mission_version"] != completed["mission_version"] || replay["completion_state"] != "COMPLETED" {
+		t.Fatalf("replacement connection lost the exact mission disposition: %+v", replay)
+	}
+	if final := readCompletion(); final.Progress.CompletionState != "COMPLETED" || final.Progress.TaskStates[core.Accepted] != 5 ||
+		final.Progress.TaskStates[core.Superseded] != 2 {
+		t.Fatalf("software mission lost its final task outcomes: %+v", final)
+	}
+	t.Logf("coordinator completed software mission %s at version %v with five accepted and two superseded tasks", grant.MissionID, completed["mission_version"])
 }
 
 func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,

@@ -94,6 +94,8 @@ The installed mixed repair and integration fixture now retires the accepted peer
 
 Accepted fresh writers now stay discoverable by their original reservation through the coordinator native assignment inventory until archive. The inventory keeps active work and reviewer obligations first. [Writer archive discovery evidence](CONTROL-PLANE-ACCEPTANCE.md#discover-accepted-writer-archive-obligations)
 
+The installed mixed software fixture now uses its real integration successor for the protected dependency rebind and reaches mission completion after validator archive and Git cleanup. The completed mission records five accepted tasks and two superseded tasks. A new coordinator connection recovers the same terminal disposition. [Software mission closeout evidence](CONTROL-PLANE-ACCEPTANCE.md#complete-a-software-mission-after-repair-and-integration)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.
