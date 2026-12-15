@@ -54,6 +54,7 @@ const freshParallelGit = "parallel-git"
 const productiveFreshWriter = "fresh-writer"
 const productiveFreshHandoff = "fresh-handoff"
 const productiveFreshDelivery = "fresh-delivery"
+const productiveFreshOpenEnded = "fresh-open-ended"
 const productiveFreshApprovalTimeout = 6 * time.Minute
 
 // TestProductiveHarnessTask requires separate authorization for one reviewer
@@ -63,7 +64,11 @@ func productiveDirectFreshWriter(writerMode, approvalMode string) bool {
 }
 
 func productiveFreshWriterMode(mode string) bool {
-	return mode == productiveFreshWriter || mode == productiveFreshHandoff || mode == productiveFreshDelivery
+	return mode == productiveFreshWriter || mode == productiveFreshHandoff || productiveFreshDeliveryMode(mode)
+}
+
+func productiveFreshDeliveryMode(mode string) bool {
+	return mode == productiveFreshDelivery || mode == productiveFreshOpenEnded
 }
 
 func TestProductiveHarnessTask(t *testing.T) {
@@ -96,7 +101,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 		t.Fatal("fresh writer probe requires the isolated anonymous managed workspace fixture")
 	}
 	freshWriterApproval := productiveDirectFreshWriter(os.Getenv(productiveTaskWriter), trialSetting)
-	if os.Getenv(productiveTaskWriter) == productiveFreshDelivery && !freshWriterApproval {
+	if productiveFreshDeliveryMode(os.Getenv(productiveTaskWriter)) && !freshWriterApproval {
 		t.Fatal("fresh delivery requires an explicitly selected direct attended trial")
 	}
 	if writerTrial && ((approvalTrial && !freshWriterApproval) || preflight != "" || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) == "") {
@@ -347,7 +352,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		// A TOML inline table preserves the exact Windows path as one key. The
 		// CLI's dotted key handling can split or retain quotes in path segments.
 		"-c", "projects={" + trustedProjects + "}"}
-	if os.Getenv(productiveTaskWriter) == productiveFreshDelivery {
+	if productiveFreshDeliveryMode(os.Getenv(productiveTaskWriter)) {
 		// The operator gate outlasts the default idle unload window. The native
 		// background-terminal inventory needs a loaded thread. Retain it only
 		// inside this disposable server, which exits at the trial deadline.
@@ -1715,7 +1720,7 @@ func (o *productiveTaskObserver) readback(ctx context.Context, workspace, projec
 }
 
 func TestProductiveDirectFreshWriterSelection(t *testing.T) {
-	for _, mode := range []string{productiveFreshWriter, productiveFreshHandoff, productiveFreshDelivery} {
+	for _, mode := range []string{productiveFreshWriter, productiveFreshHandoff, productiveFreshDelivery, productiveFreshOpenEnded} {
 		if !productiveDirectFreshWriter(mode, "direct") || productiveDirectFreshWriter(mode, "") ||
 			productiveDirectFreshWriter(mode, "1") {
 			t.Fatalf("unexpected direct approval selection for %s", mode)

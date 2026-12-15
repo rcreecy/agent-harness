@@ -84,8 +84,10 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	}
 	defer db.Close()
 	mode := os.Getenv(freshWriterProbe)
-	openEnded := isOpenEndedFixture(mode)
-	attendedDelivery := !anonymous && os.Getenv(productiveTaskWriter) == productiveFreshDelivery
+	writerMode := os.Getenv(productiveTaskWriter)
+	attendedOpenEnded := !anonymous && writerMode == productiveFreshOpenEnded
+	openEnded := isOpenEndedFixture(mode) || attendedOpenEnded
+	attendedDelivery := !anonymous && productiveFreshDeliveryMode(writerMode)
 	handoff := attendedDelivery || openEnded || mode == "handoff" || isCaptureRepairFixture(mode) || mode == "replacement-handoff" || os.Getenv(productiveTaskWriter) == productiveFreshHandoff
 	if handoff {
 		var limit map[string]int
@@ -115,7 +117,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			Paths:  []store.OpenEndedGitPath{{Path: path, Mode: "100644"}, {Path: "calculator_test.go", Mode: "100644"}},
 			Checks: []store.OpenEndedGitCheck{{ID: "integer-sum", Requirement: "Add(13, -6) returns 7 and is covered by a repeatable test."}},
 		}}
-		if isOpenEndedBatchFixture(mode) {
+		if isOpenEndedBatchFixture(mode) || attendedOpenEnded {
 			for _, file := range []string{"totals.go", "totals_test.go", "calculator-usage.md"} {
 				artifact.OpenEnded.Paths = append(artifact.OpenEnded.Paths, store.OpenEndedGitPath{Path: file, Mode: "100644"})
 			}
@@ -132,7 +134,9 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	}
 
 	missionObjective := fixtureObjective(mode)
-	if attendedDelivery {
+	if attendedOpenEnded {
+		missionObjective = attendedOpenEndedObjective
+	} else if attendedDelivery {
 		missionObjective = attendedCalculatorObjective(path, content)
 	}
 	var workflow store.TeamDefinition
@@ -265,7 +269,9 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 					observedRequest = kind
 					t.Logf("fresh writer native approval replayed for %s on turn %s; no response sent", kind, outcome.StartedTurn)
 					if kind == productiveFreshHandoffTool {
-						checkProductiveWriterFile(t, filepath.Join(workspace.Directory, path), content)
+						if !attendedOpenEnded {
+							checkProductiveWriterFile(t, filepath.Join(workspace.Directory, path), content)
+						}
 						receipt, err := db.HistoricalDirectiveStatus(grant.ProjectID, assignment, outcome.Delivery["outbox_id"])
 						if err != nil || receipt["state"] != "SUBMITTED_UNKNOWN" || receipt["queued_message_id"] != outcome.StartedTurn {
 							t.Fatalf("pending approval changed the fresh writer receipt: %+v, %v", receipt, err)
@@ -282,7 +288,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 							wait.DeliveryState != "SUBMITTED_UNKNOWN" {
 							t.Fatalf("coordinator could not correlate the exact fresh writer approval wait: %+v", wait)
 						}
-						t.Log("coordinator confirmed the exact approval wait and unconfirmed handoff after observing the writer's file")
+						t.Log("coordinator confirmed the exact writer approval wait and unconfirmed handoff")
 					}
 				}
 				inspectedApproval = true
@@ -411,7 +417,9 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			t.Fatalf("anonymous fixture produced no bounded handoff claim: %+v, %v", claim, err)
 		}
 	}
-	checkProductiveWriterFile(t, filepath.Join(workspace.Directory, path), content)
+	if !attendedOpenEnded {
+		checkProductiveWriterFile(t, filepath.Join(workspace.Directory, path), content)
+	}
 	target, err := db.CommittedArtifactTarget(grant.ProjectID, stage.TaskID)
 	if err != nil {
 		t.Fatalf("fresh output lacks its native handoff: %v", err)
@@ -443,7 +451,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		}
 		measurement, err := capture.OpenEndedMeasurement()
 		firstSource := slices.ContainsFunc(measurement.Files, func(file store.OpenEndedGitMeasuredFile) bool {
-			return file.Path == path && file.SHA256 == digest
+			return file.Path == path && (attendedOpenEnded || file.SHA256 == digest)
 		})
 		if err != nil || len(measurement.Files) != len(artifact.OpenEnded.Paths) || !firstSource {
 			t.Fatalf("read back independently measured files: %+v, %v", measurement, err)
@@ -463,11 +471,13 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			anonymous && mode != "replacement-handoff" && (!openEnded || mode == freshOpenEndedRepair))
 		if !anonymous && productiveDirectFreshWriter(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial)) {
 			report := settleAttendedCaptureReview(t, ctx, db, grant, control, capture, review, lab, appData)
-			if attendedDelivery {
+			if attendedOpenEnded {
+				finishAttendedOpenEndedDelivery(t, ctx, binding, db, grant, control, capture, review, report, team.Stages[1].TaskID, lab, appData)
+			} else if attendedDelivery {
 				finishAttendedDelivery(t, ctx, binding, db, grant, control, capture, review, report, team.Stages[1].TaskID, lab, appData)
 			}
 		}
-		if openEnded && mode != freshOpenEndedRepair {
+		if anonymous && openEnded && mode != freshOpenEndedRepair {
 			checkOpenEndedFixtureAcceptance(t, ctx, binding, db, grant, control, capture, review)
 		}
 		if mode == freshOpenEndedIntegration {
@@ -625,7 +635,9 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 		Version int    `json:"admitted_version"`
 	}
 	objective := "Independently review the exact preserved candidate and report exact-revision findings."
-	if os.Getenv(productiveTaskWriter) == productiveFreshDelivery {
+	if os.Getenv(productiveTaskWriter) == productiveFreshOpenEnded {
+		objective = attendedOpenEndedReviewObjective
+	} else if os.Getenv(productiveTaskWriter) == productiveFreshDelivery {
 		objective = attendedCalculatorReviewObjective
 	}
 	if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]any{
@@ -647,10 +659,10 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 		(recovered.ID != "" && (snapshot.ID != recovered.ID || snapshot.AdminID != recovered.AdminID)) {
 		t.Fatalf("could not prepare the exact capture snapshot: %+v, %v", snapshot, err)
 	}
-	if capture.ScopeJSON != "" {
+	if capture.ScopeJSON != "" && anonymous {
 		checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, "calculator.go"), content)
 		checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, "calculator_test.go"), openEndedCalculatorTest)
-	} else {
+	} else if capture.ScopeJSON == "" {
 		checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, capture.Path), content)
 	}
 	if mode := os.Getenv(freshWriterProbe); mode == "handoff" || mode == "replacement-handoff" {

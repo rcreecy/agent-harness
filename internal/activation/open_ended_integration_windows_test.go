@@ -202,7 +202,7 @@ func checkOpenEndedFixtureSuccessor(t *testing.T, ctx context.Context, binding C
 	t.Helper()
 	retireDeliveryReviewer(t, ctx, control, predecessorReview)
 	writer := retireDeliveryWriter(t, ctx, db, grant, control, capture)
-	review := launchDeliveryValidator(t, ctx, control, capture, integrated, validatorTask, predecessorReview.Assignment.SessionID, writer)
+	review := launchDeliveryValidator(t, ctx, control, capture, integrated.Revision, validatorTask, predecessorReview.Assignment.SessionID, writer)
 	snapshot, assignment := review.Workspace, review.Assignment
 	verifyOpenEndedBatchFixture(t, ctx, snapshot.Directory, false)
 	checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, "calculator_test.go"), openEndedCalculatorTest)
@@ -354,7 +354,7 @@ func retireDeliveryWriter(t *testing.T, ctx context.Context, db *store.Store, gr
 }
 
 func launchDeliveryValidator(t *testing.T, ctx context.Context, control *productiveTaskObserver,
-	capture store.WorkspaceArtifactCapture, integrated store.IntegrationCandidate, validatorTask, previousReviewer, previousWriter string,
+	capture store.WorkspaceArtifactCapture, revision, validatorTask, previousReviewer, previousWriter string,
 ) captureReviewRun {
 	t.Helper()
 	var next struct {
@@ -362,13 +362,13 @@ func launchDeliveryValidator(t *testing.T, ctx context.Context, control *product
 	}
 	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &next); err != nil ||
 		len(next.Work.Tasks) != 1 || next.Work.Tasks[0].TaskID != validatorTask || next.Work.Tasks[0].SourceWorkspaceID != capture.WorkspaceID ||
-		next.Work.Tasks[0].BaseRevision != integrated.Revision {
+		next.Work.Tasks[0].BaseRevision != revision {
 		t.Fatalf("expected the software v2 validator to select the retained combined revision: %+v, %v", next.Work, err)
 	}
 	var snapshot store.Workspace
 	if err := callProductiveCoordinator(ctx, control, "coordinator_prepare_capture_snapshot", map[string]string{
 		"request_id": "delivery-validator-snapshot", "source_workspace_id": capture.WorkspaceID, "review_task_id": validatorTask,
-	}, &snapshot); err != nil || snapshot.State != "READY" || snapshot.BaseRevision != integrated.Revision {
+	}, &snapshot); err != nil || snapshot.State != "READY" || snapshot.BaseRevision != revision {
 		t.Fatalf("prepare validator snapshot after writer cleanup: %+v, %v", snapshot, err)
 	}
 	var launch struct {

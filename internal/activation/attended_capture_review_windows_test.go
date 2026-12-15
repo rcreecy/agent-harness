@@ -25,16 +25,48 @@ import (
 const attendedCalculatorSource = "package calculator\n\nfunc Add(a, b int) int { return a + b }\n"
 
 const attendedCalculatorReviewObjective = "Review calculator.go in the pinned snapshot. Use Get-Content or Get-FileHash to check Add and cite the digest. Do not run builds, tests, Git, or writes. If blocked, report it without requesting command approval."
+const attendedOpenEndedObjective = "Implement Add and Sum for signed integers. Empty batches return zero. Use the five scoped files for two implementations, two tests and a usage guide. Hand off without an expected digest. Reviewers inspect the pinned snapshot with read-only file reads and report findings and untested checks. Do not request command approval."
+const attendedOpenEndedReviewObjective = "Inspect the measured five-file calculator snapshot with read-only file reads. Review signed addition, signed and empty batch results, tests and the usage example. Report findings and untested behavior. Do not request command approval."
 
 func attendedCalculatorObjective(path, content string) string {
 	return fmt.Sprintf("Writer: create %s with exact bytes %q and hand off the pinned SHA-256 prefixed with sha256:. Reviewer: %s", path, content, attendedCalculatorReviewObjective)
 }
 
 func TestAttendedCalculatorObjectivesFitAdmission(t *testing.T) {
-	for _, objective := range []string{attendedCalculatorObjective("calculator.go", attendedCalculatorSource), attendedCalculatorReviewObjective} {
+	for _, objective := range []string{attendedCalculatorObjective("calculator.go", attendedCalculatorSource), attendedCalculatorReviewObjective,
+		attendedOpenEndedObjective, attendedOpenEndedReviewObjective} {
 		if len(objective) > 400 {
 			t.Fatalf("attended calculator objective has %d bytes; admission allows 400", len(objective))
 		}
+	}
+}
+
+func TestAttendedOpenEndedGateRetainsMeasuredScope(t *testing.T) {
+	lab := t.TempDir()
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	report := store.NativeReviewArtifact{SnapshotRevision: "fixture-revision", EvidenceID: "fixture-review",
+		SnapshotCapture: &store.DirectiveSnapshotCapture{
+			OpenEndedScope:       `{"checks":[{"id":"integer-sum","requirement":"Verify signed addition."}]}`,
+			OpenEndedMeasurement: `{"revision":"fixture-revision","files":[{"path":"calculator.go","sha256":"fixture-digest"}]}`,
+		}}
+	publishAttendedOperatorGate(t, ctx, lab, CoordinatorBinding{}, store.CoordinatorGrant{}, report, nil)
+	files, err := filepath.Glob(filepath.Join(lab, "operator-gate-*.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("find open-ended gate: %v, %v", files, err)
+	}
+	body, err := os.ReadFile(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gate struct {
+		Scope       json.RawMessage `json:"open_ended_scope"`
+		Measurement json.RawMessage `json:"open_ended_measurement"`
+		Integration json.RawMessage `json:"integration"`
+	}
+	if err := json.Unmarshal(body, &gate); err != nil || string(gate.Scope) != report.SnapshotCapture.OpenEndedScope ||
+		string(gate.Measurement) != report.SnapshotCapture.OpenEndedMeasurement || len(gate.Integration) != 0 {
+		t.Fatalf("direct operator gate changed its scope, measurement or route: %s, %v", body, err)
 	}
 }
 
@@ -189,9 +221,44 @@ func finishAttendedDelivery(t *testing.T, ctx context.Context, binding Coordinat
 	}
 	t.Logf("accepted attended calculator revision %s with artifact evidence %s and review evidence %s",
 		integrated.Revision, integrated.LeftEvidence, integrated.VerificationEvidence)
+	finishAttendedSuccessor(t, ctx, binding, db, grant, control, capture, review, integrated.Revision, integrated.LeftEvidence, validatorTask, lab, appData)
+}
+
+func finishAttendedOpenEndedDelivery(t *testing.T, ctx context.Context, binding CoordinatorBinding, db *store.Store, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, capture store.WorkspaceArtifactCapture, review captureReviewRun, report store.NativeReviewArtifact,
+	validatorTask, lab, appData string,
+) {
+	t.Helper()
+	if report.SnapshotCapture == nil || report.SnapshotCapture.OpenEndedScope != capture.ScopeJSON ||
+		report.SnapshotCapture.OpenEndedMeasurement != capture.MeasurementJSON {
+		t.Fatal("attended open-ended review lost the exact measured scope")
+	}
+	publishAttendedOperatorGate(t, ctx, lab, binding, grant, report, nil)
+	awaitAttendedOperatorGate(t, ctx, func() (bool, error) {
+		return attendedReviewAccepted(db, grant, report)
+	})
+	var result struct {
+		Revision string `json:"revision"`
+		Evidence string `json:"evidence_id"`
+		State    string `json:"state"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_verify_artifact", map[string]any{
+		"task_id": capture.TaskID, "expected_version": capture.TaskVersion, "revision": capture.Revision,
+	}, &result); err != nil || result.Revision != capture.Revision || result.Evidence == "" || result.State != core.Accepted {
+		t.Fatalf("attended open-ended artifact acceptance lost its exact source: %+v, %v", result, err)
+	}
+	t.Logf("accepted attended open-ended calculator revision %s with artifact evidence %s", result.Revision, result.Evidence)
+	finishAttendedSuccessor(t, ctx, binding, db, grant, control, capture, review, result.Revision, result.Evidence, validatorTask, lab, appData)
+}
+
+func finishAttendedSuccessor(t *testing.T, ctx context.Context, binding CoordinatorBinding, db *store.Store, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, capture store.WorkspaceArtifactCapture, review captureReviewRun,
+	revision, evidence, validatorTask, lab, appData string,
+) {
+	t.Helper()
 	retireDeliveryReviewer(t, ctx, control, review)
 	writer := retireDeliveryWriter(t, ctx, db, grant, control, capture)
-	validator := launchDeliveryValidator(t, ctx, control, capture, candidate, validatorTask, review.Assignment.SessionID, writer)
+	validator := launchDeliveryValidator(t, ctx, control, capture, revision, validatorTask, review.Assignment.SessionID, writer)
 	validatorReport := settleAttendedCaptureReview(t, ctx, db, grant, control, capture, validator, lab, appData)
 	publishAttendedOperatorGate(t, ctx, lab, binding, grant, validatorReport, nil)
 	awaitAttendedOperatorGate(t, ctx, func() (bool, error) {
@@ -200,7 +267,7 @@ func finishAttendedDelivery(t *testing.T, ctx context.Context, binding Coordinat
 	retireDeliveryReviewer(t, ctx, control, validator)
 	completeDeliveryMission(t, ctx, control)
 	fmt.Printf("HARNESS_ATTENDED_DELIVERY_COMPLETED revision=%s artifact_evidence=%s validator_evidence=%s\n",
-		integrated.Revision, integrated.LeftEvidence, validatorReport.EvidenceID)
+		revision, evidence, validatorReport.EvidenceID)
 }
 
 func attendedPromotionReady(expected, observed store.IntegrationCandidate, evidence string, approved bool) (bool, error) {
@@ -237,6 +304,10 @@ func publishAttendedOperatorGate(t *testing.T, ctx context.Context, lab string, 
 	}
 	if candidate != nil {
 		args["integration"] = candidate
+	}
+	if capture := report.SnapshotCapture; capture != nil && capture.OpenEndedScope != "" {
+		args["open_ended_scope"] = json.RawMessage(capture.OpenEndedScope)
+		args["open_ended_measurement"] = json.RawMessage(capture.OpenEndedMeasurement)
 	}
 	card, err := os.CreateTemp(lab, "operator-gate-*.json")
 	if err != nil {

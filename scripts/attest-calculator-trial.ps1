@@ -16,8 +16,32 @@ try {
         param($character)
         '\u{0:X4}' -f [int][char]$character.Value
     })
-    & $gate.git -C $gate.project_root show ($gate.revision + ':calculator.go')
-    if ($LASTEXITCODE -ne 0) { throw 'Exact candidate readback failed.' }
+    $checkFlags = @()
+    if ($gate.open_ended_scope) {
+        if ($gate.open_ended_measurement.revision -ne $gate.revision -or -not $gate.open_ended_measurement.files) {
+            throw 'The open-ended measurement does not match the operator gate revision.'
+        }
+        foreach ($file in $gate.open_ended_measurement.files) {
+            Write-Host "$($file.path) ($($file.sha256))"
+            $content = & $gate.git -C $gate.project_root show ($gate.revision + ':' + $file.path)
+            if ($LASTEXITCODE -ne 0) { throw 'Exact candidate readback failed.' }
+            foreach ($line in $content) {
+                [regex]::Replace($line, '[\p{Cf}\x00-\x08\x0B-\x1F\x7F-\x9F]', [System.Text.RegularExpressions.MatchEvaluator] {
+                    param($character)
+                    '\u{0:X4}' -f [int][char]$character.Value
+                })
+            }
+        }
+        foreach ($check in $gate.open_ended_scope.checks) {
+            Write-Host "Check $($check.id) - $($check.requirement)"
+            $confirmed = Read-Host 'Type the check ID only if you independently verified it on the exact revision, or press Enter to stop'
+            if ($confirmed -cne $check.id) { throw 'Required Git check was not attested.' }
+            $checkFlags += '--passed-git-check', $check.id
+        }
+    } else {
+        & $gate.git -C $gate.project_root show ($gate.revision + ':calculator.go')
+        if ($LASTEXITCODE -ne 0) { throw 'Exact candidate readback failed.' }
+    }
     $reviewer = Read-Host 'Observed independent reviewer session for the disposable project'
     if (-not $reviewer -or $reviewer -eq $gate.review_worker) { throw 'Supply the separately observed reviewer.' }
     if ((Read-Host 'Type enroll to approve this reviewer for the disposable project, or press Enter if already approved') -eq 'enroll') {
@@ -37,7 +61,7 @@ try {
             throw 'The explanation names a different revision. Verify the current report and candidate before attesting.'
         }
     }
-    & $harness task approve-review --project-root $gate.project_root --git $gate.git --task $gate.task_id --expected-version $gate.expected_version --evidence $gate.evidence_id --reviewer $reviewer --revision $gate.revision --review-sha256 $gate.report_sha256 --submitted-artifact --explanation $reason --confirm
+    & $harness task approve-review --project-root $gate.project_root --git $gate.git --task $gate.task_id --expected-version $gate.expected_version --evidence $gate.evidence_id --reviewer $reviewer --revision $gate.revision --review-sha256 $gate.report_sha256 --submitted-artifact --explanation $reason --confirm @checkFlags
     if ($LASTEXITCODE -ne 0) { throw 'Review approval failed.' }
     if ($gate.integration) {
         if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$gate.deadline_unix_ms) { throw 'The trial expired.' }

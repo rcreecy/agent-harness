@@ -1052,7 +1052,9 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		"--mission", plan.MissionID, "--expected-version", fmt.Sprint(plan.Version), "--max-concurrency", ceiling, "--dispatch-codex", codex,
 		"--worker-socket", socket, "--artifact-git", git, "--confirm"}
 	freshWriting := os.Getenv(freshWriterProbe) == "writing"
-	openEnded := isOpenEndedFixture(os.Getenv(freshWriterProbe))
+	writerMode := os.Getenv(productiveTaskWriter)
+	openEndedFixture := isOpenEndedFixture(os.Getenv(freshWriterProbe))
+	openEnded := openEndedFixture || writerMode == productiveFreshOpenEnded
 	if openEnded {
 		args = append(args, "--allow-open-ended-git")
 	}
@@ -1061,11 +1063,10 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	}
 	freshSteering := os.Getenv(freshWriterProbe) == "steering"
 	interrupt := os.Getenv(productiveTaskRecovery) == "reviewer-interrupt" || os.Getenv(snapshotReviewerPolicyProbe) == "capture" ||
-		os.Getenv(freshWriterProbe) == "handoff" || isCaptureRepairFixture(os.Getenv(freshWriterProbe)) || freshWriting || openEnded
+		os.Getenv(freshWriterProbe) == "handoff" || isCaptureRepairFixture(os.Getenv(freshWriterProbe)) || freshWriting || openEndedFixture
 	if interrupt {
 		args = append(args, "--allow-reviewer-interruption")
 	}
-	writerMode := os.Getenv(productiveTaskWriter)
 	if os.Getenv(snapshotReviewerPolicyProbe) == "capture" || os.Getenv(freshWriterProbe) != "" ||
 		productiveFreshWriterMode(writerMode) {
 		args = append(args, "--allow-team-artifact-admission")
@@ -1084,7 +1085,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		args = append(args, "--workspace-writers")
 		if mode := os.Getenv(freshWriterProbe); os.Getenv(snapshotReviewerPolicyProbe) != "" || mode == "review" || mode == "recovery" ||
 			mode == "handoff" || isCaptureRepairFixture(mode) || mode == "replacement-handoff" || freshWriting || freshSteering || openEnded || parallelGit ||
-			writerMode == productiveCaptureReview || writerMode == productiveFreshHandoff || writerMode == productiveFreshDelivery {
+			writerMode == productiveCaptureReview || writerMode == productiveFreshHandoff || productiveFreshDeliveryMode(writerMode) {
 			args = append(args, "--snapshot-reviewer-profile", writerProfile)
 		}
 		if productiveWorktrees {
