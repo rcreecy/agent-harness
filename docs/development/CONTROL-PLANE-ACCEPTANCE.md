@@ -1,5 +1,13 @@
 # Autonomous control plane acceptance ledger
 
+## Headless coordinator delivery
+
+DR-05 is open. The [connected software trial](#connected-software-trial-checkpoint) demonstrated worker overlap, protected acceptance and local promotion through the scoped Harness connection. It used a native terminal client for each worker handoff that needed approval and required separate Director interactions for those handoffs. This is evidence of a workflow gap. A dedicated worker App Server already executes the turns. The terminal clients were opened to answer native MCP handoff prompts.
+
+Test the installed Codex route for a project-approved policy limited to the exact worker claim tool. A material permission request must remain subject to native enforcement. Demonstrate that wrong scope, stale generation and unauthorized acceptance are still denied. Then record actual headless writer and reviewer handoffs, downstream continuation and cleanup, with zero worker windows and routine Director actions. [Codex per-tool MCP configuration](https://learn.chatgpt.com/docs/config-file/config-reference)
+
+An anonymous Windows Codex 0.177.4 App Server returned the configured per-tool approval setting from `config/read` for a disabled fixture MCP server. No model ran. This verifies configuration recognition only. The existing MCP and store handoff regressions passed for claim-only assurance, exact binding, replay and atomic rollback. The next runtime check must verify prompt behavior on a real tool call and leave the protected effects gated.
+
 ## Team and graph extension
 
 The design package reviewed `844d173`. This increment starts at `dea9abd` and keeps the intervening restore, team retirement, blocker reporting and wake registration work. Software v2 still requires the independently expected SHA-256 at admission. Writing v3 shares exact draft and editorial inputs. The current schema already indexes both dependency directions and stores workflow and ordinary task pins separately. The extension adds one evidence index to serve the current assignment lookup. It adds no graph tables, writes, worker instructions or eligibility rules.

@@ -1,5 +1,7 @@
 # Attended calculator trial
 
+This card records an attended native diagnostic. Routine connected delivery requires headless workers and zero per-worker Director actions under [DR-05](../VERIFICATION.md). Use this diagnostic only for a separately authorized investigation of a native approval boundary.
+
 Run only after the Director explicitly says they are ready at the Windows workstation. Use the current Agent Harness checkout, Windows Terminal, the installed Codex and Git executables, and the already authorized disposable local Codex profile signed in natively. Use an absolute profile directory separate from the ordinary `.codex` home. Enter the profile path locally. Keep credentials in Codex. Use a fresh PowerShell session with other Harness probe overrides unset. Before launch, identify an observed independent reviewer session from the authorized disposable environment. The operator will explicitly approve that identity for the disposable project and review both reports. Keep that role distinct from either report author.
 
 ```powershell
