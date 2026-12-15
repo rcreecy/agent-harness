@@ -149,6 +149,22 @@ The connected run card assigns validation and formatting as ordinary open-ended 
 
 Go 1.27.4 passed the calculator fixture's unit tests. Anonymous Windows MXC on Codex 0.177.4 ran the pinned recipe on four separate snapshots. The planted upper-bound defect and incomplete guide exited 7. The repaired behavior pair and complete guide exited 0. The guide check verifies literal examples. The exact-revision reviewer must establish editorial correctness and the retained guide must be retrieved after cleanup. Before attendance, the project-local MCP returned Manual activation with zero missions, tasks and assignments and no recurring wake. The connected three-workstream and replacement gates remain open.
 
+### Connected software trial checkpoint
+
+On 2026-12-15, the installed Windows Harness from `6c39168` verified the one-time scheduler and task-delivery canaries. A delegated Desktop chat loaded the scoped MCP and read the active software mission. The supervisor used the disposable scoped MCP to drive three workstreams. Native readback observed three implementation turns active together, followed by three delivered handoffs. This establishes signed-in concurrency and connected Desktop readback. Desktop-driven execution and coordinator replacement remain open. No recurring wake was registered.
+
+| Gate | Observed result |
+| --- | --- |
+| Controlled failure | Independent Go execution on `00782cab550f45be4c66a7b63fa2715627d0143d` found that both operand positions accepted 11. |
+| Bounded repair | A fresh writer and a separate reviewer produced and verified `96cb805f9d07e840bea4d8c54b0da22510ed086a`. The reviewer built the snapshot with Go 1.27.4 on Windows and observed 46 passing checks. The Director attested the review and closed the finding. |
+| Local behavior and formatting | The pinned verifier exited 0 in 353 ms on `2ca251ef9a4c78cd14a03a0149ffa2ed31b2afb8`. Evidence `b7f295d4-2d07-46a2-a5ef-f40b89873b12` bound the protected promotion. After worktree removal, the coordinator retrieved both accepted files from retained evidence. |
+| Combined guide | Static review passed on `b744fcb0016a20cd6096d2b15192d2a8373ba0eb`. The combined revision `ff46f5be7e8f24d06497b8c4d59b5e86c84b7e53` added only the guide. The verifier exited 7 in 373 ms, recorded as `ebe9d26d-ad6d-4764-950e-156601598bea`. Exact Git readback found the guide omitted the literal `[-10, 10]` enforced by the verifier and stated the same range in prose. |
+| Retirement and cleanup | Three settled writer worktrees and two archived validation snapshots were removed. The formatting and guide reviewer directories remained empty after Harness reported unconfirmed removal and fenced destructive retry. The pending guide writer and preserved candidate retain custody. |
+
+Eight fresh worker starts and one idle, dispatch-held attester used nine provisions. The Director approved a total of ten to include the attester. The one approved repair was spent on validation. The final validator, coordinator replacement, complete cleanup and mission completion remain open. Another guide attempt requires a supported recovery path and new repair authority. The source and verifier remain pinned.
+
+Independent Git review confirmed the target and rejected tree. Source inspection identified two recovery prerequisites for a replacement guide. The existing guide snapshot must reach `REMOVED` before another review can bind to the same handoff. After repair supersedes the guide producer, the final validator must follow the verified replacement. Its current reader looks up the original workflow producer. Verify both paths in disposable fixtures before another signed-in launch. [Snapshot binding](../../internal/store/workspace_capture_snapshot.go#L300) [Validator source](../../internal/store/fresh_writer.go#L153) [Dependency rebinding](../../internal/store/capture_repair_closeout.go#L244)
+
 ### Connected calculator timing baseline
 
 A read-only SQLite snapshot of the completed disposable connected calculator mission was selected by the exact promoted revision `4b9998bd7f7c847f9a7b0ab008af70ae1c51e7e1`. It recorded three accepted tasks and four observed fresh worker provisions between first task admission and mission completion. The following intervals use the persisted UTC timestamps from that one run.
