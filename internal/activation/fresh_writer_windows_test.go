@@ -98,7 +98,11 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	if err != nil {
 		t.Fatal(err)
 	}
-	const path, content = "calculator.go", "package calculator\n\nfunc Add(a, b int) int { return a + b }\n"
+	const path = "calculator.go"
+	content := "package calculator\n\nfunc Add(a, b int) int { return a + b }\n"
+	if mode == freshOpenEndedRepair {
+		content = "package calculator\n\nfunc Add(a, b int) int { return a - b }\n"
+	}
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
 	objective := fmt.Sprintf("Create only %s in cwd using apply_patch, with exact bytes %q. Read task_delivery_status, then use task_complete_native_handoff with kind COMMITTED_ARTIFACT and the admitted digest prefixed with sha256:. Omit receipt_digest. Do not use the shell, network, or make commits.", path, content)
 	artifact := &store.TeamStageArtifact{Path: path, ExpectedSHA256: digest}
@@ -110,7 +114,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			Paths:  []store.OpenEndedGitPath{{Path: path, Mode: "100644"}, {Path: "calculator_test.go", Mode: "100644"}},
 			Checks: []store.OpenEndedGitCheck{{ID: "integer-sum", Requirement: "Add(13, -6) returns 7 and is covered by a repeatable test."}},
 		}}
-		if mode == freshOpenEndedIntegration {
+		if isOpenEndedBatchFixture(mode) {
 			for _, file := range []string{"totals.go", "totals_test.go", "calculator-usage.md"} {
 				artifact.OpenEnded.Paths = append(artifact.OpenEnded.Paths, store.OpenEndedGitPath{Path: file, Mode: "100644"})
 			}
@@ -118,8 +122,11 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			artifact.OpenEnded.Checks = append(artifact.OpenEnded.Checks, store.OpenEndedGitCheck{
 				ID: "batch-sum", Requirement: "Sum adds signed values, returns zero for an empty slice and has a usage example.",
 			})
+			objective = fixtureObjective(mode)
+		} else {
+			objective = "Implement and test an exported Add function that sums two integers."
 		}
-		objective = "Implement and test an exported Add function that sums two integers. Report the exact changes without asserting acceptance."
+		objective += " Report the exact changes without asserting acceptance."
 		workspaceKind, claimDigest = "GIT_WORKTREE", ""
 	}
 
@@ -379,7 +386,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 				t.Fatal(err)
 			}
 
-			if mode == freshOpenEndedIntegration {
+			if isOpenEndedBatchFixture(mode) {
 				writeOpenEndedBatchFixture(t, workspace.Directory)
 			}
 		}
@@ -693,7 +700,7 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 	}
 	if failedFixture {
 		checkFailedCaptureReviewReadback(t, ctx, db, grant, control, assignment, review.Reservation.ID,
-			review.Delivery["outbox_id"], review.StartedTurn, capture)
+			review.Delivery["outbox_id"], review.StartedTurn, capture, snapshot.Directory)
 	}
 	if anonymous && os.Getenv(freshWriterProbe) == "replacement-handoff" {
 		checkPassedCaptureReviewSettlement(t, ctx, db, grant, control, capture, captureReviewRun{Workspace: snapshot,
@@ -858,7 +865,7 @@ func recoverFreshReviewSnapshot(t *testing.T, ctx context.Context, db *store.Sto
 }
 
 func checkFailedCaptureReviewReadback(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
-	control *productiveTaskObserver, assignment core.Assignment, reservation, outbox, turn string, capture store.WorkspaceArtifactCapture,
+	control *productiveTaskObserver, assignment core.Assignment, reservation, outbox, turn string, capture store.WorkspaceArtifactCapture, snapshotDir string,
 ) {
 	t.Helper()
 	worker, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, grant.SnapshotReviewerProfile, true)
@@ -867,7 +874,11 @@ func checkFailedCaptureReviewReadback(t *testing.T, ctx context.Context, db *sto
 	}
 	defer worker.conn.CloseNow()
 	worker.threadID = assignment.SessionID
-	const text = "Fixture finding for the captured calculator. The exported addition function lacks a documentation comment."
+	text := "Fixture finding for the captured calculator. The exported addition function lacks a documentation comment."
+	if capture.ScopeJSON != "" {
+		verifyOpenEndedBatchFixture(t, ctx, snapshotDir, true)
+		text = "Independent calculator check failed on the captured revision: Add(13, -6) returns 19, expected 7. Correct Add and rerun the signed and empty batch checks."
+	}
 	args := map[string]string{
 		"project_id": grant.ProjectID, "task_id": assignment.TaskID, "assignment_id": assignment.ID, "session_id": assignment.SessionID,
 		"generation": fmt.Sprint(assignment.Generation), "outbox_id": outbox, "queued_message_id": turn,
@@ -977,7 +988,7 @@ func checkAuthorizedCaptureRepair(t *testing.T, ctx context.Context, db *store.S
 	}
 	const corrected = "package calculator\n\n// Add returns the sum of a and b.\nfunc Add(a, b int) int { return a + b }\n"
 	sha := fmt.Sprintf("%x", sha256.Sum256([]byte(corrected)))
-	const reason = "Add a documentation comment to the exported addition function."
+	reason := "Add a documentation comment to the exported addition function."
 	harness := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS")
 	args := []string{"task", "authorize-capture-repair", "--project-root", source.Repository,
 		"--reservation", reservation, "--evidence", report.EvidenceID, "--expected-version", fmt.Sprint(report.Version),
@@ -987,6 +998,7 @@ func checkAuthorizedCaptureRepair(t *testing.T, ctx context.Context, db *store.S
 	if openEnded {
 		args = append(args, "--open-ended")
 		path, digest = "calculator.go", ""
+		reason = "Make Add(13, -6) return 7 and preserve signed and empty batch behavior."
 	} else {
 		args = append(args, "--repaired-sha256", sha)
 	}
@@ -1095,6 +1107,7 @@ func checkAuthorizedCaptureRepair(t *testing.T, ctx context.Context, db *store.S
 		if err := os.WriteFile(filepath.Join(w.Directory, "calculator_test.go"), []byte(openEndedCalculatorTest), 0600); err != nil {
 			t.Fatal(err)
 		}
+		writeOpenEndedBatchFixture(t, w.Directory)
 	}
 	if openEnded {
 		submitOpenEndedFixtureHandoff(t, ctx, grant, a, launch.Delivery["outbox_id"], launch.Turn)
@@ -1206,10 +1219,15 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 		!strings.Contains(string(output), "awaiting its independent review acceptance") {
 		t.Fatalf("repair closeout did not require the exact review attestation: %s, %v", output, err)
 	}
+	reviewText := "Fixture review. The repaired Git blob includes the required Add comment."
+	if revised.ScopeJSON != "" {
+		verifyOpenEndedBatchFixture(t, ctx, review.Workspace.Directory, false)
+		reviewText = "Independent checks passed on the corrected Git snapshot. Add(13, -6) returns 7, signed batches sum correctly, an empty batch returns zero, and the guide includes the verified example."
+	}
 	claim, err := db.CompleteNativeHandoff(store.NativeHandoff{
 		ProjectID: grant.ProjectID, Assignment: review.Assignment, OutboxID: review.OutboxID, QueueID: review.TurnID,
 		Payload: "Synthetic review handoff for exact fixture bytes", Kind: store.IndependentReviewGate, Outcome: "PASS",
-		ReviewText: "Fixture review. The repaired Git blob includes the required Add comment.",
+		ReviewText: reviewText,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -1224,12 +1242,7 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 		"--review-sha256", report.SHA256, "--submitted-artifact", "--explanation", "Disposable test attestation of exact fixture report",
 		"--confirm"}
 	if revised.ScopeJSON != "" {
-		approval = append(approval, "--passed-git-check", "integer-sum")
-		source, err := os.ReadFile(filepath.Join(review.Workspace.Directory, "calculator.go"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		checkOpenEndedCalculator(t, ctx, source)
+		approval = append(approval, openEndedFixtureCheckFlags()...)
 		if output, err := exec.CommandContext(ctx, harness, approval...).CombinedOutput(); err == nil ||
 			!strings.Contains(string(output), "requires settlement of the exact fresh reviewer turn") {
 			t.Fatalf("open-ended approval did not require exact settlement: %s, %v", output, err)
@@ -2383,7 +2396,7 @@ func checkOpenEndedFixtureAcceptance(t *testing.T, ctx context.Context, binding 
 		t.Fatal(err)
 	}
 	if os.Getenv(freshWriterProbe) == freshOpenEndedIntegration {
-		checkOpenEndedBatchFixture(t, ctx, review.Workspace.Directory)
+		verifyOpenEndedBatchFixture(t, ctx, review.Workspace.Directory, false)
 	} else {
 		checkOpenEndedCalculator(t, ctx, source)
 	}

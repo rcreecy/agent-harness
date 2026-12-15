@@ -123,7 +123,12 @@ func runCloseCaptureRepair(args []string) error {
 				if !sameArtifactPath(w.Repository, g.root) {
 					return store.CommittedArtifactObservation{}, errors.New("repair capture is outside the installed repository")
 				}
-				if err := verifyPreservedCleanupArtifact(g, w, c); err != nil {
+				if c.ScopeJSON != "" {
+					// Ref verification follows immutable-object measurement for open-ended closeout.
+					if err := g.verifyCapturedWorkspaceCandidate(w.BaseRevision, c); err != nil {
+						return store.CommittedArtifactObservation{}, err
+					}
+				} else if err := verifyPreservedCleanupArtifact(g, w, c); err != nil {
 					return store.CommittedArtifactObservation{}, err
 				}
 				return g.observeIntegratedCapture(c.Revision, c)
@@ -171,13 +176,21 @@ func closeOpenEndedRepairWithRefs(g committedArtifactGit, source, corrected stor
 		}
 		refs = append(refs, gitRefExpectation{ref: capture.Ref, revision: capture.Revision})
 	}
-	err := holdGitRefExpectations(g, refs, func(confirm func() error) error {
-		sourceScope, err := store.ParseOpenEndedGitScope(source.ScopeJSON)
-		if err != nil {
-			return err
-		}
-		if err := g.verifyCapturedWorkspaceCandidate(sourceScope.BaseRevision, source); err != nil {
-			return err
+	// Measure the immutable source object before taking the bounded ref locks.
+	// Closeout still requires both direct refs to name their exact revisions.
+	sourceScope, err := store.ParseOpenEndedGitScope(source.ScopeJSON)
+	if err != nil {
+		return result, err
+	}
+	if err := g.verifyCapturedWorkspaceCandidate(sourceScope.BaseRevision, source); err != nil {
+		return result, err
+	}
+	err = holdGitRefExpectations(g, refs, func(confirm func() error) error {
+		for _, expected := range refs {
+			observed, err := workspaceCandidateRef(g, expected.ref)
+			if err != nil || observed != expected.revision {
+				return errors.New("repair closeout requires direct refs at the reviewed revisions")
+			}
 		}
 		result, err = finish(confirm)
 		return err

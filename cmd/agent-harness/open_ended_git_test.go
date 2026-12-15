@@ -2,6 +2,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,6 +11,56 @@ import (
 
 	"agent-harness/internal/store"
 )
+
+func TestOpenEndedRepairCloseoutHoldsBothMeasuredRefs(t *testing.T) {
+	git, repo, base := committedArtifactTestRepository(t)
+	g := committedArtifactGit{executable: git, root: repo}
+	state := t.TempDir()
+	scope := store.OpenEndedGitScope{Version: 1, BaseRevision: base, MaxFiles: 5, MaxBytes: 4096,
+		Checks: []store.OpenEndedGitCheck{{ID: "batch", Requirement: "Signed and empty inputs have the expected total."}}}
+	var files []artifactCandidateFile
+	for _, path := range []string{"calculator.go", "calculator_test.go", "totals.go", "totals_test.go", "calculator-usage.md"} {
+		scope.Paths = append(scope.Paths, store.OpenEndedGitPath{Path: path, Mode: "100644"})
+		files = append(files, artifactCandidateFile{Path: path, Mode: "100644", Content: []byte("original fixture content")})
+	}
+	capture := func(id string) store.WorkspaceArtifactCapture {
+		t.Helper()
+		revision, err := g.buildGitCandidate(base, state, files)
+		if err != nil {
+			t.Fatal(err)
+		}
+		measured, err := g.measureOpenEndedCandidate(scope, revision)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manifest := store.Marshal(measured)
+		ref := "refs/agent-harness/candidates/" + id
+		fixtureGitRun(t, git, repo, "update-ref", ref, revision)
+		return store.WorkspaceArtifactCapture{WorkspaceID: id, Ref: ref, Revision: revision,
+			ScopeJSON: store.Marshal(scope), MeasurementJSON: manifest, SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(manifest)))}
+	}
+	source := capture("10000000-0000-4000-8000-000000000001")
+	files[0].Content = []byte("corrected fixture content")
+	corrected := capture("10000000-0000-4000-8000-000000000002")
+	finish := func(confirm func() error) (store.CaptureRepairCloseout, error) {
+		for _, c := range []store.WorkspaceArtifactCapture{source, corrected} {
+			if _, err := g.workspaceGit(4096, "update-ref", "--no-deref", c.Ref, base, c.Revision); err == nil {
+				return store.CaptureRepairCloseout{}, errors.New("closeout did not lock the preserved capture")
+			}
+		}
+		return store.CaptureRepairCloseout{EvidenceID: "fixture-closeout"}, confirm()
+	}
+	for _, c := range []store.WorkspaceArtifactCapture{source, corrected} {
+		fixtureGitRun(t, git, repo, "update-ref", c.Ref, base)
+		if result, err := closeOpenEndedRepairWithRefs(g, source, corrected, finish); err == nil || result.EvidenceID != "" {
+			t.Fatalf("closeout accepted drift on %s: %+v, %v", c.Ref, result, err)
+		}
+		fixtureGitRun(t, git, repo, "update-ref", c.Ref, c.Revision)
+	}
+	if result, err := closeOpenEndedRepairWithRefs(g, source, corrected, finish); err != nil || result.EvidenceID != "fixture-closeout" {
+		t.Fatalf("matching direct refs could not close the repair: %+v, %v", result, err)
+	}
+}
 
 func TestOpenEndedGitMeasuresMultifileCandidateAndRejectsScopeDrift(t *testing.T) {
 	git, repo, base := committedArtifactTestRepository(t)

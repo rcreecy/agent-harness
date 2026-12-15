@@ -156,14 +156,14 @@ func (s *Store) CloseCaptureRepairWithLockHeld(grant CoordinatorGrant, input Cap
 			return result, errors.New("corrected reviewer settlement changed before repair closeout")
 		}
 	}
+	observation, err := observe(workspace, corrected)
+	if err != nil {
+		return result, err
+	}
+	if observation.Revision != corrected.Revision || observation.Path != corrected.Path || observation.SHA256 != corrected.SHA256 {
+		return result, errors.New("Git observation does not match the exact corrected capture")
+	}
 	finish := func(confirm func() error) (CaptureRepairCloseout, error) {
-		observation, err := observe(workspace, corrected)
-		if err != nil {
-			return result, err
-		}
-		if observation.Revision != corrected.Revision || observation.Path != corrected.Path || observation.SHA256 != corrected.SHA256 {
-			return result, errors.New("Git observation does not match the exact corrected capture")
-		}
 		switch state {
 		case core.Verifying:
 			target, err := settledCaptureWriter(tx, grant, corrected)

@@ -121,7 +121,7 @@ func checkOpenEndedFixtureIntegration(t *testing.T, ctx context.Context, binding
 	if err := check(c, c.Revision); err != nil {
 		t.Fatal(err)
 	}
-	checkOpenEndedBatchFiles(t, ctx, func(path string) ([]byte, error) {
+	verifyOpenEndedBatchFiles(t, ctx, false, func(path string) ([]byte, error) {
 		return exec.CommandContext(ctx, grant.ArtifactGitExecutable, "-C", root, "show", c.Revision+":"+path).Output()
 	})
 	if output, err := promote(c); err == nil {
@@ -202,7 +202,7 @@ func checkOpenEndedFixtureSuccessor(t *testing.T, ctx context.Context, binding C
 	writer := retireDeliveryWriter(t, ctx, db, grant, control, capture)
 	review := launchDeliveryValidator(t, ctx, control, capture, integrated, validatorTask, predecessorReview.Assignment.SessionID, writer)
 	snapshot, assignment := review.Workspace, review.Assignment
-	checkOpenEndedBatchFixture(t, ctx, snapshot.Directory)
+	verifyOpenEndedBatchFixture(t, ctx, snapshot.Directory, false)
 	checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, "calculator_test.go"), openEndedCalculatorTest)
 	report, err := db.CompleteNativeHandoff(store.NativeHandoff{
 		ProjectID: grant.ProjectID, Assignment: assignment, QueueID: review.TurnID, OutboxID: review.OutboxID,
@@ -350,8 +350,12 @@ func completeDeliveryMission(t *testing.T, ctx context.Context, control *product
 	}
 }
 
+func isOpenEndedBatchFixture(mode string) bool {
+	return mode == freshOpenEndedIntegration || mode == freshOpenEndedRepair
+}
+
 func fixtureObjective(mode string) string {
-	if mode == freshOpenEndedIntegration {
+	if isOpenEndedBatchFixture(mode) {
 		return "Provide Add for two signed integers and Sum for a batch. Empty batches return zero. Use separate source files, test negative and empty inputs, and document the usage example."
 	}
 	return "Exercise task-first execution on a disposable runtime."
@@ -359,7 +363,7 @@ func fixtureObjective(mode string) string {
 
 func openEndedFixtureCheckFlags() []string {
 	flags := []string{"--passed-git-check", "integer-sum"}
-	if os.Getenv(freshWriterProbe) == freshOpenEndedIntegration {
+	if isOpenEndedBatchFixture(os.Getenv(freshWriterProbe)) {
 		flags = append(flags, "--passed-git-check", "batch-sum")
 	}
 	return flags
@@ -377,14 +381,14 @@ func writeOpenEndedBatchFixture(t *testing.T, dir string) {
 	}
 }
 
-func checkOpenEndedBatchFixture(t *testing.T, ctx context.Context, dir string) {
+func verifyOpenEndedBatchFixture(t *testing.T, ctx context.Context, dir string, expectFailedAdd bool) {
 	t.Helper()
-	checkOpenEndedBatchFiles(t, ctx, func(path string) ([]byte, error) {
+	verifyOpenEndedBatchFiles(t, ctx, expectFailedAdd, func(path string) ([]byte, error) {
 		return os.ReadFile(filepath.Join(dir, path))
 	})
 }
 
-func checkOpenEndedBatchFiles(t *testing.T, ctx context.Context, read func(string) ([]byte, error)) {
+func verifyOpenEndedBatchFiles(t *testing.T, ctx context.Context, expectFailedAdd bool, read func(string) ([]byte, error)) {
 	t.Helper()
 	dir := t.TempDir()
 	for _, path := range []string{"calculator.go", "totals.go"} {
@@ -400,14 +404,31 @@ func checkOpenEndedBatchFiles(t *testing.T, ctx context.Context, read func(strin
 	if err != nil || !strings.Contains(string(guide), "Sum([]int{-4, 7, -1})") {
 		t.Fatalf("independent verification requires the documented example: %v", err)
 	}
-	const tests = "package calculator\nimport \"testing\"\nfunc TestBehavior(t *testing.T) { if Add(13,-6) != 7 || Sum(nil) != 0 || Sum([]int{-4,7,-1}) != 2 || Sum([]int{-5, -3}) != -8 { t.Fatal(\"incorrect batch behavior\") } }\n"
+	const tests = `package calculator
+
+import "testing"
+
+func TestBehavior(t *testing.T) {
+	if got := Add(13, -6); got != 7 {
+		t.Fatalf("Add(13, -6) = %d, want 7", got)
+	}
+	if Sum(nil) != 0 || Sum([]int{-4, 7, -1}) != 2 || Sum([]int{-5, -3}) != -8 {
+		t.Fatal("incorrect batch behavior")
+	}
+}`
 	if err := os.WriteFile(filepath.Join(dir, "independent_test.go"), []byte(tests), 0600); err != nil {
 		t.Fatal(err)
 	}
-	check := exec.CommandContext(ctx, "go", "test", "calculator.go", "totals.go", "independent_test.go")
+	check := exec.CommandContext(ctx, "go", "test", "-count=1", "calculator.go", "totals.go", "independent_test.go")
 	check.Dir = dir
 	check.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off")
-	if output, err := check.CombinedOutput(); err != nil {
+	output, err := check.CombinedOutput()
+	if expectFailedAdd {
+		if err == nil || !strings.Contains(string(output), "Add(13, -6) = 19, want 7") {
+			t.Fatalf("expected the observed addition defect: %v\n%s", err, output)
+		}
+		t.Log("Independent check observed Add(13, -6) = 19 on the original snapshot; expected 7.")
+	} else if err != nil {
 		t.Fatalf("independent batch behavior: %v\n%s", err, output)
 	}
 }
