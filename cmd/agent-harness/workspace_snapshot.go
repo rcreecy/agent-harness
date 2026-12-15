@@ -4,6 +4,8 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	"agent-harness/internal/activation"
@@ -53,6 +55,9 @@ func cleanupCoordinatorSnapshot(db *store.Store, binding activation.CoordinatorB
 			defer root.Close()
 			withPreservedSource := func(action func(func() error) error) error {
 				return withIntegrationGitConfig(g, func() error {
+					if proof.BaseRevision != "" {
+						return withRetainedSnapshotBase(g, proof.BaseRevision, action)
+					}
 					refs, err := verifyCaptureSnapshotSource(g, proof.CaptureSnapshotSource)
 					if err != nil {
 						return err
@@ -98,6 +103,25 @@ func cleanupCoordinatorSnapshot(db *store.Store, binding activation.CoordinatorB
 		})
 	})
 	return w, err
+}
+
+func withRetainedSnapshotBase(g committedArtifactGit, base string, action func(func() error) error) error {
+	if err := verifyWorkspaceBase(g, base); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(filepath.Join(g.root, ".git", "info", "grafts")); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("base snapshot cleanup requires unmodified Git ancestry")
+	}
+	list, err := g.workspaceGit(4096, "for-each-ref", "--contains="+base, "--count=1", "--format=%(refname) %(objectname) %(symref)", "refs/heads/")
+	fields := strings.Fields(string(list))
+	if err != nil || len(fields) != 2 || !strings.HasPrefix(fields[0], "refs/heads/") || !artifactGitOID.MatchString(fields[1]) {
+		return errors.New("base snapshot cleanup requires its revision to remain reachable from a local branch")
+	}
+	ref, tip := fields[0], fields[1]
+	if _, err := g.workspaceGit(0, "check-ref-format", ref); err != nil {
+		return errors.New("base snapshot cleanup could not confirm the retaining branch")
+	}
+	return holdGitRefExpectations(g, []gitRefExpectation{{ref: ref, revision: tip}}, action)
 }
 
 func snapshotCleanupInPool(m activation.Manifest, grant store.CoordinatorGrant, w store.Workspace) bool {
@@ -391,11 +415,71 @@ func retireRevisionSnapshot(db *store.Store, g committedArtifactGit, w store.Wor
 			return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "snapshot preservation fence could not be confirmed")
 		}
 	}
-	if err := root.RemoveAll(w.ID); err != nil {
+	if err := removeRevisionSnapshot(g, w, confirmPreservation); err != nil {
 		return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "snapshot removal could not be confirmed")
 	}
 	if _, err := root.Lstat(w.ID); !errors.Is(err, os.ErrNotExist) {
 		return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "snapshot directory absence could not be confirmed")
 	}
+	if confirmPreservation != nil {
+		if err := confirmPreservation(); err != nil {
+			return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "snapshot preservation fence could not confirm final removal")
+		}
+	}
 	return db.TransitionWorkspace(w, "REMOVED", w.AdminID, "exact snapshot directory is absent")
+}
+
+func removeRevisionSnapshot(g committedArtifactGit, w store.Workspace, confirmPreservation func() error) error {
+	if confirmPreservation == nil {
+		confirmPreservation = func() error { return nil }
+	}
+	if err := nativecontrol.WithDirectoryIdentity(w.Directory, w.AdminID, func() error {
+		disposition, err := inspectRevisionSnapshot(g, w)
+		if err != nil || disposition != "ELIGIBLE" {
+			return errors.New("snapshot contents could not be confirmed under directory custody")
+		}
+		child, err := os.OpenRoot(w.Directory)
+		if err != nil {
+			return err
+		}
+		defer child.Close()
+		entries, _, err := integrationSnapshotTree(g, w.BaseRevision)
+		if err != nil {
+			return err
+		}
+		parents := map[string]bool{".": true}
+		var directories []string
+		var total int64
+		for _, entry := range entries {
+			for dir := filepath.Dir(entry.path); !parents[dir]; dir = filepath.Dir(dir) {
+				parents[dir] = true
+				directories = append(directories, dir)
+			}
+			if named, err := hasNamedWorkspaceStream(filepath.Join(w.Directory, entry.path)); err != nil || named {
+				return errors.New("snapshot file has unconfirmed streams")
+			}
+			if err := compareWorkspaceBlob(child, entry.path, entry.mode, entry.oid, &total); err != nil {
+				return err
+			}
+			if err := confirmPreservation(); err != nil {
+				return err
+			}
+			if err := child.Remove(entry.path); err != nil {
+				return err
+			}
+		}
+		sort.Slice(directories, func(i, j int) bool { return len(directories[i]) > len(directories[j]) })
+		for _, dir := range directories {
+			if err := confirmPreservation(); err != nil {
+				return err
+			}
+			if err := child.Remove(dir); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return nativecontrol.RemoveEmptyDirectory(w.Directory, w.AdminID, confirmPreservation)
 }

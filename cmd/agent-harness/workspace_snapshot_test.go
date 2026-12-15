@@ -5,8 +5,23 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestBaseSnapshotCleanupRequiresRetainedCommit(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	unretained := fixtureGitRun(t, f.git, f.repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+		"commit-tree", f.base+"^{tree}", "-m", "Unretained snapshot fixture")
+	g := committedArtifactGit{executable: f.git, root: f.repo}
+	err := withRetainedSnapshotBase(g, unretained, func(func() error) error {
+		t.Fatal("cleanup may not run for an unretained commit")
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "remain reachable from a local branch") {
+		t.Fatalf("base snapshot cleanup did not fence an unretained exact revision: %v", err)
+	}
+}
 
 func TestWorkspaceRevisionSnapshotLifecycle(t *testing.T) {
 	f := newWorkspaceFixture(t)

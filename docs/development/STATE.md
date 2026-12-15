@@ -88,6 +88,8 @@ R4 TM-04 and R5 DR-04 have installed fixture evidence for closing a completed wr
 
 R4 TM-04 and R5 DR-02 have installed fixture evidence for coordinator preparation of standalone editorial snapshots on the approved base. Interrupted materialization recovered its original request and directory from coordinator context. Both fresh editorial stages used MCP-prepared snapshots. Standalone snapshot retirement still used the operator CLI. [Editorial snapshot evidence](CONTROL-PLANE-ACCEPTANCE.md#prepare-editorial-snapshots-through-the-coordinator)
 
+R4 TM-04 and R2 EX-12 now have installed fixture evidence for standalone snapshot retirement from coordinator MCP. Direct and bounded cleanup verified the accepted original turn and retained Git source, removed each editorial snapshot once, and kept both reports and the final guide readable. [Editorial retirement evidence](CONTROL-PLANE-ACCEPTANCE.md#retire-standalone-editorial-snapshots-through-the-coordinator)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

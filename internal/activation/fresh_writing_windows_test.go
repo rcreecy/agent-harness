@@ -260,12 +260,21 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 					t.Fatalf("closeout bypassed the final archive obligation: %+v", result)
 				}
 			}
+			cleanupArgs := map[string]any{"workspace_id": workspace.ID, "expected_version": workspace.Version}
+			var early map[string]any
+			if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup", cleanupArgs, &early); err == nil {
+				t.Fatal("coordinator removed an unarchived editorial snapshot")
+			}
 			var retired WorkerStatus
 			call("coordinator_retire_reviewer", map[string]string{"reservation_id": launch.Reservation.ID}, &retired)
 			if retired.Execution != "OBSERVED_ARCHIVED" {
 				t.Fatalf("stage %s editor was not archived: %+v", stage.StageID, retired)
 			}
-			run("workspace", "retire", "--project-root", root, "--git", git, "--id", workspace.ID, "--confirm")
+			checkWritingSnapshotCleanup(t, ctx, binding.Database, control, workspace, report, stage.StageID, launch.Turn)
+			if preserved, err := db.CoordinatorNativeReviewArtifact(grant, stage.TaskID, evidence); err != nil ||
+				preserved.Text != report.Text || preserved.SHA256 != report.SHA256 || preserved.AttestedRevision != base {
+				t.Fatalf("retirement lost the exact attested editorial report: %+v, %v", preserved, err)
+			}
 		}
 		t.Logf("writing stage %s used thread %s turn %s handoff %s", stage.StageID, session, launch.Turn, evidence)
 	}
@@ -306,6 +315,72 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 		t.Fatalf("accepted guide was unavailable after directory removal: %+v", retained)
 	}
 	t.Logf("coordinator completed mission %s after four accepted fresh turns, final reviewer archive and retained guide from %s", grant.MissionID, revised.id)
+}
+
+func checkWritingSnapshotCleanup(t *testing.T, ctx context.Context, database string, control *productiveTaskObserver,
+	workspace store.Workspace, report store.NativeReviewArtifact, stage, turn string,
+) {
+	t.Helper()
+	const tool = "coordinator_workspace_cleanup"
+	args := map[string]any{"workspace_id": workspace.ID, "expected_version": workspace.Version}
+	if stage == "edit" {
+		fixture, err := sql.Open("sqlite", database)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer fixture.Close()
+		const archive = `UPDATE events SET payload=json_set(payload,'$.result.native_turn_id',?)
+			WHERE kind='SNAPSHOT_REVIEWER_ARCHIVED' AND json_extract(payload,'$.result.workspace_id')=?`
+		if _, err := fixture.Exec(archive, "other-turn", workspace.ID); err != nil {
+			t.Fatal(err)
+		}
+		var rejected map[string]any
+		if err := callProductiveCoordinator(ctx, control, tool, args, &rejected); err == nil {
+			t.Fatal("coordinator removed a snapshot archived for a different turn")
+		}
+		if _, err := fixture.Exec(archive, turn, workspace.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fixture.Exec(`UPDATE native_review_artifacts SET body=? WHERE evidence_id=?`, "fixture changed report", report.EvidenceID); err != nil {
+			t.Fatal(err)
+		}
+		if err := callProductiveCoordinator(ctx, control, tool, args, &rejected); err == nil {
+			t.Fatal("coordinator removed a snapshot with corrupted retained evidence")
+		}
+		if _, err := os.Stat(workspace.Directory); err != nil {
+			t.Fatalf("rejected cleanup changed the snapshot directory: %v", err)
+		}
+		if _, err := fixture.Exec(`UPDATE native_review_artifacts SET body=? WHERE evidence_id=?`, report.Text, report.EvidenceID); err != nil {
+			t.Fatal(err)
+		}
+		var first, replay map[string]any
+		if err := callProductiveCoordinator(ctx, control, tool, args, &first); err != nil ||
+			first["state"] != "REMOVED" || first["cleanup_attempts"] != float64(1) {
+			t.Fatalf("coordinator did not remove the accepted editorial snapshot: %+v, %v", first, err)
+		}
+		if err := callProductiveCoordinator(ctx, control, tool, args, &replay); err != nil ||
+			replay["state"] != "REMOVED" || replay["version"] != first["version"] || replay["cleanup_attempts"] != float64(1) {
+			t.Fatalf("editorial snapshot cleanup replay changed the result: %+v, %v", replay, err)
+		}
+	} else {
+		var pass struct {
+			Results []struct {
+				WorkspaceID string `json:"workspace_id"`
+				State       string
+				Attempts    int `json:"cleanup_attempts"`
+			} `json:"workspaces"`
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup_pass",
+			map[string]any{"request_id": "writing-final-cleanup", "limit": 4}, &pass); err != nil ||
+			len(pass.Results) != 1 || pass.Results[0].WorkspaceID != workspace.ID ||
+			pass.Results[0].State != "REMOVED" || pass.Results[0].Attempts != 1 {
+			t.Fatalf("bounded cleanup did not remove the final editorial snapshot: %+v, %v", pass, err)
+		}
+	}
+	if _, err := os.Lstat(workspace.Directory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("accepted editorial snapshot directory still exists: %v", err)
+	}
+	t.Logf("coordinator removed archived %s snapshot %s and retained report %s", stage, workspace.ID, report.EvidenceID)
 }
 
 func prepareWritingReviewSnapshot(t *testing.T, ctx context.Context, database string, control *productiveTaskObserver, request, base string,

@@ -141,7 +141,7 @@ func snapshotReviewerForArchive(tx *sql.Tx, grant CoordinatorGrant, reservation 
 		return item, route, errors.New("settle the snapshot reviewer's native Goal before archive")
 	}
 	if !route.Archived {
-		route.ArchiveTurnID, err = settledSnapshotArchiveTurn(tx, item)
+		route.ArchiveTurnID, err = snapshotArchiveTurn(tx, item)
 		if err != nil {
 			return item, route, err
 		}
@@ -149,14 +149,18 @@ func snapshotReviewerForArchive(tx *sql.Tx, grant CoordinatorGrant, reservation 
 	return item, route, nil
 }
 
-func settledSnapshotArchiveTurn(tx *sql.Tx, worker NativeWorkerReservation) (string, error) {
+func snapshotArchiveTurn(tx *sql.Tx, worker NativeWorkerReservation) (string, error) {
 	assignment := core.Assignment{SessionID: worker.NativeSessionID}
 	var started, settled, outbox string
-	err := tx.QueryRow(`SELECT COALESCE(f.started_turn_id,''),f.settled_turn_id,COALESCE(f.outbox_id,''),
+	err := tx.QueryRow(`SELECT COALESCE(f.started_turn_id,''),COALESCE(f.settled_turn_id,f.started_turn_id,''),COALESCE(f.outbox_id,''),
 		COALESCE(a.id,''),COALESCE(a.task_id,''),COALESCE(a.generation,0)
 		FROM fresh_writer_contexts f JOIN workspace_native_reviewers r ON r.reservation_id=f.reservation_id
 		LEFT JOIN assignments a ON a.id=r.assignment_id AND a.task_id=r.task_id AND a.session_id=? AND a.generation=f.generation
-		WHERE f.reservation_id=? AND f.settled_turn_id IS NOT NULL`, worker.NativeSessionID, worker.ID).
+		WHERE f.reservation_id=? AND (f.settled_turn_id IS NOT NULL OR (a.state='RELEASED' AND EXISTS(
+			SELECT 1 FROM coordinator_worktree_requests c JOIN tasks t ON t.id=a.task_id AND t.mission_id=c.mission_id
+				AND t.generation=a.generation AND t.state='ACCEPTED'
+			WHERE c.workspace_id=r.workspace_id AND c.project_id=? AND c.mission_id=?)))`,
+		worker.NativeSessionID, worker.ID, worker.ProjectID, worker.MissionID).
 		Scan(&started, &settled, &outbox, &assignment.ID, &assignment.TaskID, &assignment.Generation)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
@@ -237,6 +241,7 @@ func (s *Store) FinishSnapshotReviewerArchive(grant CoordinatorGrant, reservatio
 	}
 	if err := insertMissionEvent(tx, grant.MissionID, "SNAPSHOT_REVIEWER_ARCHIVED", map[string]any{
 		"project_id": grant.ProjectID, "workspace_id": route.Workspace.ID, "reservation_id": reservation, "grant_version": grant.Version,
+		"native_turn_id": route.ArchiveTurnID,
 	}); err != nil {
 		return err
 	}

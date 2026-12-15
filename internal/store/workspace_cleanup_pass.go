@@ -184,6 +184,10 @@ func (s *Store) ReservePreservedCleanupPass(grant CoordinatorGrant, request stri
 		UNION SELECT w.id,w.version FROM workspaces w `+supersededSnapshotCleanupProofRows+`
 		AND w.project_id=?1 AND w.mission_id=?2 AND w.strategy='READ_ONLY_SNAPSHOT'
 		AND w.state IN ('READY','CLEANUP_PENDING','CLEANUP_RETRY') AND w.id>?3 AND ?5
+		UNION SELECT w.id,w.version FROM workspaces w `+baseSnapshotCleanupProofRows+`
+		AND w.project_id=?1 AND w.mission_id=?2 AND w.strategy='READ_ONLY_SNAPSHOT'
+		AND w.state IN ('READY','CLEANUP_PENDING','CLEANUP_RETRY') AND w.id>?3 AND ?5 AND ?9
+		AND w.directory=?8||w.id AND w.base_revision=?10 AND r.socket_path=?11 AND r.profile_path=?12
 		UNION SELECT w.id,w.version FROM workspaces w
 		JOIN coordinator_worktree_requests r ON r.workspace_id=w.id AND r.project_id=w.project_id AND r.mission_id=w.mission_id
 		WHERE w.project_id=?1 AND w.mission_id=?2 AND w.id>?3 AND w.directory=?8||w.id
@@ -196,7 +200,8 @@ func (s *Store) ReservePreservedCleanupPass(grant CoordinatorGrant, request stri
 			AND (w.strategy='SCRATCH_DIRECTORY' OR EXISTS(SELECT 1 FROM workspace_directory_deliverables file
 				WHERE file.workspace_id=w.id AND file.evidence_id=e.id))))
 		ORDER BY id LIMIT ?4`, grant.ProjectID, grant.MissionID, after, limit+1, grant.AllowSnapshotCleanup,
-		grant.AllowScratchWorkspace, grant.AllowArtifactWorkspace, grant.WorkspacePrepareRoot+string(filepath.Separator))
+		grant.AllowScratchWorkspace, grant.AllowArtifactWorkspace, grant.WorkspacePrepareRoot+string(filepath.Separator),
+		grant.AllowsBaseSnapshot(), grant.WorkspacePrepareBase, grant.NativeSocket, grant.SnapshotReviewerProfile)
 	if err != nil {
 		return nil, false, err
 	}

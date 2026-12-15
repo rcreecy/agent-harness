@@ -1095,7 +1095,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 			if os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" || freshWriting || freshSteering {
 				args = append(args, "--allow-artifact-workspace")
 			}
-			if os.Getenv(snapshotReviewerPolicyProbe) == "capture" || os.Getenv(freshWriterProbe) == "repair" {
+			if os.Getenv(snapshotReviewerPolicyProbe) == "capture" || os.Getenv(freshWriterProbe) == "repair" || freshWriting {
 				args = append(args, "--allow-snapshot-cleanup")
 			}
 		}
