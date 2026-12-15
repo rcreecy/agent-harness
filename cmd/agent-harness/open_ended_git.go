@@ -113,11 +113,8 @@ func (g committedArtifactGit) measureOpenEndedCandidate(scope store.OpenEndedGit
 		if err != nil || (baseMode != "" && baseMode != scope.Paths[i].Mode) {
 			return store.OpenEndedGitMeasurement{}, errors.New("candidate cannot replace a different base file mode")
 		}
-		mode, err := g.artifactFileMode(revision, path)
-		if err != nil || mode != scope.Paths[i].Mode {
-			return store.OpenEndedGitMeasurement{}, errors.New("candidate removed a path or changed its authorized file mode")
-		}
-		content, err := g.readArtifactBlob(revision, path, scope.MaxBytes-total)
+		mode := scope.Paths[i].Mode
+		content, err := g.readArtifactBlobWithMode(revision, path, scope.MaxBytes-total, mode)
 		if err != nil {
 			return store.OpenEndedGitMeasurement{}, err
 		}
@@ -188,16 +185,9 @@ func (g committedArtifactGit) observeIntegratedCapture(revision string, capture 
 	if err != nil {
 		return store.CommittedArtifactObservation{}, err
 	}
-	if err := g.verifyCapturedWorkspaceCandidate(measurement.BaseRevision, capture); err != nil {
-		return store.CommittedArtifactObservation{}, err
-	}
 	var total int64
 	for _, file := range measurement.Files {
-		mode, err := g.artifactFileMode(revision, file.Path)
-		if err != nil || mode != file.Mode {
-			return store.CommittedArtifactObservation{}, errors.New("combined revision changed a captured file mode or removed the file")
-		}
-		body, err := g.readArtifactBlob(revision, file.Path, file.Size)
+		body, err := g.readArtifactBlobWithMode(revision, file.Path, file.Size, file.Mode)
 		if err != nil || int64(len(body)) != file.Size || fmt.Sprintf("%x", sha256.Sum256(body)) != file.SHA256 {
 			return store.CommittedArtifactObservation{}, errors.New("combined revision changed independently measured file bytes")
 		}
@@ -230,6 +220,9 @@ func beginOpenEndedGitPromotion(db *store.Store, g committedArtifactGit, c store
 	if err != nil || !found || capture.ScopeJSON == "" || capture.State != "PRESERVED" || capture.Revision != c.LeftRevision ||
 		capture.Ref != "refs/agent-harness/candidates/"+w.ID {
 		return store.IntegrationCandidate{}, errors.New("open-ended Git promotion requires the original preserved manifest")
+	}
+	if err := g.verifyCapturedWorkspaceCandidate(w.BaseRevision, capture); err != nil {
+		return store.IntegrationCandidate{}, err
 	}
 	var result store.IntegrationCandidate
 	err = holdGitRefExpectations(g, []gitRefExpectation{

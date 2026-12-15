@@ -109,6 +109,15 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			Paths:  []store.OpenEndedGitPath{{Path: path, Mode: "100644"}, {Path: "calculator_test.go", Mode: "100644"}},
 			Checks: []store.OpenEndedGitCheck{{ID: "integer-sum", Requirement: "Add(13, -6) returns 7 and is covered by a repeatable test."}},
 		}}
+		if mode == freshOpenEndedIntegration {
+			for _, file := range []string{"totals.go", "totals_test.go", "calculator-usage.md"} {
+				artifact.OpenEnded.Paths = append(artifact.OpenEnded.Paths, store.OpenEndedGitPath{Path: file, Mode: "100644"})
+			}
+			artifact.OpenEnded.MaxFiles = len(artifact.OpenEnded.Paths)
+			artifact.OpenEnded.Checks = append(artifact.OpenEnded.Checks, store.OpenEndedGitCheck{
+				ID: "batch-sum", Requirement: "Sum adds signed values, returns zero for an empty slice and has a usage example.",
+			})
+		}
 		objective = "Implement and test an exported Add function that sums two integers. Report the exact changes without asserting acceptance."
 		workspaceKind, claimDigest = "GIT_WORKTREE", ""
 	}
@@ -135,7 +144,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		t.Fatal(err)
 	}
 	team, err := db.CoordinatorInstantiateTeam(grant, "fresh-team-instance", store.TeamInstanceInput{
-		Name: "fresh-team", DefinitionName: workflow.Name, DefinitionVersion: workflow.Version, Objective: "Exercise task-first policy on an anonymous runtime",
+		Name: "fresh-team", DefinitionName: workflow.Name, DefinitionVersion: workflow.Version, Objective: fixtureObjective(mode),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -232,7 +241,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 				t.Fatal("native approval wait did not match the original fresh turn")
 			}
 			if !inspectedApproval {
-				kind, err := observeFreshWriterApproval(ctx, grant, workspace, worker, outcome.StartedTurn)
+				kind, err := observeFreshApproval(ctx, grant, workspace, worker, outcome.StartedTurn, core.RoleImplementation)
 				if err != nil {
 					if os.Getenv(productiveTaskApprovalTrial) == "direct" {
 						t.Fatalf("cannot open the approval client without exact native readback: %v", err)
@@ -364,6 +373,10 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			if err := os.WriteFile(filepath.Join(workspace.Directory, "calculator_test.go"), []byte(openEndedCalculatorTest), 0600); err != nil {
 				t.Fatal(err)
 			}
+
+			if mode == freshOpenEndedIntegration {
+				writeOpenEndedBatchFixture(t, workspace.Directory)
+			}
 		}
 		if claim, err := db.CompleteNativeHandoff(store.NativeHandoff{
 			ProjectID: grant.ProjectID, Assignment: assignment, OutboxID: outcome.Delivery["outbox_id"], QueueID: outcome.StartedTurn,
@@ -371,6 +384,8 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			Kind:    store.CommittedArtifactGate, Outcome: "UNKNOWN", Digest: claimDigest,
 		}); err != nil || claim["assurance"] != "CLAIM" {
 			t.Fatalf("anonymous fixture produced no bounded handoff claim: %+v, %v", claim, err)
+		} else if mode == freshOpenEndedRepair {
+			checkOpenEndedFixtureWrongClaim(t, ctx, binding, db, grant, control, workspace, assignment, claim["evidence_id"])
 		}
 	}
 	checkProductiveWriterFile(t, filepath.Join(workspace.Directory, path), content)
@@ -404,7 +419,10 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			t.Fatalf("read back open-ended capture: %+v, %v", capture, err)
 		}
 		measurement, err := capture.OpenEndedMeasurement()
-		if err != nil || len(measurement.Files) != 2 || measurement.Files[0].SHA256 != digest {
+		firstSource := slices.ContainsFunc(measurement.Files, func(file store.OpenEndedGitMeasuredFile) bool {
+			return file.Path == path && file.SHA256 == digest
+		})
+		if err != nil || len(measurement.Files) != len(artifact.OpenEnded.Paths) || !firstSource {
 			t.Fatalf("read back independently measured files: %+v, %v", measurement, err)
 		}
 		checkFreshCaptureReadback(t, ctx, control, captureArgs, "PRESERVED", capture.Revision)
@@ -420,6 +438,9 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	if handoff {
 		review := checkFreshCapturedReview(t, ctx, db, grant, control, worker, capture, content, "fresh-capture-review", anonymous,
 			anonymous && mode != "replacement-handoff" && (!openEnded || mode == freshOpenEndedRepair))
+		if !anonymous && productiveDirectFreshWriter(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial)) {
+			settleAttendedCaptureReview(t, ctx, db, grant, control, capture, review, lab, appData)
+		}
 		if openEnded && mode != freshOpenEndedRepair {
 			checkOpenEndedFixtureAcceptance(t, ctx, binding, db, grant, control, capture, review)
 		}
@@ -432,14 +453,18 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 const productiveFreshHandoffTool = "task_complete_native_handoff"
 
 func freshWriterApprovalMarker(at, deadline time.Time, seen nativecontrol.Inspection, thread, turn, title, request string) string {
+	return freshHandoffApprovalMarker("HARNESS_FRESH_WRITER_APPROVAL_WAIT", at, deadline, seen, thread, turn, title, request)
+}
+
+func freshHandoffApprovalMarker(label string, at, deadline time.Time, seen nativecontrol.Inspection, thread, turn, title, request string) string {
 	if !at.Before(deadline) || request != productiveFreshHandoffTool ||
 		seen.State != nativecontrol.Observed || !seen.WaitConfirmed || seen.TurnUnavailable ||
 		seen.Thread == nil || !slices.Contains(seen.Thread.ActiveFlags, "waitingOnApproval") ||
 		seen.Turn == nil || seen.Turn.ID != turn || seen.Turn.Status != "inProgress" {
 		return ""
 	}
-	return fmt.Sprintf("HARNESS_FRESH_WRITER_APPROVAL_WAIT thread=%s turn=%s title=%q previously_observed_request=%q expires_at=%s",
-		thread, turn, title, request, deadline.UTC().Format(time.RFC3339Nano))
+	return fmt.Sprintf("%s thread=%s turn=%s title=%q previously_observed_request=%q expires_at=%s",
+		label, thread, turn, title, request, deadline.UTC().Format(time.RFC3339Nano))
 }
 
 func TestFreshWriterApprovalMarkerRequiresExactLiveHandoff(t *testing.T) {
@@ -470,10 +495,14 @@ func TestFreshWriterApprovalMarkerRequiresExactLiveHandoff(t *testing.T) {
 	}
 }
 
-func observeFreshWriterApproval(ctx context.Context, grant store.CoordinatorGrant, workspace store.Workspace, thread, turn string) (string, error) {
+func observeFreshApproval(ctx context.Context, grant store.CoordinatorGrant, workspace store.Workspace, thread, turn, role string) (string, error) {
+	profile, sandbox := grant.WritableCodexProfile, "workspaceWrite"
+	if role == core.RoleReviewer {
+		profile, sandbox = grant.SnapshotReviewerProfile, "readOnly"
+	}
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	observer, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, grant.WritableCodexProfile, false)
+	observer, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, profile, false)
 	if err != nil {
 		return "", err
 	}
@@ -514,12 +543,15 @@ func observeFreshWriterApproval(ctx context.Context, grant store.CoordinatorGran
 			resumed.Thread.ID != thread || !samePath(resumed.Thread.CWD, workspace.Directory) ||
 			resumed.Thread.Status.Type != "active" || resumed.Thread.Ephemeral == nil || *resumed.Thread.Ephemeral ||
 			resumed.ApprovalPolicy != "on-request" || resumed.ApprovalsReviewer != "user" ||
-			resumed.Sandbox.Type != "workspaceWrite" || resumed.Sandbox.NetworkAccess == nil || *resumed.Sandbox.NetworkAccess ||
-			resumed.Sandbox.WritableRoots == nil || !resumed.Sandbox.ExcludeTmpdirEnvVar || !resumed.Sandbox.ExcludeSlashTmp {
-			return "", errors.New("resume did not confirm the unchanged active writer route and native policy")
+			resumed.Sandbox.Type != sandbox || (resumed.Sandbox.NetworkAccess != nil && *resumed.Sandbox.NetworkAccess) {
+			return "", errors.New("resume did not confirm the unchanged active worker route and native policy")
+		}
+		if role == core.RoleImplementation && (resumed.Sandbox.NetworkAccess == nil || *resumed.Sandbox.NetworkAccess ||
+			resumed.Sandbox.WritableRoots == nil || !resumed.Sandbox.ExcludeTmpdirEnvVar || !resumed.Sandbox.ExcludeSlashTmp) {
+			return "", errors.New("resume did not confirm the writer's constrained workspace")
 		}
 		for _, root := range resumed.Sandbox.WritableRoots {
-			if !samePath(root, workspace.Directory) || requireDirectCoordinatorPath(root) != nil {
+			if role == core.RoleReviewer || !samePath(root, workspace.Directory) || requireDirectCoordinatorPath(root) != nil {
 				return "", errors.New("resumed writer reported a writable root outside its workspace")
 			}
 		}
@@ -531,7 +563,7 @@ func observeFreshWriterApproval(ctx context.Context, grant store.CoordinatorGran
 	}
 	var target struct{ ThreadID, TurnID string }
 	if json.Unmarshal(request.Params, &target) != nil || target.ThreadID != thread || target.TurnID != turn {
-		return "", errors.New("native approval request did not match the fresh writer's exact turn")
+		return "", errors.New("native approval request did not match the fresh worker's exact turn")
 	}
 	switch request.Method {
 	case "item/fileChange/requestApproval":
@@ -2337,7 +2369,11 @@ func checkOpenEndedFixtureAcceptance(t *testing.T, ctx context.Context, binding 
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkOpenEndedCalculator(t, ctx, source)
+	if os.Getenv(freshWriterProbe) == freshOpenEndedIntegration {
+		checkOpenEndedBatchFixture(t, ctx, review.Workspace.Directory)
+	} else {
+		checkOpenEndedCalculator(t, ctx, source)
+	}
 	claim, err := db.CompleteNativeHandoff(store.NativeHandoff{
 		ProjectID: grant.ProjectID, Assignment: review.Assignment, OutboxID: review.OutboxID, QueueID: review.TurnID,
 		Payload: "Disposable substitute for an exact-revision review report", Kind: store.IndependentReviewGate, Outcome: "PASS",
@@ -2378,7 +2414,7 @@ func checkOpenEndedFixtureAcceptance(t *testing.T, ctx context.Context, binding 
 	if output, err := approve(capture.Revision, report.Version-1, "--passed-git-check", "integer-sum"); err == nil {
 		t.Fatalf("stale approval succeeded: %s", output)
 	}
-	if output, err := approve(capture.Revision, report.Version, "--passed-git-check", "integer-sum"); err != nil {
+	if output, err := approve(capture.Revision, report.Version, openEndedFixtureCheckFlags()...); err != nil {
 		t.Fatalf("approve fixture review: %v\n%s", err, output)
 	}
 	if os.Getenv(freshWriterProbe) == freshOpenEndedIntegration {
@@ -2431,5 +2467,42 @@ func checkOpenEndedCalculator(t *testing.T, ctx context.Context, source []byte) 
 	check.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off")
 	if output, err := check.CombinedOutput(); err != nil {
 		t.Fatalf("independent fixture check: %v\n%s", err, output)
+	}
+}
+
+func checkOpenEndedFixtureWrongClaim(t *testing.T, ctx context.Context, binding CoordinatorBinding, db *store.Store,
+	grant store.CoordinatorGrant, control *productiveTaskObserver, workspace store.Workspace, assignment core.Assignment, evidence string,
+) {
+	t.Helper()
+	// Inject a wrong worker claim in SQLite before capture, then restore the exact fixture handoff.
+	fixture, err := sql.Open("sqlite", binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Close()
+	var original string
+	if err := fixture.QueryRow("SELECT digest FROM evidence WHERE id=? AND assignment_id=?", evidence, assignment.ID).Scan(&original); err != nil {
+		t.Fatal(err)
+	}
+	update := func(value string) {
+		t.Helper()
+		if _, err := fixture.Exec("UPDATE evidence SET digest=? WHERE id=? AND assignment_id=?", value, evidence, assignment.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	update("sha256:" + strings.Repeat("a", 64))
+	defer update(original)
+	target, err := db.CommittedArtifactTarget(grant.ProjectID, assignment.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rejected store.WorkspaceArtifactCapture
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_capture_artifact", map[string]any{
+		"workspace_id": workspace.ID, "task_id": assignment.TaskID, "expected_version": target.Version,
+	}, &rejected); err == nil || !strings.Contains(err.Error(), "digest differs from the independently measured files") {
+		t.Fatalf("expected independent detection of a wrong worker claim: %+v, %v", rejected, err)
+	}
+	if _, found, err := db.WorkspaceCandidate(workspace); err != nil || found {
+		t.Fatalf("rejected claim left a durable candidate: %t, %v", found, err)
 	}
 }

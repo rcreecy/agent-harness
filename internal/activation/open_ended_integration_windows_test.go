@@ -39,7 +39,7 @@ func openEndedFixtureRecipe(t *testing.T, codex string, manifest Manifest) []str
 	if err := os.Mkdir(parent, 0700); err != nil {
 		t.Fatal(err)
 	}
-	const script = "$ErrorActionPreference='Stop'; $dir=$env:AGENT_HARNESS_CHECK_SNAPSHOT; $source=[IO.File]::ReadAllText([IO.Path]::Combine($dir,'calculator.go')); if ($source.Contains('return a + b') -and [IO.File]::Exists([IO.Path]::Combine($dir,'calculator_test.go'))) { exit 0 }; exit 7"
+	const script = "$ErrorActionPreference='Stop'; $dir=$env:AGENT_HARNESS_CHECK_SNAPSHOT; $source=[IO.File]::ReadAllText([IO.Path]::Combine($dir,'calculator.go')); if ($source.Contains('return a + b') -and [IO.File]::Exists([IO.Path]::Combine($dir,'calculator_test.go')) -and [IO.File]::Exists([IO.Path]::Combine($dir,'totals.go')) -and [IO.File]::Exists([IO.Path]::Combine($dir,'calculator-usage.md'))) { exit 0 }; exit 7"
 	data := store.Marshal(map[string]any{
 		"codex": codex, "codex_sha256": digest(codex), "executable": exe, "executable_sha256": digest(exe),
 		"args": []string{"-NoProfile", "-NonInteractive", "-Command", script}, "timeout_ms": 15000,
@@ -107,7 +107,7 @@ func checkOpenEndedFixtureIntegration(t *testing.T, ctx context.Context, binding
 	}
 	newTarget := advance(target, "Advance the target after check")
 	git("update-ref", openEndedFixtureTarget, newTarget, target)
-	if output, err := promote(first, "--passed-git-check", "integer-sum"); err != nil || !strings.Contains(string(output), "STALE") {
+	if output, err := promote(first, openEndedFixtureCheckFlags()...); err != nil || !strings.Contains(string(output), "STALE") {
 		t.Fatalf("promotion without exact target failed to preserve stale disposition: %v\n%s", err, output)
 	}
 	if actual := git("rev-parse", openEndedFixtureTarget); actual != newTarget {
@@ -120,19 +120,16 @@ func checkOpenEndedFixtureIntegration(t *testing.T, ctx context.Context, binding
 	if err := check(c, c.Revision); err != nil {
 		t.Fatal(err)
 	}
-	source, err := exec.CommandContext(ctx, grant.ArtifactGitExecutable, "-C", root, "show", c.Revision+":calculator.go").Output()
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkOpenEndedCalculator(t, ctx, source)
-
+	checkOpenEndedBatchFiles(t, ctx, func(path string) ([]byte, error) {
+		return exec.CommandContext(ctx, grant.ArtifactGitExecutable, "-C", root, "show", c.Revision+":"+path).Output()
+	})
 	if output, err := promote(c); err == nil {
 		t.Fatalf("generic promotion bypassed protected open-ended verification: %s", output)
 	}
 	if output, err := promote(c, "--passed-git-check", "wrong-check"); err == nil {
 		t.Fatalf("promotion accepted a different behavioral check: %s", output)
 	}
-	if output, err := promote(c, "--passed-git-check", "integer-sum"); err != nil {
+	if output, err := promote(c, openEndedFixtureCheckFlags()...); err != nil {
 		t.Fatalf("protected promotion: %v\n%s", err, output)
 	}
 	var direct map[string]any
@@ -261,11 +258,7 @@ func checkOpenEndedFixtureSuccessor(t *testing.T, ctx context.Context, binding C
 	}, &snapshot); err != nil || snapshot.State != "READY" || snapshot.BaseRevision != integrated.Revision {
 		t.Fatalf("prepare validator snapshot after writer cleanup: %+v, %v", snapshot, err)
 	}
-	source, err := os.ReadFile(filepath.Join(snapshot.Directory, "calculator.go"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	checkOpenEndedCalculator(t, ctx, source)
+	checkOpenEndedBatchFixture(t, ctx, snapshot.Directory)
 	checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, "calculator_test.go"), openEndedCalculatorTest)
 	var launch struct {
 		Reservation store.NativeWorkerReservation
@@ -285,7 +278,7 @@ func checkOpenEndedFixtureSuccessor(t *testing.T, ctx context.Context, binding C
 	report, err := db.CompleteNativeHandoff(store.NativeHandoff{
 		ProjectID: grant.ProjectID, Assignment: assignment, QueueID: review.TurnID, OutboxID: review.OutboxID,
 		Payload: "Disposable validator fixture", Kind: store.IndependentReviewGate, Outcome: "PASS",
-		ReviewText: "The retained combined source passed the independent integer sum test after workspace cleanup.",
+		ReviewText: "The retained combined source passed independent integer and batch sum tests after workspace cleanup. The usage example matches the checked behavior.",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -307,11 +300,12 @@ func checkOpenEndedFixtureSuccessor(t *testing.T, ctx context.Context, binding C
 		t.Fatal(err)
 	}
 	harness := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS")
-	if output, err := exec.CommandContext(ctx, harness, "task", "approve-review", "--project-root", binding.Manifest.ProjectRoot,
+	approval := []string{"task", "approve-review", "--project-root", binding.Manifest.ProjectRoot,
 		"--git", grant.ArtifactGitExecutable, "--task", validatorTask, "--expected-version", fmt.Sprint(proof.Version),
 		"--reviewer", attester, "--revision", integrated.Revision, "--evidence", proof.EvidenceID, "--review-sha256", proof.SHA256,
 		"--submitted-artifact", "--explanation", "Fixture attestation after independent verification of retained source",
-		"--passed-git-check", "integer-sum", "--confirm").CombinedOutput(); err != nil {
+		"--confirm"}
+	if output, err := exec.CommandContext(ctx, harness, append(approval, openEndedFixtureCheckFlags()...)...).CombinedOutput(); err != nil {
 		t.Fatalf("approve exact combined validator report: %v\n%s", err, output)
 	}
 	retireReviewer(review)
@@ -329,4 +323,65 @@ func checkOpenEndedFixtureSuccessor(t *testing.T, ctx context.Context, binding C
 		t.Fatalf("complete the disposable mission after exact retirement and cleanup: %+v, %v (prior progress %+v)", completed, err, view.Progress)
 	}
 	t.Log("A fresh software v2 validator read the exact combined revision after source cleanup, then settled, retired, and completed the disposable mission.")
+}
+func fixtureObjective(mode string) string {
+	if mode == freshOpenEndedIntegration {
+		return "Provide Add for two signed integers and Sum for a batch. Empty batches return zero. Use separate source files, test negative and empty inputs, and document the usage example."
+	}
+	return "Exercise task-first execution on a disposable runtime."
+}
+
+func openEndedFixtureCheckFlags() []string {
+	flags := []string{"--passed-git-check", "integer-sum"}
+	if os.Getenv(freshWriterProbe) == freshOpenEndedIntegration {
+		flags = append(flags, "--passed-git-check", "batch-sum")
+	}
+	return flags
+}
+
+func writeOpenEndedBatchFixture(t *testing.T, dir string) {
+	t.Helper()
+	const totals = "package calculator\n\n// Sum adds every value, returning zero for an empty batch.\nfunc Sum(values []int) int {\n total := 0\n for _, value := range values { total = Add(total, value) }\n return total\n}\n"
+	const tests = "package calculator\n\nimport \"testing\"\n\nfunc TestBatch(t *testing.T) { if Sum([]int{-4, 7, -1}) != 2 || Sum(nil) != 0 { t.Fatal(\"unexpected batch sum\") } }\n"
+	const guide = "# Summing a batch\n\nUse Sum([]int{-4, 7, -1}) to return 2. An empty slice returns zero. Use Add for two integers.\n"
+	for path, content := range map[string]string{"totals.go": totals, "totals_test.go": tests, "calculator-usage.md": guide} {
+		if err := os.WriteFile(filepath.Join(dir, path), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func checkOpenEndedBatchFixture(t *testing.T, ctx context.Context, dir string) {
+	t.Helper()
+	checkOpenEndedBatchFiles(t, ctx, func(path string) ([]byte, error) {
+		return os.ReadFile(filepath.Join(dir, path))
+	})
+}
+
+func checkOpenEndedBatchFiles(t *testing.T, ctx context.Context, read func(string) ([]byte, error)) {
+	t.Helper()
+	dir := t.TempDir()
+	for _, path := range []string{"calculator.go", "totals.go"} {
+		body, err := read(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, path), body, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	guide, err := read("calculator-usage.md")
+	if err != nil || !strings.Contains(string(guide), "Sum([]int{-4, 7, -1})") {
+		t.Fatalf("independent verification requires the documented example: %v", err)
+	}
+	const tests = "package calculator\nimport \"testing\"\nfunc TestBehavior(t *testing.T) { if Add(13,-6) != 7 || Sum(nil) != 0 || Sum([]int{-4,7,-1}) != 2 || Sum([]int{-5, -3}) != -8 { t.Fatal(\"incorrect batch behavior\") } }\n"
+	if err := os.WriteFile(filepath.Join(dir, "independent_test.go"), []byte(tests), 0600); err != nil {
+		t.Fatal(err)
+	}
+	check := exec.CommandContext(ctx, "go", "test", "calculator.go", "totals.go", "independent_test.go")
+	check.Dir = dir
+	check.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off")
+	if output, err := check.CombinedOutput(); err != nil {
+		t.Fatalf("independent batch behavior: %v\n%s", err, output)
+	}
 }

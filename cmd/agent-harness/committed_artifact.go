@@ -172,6 +172,10 @@ func (g committedArtifactGit) observe(revision, path string) (store.CommittedArt
 }
 
 func (g committedArtifactGit) readArtifactBlob(revision, path string, maxBytes int64) ([]byte, error) {
+	return g.readArtifactBlobWithMode(revision, path, maxBytes, "")
+}
+
+func (g committedArtifactGit) readArtifactBlobWithMode(revision, path string, maxBytes int64, mode string) ([]byte, error) {
 	if !artifactGitOID.MatchString(revision) {
 		return nil, errors.New("artifact verification requires a full lowercase Git commit ID")
 	}
@@ -186,6 +190,10 @@ func (g committedArtifactGit) readArtifactBlob(revision, path string, maxBytes i
 		len(fields[2]) != len(revision) || !artifactGitOID.MatchString(fields[2]) {
 		return nil, errors.New("the required path is not an exact regular Git blob in the specified commit")
 	}
+	if mode != "" && fields[0] != mode {
+		return nil, errors.New("Git blob is outside its authorized file mode")
+	}
+
 	size, err := strconv.ParseInt(fields[3], 10, 64)
 	if err != nil || size < 0 || size > maxBytes {
 		return nil, errors.New("committed artifact exceeds the verification size limit")

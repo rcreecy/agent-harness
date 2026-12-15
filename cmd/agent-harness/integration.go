@@ -701,6 +701,18 @@ func acceptCoordinatorIntegration(db *store.Store, binding activation.Coordinato
 			if err != nil {
 				return err
 			}
+			for _, capture := range inputs {
+				if capture.ScopeJSON == "" {
+					continue
+				}
+				scope, err := store.ParseOpenEndedGitScope(capture.ScopeJSON)
+				if err != nil {
+					return err
+				}
+				if err := g.verifyCapturedWorkspaceCandidate(scope.BaseRevision, capture); err != nil {
+					return err
+				}
+			}
 			return holdIntegrationRefs(g, c, func(stillHeld func() error) error {
 				var observations [2]store.CommittedArtifactObservation
 				for i, capture := range inputs {
