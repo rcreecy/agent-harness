@@ -118,11 +118,30 @@ func checkFreshWorkstreamSteering(t *testing.T, ctx context.Context, harness, gi
 	}
 	call("coordinator_task_block", map[string]any{"task_id": selected["task_id"], "expected_version": selected["expected_version"],
 		"cause": "fixture hold", "detail": "Check the selected writer", "unblock_condition": "Operator resumes selection"}, &blocked)
+	readBlockers := func() store.MissionProgress {
+		t.Helper()
+		var result struct {
+			Progress store.MissionProgress `json:"mission_progress"`
+		}
+		call("coordinator_context", map[string]string{}, &result)
+		return result.Progress
+	}
+	blockers := readBlockers().TaskBlockers
+	if blockers.Truncated || len(blockers.Items) != 1 || blockers.Items[0].TaskID != selected["task_id"] ||
+		blockers.Items[0].TaskVersion != blocked.Version || blockers.Items[0].WorkstreamID != writer.WorkstreamID ||
+		blockers.Items[0].Cause != "fixture hold" || blockers.Items[0].UnblockCondition != "Operator resumes selection" {
+		t.Fatalf("coordinator did not recover the current writer blocker: %+v", blockers)
+	}
 	call("coordinator_task_unblock", map[string]any{"task_id": selected["task_id"], "expected_version": blocked.Version,
 		"resolution": "Fixture hold resolved"}, &unblocked)
 	if blocked.State != core.Blocked || unblocked.State != core.Ready || unblocked.Version != blocked.Version+1 {
 		t.Fatalf("individual task hold lost its state transition: %+v, %+v", blocked, unblocked)
 	}
+	if blockers := readBlockers().TaskBlockers; blockers.Truncated || len(blockers.Items) != 0 {
+		t.Fatalf("resolved task blocker remained in coordinator context: %+v", blockers)
+	}
+	t.Logf("coordinator reported the current blocker for task %s version %d in workstream %s and removed it after resolution",
+		selected["task_id"], blocked.Version, writer.WorkstreamID)
 	selected["expected_version"] = unblocked.Version
 	budget(0)
 	var w store.Workspace

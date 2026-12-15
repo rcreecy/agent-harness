@@ -12,6 +12,9 @@ import (
 	"agent-harness/internal/core"
 )
 
+const taskBlockerCauseBytes = 64
+const taskBlockerConditionBytes = 512
+
 // TaskBlocker is an operator-recorded hold on an unassigned task. The blocker
 // version is the task version at which the hold took effect.
 type TaskBlocker struct {
@@ -54,7 +57,7 @@ func (s *Store) blockTaskWithLockHeld(projectID, taskID string, expectedVersion 
 		name  string
 		value string
 		limit int
-	}{{"cause", cause, 64}, {"detail", detail, 512}, {"unblock condition", condition, 512}} {
+	}{{"cause", cause, taskBlockerCauseBytes}, {"detail", detail, 512}, {"unblock condition", condition, taskBlockerConditionBytes}} {
 		if err := validateBlockerText(field.name, field.value, field.limit); err != nil {
 			return nil, err
 		}

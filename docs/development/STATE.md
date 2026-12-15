@@ -116,6 +116,8 @@ New database restores retain a custody marker until copied active assignments an
 
 The original software team can retire after verified repair supersedes its rejected stage and settles its assignments. The mixed Windows probe refused inconsistent closeout evidence, retained the superseded stage on retirement, and then completed the software mission. [Team retirement evidence](CONTROL-PLANE-ACCEPTANCE.md#retire-a-team-after-verified-repair)
 
+The coordinator now reads current task blockers in mission progress, including the task version and release condition for resuming after replacement. The installed steering probe observed the hold and its disappearance on resolution. The store test rejected the displaced grant and excluded another mission's blocker. [Task blocker evidence](CONTROL-PLANE-ACCEPTANCE.md#current-task-blockers-after-coordinator-replacement)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

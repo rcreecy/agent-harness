@@ -373,7 +373,15 @@ type missionFinding struct {
 	DetailsOmitted bool   `json:"details_omitted,omitempty"`
 }
 
+type missionTaskBlocker struct {
+	TaskID       string `json:"task_id,omitempty"`
+	WorkstreamID string `json:"workstream_id,omitempty"`
+	TaskVersion  int    `json:"task_version"`
+	blockerSnapshot
+}
+
 type MissionProgress struct {
+	TaskBlockers         projectSnapshotPage[missionTaskBlocker]  `json:"task_blockers"`
 	TaskStates           map[string]int                           `json:"task_states"`
 	AcceptedTasks        projectSnapshotPage[missionAcceptedTask] `json:"accepted_tasks"`
 	BlockingFindingCount int                                      `json:"blocking_finding_count"`
@@ -409,6 +417,28 @@ func (s *Store) CoordinatorMissionProgress(grant CoordinatorGrant) (MissionProgr
 	}
 	var view MissionProgress
 	view.TaskStates, _, err = snapshotTaskStates(ctx, tx, grant.ProjectID, grant.MissionID)
+	if err != nil {
+		return MissionProgress{}, err
+	}
+	view.TaskBlockers, err = readSnapshotPage(ctx, tx, `SELECT substr(CAST(t.id AS BLOB),1,?3),
+		COALESCE(substr(CAST(tw.workstream_id AS BLOB),1,?3),''),t.version,
+		substr(CAST(b.cause AS BLOB),1,?4),substr(CAST(b.unblock_condition AS BLOB),1,?5)
+		FROM task_blockers b JOIN tasks t ON t.id=b.task_id AND t.version=b.blocked_version
+		JOIN missions m ON m.id=t.mission_id
+		LEFT JOIN task_workstreams tw ON tw.task_id=t.id AND tw.mission_id=m.id
+		WHERE m.project_id=?1 AND m.id=?2 AND t.state='BLOCKED' AND b.resolved_at IS NULL
+		ORDER BY t.priority DESC,rtrim(b.opened_at,'Z') DESC,t.id LIMIT ?6`,
+		func(rows *sql.Rows, item *missionTaskBlocker) error {
+			err := rows.Scan(&item.TaskID, &item.WorkstreamID, &item.TaskVersion, &item.Cause, &item.UnblockCondition)
+			item.DetailsOmitted = omitLongSnapshotFields(&item.TaskID, &item.WorkstreamID)
+			if validateBlockerText("cause", item.Cause, taskBlockerCauseBytes) != nil {
+				item.Cause, item.DetailsOmitted = "", true
+			}
+			if validateBlockerText("unblock condition", item.UnblockCondition, taskBlockerConditionBytes) != nil {
+				item.UnblockCondition, item.DetailsOmitted = "", true
+			}
+			return err
+		}, grant.ProjectID, grant.MissionID, projectSnapshotFieldBytes+1, taskBlockerCauseBytes+1, taskBlockerConditionBytes+1, projectSnapshotLimit+1)
 	if err != nil {
 		return MissionProgress{}, err
 	}

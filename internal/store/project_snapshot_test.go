@@ -190,6 +190,13 @@ func TestProjectSnapshotShowsAcceptanceDecisionAndCurrentBlocker(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := s.BlockTask(project, otherTask.ID, 1, "FOREIGN", "foreign detail", "foreign release"); err != nil {
+		t.Fatal(err)
+	}
+	condition := strings.Repeat("é", taskBlockerConditionBytes/2)
+	if _, err := s.db.Exec(`UPDATE task_blockers SET unblock_condition=? WHERE task_id=?`, condition, blockedTask.ID); err != nil {
+		t.Fatal(err)
+	}
 	grant, err := s.IssueCoordinatorGrant(project, mission.MissionID, "coordinator", 0, 1)
 	if err != nil {
 		t.Fatal(err)
@@ -216,6 +223,19 @@ func TestProjectSnapshotShowsAcceptanceDecisionAndCurrentBlocker(t *testing.T) {
 		progress.TaskStates[core.Accepted] != 1 || progress.TaskStates[core.Blocked] != 1 || progress.TaskStates[core.Ready] != 0 ||
 		progress.BlockingFindingCount != 1 || len(progress.BlockingFindings.Items) != 1 || progress.BlockingFindings.Items[0].ID != open["finding_id"] {
 		t.Fatalf("replacement progress lost exact acceptance or mission scope: %+v, %v", progress, err)
+	}
+	page := progress.TaskBlockers
+	if page.Truncated || len(page.Items) != 1 || page.Items[0].TaskID != blockedTask.ID || page.Items[0].TaskVersion != 2 ||
+		page.Items[0].Cause != "DEPENDENCY" || page.Items[0].UnblockCondition != condition || page.Items[0].DetailsOmitted ||
+		strings.Contains(Marshal(progress), "internal detail") || strings.Contains(Marshal(progress), "foreign release") {
+		t.Fatalf("replacement progress lost the current blocker or leaked details: %+v", page)
+	}
+	if _, err := s.UnblockTask(project, blockedTask.ID, 2, "Prerequisite verified"); err != nil {
+		t.Fatal(err)
+	}
+	progress, err = s.CoordinatorMissionProgress(replacement)
+	if err != nil || len(progress.TaskBlockers.Items) != 0 || progress.TaskStates[core.Ready] != 1 {
+		t.Fatalf("replacement progress retained a resolved blocker: %+v, %v", progress, err)
 	}
 	if _, err := s.db.Exec(`UPDATE events SET payload='{"state":"ACCEPTED"}' WHERE kind='TASK_ACCEPTED' AND task_id=?`, acceptedTask.ID); err != nil {
 		t.Fatal(err)
