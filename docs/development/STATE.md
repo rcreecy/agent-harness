@@ -78,6 +78,8 @@ R2 EX-03 and R5 DR-02 have installed fixture evidence that a replacement cannot 
 
 R5 DR-04 now has mission-scoped task counts, accepted evidence and open blocking findings in coordinator context. The installed writing lab found the accepted guide through this readback after workspace cleanup and verified its bytes. A replacement grant recovered exact acceptance and finding data in the store regression. [Mission progress evidence](CONTROL-PLANE-ACCEPTANCE.md#mission-progress-and-retained-acceptance)
 
+R5 DR-03 has fixture evidence for generating a bounded recurring wake that routes the coordinator through fresh recovery and planning before eligible legacy work. The one-shot canary and current grant registration gates still pass. Actual scheduled execution through a connected coordinator remains open. [Recurring wake evidence](CONTROL-PLANE-ACCEPTANCE.md#recurring-wake-input-for-fresh-work)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

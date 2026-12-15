@@ -29,7 +29,7 @@ When values unknown, report `unknown`; no invented percentages, token cost or up
 
 ## Recurring wake prerequisite
 
-Start a bounded recurring wake only after both activation canaries pass and the current native dispatch grant names the same mission and approved coordinator. Use `activate mission-loop-start --project-root <root> --mission <id> --every-minutes <interval> --duration-hours <lease> --confirm`. New registrations ask the coordinator to check the current grant and reconcile once. Verification and native approvals remain separate operations under their existing authority.
+Start a bounded recurring wake only after both activation canaries pass and the current native dispatch grant names the same mission and approved coordinator. Use `activate mission-loop-start --project-root <root> --mission <id> --every-minutes <interval> --duration-hours <lease> --confirm`. New registrations ask the coordinator to read current mission context and take at most one delegated state-changing action. It can recover an exact fresh receipt or resume an eligible unclaimed allocation with its original request. It can also preserve a handoff, settle a review, prepare a workspace or snapshot, or launch a pinned READY task. It uses legacy reconciliation only for delegated legacy work when fresh work is absent or reports `NONE`. The coordinator reports native approvals and protected decisions for the operator.
 
 `project_status` labels the recorded route as `COORDINATOR_WAKE_REQUIRES_MODEL_TURN` and reports its recorded expiration. `RECORDED_WAKE_LEASE_EXPIRED` preserves the earlier registration for inspection while identifying the elapsed lease. Both labels describe the installed record. Verify actual scheduler execution independently.
 

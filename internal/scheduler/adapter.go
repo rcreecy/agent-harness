@@ -218,7 +218,11 @@ func directive(s TriggerSpec) string {
 	if s.Mission == "activation-canary" && s.EveryMinutes == 0 {
 		next = "call Agent Harness project_status once; if the returned project_id matches this wake and activation_mode is CANARY, reply AGENT_HARNESS_CANARY_OK and report the mode; otherwise report the observed result"
 	} else if s.EveryMinutes > 0 {
-		next = "run one bounded mission continuation: read coordinator_context and confirm this project and mission match the current grant; call coordinator_reconcile at most once if delegated; await native approvals and never retry unknown delivery from this wake"
+		next = "run one bounded mission continuation. Read coordinator_context and confirm this project and mission match the current grant. Stop if available=false, mutations_available=false, or the mission is paused. " +
+			"Inspect coordinator_native_assignments when available. Take at most one delegated state-changing action. For start_receipt_unconfirmed use its reservation_id with coordinator_recover_fresh_execution. " +
+			"Use resume_unclaimed only with an exact original launch and a true hint in recent_worker_requests[].unclaimed_fresh. Otherwise use recorded handoffs and fresh_work to preserve a handoff, settle a review, prepare a required workspace or snapshot, or launch one pinned READY task. " +
+			"Call coordinator_reconcile at most once for legacy work if delegated and fresh_work is absent or fresh_work.state is NONE. " +
+			"Keep original request IDs for replay and use distinct IDs for new operations. Leave native approvals and protected decisions to the operator and report them. Never resend an uncertain effect from a wake"
 	}
 	return "AGENT-HARNESS v1;kind=RECONCILE_WAKE;instance=" + s.Instance + ";project=" + s.Project + ";mission=" + s.Mission + ";trigger=" + s.TriggerID + ";generation=" + fmt.Sprint(s.Generation) + ";next=" + next + ";do not dispatch from this message"
 }

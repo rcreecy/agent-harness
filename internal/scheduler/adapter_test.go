@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -64,14 +65,32 @@ func TestAdapterEmitsBoundedRecurringInterval(t *testing.T) {
 		return []byte(`{"ok":true,"schedule":{"id":"sch_loop","status":"registered","revision":1,"deliveryState":"not_due"}}`), nil
 	}, coordinator: "thread-1", verified: true}
 	now := time.Now().UTC()
-	if _, err := a.EnsureWake(context.Background(), TriggerSpec{Instance: "i", Project: "p", Mission: "m", TriggerID: "loop", Generation: 2, Thread: "thread-1", Earliest: now.Add(time.Minute), Expires: now.Add(2 * time.Hour), EveryMinutes: 5}); err != nil {
+	maxID := strings.Repeat("a", 128)
+	if _, err := a.EnsureWake(context.Background(), TriggerSpec{Instance: maxID, Project: maxID, Mission: maxID, TriggerID: maxID, Generation: 2, Thread: "thread-1", Earliest: now.Add(time.Minute), Expires: now.Add(2 * time.Hour), EveryMinutes: 5}); err != nil {
 		t.Fatal(err)
 	}
+	message := slices.Index(got, "-Message")
+	if message < 0 || message+1 >= len(got) || len(got[message+1]) > 2000 {
+		t.Fatal("recurring directive exceeded the reviewed scheduler's message limit")
+	}
 	joined := strings.Join(got, " ")
-	if !strings.Contains(joined, "-EveryMinutes 5") || !strings.Contains(joined, "run one bounded mission continuation") ||
-		!strings.Contains(joined, "confirm this project and mission match the current grant") ||
-		!strings.Contains(joined, "coordinator_reconcile at most once") || !strings.Contains(joined, "do not dispatch from this message") {
-		t.Fatalf("recurring directive was not bounded: %s", joined)
+	for _, want := range []string{
+		"-EveryMinutes 5",
+		"Read coordinator_context and confirm this project and mission match the current grant",
+		"Stop if available=false, mutations_available=false, or the mission is paused",
+		"Take at most one delegated state-changing action",
+		"For start_receipt_unconfirmed use its reservation_id with coordinator_recover_fresh_execution",
+		"resume_unclaimed only with an exact original launch and a true hint in recent_worker_requests[].unclaimed_fresh",
+		"fresh_work to preserve a handoff, settle a review, prepare a required workspace or snapshot, or launch one pinned READY task",
+		"coordinator_reconcile at most once for legacy work if delegated and fresh_work is absent or fresh_work.state is NONE",
+		"Keep original request IDs for replay and use distinct IDs for new operations",
+		"Leave native approvals and protected decisions to the operator",
+		"Never resend an uncertain effect from a wake",
+		"do not dispatch from this message",
+	} {
+		if !strings.Contains(joined, want) {
+			t.Fatalf("recurring directive omitted %q: %v", want, got)
+		}
 	}
 }
 
