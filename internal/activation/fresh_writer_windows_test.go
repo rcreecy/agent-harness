@@ -85,6 +85,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	defer db.Close()
 	mode := os.Getenv(freshWriterProbe)
 	writerMode := os.Getenv(productiveTaskWriter)
+	headlessHandoff := !anonymous && productiveHeadlessHandoff(writerMode, os.Getenv(productiveTaskApprovalTrial))
 	attendedOpenEnded := !anonymous && writerMode == productiveFreshOpenEnded
 	openEnded := isOpenEndedFixture(mode) || attendedOpenEnded
 	attendedDelivery := !anonymous && productiveFreshDeliveryMode(writerMode)
@@ -257,6 +258,9 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			}
 			if observed.Turn.ID != outcome.StartedTurn {
 				t.Fatal("native approval wait did not match the original fresh turn")
+			}
+			if headlessHandoff {
+				t.Fatalf("headless writer stopped on a native approval wait on the original turn %s", observed.Turn.ID)
 			}
 			if !inspectedApproval {
 				kind, err := observeFreshApproval(ctx, grant, workspace, worker, outcome.StartedTurn, core.RoleImplementation)
@@ -469,8 +473,22 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	if handoff {
 		review := checkFreshCapturedReview(t, ctx, db, grant, control, worker, capture, content, "fresh-capture-review", anonymous,
 			anonymous && mode != "replacement-handoff" && (!openEnded || mode == freshOpenEndedRepair))
+		if headlessHandoff {
+			report := settleProductiveCaptureReview(t, ctx, db, grant, control, capture, review, lab, appData)
+			current, err := db.CoordinatorNativeReviewArtifact(grant, review.Assignment.TaskID, report.EvidenceID)
+			if err != nil || current.DecisionState != "AWAITING_OPERATOR_ATTESTATION" || current.SHA256 != report.SHA256 ||
+				current.SnapshotRevision != capture.Revision {
+				t.Fatalf("headless review did not preserve its exact report with protected acceptance pending: %s, %v", current.DecisionState, err)
+			}
+			writer, err := db.CommittedArtifactTarget(grant.ProjectID, capture.TaskID)
+			if err != nil || writer.Version != capture.TaskVersion || writer.Assignment.ID != capture.AssignmentID {
+				t.Fatalf("headless review changed the exact writer handoff before protected acceptance: %v", err)
+			}
+			t.Logf("headless writer and reviewer handoffs settled at %s with zero approval clients; protected acceptance awaits a separate decision", capture.Revision)
+			return
+		}
 		if !anonymous && productiveDirectFreshWriter(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial)) {
-			report := settleAttendedCaptureReview(t, ctx, db, grant, control, capture, review, lab, appData)
+			report := settleProductiveCaptureReview(t, ctx, db, grant, control, capture, review, lab, appData)
 			if attendedOpenEnded {
 				finishAttendedOpenEndedDelivery(t, ctx, binding, db, grant, control, capture, review, report, team.Stages[1].TaskID, lab, appData)
 			} else if attendedDelivery {
@@ -637,7 +655,7 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 	objective := "Independently review the exact preserved candidate and report exact-revision findings."
 	if os.Getenv(productiveTaskWriter) == productiveFreshOpenEnded {
 		objective = attendedOpenEndedReviewObjective
-	} else if os.Getenv(productiveTaskWriter) == productiveFreshDelivery {
+	} else if mode := os.Getenv(productiveTaskWriter); mode == productiveFreshDelivery || mode == productiveFreshHandoff {
 		objective = attendedCalculatorReviewObjective
 	}
 	if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]any{

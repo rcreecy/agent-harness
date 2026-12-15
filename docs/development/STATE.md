@@ -6,6 +6,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-15. The disposable `fresh-handoff` probe now requires both exact worker handoffs when run without an approval client. It stops on an observed native interaction and checks after settlement that the report remains pending protected attestation. The installed anonymous fixture transferred a slot from writer to reviewer and confirmed bounded negative-path behavior. Effective configuration readback preserved the per-tool policy across launcher configuration layers. Real headless tool calls remain unverified. [Headless coordinator delivery](CONTROL-PLANE-ACCEPTANCE.md#headless-coordinator-delivery)
+
 2026-12-15. Scoped recovery completed both interrupted reviewer snapshot removals after the native clients exited. Both retained reports matched their exact stored digests. The cleanup preview now identifies an empty original root after a recorded cleanup attempt. The guide repair and headless delivery gates remain open. [Connected software trial checkpoint](CONTROL-PLANE-ACCEPTANCE.md#connected-software-trial-checkpoint)
 
 2026-12-15. The Director requires one coordinator, headless routine execution and no routine worker-by-worker approvals or management. The terminal-assisted software trial established individual execution gates and falls short of this operating model. DR-05 is the next connected delivery gate. [Headless coordinator delivery](CONTROL-PLANE-ACCEPTANCE.md#headless-coordinator-delivery)

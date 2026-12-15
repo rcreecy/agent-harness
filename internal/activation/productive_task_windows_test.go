@@ -56,11 +56,16 @@ const productiveFreshHandoff = "fresh-handoff"
 const productiveFreshDelivery = "fresh-delivery"
 const productiveFreshOpenEnded = "fresh-open-ended"
 const productiveFreshApprovalTimeout = 6 * time.Minute
+const productiveHeadlessHandoffTimeout = 3 * time.Minute
 
 // TestProductiveHarnessTask requires separate authorization for one reviewer
 // turn and trust for its one disposable generated project MCP registration.
 func productiveDirectFreshWriter(writerMode, approvalMode string) bool {
 	return approvalMode == "direct" && productiveFreshWriterMode(writerMode)
+}
+
+func productiveHeadlessHandoff(writerMode, approvalMode string) bool {
+	return writerMode == productiveFreshHandoff && approvalMode == ""
 }
 
 func productiveFreshWriterMode(mode string) bool {
@@ -155,6 +160,9 @@ func TestProductiveHarnessTask(t *testing.T) {
 		}
 		if freshWriterApproval {
 			timeout = productiveFreshApprovalTimeout + 10*time.Second
+		}
+		if productiveHeadlessHandoff(os.Getenv(productiveTaskWriter), trialSetting) {
+			timeout = productiveHeadlessHandoffTimeout + 10*time.Second
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
@@ -293,6 +301,9 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		if productiveDirectFreshWriter(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial)) {
 			timeout = productiveFreshApprovalTimeout
 		}
+	}
+	if productiveHeadlessHandoff(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial)) {
+		timeout = productiveHeadlessHandoffTimeout
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -1739,6 +1750,19 @@ func TestProductiveDirectFreshWriterSelection(t *testing.T) {
 	for _, mode := range []string{"", "interrupt", productiveReviewSuccessor, freshOpenEndedIntegration, freshOpenEndedRepair} {
 		if productiveDirectFreshWriter(mode, "direct") {
 			t.Fatalf("direct writer approval selected an unrelated probe: %q", mode)
+		}
+	}
+}
+
+func TestProductiveHeadlessHandoffSelection(t *testing.T) {
+	if !productiveHeadlessHandoff(productiveFreshHandoff, "") {
+		t.Fatal("the fresh handoff selector with no approval client must enable headless verification")
+	}
+	for _, mode := range []string{"", productiveFreshWriter, productiveFreshHandoff, productiveFreshDelivery, productiveFreshOpenEnded} {
+		for _, approval := range []string{"", "1", "direct"} {
+			if (mode != productiveFreshHandoff || approval != "") && productiveHeadlessHandoff(mode, approval) {
+				t.Fatalf("headless verification selected a different probe or an approval client: %q, %q", mode, approval)
+			}
 		}
 	}
 }
