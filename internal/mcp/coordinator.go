@@ -961,6 +961,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"worker_status_available":              available && grant.NativeSocket != "" && s.InspectWorker != nil,
 			"native_assignments_available":         available && s.InspectNativeAssignments != nil,
 			"reviewer_retirement_delegated":        available && grant.NativeSocket != "" && s.RetireReviewer != nil,
+			"managed_writer_retirement_delegated":  available && grant.AllowManagedRetirement && grant.NativeSocket != "" && s.RetireCompletedManagedWriter != nil,
 			"unused_writer_retirement_delegated":   available && grant.WritableCodexProfile != "" && grant.CodexExecutable != "" && s.RetireUnusedWriter != nil,
 			"writer_retirement_recovery_delegated": available && grant.WritableCodexProfile != "" && s.RetireUnusedWriter != nil,
 			"reviewer_interruption_delegated":      available && mission.MutationsAvailable && grant.AllowReviewerInterrupt && s.InterruptReviewer != nil,

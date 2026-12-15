@@ -98,6 +98,8 @@ The installed mixed software fixture now uses its real integration successor for
 
 Mission closeout now counts accepted and superseded fresh writers until recorded native archive and durable retirement. The coordinator inventory also exposes the superseded writer when the recorded repair closeout verifies its binding. [Software writer closeout evidence](CONTROL-PLANE-ACCEPTANCE.md#wait-for-fresh-writer-retirement-before-closeout)
 
+New recurring wakes now direct the coordinator through archive, separately previewed cleanup and versioned mission completion when no fresh execution step is eligible. The installed repair fixture verified the matching retirement delegation. Actual scheduler delivery remains open. [Recurring wake evidence](CONTROL-PLANE-ACCEPTANCE.md#recurring-wake-input-for-fresh-work)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

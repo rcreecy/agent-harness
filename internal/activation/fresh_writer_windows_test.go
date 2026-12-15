@@ -1075,9 +1075,15 @@ func checkCaptureCleanupAfterReplacement(t *testing.T, ctx context.Context, db *
 	}
 	grant = replacement
 	control = connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
-	var view struct{ Available bool }
-	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &view); err != nil || !view.Available {
-		t.Fatalf("replacement coordinator not available: %+v, %v", view, err)
+	var view struct {
+		Available          bool
+		WriterRetirement   bool `json:"managed_writer_retirement_delegated"`
+		ReviewerRetirement bool `json:"reviewer_retirement_delegated"`
+		WorkspaceCleanup   bool `json:"workspace_cleanup_delegated"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &view); err != nil ||
+		!view.Available || !view.WriterRetirement || !view.ReviewerRetirement || !view.WorkspaceCleanup {
+		t.Fatalf("replacement coordinator lost delegated retirement or cleanup: %+v, %v", view, err)
 	}
 	var inventory NativeAssignmentInventory
 	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]string{}, &inventory); err != nil ||

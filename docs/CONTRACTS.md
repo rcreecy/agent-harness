@@ -195,7 +195,9 @@ objective=<bounded plain text from admitted contract>
 next=retrieve current task contract through Agent Harness; validate generation before acting
 ```
 
-No secret, arbitrary external command, or full evidence payload. Recipient verifies current assignment/grant/version, then acknowledges via an enrolled tool if supported. Stale, expired, duplicate or mismatched directive -> no execution; record disposition. A scheduler wake directive contains only trigger ID and instruction to reconcile, not a task grant.
+No secret, arbitrary external command, or full evidence payload. The recipient MUST verify the current assignment, grant and version, then acknowledge through an enrolled tool if supported. The recipient MUST record disposition without execution for stale, expired, duplicate or mismatched directives. A scheduler wake carries trigger and scope metadata for reconciliation. Mutation authority MUST come from a current coordinator grant.
+
+A recurring wake MUST allow at most one delegated mutation after current grant and mission readback. The coordinator MAY archive one exact reservation marked `archive_required` after checking the applicable retirement delegation. A wake MUST request writer archive with `cleanup_workspace: false`. A separate cleanup action MUST use current preview, matching authority and the exact workspace version. Protected attestations and native approvals remain operator decisions. `managed_writer_retirement_delegated` reports current grant and tool availability. The archive call still MUST check the exact runtime and reservation.
 
 ## Limits (initial defaults, adjustable only by approved config)
 

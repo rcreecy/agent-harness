@@ -218,11 +218,13 @@ func directive(s TriggerSpec) string {
 	if s.Mission == "activation-canary" && s.EveryMinutes == 0 {
 		next = "call Agent Harness project_status once; if the returned project_id matches this wake and activation_mode is CANARY, reply AGENT_HARNESS_CANARY_OK and report the mode; otherwise report the observed result"
 	} else if s.EveryMinutes > 0 {
-		next = "run one bounded mission continuation. Read coordinator_context and confirm this project and mission match the current grant. Stop if available=false, mutations_available=false, or the mission is paused. " +
-			"Inspect coordinator_native_assignments when available. Take at most one delegated state-changing action. For start_receipt_unconfirmed use its reservation_id with coordinator_recover_fresh_execution. " +
-			"Use resume_unclaimed only with an exact original launch and a true hint in recent_worker_requests[].unclaimed_fresh. Otherwise use recorded handoffs and fresh_work to preserve a handoff, settle a review, prepare a required workspace or snapshot, or launch one pinned READY task. " +
-			"If mission_completion_delegated and mission_progress.completion_state is READY, call coordinator_mission_complete with the current mission_version. Use coordinator_reconcile for legacy work only if delegated and fresh_work is absent or fresh_work.state is NONE. " +
-			"Keep original request IDs for replay and use distinct IDs for new operations. Leave native approvals and protected decisions to the operator and report them. Never resend an uncertain effect from a wake"
+		next = "Read coordinator_context and confirm this project and mission match the current grant. Stop if available=false, mutations_available=false, or the mission is paused. " +
+			"Read coordinator_native_assignments if available. Take at most one delegated mutation. Recover start_receipt_unconfirmed by reservation_id with coordinator_recover_fresh_execution. " +
+			"Use resume_unclaimed only with the exact launch and a true hint in recent_worker_requests[].unclaimed_fresh. Otherwise use recorded handoffs and fresh_work to preserve output, settle review, prepare a workspace or launch one pinned READY task. " +
+			"With no fresh step, archive one archive_required reservation via coordinator_retire_completed_managed_writer with cleanup_workspace:false or coordinator_retire_reviewer if delegated. " +
+			"Use coordinator_workspace_cleanup_preview before one delegated removal at its exact version. Report unresolved custody. " +
+			"When mission_completion_delegated and mission_progress.completion_state is READY, use coordinator_mission_complete with mission_version after checking remaining cleanup. " +
+			"Use coordinator_reconcile for legacy work only if delegated and fresh_work is absent or NONE. Reuse original IDs for replay and distinct IDs for new requests. Leave native approvals and protected decisions to the operator and report them. Never resend an uncertain effect"
 	}
 	return "AGENT-HARNESS v1;kind=RECONCILE_WAKE;instance=" + s.Instance + ";project=" + s.Project + ";mission=" + s.Mission + ";trigger=" + s.TriggerID + ";generation=" + fmt.Sprint(s.Generation) + ";next=" + next + ";do not dispatch from this message"
 }
