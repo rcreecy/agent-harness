@@ -80,6 +80,8 @@ R5 DR-04 now has mission-scoped task counts, accepted evidence and open blocking
 
 R5 DR-03 has fixture evidence for generating a bounded recurring wake that routes the coordinator through fresh recovery and planning before eligible legacy work. The one-shot canary and current grant registration gates still pass. Actual scheduled execution through a connected coordinator remains open. [Recurring wake evidence](CONTROL-PLANE-ACCEPTANCE.md#recurring-wake-input-for-fresh-work)
 
+R2 MG-02 and MG-03 now have installed anonymous mixed-native restore evidence. The separate paused database retained a legacy queue receipt, a fresh unresolved first-send intent and both assignment slots. Dispatch resume was refused and the source kept its generation and ownership. Restore now verifies the staged pause before publishing and refuses destination replacement. [Mixed restore evidence](CONTROL-PLANE-ACCEPTANCE.md#paused-restore-of-mixed-native-work)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

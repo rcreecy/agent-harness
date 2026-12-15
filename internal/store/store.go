@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -539,6 +540,9 @@ func RestoreWithArtifacts(source, destination, artifactRoot string) error {
 	if err := validateNewDatabasePath(destination); err != nil {
 		return err
 	}
+	if err := requireNoRestoreSidecars(destination); err != nil {
+		return err
+	}
 	db, err := openDatabase(source, "mode=ro")
 	if err != nil {
 		return err
@@ -560,10 +564,31 @@ func RestoreWithArtifacts(source, destination, artifactRoot string) error {
 	if err = verifyDirectoryDeliverables(db); err != nil {
 		return err
 	}
-	if _, err = db.Exec(`VACUUM INTO ?`, destination); err != nil {
+	stageRoot, err := os.MkdirTemp(filepath.Dir(destination), ".agent-harness-restore-")
+	if err != nil {
 		return err
 	}
-	if err = markRestoredPaused(destination); err != nil {
+	defer os.RemoveAll(stageRoot)
+	stagedPath := filepath.Join(stageRoot, "paused.db")
+	if _, err = db.Exec(`VACUUM INTO ?`, stagedPath); err != nil {
+		return err
+	}
+	staged, err := openDatabase(stagedPath, "_pragma=busy_timeout(2000)&_pragma=synchronous(FULL)")
+	if err != nil {
+		return err
+	}
+	defer staged.Close()
+	if err = markRestoredPaused(staged); err != nil {
+		return err
+	}
+	var journalMode string
+	if err = staged.QueryRow(`PRAGMA journal_mode=DELETE`).Scan(&journalMode); err != nil {
+		return err
+	}
+	if journalMode != "delete" {
+		return errors.New("restored database could not be finalized as a single file")
+	}
+	if err = staged.Close(); err != nil {
 		return err
 	}
 	if artifactRoot != "" && fileExists(source+".artifacts") {
@@ -571,10 +596,27 @@ func RestoreWithArtifacts(source, destination, artifactRoot string) error {
 			return err
 		}
 	}
-	if err = verifyDatabaseIntegrity(destination); err != nil {
+	if err = verifyDatabaseIntegrity(stagedPath); err != nil {
 		return err
 	}
-	return verifyArtifactManifests(destination, artifactRoot)
+	if err = verifyArtifactManifests(stagedPath, artifactRoot); err != nil {
+		return err
+	}
+	if err := requireNoRestoreSidecars(destination); err != nil {
+		return err
+	}
+	return publishRestoredDatabase(stagedPath, destination)
+}
+
+func requireNoRestoreSidecars(destination string) error {
+	for _, suffix := range []string{"-journal", "-wal", "-shm"} {
+		if _, err := os.Lstat(destination + suffix); err == nil {
+			return fmt.Errorf("restore destination has an existing SQLite sidecar: %s", suffix)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateNewDatabasePath(path string) error {
@@ -619,16 +661,42 @@ func verifyDatabaseIntegrity(path string) error {
 	return verifyDirectoryDeliverables(db)
 }
 
-func markRestoredPaused(path string) error {
-	db, err := openDatabase(path, "_pragma=busy_timeout(2000)&_pragma=synchronous(FULL)")
+func markRestoredPaused(db *sql.DB) error {
+	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
-	defer db.Close()
-	if _, err = db.Exec(`UPDATE runtime_state SET value='PAUSED' WHERE key='dispatch_mode'; UPDATE runtime_state SET value=CAST(value AS INTEGER)+1 WHERE key='generation'; UPDATE outbox SET state='UNKNOWN' WHERE state='PENDING'`); err != nil {
+	defer tx.Rollback()
+	generation, err := readDispatchGeneration(tx)
+	if err != nil {
 		return err
 	}
-	return nil
+	if generation == math.MaxInt {
+		return errors.New("runtime dispatch generation is exhausted")
+	}
+	if _, err := tx.Exec(`UPDATE runtime_state SET value='PAUSED' WHERE key='dispatch_mode'`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE runtime_state SET value=? WHERE key='generation'`, fmt.Sprint(generation+1)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE outbox SET state='UNKNOWN' WHERE state='PENDING'`); err != nil {
+		return err
+	}
+	var mode string
+	var pending bool
+	if err := tx.QueryRow(`SELECT (SELECT value FROM runtime_state WHERE key='dispatch_mode'),
+		EXISTS(SELECT 1 FROM outbox WHERE state='PENDING')`).Scan(&mode, &pending); err != nil {
+		return err
+	}
+	pausedGeneration, err := readDispatchGeneration(tx)
+	if err != nil {
+		return err
+	}
+	if mode != "PAUSED" || pending || pausedGeneration != generation+1 {
+		return errors.New("restored database did not retain the pause fence")
+	}
+	return tx.Commit()
 }
 
 func copyTree(source, destination string) error {

@@ -1256,10 +1256,7 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 	db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver, revision string,
 ) {
 	t.Helper()
-	capacity := 1
-	if os.Getenv(freshWriterProbe) == "review" {
-		capacity = 2
-	}
+	const capacity = 2
 	var limit map[string]int
 	if err := callProductiveCoordinator(ctx, control, "coordinator_set_concurrency",
 		map[string]int{"expected_version": 1, "limit": capacity}, &limit); err != nil || limit["limit"] != capacity {
@@ -1352,7 +1349,7 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 	t.Logf("fresh reviewer profile %s v%d observed provider %s, model %s, reasoning effort %s; exact launch replay preserved all three",
 		profile.Name, profile.Version, outcome.Runtime.Provider, outcome.Runtime.Model, outcome.Runtime.ReasoningEffort)
 	if os.Getenv(freshWriterProbe) == "recovery" {
-		checkNativeLostFreshReceipt(t, ctx, harness, git, binding, grant, control, snapshot, outcome.Reservation.ID, outcome.Delivery["outbox_id"], outcome.StartedTurn)
+		checkNativeLostFreshReceipt(t, ctx, harness, git, binding, db, grant, control, snapshot, outcome.Reservation.ID, outcome.Delivery["outbox_id"], outcome.StartedTurn)
 		return
 	}
 	incompatible := required
@@ -1554,11 +1551,12 @@ func readNativeFreshTaskProfile(t *testing.T, ctx context.Context, socket, home,
 	t.Logf("native task delivery returned %s v%d with outputs %q", profile.Name, profile.Version, profile.Outputs)
 }
 
-func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, grant store.CoordinatorGrant,
+func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, db *store.Store, grant store.CoordinatorGrant,
 	control *productiveTaskObserver, snapshot store.Workspace, reservation, outbox, turn string,
 ) {
 	t.Helper()
 	rewindFreshReceiptFixture(t, binding.Database, reservation, outbox, turn)
+	checkMixedNativeRestore(t, ctx, db, grant, control, snapshot.ID, reservation, outbox)
 	replacement := replaceManagedCoordinatorFixture(t, ctx, harness, git, binding, grant, "", "",
 		"--snapshot-reviewer-profile", grant.SnapshotReviewerProfile)
 	current := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.SnapshotReviewerProfile,
@@ -1590,6 +1588,81 @@ func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git
 	}
 	t.Logf("snapshot custody conflict held original receipt %s in UNKNOWN until handle release", outbox)
 	confirmNativeFreshReceiptRecovery(t, ctx, control, current, replacement.Version, reservation, outbox, turn)
+}
+
+func checkMixedNativeRestore(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, workspaceID, reservation, outbox string,
+) {
+	t.Helper()
+	call := func(tool string, args map[string]string, result any) {
+		t.Helper()
+		if err := callProductiveCoordinator(ctx, control, tool, args, result); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var legacy store.NativeWorkerReservation
+	call("coordinator_provision_reviewer", map[string]string{"request_id": "mixed-restore-legacy"}, &legacy)
+	var task struct {
+		ID string `json:"task_id"`
+	}
+	call("coordinator_task_admit", map[string]string{"request_id": "mixed-restore-task", "objective": "Inert legacy restore fixture",
+		"role": core.RoleReviewer, "required_gate": "TEST"}, &task)
+	var dispatch map[string]any
+	call("coordinator_reconcile", map[string]string{"request_id": "mixed-restore-dispatch"}, &dispatch)
+	legacyAssignment, legacyOutbox, legacyQueue := productiveTaskDispatch(t, dispatch, task.ID, legacy.NativeSessionID)
+	legacyTask, err := db.StatusForProject(task.ID, grant.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyAssignment.Generation, _ = legacyTask["generation"].(int)
+	original, err := db.FreshRecoveryTarget(grant, reservation)
+	if err != nil || original.OutboxID != outbox || original.Workspace.ID != workspaceID || original.DeliveryState != "UNKNOWN" {
+		t.Fatalf("source lacks the exact unresolved fresh start: %+v, %v", original, err)
+	}
+	generation, err := db.DispatchGeneration()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	backup, destination := filepath.Join(root, "backup.db"), filepath.Join(root, "restored", "state.db")
+	if err := db.Backup(backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Restore(backup, destination); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := store.Open(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	restoredGeneration, err := restored.DispatchGeneration()
+	if err != nil || restoredGeneration != generation+1 {
+		t.Fatalf("restore did not advance the dispatch generation: %d, %v", restoredGeneration, err)
+	}
+	progress, err := restored.ProjectSnapshot(grant.ProjectID)
+	if err != nil || progress.DispatchMode != "PAUSED" || progress.AssignmentCapacity["live_assignments"] != 2 {
+		t.Fatalf("restore lost mixed execution custody or the pause fence: %+v, %v", progress.AssignmentCapacity, err)
+	}
+	fresh, err := restored.FreshRecoveryTarget(grant, reservation)
+	if err != nil || fresh != original {
+		t.Fatalf("restore changed the original fresh start intent: %+v, %v", fresh, err)
+	}
+	receipt, err := restored.HistoricalDirectiveStatus(grant.ProjectID, legacyAssignment, legacyOutbox)
+	if err != nil || receipt["queued_message_id"] != legacyQueue || receipt["state"] != "SUBMITTED_UNKNOWN" {
+		t.Fatalf("restore changed the legacy queue receipt: %+v, %v", receipt, err)
+	}
+	if err := restored.ResumeDispatchWithManifest(grant.ProjectID, grant.SessionID, restoredGeneration, nil); err == nil ||
+		!strings.Contains(err.Error(), "unresolved native directives") {
+		t.Fatalf("restore allowed dispatch before mixed receipts were reconciled: %v", err)
+	}
+	sourceGeneration, err := db.DispatchGeneration()
+	sourceView, viewErr := db.ProjectSnapshot(grant.ProjectID)
+	if err != nil || viewErr != nil || sourceGeneration != generation || sourceView.DispatchMode != "ENABLED" {
+		t.Fatalf("restore changed source dispatch: %d, %v, %v, %v", sourceGeneration, sourceView.DispatchMode, err, viewErr)
+	}
+	t.Logf("paused generation %d preserved legacy queue %s and fresh UNKNOWN outbox %s without using the restored runtime route",
+		restoredGeneration, legacyQueue, fresh.OutboxID)
 }
 
 func rewindFreshReceiptFixture(t *testing.T, database, reservation, outbox, turn string) {
