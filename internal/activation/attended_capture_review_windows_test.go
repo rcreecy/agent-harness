@@ -25,7 +25,7 @@ import (
 const attendedCalculatorSource = "package calculator\n\nfunc Add(a, b int) int { return a + b }\n"
 
 const attendedCalculatorReviewObjective = "Review calculator.go in the pinned snapshot. Use Get-Content or Get-FileHash to check Add and cite the digest. Do not run builds, tests, Git, or writes. If blocked, report it without requesting command approval."
-const attendedOpenEndedObjective = "Implement Add and Sum for signed integers. Empty batches return zero. Use the five scoped files for two implementations, two tests and a usage guide. Hand off without an expected digest. Reviewers inspect the pinned snapshot with read-only file reads and report findings and untested checks. Do not request command approval."
+const attendedOpenEndedObjective = "Writer: use apply_patch to implement signed Add and Sum in the five scoped files. Sum returns zero for empty or nil. Write tests and a usage example. Do not run shell commands, builds or tests. Hand off without a digest. Reviewers: use Get-Content and Get-FileHash on the pinned snapshot. Report findings and untested checks. Do not request command approval."
 const attendedOpenEndedReviewObjective = "Inspect the measured five-file calculator snapshot with read-only file reads. Review signed addition, signed and empty batch results, tests and the usage example. Report findings and untested behavior. Do not request command approval."
 
 func attendedCalculatorObjective(path, content string) string {

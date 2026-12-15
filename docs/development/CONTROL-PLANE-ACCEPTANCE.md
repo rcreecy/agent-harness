@@ -93,6 +93,8 @@ The disposable `open-ended-integration` probe passed in 95.3 seconds on `657fdfd
 
 The five-file `open-ended-repair` probe passed on `30dcc4f` in 65.8 seconds with installed anonymous Windows Codex. The independent Go check reproduced the addition defect at `16b0cd63736f20bc1222f98a3ced486c7da48aad`. A fresh writer and reviewer reached corrected capture `0975239ecc927f8545fad8fbc678cf262a635a6d`. Protected fixture closeout recorded evidence `ca0cf74c-7730-418f-924e-906bd4f59c7f`, superseded the rejected tasks, and disposed finding `fe207be6-44f9-458b-a0f2-b60d75d1df5f`. Quiescence checks passed on this run, so it did not identify the failing listing from the prior runs. The files, review reports, and attestations were fixtures. This is separate from signed-in retirement and mission-completion evidence.
 
+A subsequent signed-in attempt at `0f12281` stopped before writer handoff when the native runtime requested command execution approval. The runner sent no response and preserved the handoff-only approval boundary. The fixture writer objective now explicitly calls for scoped `apply_patch` edits and excludes shell, build, and test execution. Named behavioral checks still require independent verification. The updated writer objective has local admission coverage and no signed-in result yet.
+
 | Gate | Evidence class | Observed result |
 |---|---|---|
 | Opt-in and compatibility | Store fixture | Open-ended admission requires the scoped grant and approved base. Ordinary tasks and workflows retain the frozen scope. An earlier known-answer task retains its original digest. |
