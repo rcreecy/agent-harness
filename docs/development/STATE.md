@@ -130,6 +130,10 @@ G04 now has deterministic two-connection SQLite evidence. An in-flight graph rea
 
 At checkpoint `ad30495`, the live process inventory had no match for the last attended turn or its titled terminal client. Pair that observation with the recorded trial timeout and cleanup. The old tab cannot resume the handoff. Current graph and specialist fixture gates have evidence. Connected acceptance requires a fresh attended disposable trial, then connected software and writing delivery through their protected gates and an observed recurring wake. The existing expected-digest Git policy still applies. [Current acceptance](CONTROL-PLANE-ACCEPTANCE.md#team-and-graph-extension)
 
+The bounded local follow-up proves that a replacement grant recovers both the original v1 ordinary task and a new task pinned explicitly to v2. The task neighborhood now includes current blocker release conditions and labels earlier assignment generations, keeping their evidence separate from the current attempt. [Extension ledger](CONTROL-PLANE-ACCEPTANCE.md#bounded-local-follow-up)
+
+[ADR-020](../decisions/020-open-ended-git-artifacts.md) traces the current known-answer policy and proposes a separate opt-in. No acceptance behavior changed. The [attended calculator run card](ATTENDED-CALCULATOR-TRIAL.md) covers the existing direct writer command through capture and settlement. Independent review and successor execution need a separate bounded trial.
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

@@ -23,6 +23,7 @@ Status: accepted **design baseline**, subject to the user's authority and the ex
 | ADR-017 | Reuse `C:\tools\agent-scheduler` only as a capability-gated temporal trigger | Authorized patch adds canonical state/task identity, intent/revision fencing, scoped uninstall, unknown reconciliation and the Agent Harness fixed-directive adapter; native wake and correlated delivery still gate enablement | Disposable native target proves trigger/readback/delivery and actual Agent Harness observation, or new scheduler defect is found |
 | ADR-018 | Delegate bounded coordinator operations through a separate trusted workspace | The operator authorizes one mission and a policy ceiling. The coordinator process is pinned to the installed project database and live grant. The worker connection has a separate tool allowlist. Native Codex approvals remain authoritative. | Revisit if a documented runtime surface can authenticate per-chat authority or if policy must separate hostile processes under the same Windows user. |
 | ADR-019 | [Task-first native execution](019-task-first-execution.md) | Reserve exact profile, task and workspace before native creation. Reuse assignment, outbox, preservation and acceptance. | Native or migration evidence disproves a required gate |
+| ADR-020 | [Capture-time identity for open-ended Git work](020-open-ended-git-artifacts.md) | Proposed opt-in with predeclared scope, captured content identity and independent verification | Director decision and disposable validation required |
 
 ## Decision evidence
 

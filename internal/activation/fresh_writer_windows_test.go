@@ -190,7 +190,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 				} else {
 					observedRequest = kind
 					t.Logf("fresh writer native approval replayed for %s on turn %s; no response sent", kind, outcome.StartedTurn)
-					if kind == "task_complete_native_handoff" {
+					if kind == productiveFreshHandoffTool {
 						checkProductiveWriterFile(t, filepath.Join(workspace.Directory, path), content)
 						receipt, err := db.HistoricalDirectiveStatus(grant.ProjectID, assignment, outcome.Delivery["outbox_id"])
 						if err != nil || receipt["state"] != "SUBMITTED_UNKNOWN" || receipt["queued_message_id"] != outcome.StartedTurn {
@@ -216,6 +216,9 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			if os.Getenv(productiveTaskApprovalTrial) != "direct" {
 				t.Fatalf("native approval is pending on fresh thread %s turn %s", worker, observed.Turn.ID)
 			}
+			if observedRequest != productiveFreshHandoffTool {
+				t.Fatalf("calculator trial requires the exact handoff approval; observed %q", observedRequest)
+			}
 			if approvalTerminal == 0 {
 				approvalTitle = "Agent Harness calculator handoff " + outcome.StartedTurn[len(outcome.StartedTurn)-8:]
 				terminal, closeTerminal := openDirectWorkerTerminal(t, ctx, grant.CodexExecutable, grant.NativeSocket,
@@ -231,9 +234,10 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 			}
 			if !announcedApproval && ctx.Err() == nil {
 				deadline, _ := ctx.Deadline()
-				fmt.Printf("HARNESS_FRESH_WRITER_APPROVAL_WAIT thread=%s turn=%s title=%q previously_observed_request=%q expires_at=%s\n",
-					worker, observed.Turn.ID, approvalTitle, observedRequest, deadline.UTC().Format(time.RFC3339Nano))
-				announcedApproval = true
+				if marker := freshWriterApprovalMarker(time.Now(), deadline, observed, worker, outcome.StartedTurn, approvalTitle, observedRequest); marker != "" {
+					fmt.Println(marker)
+					announcedApproval = true
+				}
 			}
 		}
 		if observed.State == nativecontrol.Observed && observed.Turn != nil && observed.Turn.Status != "inProgress" {
@@ -339,6 +343,47 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	if handoff {
 		checkFreshCapturedReview(t, ctx, db, grant, control, worker, capture, content, "fresh-capture-review", anonymous,
 			anonymous && mode != "replacement-handoff")
+	}
+}
+
+const productiveFreshHandoffTool = "task_complete_native_handoff"
+
+func freshWriterApprovalMarker(at, deadline time.Time, seen nativecontrol.Inspection, thread, turn, title, request string) string {
+	if !at.Before(deadline) || request != productiveFreshHandoffTool ||
+		seen.State != nativecontrol.Observed || !seen.WaitConfirmed || seen.TurnUnavailable ||
+		seen.Thread == nil || !slices.Contains(seen.Thread.ActiveFlags, "waitingOnApproval") ||
+		seen.Turn == nil || seen.Turn.ID != turn || seen.Turn.Status != "inProgress" {
+		return ""
+	}
+	return fmt.Sprintf("HARNESS_FRESH_WRITER_APPROVAL_WAIT thread=%s turn=%s title=%q previously_observed_request=%q expires_at=%s",
+		thread, turn, title, request, deadline.UTC().Format(time.RFC3339Nano))
+}
+
+func TestFreshWriterApprovalMarkerRequiresExactLiveHandoff(t *testing.T) {
+	at := time.Date(2026, 1, 1, 10, 0, 0, 0, time.UTC)
+	const thread, turn, title = "fixture-thread", "fixture-turn", "fixture title"
+	observed := nativecontrol.Inspection{
+		State: nativecontrol.Observed, WaitConfirmed: true,
+		Thread: &nativecontrol.ThreadState{ActiveFlags: []string{"waitingOnApproval"}},
+		Turn:   &nativecontrol.TurnState{ID: turn, Status: "inProgress"},
+	}
+	marker := freshWriterApprovalMarker(at, at.Add(time.Minute), observed, thread, turn, title, productiveFreshHandoffTool)
+	for _, want := range []string{"HARNESS_FRESH_WRITER_APPROVAL_WAIT", "thread=fixture-thread", "turn=fixture-turn",
+		"title=\"fixture title\"", "previously_observed_request=\"task_complete_native_handoff\"", "expires_at=2026-01-01T10:01:00Z"} {
+		if !strings.Contains(marker, want) {
+			t.Fatalf("readiness marker omitted %q: %s", want, marker)
+		}
+	}
+	if freshWriterApprovalMarker(at, at, observed, thread, turn, title, productiveFreshHandoffTool) != "" ||
+		freshWriterApprovalMarker(at, at.Add(time.Minute), observed, thread, "other-turn", title, productiveFreshHandoffTool) != "" ||
+		freshWriterApprovalMarker(at, at.Add(time.Minute), observed, thread, turn, title, "command execution") != "" {
+		t.Fatal("expired or unrelated handoff emitted readiness")
+	}
+	for _, flags := range [][]string{nil, {"waitingOnUserInput"}} {
+		observed.Thread = &nativecontrol.ThreadState{ActiveFlags: flags}
+		if freshWriterApprovalMarker(at, at.Add(time.Minute), observed, thread, turn, title, productiveFreshHandoffTool) != "" {
+			t.Fatal("nonapproval wait emitted readiness")
+		}
 	}
 }
 

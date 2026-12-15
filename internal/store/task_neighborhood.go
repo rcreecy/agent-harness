@@ -27,16 +27,18 @@ type TaskNeighborhoodInput struct {
 }
 
 type neighborhoodNode struct {
-	ID               string `json:"id"`
-	Kind             string `json:"kind"`
-	State            string `json:"state,omitempty"`
-	Version          int    `json:"version,omitempty"`
-	Generation       int    `json:"generation,omitempty"`
-	Role             string `json:"role,omitempty"`
-	Assurance        string `json:"assurance,omitempty"`
-	Source           string `json:"source,omitempty"`
-	Outcome          string `json:"outcome,omitempty"`
-	AcceptanceStatus string `json:"acceptance_status,omitempty"`
+	ID               string           `json:"id"`
+	Kind             string           `json:"kind"`
+	State            string           `json:"state,omitempty"`
+	Version          int              `json:"version,omitempty"`
+	Generation       int              `json:"generation,omitempty"`
+	Role             string           `json:"role,omitempty"`
+	Assurance        string           `json:"assurance,omitempty"`
+	Source           string           `json:"source,omitempty"`
+	Outcome          string           `json:"outcome,omitempty"`
+	AcceptanceStatus string           `json:"acceptance_status,omitempty"`
+	Blocker          *blockerSnapshot `json:"blocker,omitempty"`
+	PriorGeneration  bool             `json:"prior_generation,omitempty"`
 }
 
 type neighborhoodEdge struct {
@@ -99,11 +101,31 @@ type neighborhoodTask struct {
 	ID, State, Gate               string
 	Version, Generation, Distance int
 	Acceptance                    taskAcceptance
+	Blocker                       *blockerSnapshot
 }
 
 func (t neighborhoodTask) node() neighborhoodNode {
 	return neighborhoodNode{ID: "task:" + t.ID, Kind: "task", State: t.State, Version: t.Version,
-		Generation: t.Generation, AcceptanceStatus: t.Acceptance.Status}
+		Generation: t.Generation, AcceptanceStatus: t.Acceptance.Status, Blocker: t.Blocker}
+}
+
+func (t *neighborhoodTask) readBlocker(ctx context.Context, tx *sql.Tx) error {
+	if t.State != core.Blocked {
+		return nil
+	}
+	var blocker blockerSnapshot
+	err := tx.QueryRowContext(ctx, `SELECT substr(CAST(b.cause AS BLOB),1,?2),substr(CAST(b.unblock_condition AS BLOB),1,?3)
+		FROM task_blockers b JOIN tasks t ON `+currentTaskBlocker+` WHERE b.task_id=?1`,
+		t.ID, taskBlockerCauseBytes+1, taskBlockerConditionBytes+1).Scan(&blocker.Cause, &blocker.UnblockCondition)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	blocker.validateText()
+	t.Blocker = &blocker
+	return nil
 }
 
 func (t *neighborhoodTask) readAcceptance(tx *sql.Tx, requested bool) error {
@@ -194,6 +216,9 @@ func (s *Store) CoordinatorTaskNeighborhood(grant CoordinatorGrant, in TaskNeigh
 	if err := anchor.readAcceptance(tx, includeAcceptance); err != nil {
 		return TaskNeighborhood{}, err
 	}
+	if err := anchor.readBlocker(ctx, tx); err != nil {
+		return TaskNeighborhood{}, err
+	}
 	root := anchor.node()
 	b := neighborhoodBuilder{view: TaskNeighborhood{Schema: 1, MissionID: grant.MissionID, Anchor: root.ID,
 		TaskVersion: anchor.Version, Coverage: "current", NativeActivity: "not_observed", Enrichment: "disabled",
@@ -218,6 +243,9 @@ func (s *Store) CoordinatorTaskNeighborhood(grant CoordinatorGrant, in TaskNeigh
 					seen := b.nodes["task:"+peer.ID]
 					if !seen {
 						if err := peer.readAcceptance(tx, includeAcceptance); err != nil {
+							return TaskNeighborhood{}, err
+						}
+						if err := peer.readBlocker(ctx, tx); err != nil {
 							return TaskNeighborhood{}, err
 						}
 					}
@@ -293,21 +321,15 @@ func (b *neighborhoodBuilder) readTaskRelations(ctx context.Context, tx *sql.Tx,
 			b.add(node, neighborhoodEdge{From: id, Relation: "PINS", To: node.ID, Source: source, SourceID: task.ID, Basis: "recorded"})
 		}
 	}
-	var assignment, state string
-	if slices.Contains(relations, "EXECUTES") || slices.Contains(relations, "SUPPORTS") {
-		err := tx.QueryRowContext(ctx, `SELECT CASE WHEN length(CAST(id AS BLOB))<=256 THEN id ELSE '' END,
-			CASE WHEN state IN ('CLAIMED','ACTIVE','HANDOFF','RELEASED','QUARANTINED') THEN state ELSE 'UNKNOWN' END
-			FROM assignments WHERE task_id=? AND generation=?`, task.ID, task.Generation).Scan(&assignment, &state)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	includeAssignments := slices.Contains(relations, "EXECUTES")
+	includeEvidence := slices.Contains(relations, "SUPPORTS")
+	var assignment string
+	if includeAssignments || includeEvidence {
+		var err error
+		assignment, err = b.readAssignments(ctx, tx, task, includeAssignments)
+		if err != nil {
 			return err
 		}
-		if err == nil && validateCoordinatorIdentifier("assignment", assignment) != nil {
-			return errors.New("invalid recorded assignment")
-		}
-	}
-	if assignment != "" && slices.Contains(relations, "EXECUTES") {
-		node := neighborhoodNode{ID: "assignment:" + assignment, Kind: "assignment", Generation: task.Generation, State: state}
-		b.add(node, neighborhoodEdge{From: node.ID, Relation: "EXECUTES", To: id, Source: "assignments", Basis: "recorded"})
 	}
 	if acceptance := task.Acceptance; acceptance.Status == "RECORDED" {
 		node := neighborhoodNode{ID: "evidence:" + acceptance.EvidenceID, Kind: "evidence", Generation: task.Generation,
@@ -318,7 +340,7 @@ func (b *neighborhoodBuilder) readTaskRelations(ctx context.Context, tx *sql.Tx,
 		b.add(node, neighborhoodEdge{From: id, Relation: "ACCEPTED_WITH", To: node.ID, Source: "events", SourceID: acceptance.EventID,
 			Basis: "recorded", Revision: acceptance.Revision, Assurance: acceptance.Assurance})
 	}
-	if assignment == "" || !slices.Contains(relations, "SUPPORTS") {
+	if assignment == "" || !includeEvidence {
 		return nil
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT CASE WHEN length(CAST(id AS BLOB))<=256 THEN id ELSE '' END,
@@ -345,4 +367,40 @@ func (b *neighborhoodBuilder) readTaskRelations(ctx context.Context, tx *sql.Tx,
 		}
 	}
 	return rows.Err()
+}
+
+// The task endpoint is scoped before reading any assignment. Older
+// generations identify past attempts without lending their evidence to the
+// current assignment.
+func (b *neighborhoodBuilder) readAssignments(ctx context.Context, tx *sql.Tx, task neighborhoodTask, includeAssignments bool) (string, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT CASE WHEN length(CAST(id AS BLOB))<=256 THEN id ELSE '' END,generation,
+		CASE WHEN state IN ('CLAIMED','ACTIVE','HANDOFF','RELEASED','QUARANTINED') THEN state ELSE 'UNKNOWN' END
+		FROM assignments WHERE task_id=?1 AND (generation=?2 OR (?3 AND generation BETWEEN 1 AND ?2-1))
+		ORDER BY generation DESC LIMIT ?4`, task.ID, task.Generation, includeAssignments, maxNeighborhoodEdges+1)
+	if err != nil {
+		return "", err
+	}
+	defer rows.Close()
+	var assignment string
+	for rows.Next() {
+		var id string
+		node := neighborhoodNode{Kind: "assignment"}
+		if err := rows.Scan(&id, &node.Generation, &node.State); err != nil {
+			return "", err
+		}
+		if validateCoordinatorIdentifier("assignment", id) != nil {
+			return "", errors.New("invalid recorded assignment")
+		}
+		node.PriorGeneration = node.Generation < task.Generation
+		if !node.PriorGeneration {
+			assignment = id
+		}
+		if includeAssignments {
+			node.ID = "assignment:" + id
+			if !b.add(node, neighborhoodEdge{From: node.ID, Relation: "EXECUTES", To: "task:" + task.ID, Source: "assignments", Basis: "recorded"}) {
+				break
+			}
+		}
+	}
+	return assignment, rows.Err()
 }

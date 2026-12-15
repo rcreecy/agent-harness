@@ -44,7 +44,7 @@ AH-027 through AH-030 govern new execution. AH-011 remains applicable to legacy 
 | AH-029 | Live execution capacity MUST be accounted separately from custody and pending acceptance. Release MUST require observed quiescence and preserved output or a definitive no-effect disposition. Native permissions and protected acceptance gates MUST remain in force. |
 | AH-030 | Workflows MUST pin applicable versions. Repairs MUST reference the finding and exact candidate, use a bounded budget and receive applicable independent verification. Runtime preferences MUST be supported and within authority. |
 
-AH-031 extends AH-025 and AH-027. The coordinator MUST be able to read a bounded current task neighborhood from committed records in the granted mission. Task dependencies, exact profile pins, assignment generations and evidence references MUST retain their source and scope. The read MUST NOT change execution or acceptance or expose raw payloads.
+AH-031 extends AH-025 and AH-027. The coordinator MUST be able to read a bounded current task neighborhood from committed records in the granted mission. Task dependencies, exact profile pins, assignment generations, current blocker release conditions and evidence references MUST retain their source and scope. The read MUST NOT change execution or acceptance or expose raw payloads.
 
 ## Explicitly out of scope
 

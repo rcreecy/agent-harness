@@ -356,10 +356,21 @@ func TestReferenceSpecialistExamplesKeepExactPins(t *testing.T) {
 	if _, err := s.CoordinatorPublishTeamDefinition(grant, "large-specialist", 0, tooMany); err == nil {
 		t.Fatal("published more than twelve stages")
 	}
+	originalTask, err := s.CoordinatorAdmitTaskWithProfile(grant, "original-engineer", "Use the original profile", "TEST",
+		core.RoleImplementation, nil, "", &engineer.AgentDefinitionRef)
+	if err != nil {
+		t.Fatal(err)
+	}
 	update := engineer.AgentDefinitionInput
 	update.Instructions += " Report one reproducible negative check when applicable."
-	if v2, err := s.CoordinatorPublishAgentDefinition(grant, engineer.Name, engineer.Version, update); err != nil || v2.Version != 2 {
+	v2, err := s.CoordinatorPublishAgentDefinition(grant, engineer.Name, engineer.Version, update)
+	if err != nil || v2.Version != 2 {
 		t.Fatalf("profile update: %+v, %v", v2, err)
+	}
+	newTask, err := s.CoordinatorAdmitTaskWithProfile(grant, "selected-engineer", "Use the explicitly selected revision", "TEST",
+		core.RoleImplementation, nil, "", &v2.AgentDefinitionRef)
+	if err != nil {
+		t.Fatal(err)
 	}
 	replacement, err := s.IssueCoordinatorGrant(grant.ProjectID, grant.MissionID, grant.SessionID, grant.Version, 1)
 	if err != nil {
@@ -376,6 +387,16 @@ func TestReferenceSpecialistExamplesKeepExactPins(t *testing.T) {
 		if err != nil || len(view.Edges) != 1 || view.Edges[0].To != fmt.Sprintf("profile:%s@%d", pin.Name, pin.Version) ||
 			view.Edges[0].Source != "team_stage_tasks" {
 			t.Fatalf("replacement lost stage pin: %s, %v", Marshal(view), err)
+		}
+	}
+	for _, item := range []struct {
+		task core.Task
+		pin  AgentDefinitionRef
+	}{{originalTask, engineer.AgentDefinitionRef}, {newTask, v2.AgentDefinitionRef}} {
+		view, err := reopened.CoordinatorTaskNeighborhood(replacement, TaskNeighborhoodInput{TaskID: item.task.ID, Relations: []string{"PINS"}})
+		if err != nil || len(view.Edges) != 1 || view.Edges[0].Source != "task_profile_pins" ||
+			view.Edges[0].To != fmt.Sprintf("profile:%s@%d", item.pin.Name, item.pin.Version) {
+			t.Fatalf("replacement lost ordinary task %s's explicitly selected profile: %s, %v", item.task.ID, Marshal(view), err)
 		}
 	}
 	frozen, err := reopened.CoordinatorTeamDefinition(replacement, "software-development", 1)

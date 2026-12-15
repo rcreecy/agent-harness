@@ -26,7 +26,16 @@ func TestTaskNeighborhoodDiamondAndScope(t *testing.T) {
 		}
 		return task
 	}
-	a := admit("interface")
+	profile, err := s.CoordinatorPublishAgentDefinition(grant, "shared-profile", 0, AgentDefinitionInput{
+		Role: core.RoleImplementation, Description: "Shared project definition", Instructions: "Use scoped inputs.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, err := s.CoordinatorAdmitTaskWithProfile(grant, "interface", "interface", "TEST", core.RoleImplementation, nil, "", &profile.AgentDefinitionRef)
+	if err != nil {
+		t.Fatal(err)
+	}
 	b := admit("implementation", a.ID)
 	c := admit("docs", a.ID)
 	d := admit("integration", b.ID, c.ID)
@@ -92,12 +101,25 @@ func TestTaskNeighborhoodDiamondAndScope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Use the same project-wide profile in another mission. It must not bridge mission scope.
+	if _, err := s.db.Exec("INSERT INTO task_profile_pins(task_id,project_id,name,version) VALUES (?,?,?,?)",
+		foreign.ID, grant.ProjectID, profile.Name, profile.Version); err != nil {
+		t.Fatal(err)
+	}
 	// Fault injection checks that a stored out-of-scope edge is never counted.
 	if _, err := s.db.Exec("INSERT INTO task_dependencies VALUES (?,?)", d.ID, foreign.ID); err != nil {
 		t.Fatal(err)
 	}
 	if after := read(grant, input); len(after.Nodes) != 5 || strings.Contains(Marshal(after), foreign.ID) {
 		t.Fatal("walk crossed the mission boundary")
+	}
+	withPins := input
+	withPins.Relations = []string{"DEPENDS_ON", "PINS"}
+	projection := read(grant, withPins)
+	if strings.Contains(Marshal(projection), foreign.ID) || !slices.ContainsFunc(projection.Edges, func(e neighborhoodEdge) bool {
+		return e.Relation == "PINS" && e.From == "task:"+a.ID && e.To == "profile:shared-profile@1"
+	}) {
+		t.Fatal("projection lost the scoped pin or crossed through the shared profile")
 	}
 	for _, id := range []string{foreign.ID, otherProject.ID, "missing-task"} {
 		if _, err := s.CoordinatorTaskNeighborhood(grant, TaskNeighborhoodInput{TaskID: id}); err == nil || err.Error() != "task is unavailable in the granted mission" {
@@ -185,8 +207,12 @@ func TestTaskNeighborhoodBoundsAndEvidence(t *testing.T) {
 		prior = body
 	}
 	slices.Sort(elapsed)
-	t.Logf("72 consumers, %d nodes, %d edges, %d JSON bytes, truncated=%t, five reads median=%s range=%s..%s",
-		len(view.Nodes), len(view.Edges), len(prior), view.Truncated, elapsed[len(elapsed)/2], elapsed[0], elapsed[len(elapsed)-1])
+	var dependencyRows int
+	if err := s.db.QueryRow("SELECT count(*) FROM task_dependencies WHERE prerequisite_id=?", a.ID).Scan(&dependencyRows); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("%d dependency rows, %d nodes, %d edges, %d JSON bytes, truncated=%t, five reads median=%s range=%s..%s",
+		dependencyRows, len(view.Nodes), len(view.Edges), len(prior), view.Truncated, elapsed[len(elapsed)/2], elapsed[0], elapsed[len(elapsed)-1])
 	readOnly, err := OpenReadOnly(s.path)
 	if err != nil {
 		t.Fatal(err)
@@ -195,9 +221,9 @@ func TestTaskNeighborhoodBoundsAndEvidence(t *testing.T) {
 	if actual, err := readOnly.CoordinatorTaskNeighborhood(grant, bound); err != nil || Marshal(actual) != prior {
 		t.Fatalf("read-only graph changed: %v", err)
 	}
-	var records int
-	if err := s.db.QueryRow("SELECT count(*) FROM native_worker_provisions").Scan(&records); err != nil || records != 0 {
-		t.Fatalf("graph allocated a worker: %d, %v", records, err)
+	var provisions, directives int
+	if err := s.db.QueryRow("SELECT (SELECT count(*) FROM native_worker_provisions),(SELECT count(*) FROM outbox WHERE kind='TASK_DIRECTIVE')").Scan(&provisions, &directives); err != nil || provisions != 0 || directives != 0 {
+		t.Fatalf("graph allocated or dispatched a worker: %d provisions, %d directives, %v", provisions, directives, err)
 	}
 	if _, err := s.CoordinatorTaskNeighborhood(grant, TaskNeighborhoodInput{TaskID: a.ID, Depth: 3}); err == nil || errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("invalid depth was not rejected: %v", err)
@@ -300,4 +326,47 @@ func TestTaskNeighborhoodConcurrentCommitAndGrantReplacement(t *testing.T) {
 	}
 	current, err := s.CoordinatorTaskNeighborhood(replacement, input)
 	check(current, err, task.Version+1, newInput.ID)
+}
+
+func TestTaskNeighborhoodShowsCurrentBlockerAndPriorAssignment(t *testing.T) {
+	s, grant, _ := sessionAuthorityFixture(t)
+	task, err := s.CoordinatorAdmitTask(grant, "recovery", "test recovery", "TEST", core.RoleImplementation, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Model the settled durable records left after a generation is superseded.
+	if _, err := s.db.Exec("UPDATE tasks SET generation=2 WHERE id=?", task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec("INSERT INTO assignments(id,task_id,session_id,generation,state,created_at) VALUES ('prior-attempt',?,'prior-worker',1,'QUARANTINED',?)", task.ID, time.Now().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`INSERT INTO evidence(id,task_id,assignment_id,generation,kind,assurance,outcome,digest,created_at,source)
+		VALUES ('prior-claim',?,'prior-attempt',1,'TEST','CLAIM','PASS','sha256:old',?,'WORKER')`, task.ID, time.Now().Format(time.RFC3339Nano)); err != nil {
+		t.Fatal(err)
+	}
+	condition := strings.Repeat("é", taskBlockerConditionBytes/2)
+	if _, err := s.BlockTask(grant.ProjectID, task.ID, task.Version, "OPERATOR_HOLD", "private fixture note", condition); err != nil {
+		t.Fatal(err)
+	}
+	child, err := s.CoordinatorAdmitTask(grant, "consumer", "consume approved input", "TEST", core.RoleImplementation, []string{task.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := TaskNeighborhoodInput{TaskID: child.ID, Direction: "inputs"}
+	view, err := s.CoordinatorTaskNeighborhood(grant, args)
+	payload := Marshal(view)
+	if err != nil || view.Truncated || len(view.Nodes) != 3 || view.Nodes[1].State != core.Blocked || view.Nodes[1].Blocker == nil ||
+		view.Nodes[1].Blocker.Cause != "OPERATOR_HOLD" || view.Nodes[1].Blocker.UnblockCondition != condition ||
+		view.Nodes[2].ID != "assignment:prior-attempt" || view.Nodes[2].Generation != 1 || !view.Nodes[2].PriorGeneration ||
+		view.Nodes[2].State != "QUARANTINED" || strings.Contains(payload, "private fixture note") || strings.Contains(payload, "prior-claim") {
+		t.Fatalf("graph lost the active release condition or misrepresented the past attempt: %s, %v", payload, err)
+	}
+	if _, err := s.UnblockTask(grant.ProjectID, task.ID, task.Version+1, "Fixture hold resolved"); err != nil {
+		t.Fatal(err)
+	}
+	view, err = s.CoordinatorTaskNeighborhood(grant, args)
+	if err != nil || len(view.Nodes) != 3 || view.Nodes[1].Blocker != nil || view.Nodes[1].State != core.Ready {
+		t.Fatalf("resolved blocker remained in the graph: %s, %v", Marshal(view), err)
+	}
 }

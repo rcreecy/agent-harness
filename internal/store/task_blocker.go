@@ -158,13 +158,15 @@ func (s *Store) unblockTask(projectID, taskID string, expectedVersion int, resol
 	return result, nil
 }
 
+const currentTaskBlocker = `b.task_id=t.id AND t.version=b.blocked_version AND b.resolved_at IS NULL AND t.state='BLOCKED'`
+
 func readTaskBlocker(db interface {
 	QueryRow(string, ...any) *sql.Row
 }, taskID string) (*TaskBlocker, error) {
 	var blocker TaskBlocker
 	err := db.QueryRow(`SELECT b.task_id,b.blocked_version,b.previous_state,b.cause,b.detail,b.unblock_condition,b.opened_at
-		FROM task_blockers b JOIN tasks t ON t.id=b.task_id AND t.version=b.blocked_version
-		WHERE b.task_id=? AND b.resolved_at IS NULL AND t.state='BLOCKED'`, taskID).
+		FROM task_blockers b JOIN tasks t ON `+currentTaskBlocker+`
+		WHERE b.task_id=?`, taskID).
 		Scan(&blocker.TaskID, &blocker.BlockedVersion, &blocker.PreviousState, &blocker.Cause, &blocker.Detail, &blocker.UnblockCondition, &blocker.OpenedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
