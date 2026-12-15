@@ -82,6 +82,8 @@ R5 DR-03 has fixture evidence for generating a bounded recurring wake that route
 
 R2 MG-02 and MG-03 now have installed anonymous mixed-native restore evidence. The separate paused database retained a legacy queue receipt, a fresh unresolved first-send intent and both assignment slots. Dispatch resume was refused and the source kept its generation and ownership. Restore now verifies the staged pause before publishing and refuses destination replacement. [Mixed restore evidence](CONTROL-PLANE-ACCEPTANCE.md#paused-restore-of-mixed-native-work)
 
+R2 MG-01 now has a reproducible upgrade probe across the pre-respec and current sources. A baseline fixture backup with a pending review and live writer assignment upgraded and reopened with the original grant, profile, receipts, report and workspace bindings. Distinct ready contenders were denied custody of the owned snapshot and worktree. [Baseline upgrade evidence](CONTROL-PLANE-ACCEPTANCE.md#upgrade-a-pre-respec-database)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.
