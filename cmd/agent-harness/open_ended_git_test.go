@@ -49,6 +49,29 @@ func TestOpenEndedGitMeasuresMultifileCandidateAndRejectsScopeDrift(t *testing.T
 	if replay, err := g.measureOpenEndedCandidate(scope, measured.Revision); err != nil || store.Marshal(replay) != store.Marshal(measured) {
 		t.Fatalf("exact replay changed the identity: %+v, %v", replay, err)
 	}
+	capture := store.WorkspaceArtifactCapture{
+		Revision: measured.Revision, ScopeJSON: store.Marshal(scope), MeasurementJSON: store.Marshal(measured),
+		SHA256: fmt.Sprintf("%x", sha256.Sum256([]byte(store.Marshal(measured)))),
+	}
+	combined, err := g.buildGitCandidate(measured.Revision, state, []artifactCandidateFile{
+		{Path: "peer.txt", Mode: "100644", Content: []byte("unrelated exact change")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if observed, err := g.observeIntegratedCapture(combined, capture); err != nil || observed.Revision != combined || observed.SHA256 != capture.SHA256 {
+		t.Fatalf("combined revision failed verification of both preserved files: %+v, %v", observed, err)
+	}
+	drifted, err := g.buildGitCandidate(combined, state, []artifactCandidateFile{
+		{Path: "adder.go", Mode: "100644", Content: []byte("worker changed the reviewed bytes")},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := g.observeIntegratedCapture(drifted, capture); err == nil {
+		t.Fatal("combined revision verification accepted modified source bytes")
+	}
+
 	write("unexpected.txt", "outside scope")
 	if _, err := g.buildOpenEndedGitCandidate(scope, w, state); err == nil {
 		t.Fatal("captured an unauthorized file")

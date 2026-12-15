@@ -209,15 +209,12 @@ func verifyCaptureSnapshotSource(g committedArtifactGit, proof store.CaptureSnap
 	if !workspaceIDPattern.MatchString(proof.IntegrationID) || !artifactGitOID.MatchString(proof.Revision) {
 		return nil, errors.New("capture snapshot requires a valid accepted integration ref and revision")
 	}
-	if proof.Capture.ScopeJSON != "" {
-		return nil, errors.New("combined open-ended Git snapshots require combined-manifest verification")
-	}
 	ref := (store.IntegrationCandidate{ID: proof.IntegrationID}).Ref()
 	observed, err := workspaceCandidateRef(g, ref)
 	if err != nil || observed != proof.Revision {
 		return nil, errors.New("capture snapshot requires the exact accepted integration ref")
 	}
-	artifact, err := g.observe(proof.Revision, proof.Capture.Path)
+	artifact, err := g.observeIntegratedCapture(proof.Revision, proof.Capture)
 	if err != nil || artifact.SHA256 != proof.Capture.SHA256 {
 		return nil, errors.New("accepted integration revision no longer verifies the preserved artifact")
 	}

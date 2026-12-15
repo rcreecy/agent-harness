@@ -450,7 +450,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 			checkNativeFreshReviewer(t, ctx, harness, artifactGit, binding, db, grant, control, artifactRevision)
 			return
 		}
-		if mode := os.Getenv(freshWriterProbe); mode == "1" || mode == "handoff" || mode == freshOpenEnded || mode == "repair" || mode == "replacement-handoff" || mode == freshPreclaimProbe || mode == freshNativeRetryProbe {
+		if mode := os.Getenv(freshWriterProbe); mode == "1" || mode == "handoff" || isOpenEndedFixture(mode) || mode == "repair" || mode == "replacement-handoff" || mode == freshPreclaimProbe || mode == freshNativeRetryProbe {
 			checkNativeFreshWriter(t, ctx, binding, grant, control, lab, appData, true)
 			return
 		}

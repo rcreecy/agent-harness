@@ -1052,9 +1052,12 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		"--mission", plan.MissionID, "--expected-version", fmt.Sprint(plan.Version), "--max-concurrency", ceiling, "--dispatch-codex", codex,
 		"--worker-socket", socket, "--artifact-git", git, "--confirm"}
 	freshWriting := os.Getenv(freshWriterProbe) == "writing"
-	openEnded := os.Getenv(freshWriterProbe) == freshOpenEnded
+	openEnded := isOpenEndedFixture(os.Getenv(freshWriterProbe))
 	if openEnded {
 		args = append(args, "--allow-open-ended-git")
+	}
+	if os.Getenv(freshWriterProbe) == freshOpenEndedIntegration {
+		args = append(args, openEndedFixtureRecipe(t, codex, manifest)...)
 	}
 	freshSteering := os.Getenv(freshWriterProbe) == "steering"
 	interrupt := os.Getenv(productiveTaskRecovery) == "reviewer-interrupt" || os.Getenv(snapshotReviewerPolicyProbe) == "capture" ||

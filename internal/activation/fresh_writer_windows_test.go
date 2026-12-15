@@ -51,6 +51,11 @@ func readSpecialistExample(t *testing.T, name string) specialistExample {
 }
 
 const freshOpenEnded = "open-ended"
+const freshOpenEndedIntegration = "open-ended-integration"
+
+func isOpenEndedFixture(mode string) bool {
+	return mode == freshOpenEnded || mode == freshOpenEndedIntegration
+}
 
 const openEndedCalculatorTest = `package calculator
 
@@ -73,7 +78,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	}
 	defer db.Close()
 	mode := os.Getenv(freshWriterProbe)
-	openEnded := mode == freshOpenEnded
+	openEnded := isOpenEndedFixture(mode)
 	handoff := openEnded || mode == "handoff" || mode == "repair" || mode == "replacement-handoff" || os.Getenv(productiveTaskWriter) == productiveFreshHandoff
 	if handoff {
 		var limit map[string]int
@@ -2199,21 +2204,7 @@ func checkOpenEndedFixtureAcceptance(t *testing.T, ctx context.Context, binding 
 	if err != nil {
 		t.Fatal(err)
 	}
-	checkDir := t.TempDir()
-	for name, content := range map[string]string{
-		"calculator.go":       string(source),
-		"independent_test.go": "package calculator\nimport \"testing\"\nfunc TestSum(t *testing.T) { if Add(13, -6) != 7 { t.Fatal(\"wrong sum\") } }\n",
-	} {
-		if err := os.WriteFile(filepath.Join(checkDir, name), []byte(content), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	check := exec.CommandContext(ctx, "go", "test", "calculator.go", "independent_test.go")
-	check.Dir = checkDir
-	check.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off")
-	if output, err := check.CombinedOutput(); err != nil {
-		t.Fatalf("independent fixture check: %v\n%s", err, output)
-	}
+	checkOpenEndedCalculator(t, ctx, source)
 	claim, err := db.CompleteNativeHandoff(store.NativeHandoff{
 		ProjectID: grant.ProjectID, Assignment: review.Assignment, OutboxID: review.OutboxID, QueueID: review.TurnID,
 		Payload: "Disposable substitute for an exact-revision review report", Kind: store.IndependentReviewGate, Outcome: "PASS",
@@ -2257,6 +2248,10 @@ func checkOpenEndedFixtureAcceptance(t *testing.T, ctx context.Context, binding 
 	if output, err := approve(capture.Revision, report.Version, "--passed-git-check", "integer-sum"); err != nil {
 		t.Fatalf("approve fixture review: %v\n%s", err, output)
 	}
+	if os.Getenv(freshWriterProbe) == freshOpenEndedIntegration {
+		checkOpenEndedFixtureIntegration(t, ctx, binding, db, grant, control, capture)
+		return
+	}
 	verify := func(revision string) (map[string]any, error) {
 		var result map[string]any
 		err := callProductiveCoordinator(ctx, control, "coordinator_verify_artifact", map[string]any{
@@ -2286,4 +2281,23 @@ func checkOpenEndedFixtureAcceptance(t *testing.T, ctx context.Context, binding 
 		t.Fatalf("could not accept the exact independently reviewed capture: %+v, %v", result, err)
 	}
 	t.Log("Installed anonymous runtime supplied the fresh sessions and terminal turns. Files, report, and protected attestation were disposable fixture inputs.")
+}
+
+func checkOpenEndedCalculator(t *testing.T, ctx context.Context, source []byte) {
+	t.Helper()
+	checkDir := t.TempDir()
+	for name, content := range map[string]string{
+		"calculator.go":       string(source),
+		"independent_test.go": "package calculator\nimport \"testing\"\nfunc TestSum(t *testing.T) { if Add(13, -6) != 7 { t.Fatal(\"wrong sum\") } }\n",
+	} {
+		if err := os.WriteFile(filepath.Join(checkDir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := exec.CommandContext(ctx, "go", "test", "calculator.go", "independent_test.go")
+	check.Dir = checkDir
+	check.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off")
+	if output, err := check.CombinedOutput(); err != nil {
+		t.Fatalf("independent fixture check: %v\n%s", err, output)
+	}
 }

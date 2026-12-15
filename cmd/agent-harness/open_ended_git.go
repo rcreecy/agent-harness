@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 
+	"agent-harness/internal/activation"
 	"agent-harness/internal/store"
 )
 
@@ -177,4 +178,87 @@ func verifyOpenEndedGitAcceptance(db *store.Store, g committedArtifactGit, grant
 	}
 	return map[string]any{"ok": true, "task_id": target.TaskID, "state": "ACCEPTED", "evidence_id": evidence,
 		"revision": revision, "sha256": capture.SHA256, "assurance": "OBSERVED"}, nil
+}
+
+func (g committedArtifactGit) observeIntegratedCapture(revision string, capture store.WorkspaceArtifactCapture) (store.CommittedArtifactObservation, error) {
+	if capture.ScopeJSON == "" {
+		return g.observe(revision, capture.Path)
+	}
+	measurement, err := capture.OpenEndedMeasurement()
+	if err != nil {
+		return store.CommittedArtifactObservation{}, err
+	}
+	if err := g.verifyCapturedWorkspaceCandidate(measurement.BaseRevision, capture); err != nil {
+		return store.CommittedArtifactObservation{}, err
+	}
+	var total int64
+	for _, file := range measurement.Files {
+		mode, err := g.artifactFileMode(revision, file.Path)
+		if err != nil || mode != file.Mode {
+			return store.CommittedArtifactObservation{}, errors.New("combined revision changed a captured file mode or removed the file")
+		}
+		body, err := g.readArtifactBlob(revision, file.Path, file.Size)
+		if err != nil || int64(len(body)) != file.Size || fmt.Sprintf("%x", sha256.Sum256(body)) != file.SHA256 {
+			return store.CommittedArtifactObservation{}, errors.New("combined revision changed independently measured file bytes")
+		}
+		total += file.Size
+	}
+	return store.CommittedArtifactObservation{Revision: revision, SHA256: capture.SHA256, Size: total}, nil
+}
+
+func beginOpenEndedGitPromotion(db *store.Store, g committedArtifactGit, c store.IntegrationCandidate,
+	binding activation.CoordinatorBinding, passedChecks []string,
+) (store.IntegrationCandidate, error) {
+	if binding.Manifest.Profile != "disposable" || c.RightWorkspace != "" {
+		return store.IntegrationCandidate{}, errors.New("open-ended Git promotion requires a disposable single-workspace candidate")
+	}
+	grant, err := db.CoordinatorGrant(c.ProjectID)
+	if err != nil {
+		return store.IntegrationCandidate{}, err
+	}
+	if err := checkLocalOpenEndedPromotionBinding(binding, grant); err != nil {
+		return store.IntegrationCandidate{}, err
+	}
+	if err := db.ValidateIntegrationPreparation(grant, c); err != nil {
+		return store.IntegrationCandidate{}, err
+	}
+	w, err := db.Workspace(c.ProjectID, c.LeftWorkspace)
+	if err != nil || w.MissionID != c.MissionID || !sameArtifactPath(w.Repository, g.root) || !sameArtifactPath(grant.ArtifactGitExecutable, g.executable) {
+		return store.IntegrationCandidate{}, errors.New("open-ended Git promotion requires its granted repository and Git executable")
+	}
+	capture, found, err := db.WorkspaceArtifactCapture(w)
+	if err != nil || !found || capture.ScopeJSON == "" || capture.State != "PRESERVED" || capture.Revision != c.LeftRevision ||
+		capture.Ref != "refs/agent-harness/candidates/"+w.ID {
+		return store.IntegrationCandidate{}, errors.New("open-ended Git promotion requires the original preserved manifest")
+	}
+	var result store.IntegrationCandidate
+	err = holdGitRefExpectations(g, []gitRefExpectation{
+		{ref: c.Ref(), revision: c.Revision}, {ref: c.TargetRef, revision: c.TargetRevision}, {ref: capture.Ref, revision: capture.Revision},
+	}, func(confirm func() error) error {
+		combined, err := g.observeIntegratedCapture(c.Revision, capture)
+		if err != nil {
+			return err
+		}
+		if err := checkLocalOpenEndedPromotionBinding(binding, grant); err != nil {
+			return err
+		}
+		if err := confirm(); err != nil {
+			return err
+		}
+		result, err = db.BeginOpenEndedIntegrationPromotion(grant, c, combined, passedChecks)
+		return err
+	})
+	return result, err
+}
+
+func checkLocalOpenEndedPromotionBinding(binding activation.CoordinatorBinding, grant store.CoordinatorGrant) error {
+	current, err := activation.BindCoordinator(binding.Manifest.ProjectRoot)
+	if err != nil || current.Manifest.Profile != "disposable" || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID {
+		return errors.New("open-ended promotion lost the installed disposable project binding")
+	}
+	session, err := current.ApprovedSession()
+	if err != nil || session != grant.SessionID {
+		return errors.New("open-ended promotion lost the approved coordinator enrollment")
+	}
+	return nil
 }

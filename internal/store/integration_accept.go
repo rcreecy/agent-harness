@@ -244,7 +244,11 @@ func (s *Store) AcceptCoordinatorIntegratedArtifacts(grant CoordinatorGrant, c I
 		if err != nil || target.Version != input.TaskVersion || target.Assignment.ID != input.AssignmentID || target.Assignment.Generation != input.Generation {
 			return IntegrationAcceptance{}, errors.New("integration acceptance requires exact pending artifact handoffs")
 		}
-		evidence[i], err = recordCommittedArtifactAcceptance(tx, target, observation, &grant)
+		if input.ScopeJSON != "" {
+			evidence[i], err = recordOpenEndedIntegrationAcceptance(tx, grant, c, input, target, observation)
+		} else {
+			evidence[i], err = recordCommittedArtifactAcceptance(tx, target, observation, &grant)
+		}
 		if err != nil {
 			return IntegrationAcceptance{}, err
 		}

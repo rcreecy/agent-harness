@@ -39,7 +39,8 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 	verifyCodex := f.String("codex", "", "approved direct Codex executable for isolated MXC verification")
 	recipeExe := f.String("recipe-exe", "", "approved absolute local verification executable")
 	recipeSHA := f.String("recipe-exe-sha256", "", "expected exact SHA-256 of the approved executable")
-	var recipeArgs repeatedStrings
+	var recipeArgs, passedGitChecks repeatedStrings
+	f.Var(&passedGitChecks, "passed-git-check", "attest an independently verified open-ended behavioral check on the exact combined revision, repeatable")
 	f.Var(&recipeArgs, "recipe-arg", "one literal operator-approved argument, repeat in order")
 	checkTimeout := f.Duration("timeout", 15*time.Second, "bounded native verification time limit")
 	checkFailure := f.Int("failure-exit-code", 1, "recipe exit code meaning a completed failing check")
@@ -49,6 +50,9 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 	checkQuiesced := f.Bool("confirm-check-quiescence", false, "attest that the exact previous verification runtime has fully stopped")
 	if err := f.Parse(args); err != nil {
 		return err
+	}
+	if len(passedGitChecks) > 8 || (len(passedGitChecks) > 0 && operation != "promote") {
+		return errors.New("named Git checks apply only to protected open-ended promotion")
 	}
 	if f.NArg() != 0 || *root == "" {
 		return errors.New("integration operation requires the installed project root")
@@ -116,7 +120,11 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 				!store.IsIntegrationPreparationRef(*target) || !artifactGitOID.MatchString(*base) || !artifactGitOID.MatchString(*revision) {
 				return errors.New("promotion requires operator confirmation of exclusive Git custody, the dedicated Harness local branch and exact recorded base and revision")
 			}
-			record, err = promoteIntegration(db, g, record)
+			if len(passedGitChecks) == 0 {
+				record, err = promoteIntegration(db, g, record)
+			} else {
+				record, err = promoteIntegrationWithChecks(db, g, record, binding, passedGitChecks)
+			}
 		}
 		if operation == "abandon-promotion" {
 			if !*confirm || !*custody || strings.TrimSpace(*evidence) == "" || len(*evidence) > 256 || strings.IndexFunc(*evidence, unicode.IsControl) >= 0 ||
@@ -559,6 +567,12 @@ func verifyIntegration(db *store.Store, g committedArtifactGit, c store.Integrat
 }
 
 func promoteIntegration(db *store.Store, g committedArtifactGit, c store.IntegrationCandidate) (store.IntegrationCandidate, error) {
+	return promoteIntegrationWithChecks(db, g, c, activation.CoordinatorBinding{}, nil)
+}
+
+func promoteIntegrationWithChecks(db *store.Store, g committedArtifactGit, c store.IntegrationCandidate,
+	binding activation.CoordinatorBinding, passedGitChecks []string,
+) (store.IntegrationCandidate, error) {
 	var result store.IntegrationCandidate
 	err := db.WithIntegrationTargetLock(c.ProjectID, c.TargetRef, func() error {
 		return db.WithIntegrationRequestLock(c.ProjectID, c.RequestID, func() error {
@@ -595,7 +609,11 @@ func promoteIntegration(db *store.Store, g committedArtifactGit, c store.Integra
 				return err
 			}
 			if current.State == "VERIFIED" {
-				current, err = db.TransitionIntegrationCandidate(current, "PROMOTING", current.Evidence)
+				if len(passedGitChecks) == 0 {
+					current, err = db.TransitionIntegrationCandidate(current, "PROMOTING", current.Evidence)
+				} else {
+					current, err = beginOpenEndedGitPromotion(db, g, current, binding, passedGitChecks)
+				}
 				if err != nil {
 					return err
 				}
@@ -683,14 +701,14 @@ func acceptCoordinatorIntegration(db *store.Store, binding activation.Coordinato
 			if err != nil {
 				return err
 			}
-			var observations [2]store.CommittedArtifactObservation
-			for i, capture := range inputs {
-				observations[i], err = g.observe(c.Revision, capture.Path)
-				if err != nil {
-					return err
-				}
-			}
 			return holdIntegrationRefs(g, c, func(stillHeld func() error) error {
+				var observations [2]store.CommittedArtifactObservation
+				for i, capture := range inputs {
+					observations[i], err = g.observeIntegratedCapture(c.Revision, capture)
+					if err != nil {
+						return err
+					}
+				}
 				result, err = db.AcceptCoordinatorIntegratedArtifacts(grant, c, observations, func() error {
 					if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
 						return err
@@ -698,7 +716,7 @@ func acceptCoordinatorIntegration(db *store.Store, binding activation.Coordinato
 					return stillHeld()
 				}, continueAfter)
 				return err
-			})
+			}, inputs...)
 		})
 	})
 	if err == nil {
@@ -709,11 +727,22 @@ func acceptCoordinatorIntegration(db *store.Store, binding activation.Coordinato
 
 // Hold a verify-only Git transaction open during the bounded SQLite write.
 // The input lock covers both exact refs and never requests a ref update.
-func holdIntegrationRefs(g committedArtifactGit, c store.IntegrationCandidate, run func(func() error) error) error {
+func holdIntegrationRefs(g committedArtifactGit, c store.IntegrationCandidate, run func(func() error) error, inputs ...store.WorkspaceArtifactCapture) error {
 	if !store.IsIntegrationPreparationRef(c.TargetRef) || !workspaceIDPattern.MatchString(c.ID) || !artifactGitOID.MatchString(c.Revision) {
 		return errors.New("invalid integration ref verification identity")
 	}
-	return holdVerifiedGitRefs(g, []string{c.TargetRef, c.Ref()}, c.Revision, run)
+	refs := []gitRefExpectation{{ref: c.TargetRef, revision: c.Revision}, {ref: c.Ref(), revision: c.Revision}}
+	for _, capture := range inputs {
+		if capture.ScopeJSON == "" {
+			continue
+		}
+		if !workspaceIDPattern.MatchString(capture.WorkspaceID) || capture.Ref != "refs/agent-harness/candidates/"+capture.WorkspaceID ||
+			!artifactGitOID.MatchString(capture.Revision) {
+			return errors.New("invalid open-ended integration source capture identity")
+		}
+		refs = append(refs, gitRefExpectation{ref: capture.Ref, revision: capture.Revision})
+	}
+	return holdGitRefExpectations(g, refs, run)
 }
 
 // Callers validate the exact ref names and revision before preparing the transaction.

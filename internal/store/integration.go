@@ -170,11 +170,11 @@ func (s *Store) reserveIntegrationCandidate(c IntegrationCandidate, grant *Coord
 }
 
 func (s *Store) TransitionIntegrationCandidate(c IntegrationCandidate, state, evidence string) (IntegrationCandidate, error) {
-	return s.transitionIntegrationCandidate(c, state, evidence, nil, nil)
+	return s.transitionIntegrationCandidate(c, state, evidence, nil, nil, nil)
 }
 
 func (s *Store) ConfirmCoordinatorIntegrationCandidate(grant CoordinatorGrant, c IntegrationCandidate) (IntegrationCandidate, error) {
-	return s.transitionIntegrationCandidate(c, "READY", "", &grant, nil)
+	return s.transitionIntegrationCandidate(c, "READY", "", &grant, nil, nil)
 }
 
 func (s *Store) RecordIntegrationCheck(c IntegrationCandidate, state string, check IntegrationCheckEvidence) (IntegrationCandidate, error) {
@@ -273,7 +273,7 @@ func (s *Store) recordIntegrationCheck(c IntegrationCandidate, state string, che
 	}
 	check.ID, check.CandidateID, check.Revision = core.NewID(), c.ID, c.Revision
 	check.RecordedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	return s.transitionIntegrationCandidate(c, state, check.ID, grant, &check)
+	return s.transitionIntegrationCandidate(c, state, check.ID, grant, &check, nil)
 }
 
 func validObservationDigest(value string) bool {
@@ -299,7 +299,7 @@ func (s *Store) IntegrationCheckEvidence(c IntegrationCandidate) (IntegrationChe
 	return check, err == nil, err
 }
 
-func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, evidence string, grant *CoordinatorGrant, check *IntegrationCheckEvidence) (IntegrationCandidate, error) {
+func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, evidence string, grant *CoordinatorGrant, check *IntegrationCheckEvidence, openProof *openEndedPromotionProof) (IntegrationCandidate, error) {
 	switch {
 	case c.State == "PENDING" && state == "READY" && evidence == "":
 	case c.State == "READY" && (state == "VERIFIED" || state == "REJECTED" || state == "STALE"):
@@ -345,6 +345,7 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 		if !found || current != c {
 			return IntegrationCandidate{}, errors.New("integration candidate changed before promotion")
 		}
+		openEnded := false
 		for _, input := range [][2]string{{current.LeftWorkspace, current.LeftRevision}, {current.RightWorkspace, current.RightRevision}} {
 			workspace := input[0]
 			if workspace == "" {
@@ -365,7 +366,14 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 			}
 			if found {
 				if capture.ScopeJSON != "" {
-					return IntegrationCandidate{}, errors.New("open-ended Git promotion requires combined-manifest verification")
+					openEnded = true
+					if grant == nil || !grant.AllowOpenEndedGit || current.RightWorkspace != "" || openProof == nil {
+						return IntegrationCandidate{}, errors.New("open-ended Git promotion requires the delegated single-workspace verification route")
+					}
+					if err := authorizeOpenEndedIntegrationPromotion(tx, *grant, current, capture, *openProof); err != nil {
+						return IntegrationCandidate{}, err
+					}
+					continue
 				}
 				repair, err := readCaptureRepairContext(tx, capture.TaskID)
 				if err != nil {
@@ -389,6 +397,9 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 					return IntegrationCandidate{}, err
 				}
 			}
+		}
+		if openProof != nil && !openEnded {
+			return IntegrationCandidate{}, errors.New("named Git check attestation requires an open-ended capture")
 		}
 	}
 	result, err := tx.Exec(`UPDATE integration_candidates SET state=?,evidence=?,updated_at=?
