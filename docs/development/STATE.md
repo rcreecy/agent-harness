@@ -38,7 +38,7 @@ R2 EX-08 and R5 DR-02 now have an installed anonymous fixture that continues acr
 
 R4 cleanup and R5 recovery have fixture evidence for retiring an accepted fresh Git writer after replacement. The retirement rejected missing settlement and a different turn. It archived the original turn, removed its exact worktree once and retained the candidate ref. Superseded cleanup also passed in the same trial. [Accepted cleanup evidence](CONTROL-PLANE-ACCEPTANCE.md#accepted-writer-cleanup-after-replacement)
 
-The previously authorized disposable profile is still signed in. The first bounded signed-in probe reached a native wait on the actual fresh writer turn without an intake Goal or legacy worker. The opt-in direct probe launched the official native terminal for that exact waiting thread. The trial ended at its deadline before approval or output readback. [Signed-in boundary evidence](CONTROL-PLANE-ACCEPTANCE.md#signed-in-fresh-writer-wait)
+The first bounded probe verified native sign-in on the previously authorized disposable profile. It reached a native wait on the actual fresh writer turn without an intake Goal or legacy worker. The opt-in direct probe launched the official native terminal for that exact waiting thread. The trial ended at its deadline before approval or output readback. [Signed-in boundary evidence](CONTROL-PLANE-ACCEPTANCE.md#signed-in-fresh-writer-wait)
 
 The signed-in writer follow-up verified the exact model-produced calculator file. The installed runtime replayed the pending handoff approval on the same turn. The coordinator independently reported the exact wait while delivery remained unconfirmed. R1 now has productive output evidence. Native operator approval, terminal capture, review and acceptance remain open. [Productive handoff boundary](CONTROL-PLANE-ACCEPTANCE.md#productive-fresh-writer-at-the-handoff-gate)
 
@@ -127,6 +127,8 @@ The replacement graph probe now observes the original assignment while its start
 The graph now reports an accepted task's evidence attribution when requested. Legacy acceptance without attributable evidence stays visible as `EVIDENCE_UNATTRIBUTED`. The mixed Windows probe still matched exact acceptance and retained artifact readback after cleanup. [Attribution evidence](CONTROL-PLANE-ACCEPTANCE.md#installed-extension-probes)
 
 G04 now has deterministic two-connection SQLite evidence. An in-flight graph read kept the original dependency and task version together through a concurrent commit. Mid-read grant replacement returned no graph. [Concurrency evidence](CONTROL-PLANE-ACCEPTANCE.md#installed-extension-probes)
+
+At checkpoint `ad30495`, the live process inventory had no match for the last attended turn or its titled terminal client. Pair that observation with the recorded trial timeout and cleanup. The old tab cannot resume the handoff. Current graph and specialist fixture gates have evidence. Connected acceptance requires a fresh attended disposable trial, then connected software and writing delivery through their protected gates and an observed recurring wake. The existing expected-digest Git policy still applies. [Current acceptance](CONTROL-PLANE-ACCEPTANCE.md#team-and-graph-extension)
 
 ## Historical current state
 
