@@ -78,7 +78,9 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 	if err := os.WriteFile(filepath.Join(workspace.Directory, path), []byte(contents), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.CompleteNativeHandoff(store.NativeHandoff{ProjectID: grant.ProjectID, Assignment: assignment,
+	if revised.ScopeJSON != "" {
+		submitOpenEndedFixtureHandoff(t, ctx, grant, assignment, launch.Delivery["outbox_id"], launch.Turn)
+	} else if _, err := db.CompleteNativeHandoff(store.NativeHandoff{ProjectID: grant.ProjectID, Assignment: assignment,
 		OutboxID: launch.Delivery["outbox_id"], QueueID: launch.Turn, Payload: "Fixture file after confirmed interruption",
 		Kind: store.CommittedArtifactGate, Outcome: "UNKNOWN", Digest: "sha256:" + digest}); err != nil {
 		t.Fatal(err)
@@ -92,6 +94,15 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 		"workspace_id": workspace.ID, "task_id": target.TaskID, "expected_version": target.Version,
 	}, &peer); err != nil || peer.State != "PRESERVED" {
 		t.Fatalf("integration peer capture failed: %+v, %v", peer, err)
+	}
+	if revised.ScopeJSON != "" {
+		var found bool
+		peer, found, err = db.WorkspaceArtifactCapture(workspace)
+		if err != nil || !found || peer.ScopeJSON == "" {
+			t.Fatalf("could not reload the exact peer manifest: %+v %v", peer, err)
+		}
+		checkMixedOpenEndedIntegration(t, ctx, db, grant, control, root, repairedReview, revised, closed, peer, assignment.SessionID, team.Stages[0].TaskID)
+		return
 	}
 	dependent := team.Stages[0]
 	run := func(exe string, arguments ...string) {
@@ -871,4 +882,97 @@ func checkNativeIntegrationContinuation(t *testing.T, ctx context.Context, harne
 		t.Fatalf("migration changed legacy integration acceptance: %+v, %v", replay, err)
 	}
 	t.Logf("integration %s with %d input(s) preserved acceptance %s and one successor queue %s across interrupted bookkeeping", c.ID, len(inputs), evidence, queue)
+}
+
+func checkMixedOpenEndedIntegration(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
+	control *productiveTaskObserver, root string, repairedReview store.NativeReviewArtifact,
+	repair store.WorkspaceArtifactCapture, closed store.CaptureRepairCloseout, peer store.WorkspaceArtifactCapture, writer, dependent string,
+) {
+	t.Helper()
+	review := checkFreshCapturedReview(t, ctx, db, grant, control, writer, peer, "", "mixed-open-ended-peer", false, false)
+	checkProductiveWriterFile(t, filepath.Join(review.Workspace.Directory, mixedPeerPath), mixedPeerBytes)
+	claim, err := db.CompleteNativeHandoff(store.NativeHandoff{
+		ProjectID: grant.ProjectID, Assignment: review.Assignment, OutboxID: review.OutboxID, QueueID: review.TurnID,
+		Payload: "Peer fixture review", Kind: store.IndependentReviewGate, Outcome: "PASS",
+		ReviewText: "Read the independent integration fixture file and verified the exact peer content.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := db.CoordinatorNativeReviewArtifact(grant, review.Assignment.TaskID, claim["review_artifact_id"])
+	if err != nil || report.SnapshotRevision != peer.Revision {
+		t.Fatalf("could not bind the peer report: %+v %v", report, err)
+	}
+	stopCaptureFixtureTurn(t, ctx, grant, control, review.Workspace, review.ReservationID,
+		review.Assignment.SessionID, review.TurnID, "coordinator_interrupt_reviewer")
+	var settled map[string]string
+	if err := callProductiveCoordinator(ctx, control, "coordinator_settle_capture_review", map[string]string{
+		"reservation_id": review.ReservationID, "evidence_id": report.EvidenceID,
+	}, &settled); err != nil {
+		t.Fatal(err)
+	}
+	attester := core.NewID()
+	if err := db.EnrollSessionForProjectRole(attester, grant.ProjectID, core.RoleReviewer); err != nil {
+		t.Fatal(err)
+	}
+	harness, git, base := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"), grant.ArtifactGitExecutable, grant.WorkspacePrepareBase
+	run := func(exe string, args ...string) {
+		t.Helper()
+		if output, err := exec.CommandContext(ctx, exe, args...).CombinedOutput(); err != nil {
+			t.Fatalf("disposable command %s: %v %s", args[0], err, output)
+		}
+	}
+	run(harness, "task", "approve-review", "--project-root", root, "--git", git, "--task", report.TaskID,
+		"--expected-version", fmt.Sprint(report.Version), "--reviewer", attester, "--revision", peer.Revision,
+		"--evidence", report.EvidenceID, "--review-sha256", report.SHA256,
+		"--submitted-artifact", "--explanation", "Independently checked the exact peer file", "--passed-git-check", "peer-content", "--confirm")
+	run(git, "-C", root, "update-ref", grant.IntegrationTarget, base)
+	var prepared struct{ Candidate store.IntegrationCandidate }
+	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_prepare", map[string]string{
+		"request_id": "prepare-open-ended-repair-and-peer", "left_workspace_id": repair.WorkspaceID,
+		"right_workspace_id": peer.WorkspaceID, "target_revision": base,
+	}, &prepared); err != nil || prepared.Candidate.State != "READY" {
+		t.Fatalf("open-ended pair preparation: %+v, %v", prepared, err)
+	}
+	candidate := prepared.Candidate
+	request := map[string]string{"candidate_id": candidate.ID, "candidate_revision": candidate.Revision}
+	var result struct{ Candidate store.IntegrationCandidate }
+	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_check", request, &result); err != nil || result.Candidate.State != "VERIFIED" {
+		t.Fatalf("open-ended pair pinned check: %+v, %v", result, err)
+	}
+	promote := []string{"integration", "promote", "--project-root", root, "--git", git, "--id", candidate.ID,
+		"--revision", candidate.Revision, "--target", grant.IntegrationTarget, "--base", base, "--confirm-exclusive-git-custody", "--confirm"}
+	if output, err := exec.CommandContext(ctx, harness, append(promote, openEndedFixtureCheckFlags()...)...).CombinedOutput(); err == nil ||
+		!strings.Contains(string(output), "every approved named check") {
+		t.Fatalf("promotion without the peer check: %v %s", err, output)
+	}
+	flags := append(openEndedFixtureCheckFlags(), "--passed-git-check", "peer-content")
+	run(harness, append(promote, flags...)...)
+	accept := func() (store.IntegrationAcceptance, error) {
+		var accepted store.IntegrationAcceptance
+		err := callProductiveCoordinator(ctx, control, "coordinator_integration_accept", request, &accepted)
+		return accepted, err
+	}
+	for _, source := range []store.WorkspaceArtifactCapture{repair, peer} {
+		run(git, "-C", root, "update-ref", source.Ref, base, source.Revision)
+		if _, err := accept(); err == nil {
+			t.Fatalf("accepted after original capture ref %s drifted", source.Ref)
+		}
+		run(git, "-C", root, "update-ref", source.Ref, source.Revision, base)
+	}
+	accepted, err := accept()
+	if err != nil || accepted.LeftEvidence != closed.EvidenceID || accepted.RightEvidence == "" ||
+		accepted.ContinuationEvidence() != accepted.RightEvidence || accepted.Revision != candidate.Revision {
+		t.Fatalf("accept exact mixed open-ended candidate: %+v %v", accepted, err)
+	}
+	if replay, err := accept(); err != nil || replay != accepted {
+		t.Fatalf("open-ended pair acceptance replay changed evidence: %+v %v", replay, err)
+	}
+	if state, err := db.StatusForProject(dependent, grant.ProjectID); err != nil || state["state"] != core.Ready {
+		t.Fatalf("dependent did not release after peer acceptance: %+v %v", state, err)
+	}
+	if _, err := db.CoordinatorNativeReviewArtifact(grant, repairedReview.TaskID, repairedReview.EvidenceID); err != nil {
+		t.Fatalf("original protected repaired review is no longer readable: %v", err)
+	}
+	t.Logf("Combined open-ended candidate %s kept protected repair evidence and accepted the pending peer at %s", accepted.CandidateID, accepted.Revision)
 }

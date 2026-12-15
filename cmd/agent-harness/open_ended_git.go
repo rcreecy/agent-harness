@@ -230,8 +230,8 @@ func (g committedArtifactGit) observeIntegratedCapture(revision string, capture 
 func beginOpenEndedGitPromotion(db *store.Store, g committedArtifactGit, c store.IntegrationCandidate,
 	binding activation.CoordinatorBinding, passedChecks []string,
 ) (store.IntegrationCandidate, error) {
-	if binding.Manifest.Profile != "disposable" || c.RightWorkspace != "" {
-		return store.IntegrationCandidate{}, errors.New("open-ended Git promotion requires a disposable single-workspace candidate")
+	if binding.Manifest.Profile != "disposable" {
+		return store.IntegrationCandidate{}, errors.New("open-ended Git promotion requires a disposable project")
 	}
 	grant, err := db.CoordinatorGrant(c.ProjectID)
 	if err != nil {
@@ -243,25 +243,40 @@ func beginOpenEndedGitPromotion(db *store.Store, g committedArtifactGit, c store
 	if err := db.ValidateIntegrationPreparation(grant, c); err != nil {
 		return store.IntegrationCandidate{}, err
 	}
-	w, err := db.Workspace(c.ProjectID, c.LeftWorkspace)
-	if err != nil || w.MissionID != c.MissionID || !sameArtifactPath(w.Repository, g.root) || !sameArtifactPath(grant.ArtifactGitExecutable, g.executable) {
-		return store.IntegrationCandidate{}, errors.New("open-ended Git promotion requires its granted repository and Git executable")
+	if !sameArtifactPath(grant.ArtifactGitExecutable, g.executable) {
+		return store.IntegrationCandidate{}, errors.New("open-ended Git promotion requires its granted Git executable")
 	}
-	capture, found, err := db.WorkspaceArtifactCapture(w)
-	if err != nil || !found || capture.ScopeJSON == "" || capture.State != "PRESERVED" || capture.Revision != c.LeftRevision ||
-		capture.Ref != "refs/agent-harness/candidates/"+w.ID {
-		return store.IntegrationCandidate{}, errors.New("open-ended Git promotion requires the original preserved manifest")
-	}
-	if err := g.verifyCapturedWorkspaceCandidate(w.BaseRevision, capture); err != nil {
-		return store.IntegrationCandidate{}, err
+	captures := make([]store.WorkspaceArtifactCapture, 0, 2)
+	refs := []gitRefExpectation{{ref: c.Ref(), revision: c.Revision}, {ref: c.TargetRef, revision: c.TargetRevision}}
+	for _, input := range []struct{ workspace, revision string }{
+		{c.LeftWorkspace, c.LeftRevision}, {c.RightWorkspace, c.RightRevision},
+	} {
+		if input.workspace == "" {
+			continue
+		}
+		w, err := db.Workspace(c.ProjectID, input.workspace)
+		if err != nil || w.MissionID != c.MissionID || !sameArtifactPath(w.Repository, g.root) {
+			return store.IntegrationCandidate{}, errors.New("open-ended Git promotion requires its granted repository")
+		}
+		capture, found, err := db.WorkspaceArtifactCapture(w)
+		if err != nil || !found || capture.ScopeJSON == "" || capture.State != "PRESERVED" || capture.Revision != input.revision ||
+			capture.Ref != "refs/agent-harness/candidates/"+w.ID {
+			return store.IntegrationCandidate{}, errors.New("open-ended Git promotion requires the original preserved manifests")
+		}
+		if err := g.verifyCapturedWorkspaceCandidate(w.BaseRevision, capture); err != nil {
+			return store.IntegrationCandidate{}, err
+		}
+		captures = append(captures, capture)
+		refs = append(refs, gitRefExpectation{ref: capture.Ref, revision: capture.Revision})
 	}
 	var result store.IntegrationCandidate
-	err = holdGitRefExpectations(g, []gitRefExpectation{
-		{ref: c.Ref(), revision: c.Revision}, {ref: c.TargetRef, revision: c.TargetRevision}, {ref: capture.Ref, revision: capture.Revision},
-	}, func(confirm func() error) error {
-		combined, err := g.observeIntegratedCapture(c.Revision, capture)
-		if err != nil {
-			return err
+	err = holdGitRefExpectations(g, refs, func(confirm func() error) error {
+		var combined [2]store.CommittedArtifactObservation
+		for i, capture := range captures {
+			combined[i], err = g.observeIntegratedCapture(c.Revision, capture)
+			if err != nil {
+				return err
+			}
 		}
 		if err := checkLocalOpenEndedPromotionBinding(binding, grant); err != nil {
 			return err
@@ -279,12 +294,18 @@ func beginOpenEndedGitPromotion(db *store.Store, g committedArtifactGit, c store
 // The earlier verification lock ends before the durable intent can be applied.
 func updateOpenEndedIntegrationTarget(g committedArtifactGit, c store.IntegrationCandidate) error {
 	if !store.IsIntegrationPreparationRef(c.TargetRef) || !workspaceIDPattern.MatchString(c.ID) ||
-		!workspaceIDPattern.MatchString(c.LeftWorkspace) || c.RightWorkspace != "" ||
+		!workspaceIDPattern.MatchString(c.LeftWorkspace) ||
 		!artifactGitOID.MatchString(c.Revision) || !artifactGitOID.MatchString(c.LeftRevision) || !artifactGitOID.MatchString(c.TargetRevision) {
 		return errors.New("invalid open-ended integration promotion identity")
 	}
 	refs := []gitRefExpectation{{ref: c.Ref(), revision: c.Revision},
 		{ref: "refs/agent-harness/candidates/" + c.LeftWorkspace, revision: c.LeftRevision}}
+	if c.RightWorkspace != "" {
+		if !workspaceIDPattern.MatchString(c.RightWorkspace) || c.LeftWorkspace == c.RightWorkspace || !artifactGitOID.MatchString(c.RightRevision) {
+			return errors.New("invalid second open-ended integration promotion identity")
+		}
+		refs = append(refs, gitRefExpectation{ref: "refs/agent-harness/candidates/" + c.RightWorkspace, revision: c.RightRevision})
+	}
 	update := fmt.Sprintf("option no-deref\nupdate %s %s %s\n", c.TargetRef, c.Revision, c.TargetRevision)
 	return runGitRefTransaction(g, refs, update, func(confirm func() error) error {
 		// Git can compare a symbolic ref's resolved OID even with no-deref.

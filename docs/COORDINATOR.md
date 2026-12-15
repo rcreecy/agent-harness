@@ -388,6 +388,7 @@ conflict or the exact revision awaiting independent verification.
 When integration_check_delegated is available, use coordinator_integration_check
 with the exact candidate ID and revision. Report the observed evidence and
 any remaining approval or reconciliation before promotion.
+For an open-ended repair pair, pass the protected repair as the left input and the pending peer as the right input. The original workspaces must share the pinned target base and have disjoint measured paths. Supply distinct named check IDs across both captures and verify the combined revision using the pinned recipe before requesting protected promotion.
 After operator promotion, use coordinator_integration_accept if acceptance
 is delegated and at least one captured handoff is pending. A second input may
 reuse an exact protected repair closeout. Report each input's acceptance

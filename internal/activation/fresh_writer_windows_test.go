@@ -946,6 +946,8 @@ func checkFailedCaptureReviewReadback(t *testing.T, ctx context.Context, db *sto
 	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" {
 		peerArtifact.Path = mixedPeerPath
 		peerArtifact.SHA256 = fmt.Sprintf("%x", sha256.Sum256([]byte(mixedPeerBytes)))
+	} else {
+		peerArtifact.ScopeJSON = ""
 	}
 	peer := prepareFreshFixturePeer(t, ctx, control, "settlement-peer", peerArtifact)
 	settle := map[string]string{"reservation_id": reservation, "evidence_id": report.EvidenceID}
@@ -1417,6 +1419,9 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 	t.Logf("fixture repair accepted exact capture %s with evidence %s; superseded tasks %s and %s; disposed finding %s",
 		result.Revision, result.EvidenceID, result.SourceTaskID, result.ReviewTaskID, result.FindingID)
 	if revised.ScopeJSON != "" {
+		if mixed {
+			checkMixedRepairIntegration(t, ctx, db, grant, control, root, revised, result, peer, successor, "", report)
+		}
 		return
 	}
 
@@ -1748,6 +1753,16 @@ func prepareFreshFixturePeer(t *testing.T, ctx context.Context, control *product
 	t.Helper()
 	profile := store.AgentDefinitionRef{Name: "implementation-engineer", Version: 1}
 	artifact := store.TeamStageArtifact{Path: capture.Path, ExpectedSHA256: capture.SHA256}
+	if capture.ScopeJSON != "" {
+		scope, err := store.ParseOpenEndedGitScope(capture.ScopeJSON)
+		if err != nil {
+			t.Fatal(err)
+		}
+		scope.Paths = []store.OpenEndedGitPath{{Path: capture.Path, Mode: "100644"}}
+		scope.MaxFiles = 1
+		scope.Checks = []store.OpenEndedGitCheck{{ID: "peer-content", Requirement: "The file identifies the independent integration fixture."}}
+		artifact = store.TeamStageArtifact{OpenEnded: &scope}
+	}
 	admit := map[string]any{"request_id": name, "objective": "Exercise the released slot in an independent worktree",
 		"role": core.RoleImplementation, "required_gate": store.CommittedArtifactGate, "agent_definition": profile, "artifact": artifact}
 	var task, replay struct {
@@ -1759,10 +1774,10 @@ func prepareFreshFixturePeer(t *testing.T, ctx context.Context, control *product
 	}
 	const tool = "coordinator_task_admit"
 	if err := callProductiveCoordinator(ctx, control, tool, admit, &task); err != nil ||
-		task.ID == "" || task.State != core.Ready || task.Version != 1 || task.Profile != profile || task.Policy != artifact {
+		task.ID == "" || task.State != core.Ready || task.Version != 1 || task.Profile != profile || store.Marshal(task.Policy) != store.Marshal(artifact) {
 		t.Fatalf("could not admit the pinned ordinary Git writer: %+v, %v", task, err)
 	}
-	if err := callProductiveCoordinator(ctx, control, tool, admit, &replay); err != nil || replay != task {
+	if err := callProductiveCoordinator(ctx, control, tool, admit, &replay); err != nil || store.Marshal(replay) != store.Marshal(task) {
 		t.Fatalf("ordinary Git admission did not replay exactly: %+v, %v", replay, err)
 	}
 	admit["artifact"] = store.TeamStageArtifact{Path: "other-file.txt", ExpectedSHA256: artifact.ExpectedSHA256}

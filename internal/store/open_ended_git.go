@@ -253,8 +253,8 @@ func requireOpenEndedNonRepairCapture(tx *sql.Tx, capture WorkspaceArtifactCaptu
 func requireUnusedOpenEndedPromotion(tx *sql.Tx, grant CoordinatorGrant, capture WorkspaceArtifactCapture) error {
 	var claimed bool
 	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM integration_candidates
-		WHERE project_id=? AND mission_id=? AND left_workspace=? AND left_revision=?
-		AND state IN ('PROMOTING','PROMOTED'))`, grant.ProjectID, grant.MissionID, capture.WorkspaceID, capture.Revision).Scan(&claimed)
+		WHERE project_id=? AND mission_id=? AND ((left_workspace=? AND left_revision=?) OR (right_workspace=? AND right_revision=?))
+		AND state IN ('PROMOTING','PROMOTED'))`, grant.ProjectID, grant.MissionID, capture.WorkspaceID, capture.Revision, capture.WorkspaceID, capture.Revision).Scan(&claimed)
 	if err != nil {
 		return err
 	}
@@ -265,11 +265,11 @@ func requireUnusedOpenEndedPromotion(tx *sql.Tx, grant CoordinatorGrant, capture
 }
 
 type openEndedPromotionProof struct {
-	Composed     CommittedArtifactObservation
+	Composed     [2]CommittedArtifactObservation
 	PassedChecks []string
 }
 
-func (s *Store) BeginOpenEndedIntegrationPromotion(grant CoordinatorGrant, c IntegrationCandidate, combined CommittedArtifactObservation, passedChecks []string) (IntegrationCandidate, error) {
+func (s *Store) BeginOpenEndedIntegrationPromotion(grant CoordinatorGrant, c IntegrationCandidate, combined [2]CommittedArtifactObservation, passedChecks []string) (IntegrationCandidate, error) {
 	if !grant.AllowOpenEndedGit || !grant.AllowIntegrationAccept || len(passedChecks) == 0 || len(passedChecks) > 8 {
 		return IntegrationCandidate{}, errors.New("open-ended promotion requires the delegated integration and independently passed named checks")
 	}
@@ -307,18 +307,59 @@ func rejectUnscopedOpenEndedCheck(tx *sql.Tx, c IntegrationCandidate) error {
 	return nil
 }
 
-func authorizeOpenEndedIntegrationPromotion(tx *sql.Tx, grant CoordinatorGrant, c IntegrationCandidate, input WorkspaceArtifactCapture, proof openEndedPromotionProof) error {
-	if err := requireOpenEndedNonRepairCapture(tx, input); err != nil {
-		return err
-	}
-	if err := requireUnusedOpenEndedPromotion(tx, grant, input); err != nil {
-		return err
-	}
+func authorizeOpenEndedIntegrationPromotion(tx *sql.Tx, grant CoordinatorGrant, c IntegrationCandidate, proof openEndedPromotionProof) error {
 	if err := requireOpenEndedCombinedCheck(tx, grant, c); err != nil {
 		return err
 	}
-	if input.Revision != c.LeftRevision || input.WorkspaceID != c.LeftWorkspace {
-		return errors.New("open-ended promotion requires the original preserved input")
+	inputs, err := integrationArtifactInputs(tx, c)
+	if err != nil {
+		return err
+	}
+	allChecks := make([]string, 0, len(proof.PassedChecks))
+	for i, input := range inputs {
+		observation := proof.Composed[i]
+		if err := matchOpenEndedIntegrationObservation(c, input, observation); err != nil {
+			return err
+		}
+		if err := requireUnusedOpenEndedPromotion(tx, grant, input); err != nil {
+			return err
+		}
+		if len(inputs) == 2 && i == 0 {
+			evidence, err := readIntegrationRepairAcceptance(tx, c, input, observation.Size)
+			if err != nil {
+				return err
+			}
+			if evidence == "" {
+				return errors.New("combined open-ended promotion requires a protected repair closeout on its left input")
+			}
+		} else if err := requirePendingOpenEndedPromotion(tx, grant, input); err != nil {
+			return err
+		}
+		checks, err := openEndedCheckIDs(input)
+		if err != nil {
+			return err
+		}
+		allChecks = append(allChecks, checks...)
+		if err := insertMissionEvent(tx, c.MissionID, "OPEN_ENDED_INTEGRATION_ATTESTED", map[string]any{
+			"project_id": c.ProjectID, "candidate_id": c.ID, "target_revision": c.TargetRevision, "candidate_revision": c.Revision,
+			"source_revision": input.Revision, "source_capture_sha256": input.SHA256, "verification_evidence_id": c.Evidence,
+			"passed_checks": checks, "authority_source": "operator_cli",
+		}); err != nil {
+			return err
+		}
+	}
+	provided := slices.Clone(proof.PassedChecks)
+	slices.Sort(provided)
+	slices.Sort(allChecks)
+	if !slices.Equal(allChecks, provided) || len(slices.Compact(allChecks)) != len(provided) {
+		return errors.New("combined revision verification requires every approved named check exactly once")
+	}
+	return nil
+}
+
+func requirePendingOpenEndedPromotion(tx *sql.Tx, grant CoordinatorGrant, input WorkspaceArtifactCapture) error {
+	if err := requireOpenEndedNonRepairCapture(tx, input); err != nil {
+		return err
 	}
 	target, err := readCommittedArtifactTarget(tx, grant.ProjectID, grant.MissionID, input.TaskID)
 	if err != nil {
@@ -328,26 +369,7 @@ func authorizeOpenEndedIntegrationPromotion(tx *sql.Tx, grant CoordinatorGrant, 
 	if err != nil || current != input {
 		return errors.New("open-ended promotion requires the exact settled writer capture")
 	}
-	if err := requireCapturedArtifactReview(tx, target); err != nil {
-		return err
-	}
-	if err := matchOpenEndedIntegrationObservation(c, input, proof.Composed); err != nil {
-		return err
-	}
-	want, err := openEndedCheckIDs(input)
-	if err != nil {
-		return err
-	}
-	provided := slices.Clone(proof.PassedChecks)
-	slices.Sort(provided)
-	if !slices.Equal(want, provided) {
-		return errors.New("combined revision verification requires every approved named check exactly once")
-	}
-	return insertMissionEvent(tx, c.MissionID, "OPEN_ENDED_INTEGRATION_ATTESTED", map[string]any{
-		"project_id": c.ProjectID, "candidate_id": c.ID, "target_revision": c.TargetRevision, "candidate_revision": c.Revision,
-		"source_revision": input.Revision, "source_capture_sha256": input.SHA256, "verification_evidence_id": c.Evidence,
-		"passed_checks": provided, "authority_source": "operator_cli",
-	})
+	return requireCapturedArtifactReview(tx, target)
 }
 
 func openEndedCheckIDs(input WorkspaceArtifactCapture) ([]string, error) {
@@ -366,9 +388,6 @@ func openEndedCheckIDs(input WorkspaceArtifactCapture) ([]string, error) {
 func recordOpenEndedIntegrationAcceptance(tx *sql.Tx, grant CoordinatorGrant, c IntegrationCandidate, input WorkspaceArtifactCapture,
 	target CommittedArtifactVerificationTarget, observation CommittedArtifactObservation,
 ) (string, error) {
-	if !grant.AllowOpenEndedGit || c.RightWorkspace != "" {
-		return "", errors.New("open-ended integration acceptance requires the delegated single-workspace route")
-	}
 	_, capture, err := readOpenEndedCapture(tx, grant, target)
 	if err != nil || capture != input {
 		return "", errors.New("open-ended integration lost the original settled capture")
@@ -376,12 +395,22 @@ func recordOpenEndedIntegrationAcceptance(tx *sql.Tx, grant CoordinatorGrant, c 
 	if err := requireCapturedArtifactReview(tx, target); err != nil {
 		return "", err
 	}
-	if err := requireOpenEndedCombinedCheck(tx, grant, c); err != nil {
+	if err := requireOpenEndedIntegrationAttestation(tx, grant, c, capture, observation); err != nil {
 		return "", err
+	}
+	return recordArtifactVerification(tx, target, observation, &grant)
+}
+
+func requireOpenEndedIntegrationAttestation(tx *sql.Tx, grant CoordinatorGrant, c IntegrationCandidate, capture WorkspaceArtifactCapture, observation CommittedArtifactObservation) error {
+	if !grant.AllowOpenEndedGit {
+		return errors.New("open-ended integration acceptance requires its current disposable delegation")
+	}
+	if err := requireOpenEndedCombinedCheck(tx, grant, c); err != nil {
+		return err
 	}
 	want, err := openEndedCheckIDs(capture)
 	if err != nil {
-		return "", err
+		return err
 	}
 	var attested bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM events
@@ -390,16 +419,13 @@ func recordOpenEndedIntegrationAcceptance(tx *sql.Tx, grant CoordinatorGrant, c 
 		AND json_extract(payload,'$.result.candidate_revision')=? AND json_extract(payload,'$.result.source_revision')=?
 		AND json_extract(payload,'$.result.source_capture_sha256')=? AND json_extract(payload,'$.result.verification_evidence_id')=?
 		AND json_extract(payload,'$.result.authority_source')='operator_cli' AND json_extract(payload,'$.result.passed_checks')=?)`,
-		c.MissionID, c.ProjectID, c.ID, c.TargetRevision, c.Revision, input.Revision, input.SHA256, c.Evidence, Marshal(want)).Scan(&attested); err != nil {
-		return "", err
+		c.MissionID, c.ProjectID, c.ID, c.TargetRevision, c.Revision, capture.Revision, capture.SHA256, c.Evidence, Marshal(want)).Scan(&attested); err != nil {
+		return err
 	}
 	if !attested {
-		return "", errors.New("open-ended integration requires protected attestation of this exact combined revision")
+		return errors.New("open-ended integration requires protected attestation of this exact combined revision")
 	}
-	if err := matchOpenEndedIntegrationObservation(c, capture, observation); err != nil {
-		return "", err
-	}
-	return recordArtifactVerification(tx, target, observation, &grant)
+	return matchOpenEndedIntegrationObservation(c, capture, observation)
 }
 
 func matchOpenEndedIntegrationObservation(c IntegrationCandidate, capture WorkspaceArtifactCapture, observation CommittedArtifactObservation) error {

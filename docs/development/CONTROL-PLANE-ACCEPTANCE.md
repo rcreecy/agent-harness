@@ -115,6 +115,18 @@ The next attended `fresh-open-ended` trial passed at `886a5a0` in 242.6 seconds.
 
 Verified with Go 1.27.4 on Windows, Git 2.52.0.windows.1 and Codex CLI 0.177.4. The opt-in probe is `TestProductiveHarnessTask` with `AGENT_HARNESS_PRODUCTIVE_MCP_PREFLIGHT=anonymous`, `AGENT_HARNESS_PRODUCTIVE_MCP_RECOVERY=workspace-writers` and `AGENT_HARNESS_MXC_FRESH_WRITER_PROBE=open-ended`. Use the locally built Harness, installed Codex executable and Git in the existing disposable probe configuration. The probe rejects signed-in use. Select `open-ended-integration` in the same probe to exercise protected integration through completion. Select `open-ended-repair` to exercise failed review, remediation and rollback.
 
+### Open-ended repair and peer integration
+
+The Windows `TestProductiveHarnessTask` passed in 125.45 seconds with the anonymous open-ended repair configuration and `AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE=mixed`. A fresh repair superseded the failed capture. The combined candidate `e7649629-da92-403f-81cb-d3cacb60df7c` passed the pinned recipe at `0592a9da03db5870edeec4e0955247cdf96ca99e`. Missing the peer's named check blocked promotion. Moving either source ref blocked acceptance. With both restored, acceptance retained the repair's original evidence `c475423b-e3a5-4553-900b-4a534ac727c9` and accepted the peer on the combined revision. Exact replay returned the same acceptance, and the dependent became READY.
+
+Run the standard anonymous managed-workspace probe with `AGENT_HARNESS_MXC_FRESH_WRITER_PROBE=open-ended-repair` and `AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE=mixed`. The bounded private server retains terminal threads until the probe deadline so protected closeout can verify native quiescence. An earlier run with the default unload delay stopped at that gate. This is installed Codex 0.177.4 and Windows MXC evidence with fixture artifact contents, reports and attestation decisions. The connected software run remains pending.
+
+### Connected software trial preparation
+
+The disposable `desktop-software-b784de12` project pins calculator base `d3678c7436651dec4b1e1442b36b2c0b9f5d0ae9`. Validation, formatting and usage guidance have disjoint paths. Validation retains a planted upper bound of 11 on the first capture so the independent acceptance check can reject it. The private integration recipe file has SHA-256 `93aefebb779c878dbce7578ffb9c0bb9ee74c87e53e026a1fc4fc4d0b4ae51a4` and pins the external verifier executable and installed Codex. Start with the repaired validation and pending formatting capture, then integrate the guide onto that promoted target.
+
+Go 1.27.4 passed the calculator fixture's unit tests. Anonymous Windows MXC on Codex 0.177.4 ran the pinned recipe on four separate snapshots. The planted upper-bound defect and incomplete guide exited 7. The repaired behavior pair and complete guide exited 0. The guide check verifies literal examples. The exact-revision reviewer must establish editorial correctness and the retained guide must be retrieved after cleanup. Before attendance, the project-local MCP returned Manual activation with zero missions, tasks and assignments and no recurring wake. The connected three-workstream and replacement gates remain open.
+
 ### Terminal worker retirement after runtime restart
 
 During connected calculator closeout, the restarted private App Server could read the terminal writer and reviewer turns but could not list their background terminals while the threads were unloaded. An operator loaded the exact native threads without starting another turn. Scoped retirement then verified archive.

@@ -1058,7 +1058,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if openEnded {
 		args = append(args, "--allow-open-ended-git")
 	}
-	if os.Getenv(freshWriterProbe) == freshOpenEndedIntegration {
+	if mode := os.Getenv(freshWriterProbe); mode == freshOpenEndedIntegration || (mode == freshOpenEndedRepair && os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed") {
 		args = append(args, openEndedFixtureRecipe(t, codex, manifest)...)
 	}
 	freshSteering := os.Getenv(freshWriterProbe) == "steering"
@@ -1115,7 +1115,11 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		if mode := os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE"); mode == "1" || mode == "single" || mode == "mixed" {
 			args = append(args, "--integration-target", "refs/heads/agent-harness/integration-continuation", "--allow-integration-acceptance")
 			if mode == "mixed" {
-				args = append(args, "--max-provision-attempts", "5")
+				budget := "5"
+				if openEnded {
+					budget = "6"
+				}
+				args = append(args, "--max-provision-attempts", budget)
 			}
 		}
 		if mode := os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE"); mode == "1" || mode == "replacement" {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"time"
 
 	"agent-harness/internal/core"
@@ -171,10 +172,55 @@ func integrationArtifactInputs(tx *sql.Tx, c IntegrationCandidate) ([]WorkspaceA
 		}
 		inputs = append(inputs, captured)
 	}
-	if len(inputs) == 2 && (inputs[0].TaskID == inputs[1].TaskID || inputs[0].AssignmentID == inputs[1].AssignmentID || inputs[0].Path == inputs[1].Path) {
+	if len(inputs) == 2 && (inputs[0].TaskID == inputs[1].TaskID || inputs[0].AssignmentID == inputs[1].AssignmentID) {
 		return inputs, errors.New("integration acceptance requires two distinct assignments and artifact paths")
 	}
+	if len(inputs) == 2 {
+		if err := requireDisjointIntegrationPaths(inputs[0], inputs[1]); err != nil {
+			return nil, err
+		}
+	}
 	return inputs, nil
+}
+
+func requireDisjointIntegrationPaths(left, right WorkspaceArtifactCapture) error {
+	if left.ScopeJSON == "" && right.ScopeJSON == "" {
+		if left.Path == right.Path {
+			return errors.New("integration acceptance requires two distinct assignments and artifact paths")
+		}
+		return nil
+	}
+	paths := func(input WorkspaceArtifactCapture) ([]string, error) {
+		if input.ScopeJSON == "" {
+			return []string{input.Path}, nil
+		}
+		measured, err := input.OpenEndedMeasurement()
+		if err != nil {
+			return nil, err
+		}
+		paths := make([]string, 0, len(measured.Files))
+		for _, file := range measured.Files {
+			paths = append(paths, file.Path)
+		}
+		return paths, nil
+	}
+	first, err := paths(left)
+	if err != nil {
+		return err
+	}
+	second, err := paths(right)
+	if err != nil {
+		return err
+	}
+	for _, a := range first {
+		for _, b := range second {
+			lowerA, lowerB := strings.ToLower(a), strings.ToLower(b)
+			if lowerA == lowerB || strings.HasPrefix(lowerA, lowerB+"/") || strings.HasPrefix(lowerB, lowerA+"/") {
+				return errors.New("integration acceptance requires disjoint captured artifact paths")
+			}
+		}
+	}
+	return nil
 }
 
 func (s *Store) CoordinatorIntegratedArtifactInputs(grant CoordinatorGrant, c IntegrationCandidate) ([]WorkspaceArtifactCapture, error) {
@@ -238,6 +284,11 @@ func (s *Store) AcceptCoordinatorIntegratedArtifacts(grant CoordinatorGrant, c I
 			return IntegrationAcceptance{}, err
 		}
 		if evidence[i] != "" {
+			if input.ScopeJSON != "" {
+				if err := requireOpenEndedIntegrationAttestation(tx, grant, c, input, observation); err != nil {
+					return IntegrationAcceptance{}, err
+				}
+			}
 			continue
 		}
 		target, err := readCommittedArtifactTarget(tx, c.ProjectID, c.MissionID, input.TaskID)

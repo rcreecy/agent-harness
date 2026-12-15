@@ -374,11 +374,8 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 			if found {
 				if capture.ScopeJSON != "" {
 					openEnded = true
-					if grant == nil || !grant.AllowOpenEndedGit || current.RightWorkspace != "" || openProof == nil {
-						return IntegrationCandidate{}, errors.New("open-ended Git promotion requires the delegated single-workspace verification route")
-					}
-					if err := authorizeOpenEndedIntegrationPromotion(tx, *grant, current, capture, *openProof); err != nil {
-						return IntegrationCandidate{}, err
+					if grant == nil || !grant.AllowOpenEndedGit || openProof == nil {
+						return IntegrationCandidate{}, errors.New("open-ended Git promotion requires delegated exact-revision verification")
 					}
 					continue
 				}
@@ -405,8 +402,13 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 				}
 			}
 		}
-		if openProof != nil && !openEnded {
-			return IntegrationCandidate{}, errors.New("named Git check attestation requires an open-ended capture")
+		if openProof != nil {
+			if !openEnded {
+				return IntegrationCandidate{}, errors.New("named Git check attestation requires an open-ended capture")
+			}
+			if err := authorizeOpenEndedIntegrationPromotion(tx, *grant, current, *openProof); err != nil {
+				return IntegrationCandidate{}, err
+			}
 		}
 	}
 	result, err := tx.Exec(`UPDATE integration_candidates SET state=?,evidence=?,updated_at=?

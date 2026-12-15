@@ -42,7 +42,11 @@ func openEndedFixtureRecipe(t *testing.T, codex string, manifest Manifest) []str
 	if err := os.Mkdir(parent, 0700); err != nil {
 		t.Fatal(err)
 	}
-	const script = "$ErrorActionPreference='Stop'; $dir=$env:AGENT_HARNESS_CHECK_SNAPSHOT; $source=[IO.File]::ReadAllText([IO.Path]::Combine($dir,'calculator.go')); if ($source.Contains('return a + b') -and [IO.File]::Exists([IO.Path]::Combine($dir,'calculator_test.go')) -and [IO.File]::Exists([IO.Path]::Combine($dir,'totals.go')) -and [IO.File]::Exists([IO.Path]::Combine($dir,'calculator-usage.md'))) { exit 0 }; exit 7"
+	script := "$ErrorActionPreference='Stop'; $dir=$env:AGENT_HARNESS_CHECK_SNAPSHOT; $source=[IO.File]::ReadAllText([IO.Path]::Combine($dir,'calculator.go')); if ($source.Contains('return a + b') -and [IO.File]::Exists([IO.Path]::Combine($dir,'calculator_test.go')) -and [IO.File]::Exists([IO.Path]::Combine($dir,'totals.go')) -and [IO.File]::Exists([IO.Path]::Combine($dir,'calculator-usage.md'))) { exit 0 }; exit 7"
+	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" {
+		peer := "$peer=[IO.File]::ReadAllText([IO.Path]::Combine($dir,'integration-peer.txt')); if ($peer -cne ('Independent integration fixture.'+[char]10)) { exit 7 }; exit 0"
+		script = strings.Replace(script, "exit 0", peer, 1)
+	}
 	data := store.Marshal(map[string]any{
 		"codex": codex, "codex_sha256": digest(codex), "executable": exe, "executable_sha256": digest(exe),
 		"args": []string{"-NoProfile", "-NonInteractive", "-Command", script}, "timeout_ms": 15000,
