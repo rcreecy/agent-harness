@@ -123,6 +123,11 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	if anonymous {
 		readNativeFreshTaskProfile(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, grant.ProjectID, assignment, outcome.Delivery["outbox_id"], profile)
 		t.Log("Anonymous runtime evidence covers allocation and first-turn acknowledgement.")
+		if mode == freshNativeRetryProbe {
+			checkFreshInterruptedWriterRetry(t, ctx, binding, db, grant, control, workspace, outcome.Reservation,
+				assignment, outcome.Delivery["outbox_id"], outcome.StartedTurn, pinned)
+			return
+		}
 		if !handoff {
 			return
 		}

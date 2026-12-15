@@ -24,6 +24,12 @@ type ManagedWriterRepairStatus struct {
 	State        string `json:"state"`
 }
 
+// Legacy writers use observed interruption history. A fresh writer MUST
+// identify the single task-first turn recorded for its exact directive.
+const managedRepairTurnBinding = `(f.reservation_id IS NULL OR (f.generation=a.generation AND f.outbox_id=d.id
+	AND f.started_turn_id=i.turn_id AND json_extract(receipt.payload,'$.receipt_kind')='native_turn'
+	AND json_extract(receipt.payload,'$.queued_message_id')=i.turn_id))`
+
 // CoordinatorManagedWriterRepairs reports actionable history for the current
 // mission. States describe recorded obligations. Native custody and eligibility
 // still require the separately authorized operation and its fresh checks.
@@ -56,16 +62,20 @@ func (s *Store) CoordinatorManagedWriterRepairs(grant CoordinatorGrant) ([]Manag
 		JOIN assignments a ON a.id=ww.assignment_id AND a.task_id=ww.task_id AND a.session_id=p.native_session_id
 		JOIN tasks t ON t.id=a.task_id AND t.mission_id=p.mission_id AND t.generation=a.generation
 		LEFT JOIN writable_worker_retirements r ON r.reservation_id=p.id
+		LEFT JOIN fresh_writer_contexts f ON f.reservation_id=p.id
 		JOIN directive_bindings d ON d.id=COALESCE(r.repair_outbox_id,(SELECT item.id FROM directive_bindings item WHERE item.assignment_id=a.id
 			AND item.project_id=p.project_id AND item.mission_id=p.mission_id ORDER BY item.created_at DESC,item.id DESC LIMIT 1))
 			AND d.assignment_id=a.id AND d.mission_id=p.mission_id AND d.project_id=p.project_id
+		JOIN directives receipt ON receipt.id=d.id
 		JOIN native_turn_interrupts i ON i.request_id=(SELECT observed.request_id FROM native_turn_interrupts observed
 			WHERE observed.project_id=p.project_id AND observed.mission_id=p.mission_id AND observed.session_id=p.native_session_id
 			AND observed.state='OBSERVED' AND rtrim(observed.created_at,'Z')>=rtrim(a.created_at,'Z')
 			AND (r.repair_turn_id IS NULL OR observed.turn_id=r.repair_turn_id)
+			AND (f.reservation_id IS NULL OR observed.turn_id=f.started_turn_id)
 			ORDER BY observed.created_at DESC,observed.request_id DESC LIMIT 1)
 			AND i.project_id=p.project_id AND i.mission_id=p.mission_id
 		WHERE p.project_id=?1 AND p.mission_id=?2 AND p.state='OBSERVED' AND p.role='implementation'
+		AND `+managedRepairTurnBinding+`
 		AND ((a.state IN ('CLAIMED','ACTIVE') AND t.state='ASSIGNED') OR (a.state='QUARANTINED' AND (
 			EXISTS(SELECT 1 FROM task_blockers b WHERE b.task_id=t.id AND b.blocked_version=t.version
 				AND b.cause='`+nativeRecoveryCause+`' AND b.resolved_at IS NULL)
@@ -141,8 +151,11 @@ func readManagedWriterRepair(tx *sql.Tx, project, outbox, turn string) (ManagedW
 		JOIN native_worker_provisions p ON p.id=ww.reservation_id AND p.project_id=d.project_id AND p.mission_id=d.mission_id
 		JOIN sessions s ON s.id=p.native_session_id AND s.id=a.session_id AND s.project_id=p.project_id AND s.role='implementation'
 		JOIN native_turn_interrupts i ON i.session_id=s.id AND i.project_id=p.project_id AND i.mission_id=p.mission_id
+		JOIN directives receipt ON receipt.id=d.id
+		LEFT JOIN fresh_writer_contexts f ON f.reservation_id=p.id
 		LEFT JOIN writable_worker_retirements r ON r.reservation_id=p.id
 		WHERE d.id=?1 AND d.project_id=?2 AND i.turn_id=?3 AND i.state='OBSERVED' AND p.state='OBSERVED' AND p.role='implementation'
+		AND `+managedRepairTurnBinding+`
 		AND d.assignment_state='QUARANTINED' AND d.state IN ('RECONCILED_UNKNOWN','DELIVERED','FAILED_DEFINITE')
 		AND ((r.finished_at IS NOT NULL AND s.status='RETIRED') OR
 			(s.status='ENROLLED' AND t.generation=d.generation AND w.state='READY'
