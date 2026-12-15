@@ -1228,7 +1228,7 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 	var successor store.TeamInstance
 	if mixed {
 		prerequisites = append(prerequisites, peer["task_id"].(string))
-		successor = admitMixedIntegrationSuccessor(t, ctx, control, prerequisites)
+		successor = admitMixedIntegrationSuccessor(t, ctx, control, prerequisites, revised.ScopeJSON)
 		dependentID = successor.Stages[0].TaskID
 	} else {
 		dependent, err := db.CoordinatorAdmitTask(grant, "closeout-dependent", "Consume the approved candidate and review",
@@ -1421,15 +1421,12 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 	}
 	t.Logf("fixture repair accepted exact capture %s with evidence %s; superseded tasks %s and %s; disposed finding %s",
 		result.Revision, result.EvidenceID, result.SourceTaskID, result.ReviewTaskID, result.FindingID)
-	if revised.ScopeJSON != "" {
-		if mixed {
-			checkMixedRepairIntegration(t, ctx, db, grant, control, root, revised, result, peer, successor, "", report)
-		}
+	if revised.ScopeJSON != "" && !mixed {
 		return
 	}
 
 	var preparedSuccessor store.Workspace
-	if mixed {
+	if mixed && revised.ScopeJSON == "" {
 		if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", map[string]string{
 			"request_id": "mixed-successor-worktree",
 		}, &preparedSuccessor); err != nil || preparedSuccessor.State != "READY" {
@@ -1570,8 +1567,13 @@ func checkCaptureCleanupAfterReplacement(t *testing.T, ctx context.Context, db *
 	flags := []string{"--allow-workspace-cleanup", "--allow-managed-writer-retirement", "--allow-snapshot-cleanup",
 		"--snapshot-reviewer-profile", grant.SnapshotReviewerProfile}
 	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" {
+		budget := "3"
+		if accepted.ScopeJSON != "" {
+			budget = "5"
+			flags = append(flags, "--allow-open-ended-git", "--integration-recipe", grant.IntegrationRecipePath, "--confirm-integration-snapshot-custody")
+		}
 		flags = append(flags, "--allow-team-artifact-admission", "--allow-workspace-capture", "--allow-writer-interruption", "--allow-reviewer-interruption",
-			"--integration-target", grant.IntegrationTarget, "--allow-integration-acceptance", "--max-provision-attempts", "3")
+			"--integration-target", grant.IntegrationTarget, "--allow-integration-acceptance", "--max-provision-attempts", budget)
 	}
 	replacement := replaceManagedCoordinatorFixture(t, ctx, os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"), grant.ArtifactGitExecutable,
 		binding, grant, grant.WorkspacePrepareRoot, grant.WorkspacePrepareBase, flags...)
@@ -1700,10 +1702,20 @@ func checkCaptureCleanupAfterReplacement(t *testing.T, ctx context.Context, db *
 	if _, err := fixture.Exec(`UPDATE fresh_writer_contexts SET started_turn_id=?,settled_turn_id=? WHERE reservation_id=?`, snapshot.ID, snapshot.ID, reservation); err != nil {
 		t.Fatal(err)
 	}
-	if err := callProductiveCoordinator(ctx, control, retireTool, args, &premature); err != nil ||
-		premature.Execution != "UNCONFIRMED" || premature.Observation == nil ||
-		premature.Observation.Reason != "archive_requires_exact_goal_free_settled_turn" {
-		t.Fatalf("replacement did not refuse a different observed native turn: %+v, %v", premature, err)
+	err = callProductiveCoordinator(ctx, control, retireTool, args, &premature)
+	observation := premature.Observation
+	if err != nil || premature.Execution != "UNCONFIRMED" || observation == nil ||
+		observation.Turn == nil || observation.Turn.ID != originalTurn {
+		t.Fatalf("replacement did not refuse a different observed native turn: %s, %v", store.Marshal(observation), err)
+	}
+	cold := observation.Reason == "native_archive_background_terminals_unconfirmed" &&
+		observation.Thread != nil && observation.Thread.Status == "notLoaded"
+	if observation.Reason != "archive_requires_exact_goal_free_settled_turn" && !cold {
+		t.Fatalf("wrong-turn archive did not preserve the actual terminal turn: %s", store.Marshal(observation))
+	}
+	var attempted bool
+	if err := fixture.QueryRow(`SELECT EXISTS(SELECT 1 FROM writable_worker_retirements WHERE reservation_id=?)`, reservation).Scan(&attempted); err != nil || attempted {
+		t.Fatalf("wrong-turn archive left an attempt: %t, %v", attempted, err)
 	}
 	if _, err := fixture.Exec(`UPDATE fresh_writer_contexts SET started_turn_id=?,settled_turn_id=? WHERE reservation_id=?`, originalTurn, originalTurn, reservation); err != nil {
 		t.Fatal(err)
@@ -1812,9 +1824,6 @@ func prepareFreshFixturePeer(t *testing.T, ctx context.Context, control *product
 		scope.Paths = []store.OpenEndedGitPath{{Path: capture.Path, Mode: "100644"}}
 		scope.MaxFiles = 1
 		check := store.OpenEndedGitCheck{ID: "peer-content", Requirement: "The file identifies the independent integration fixture."}
-		if capture.Path == mixedGuidePath {
-			check = store.OpenEndedGitCheck{ID: "guide-example", Requirement: "Explain signed addition and show that adding 13 and -6 yields 7."}
-		}
 		scope.Checks = []store.OpenEndedGitCheck{check}
 		artifact = store.TeamStageArtifact{OpenEnded: &scope}
 	}

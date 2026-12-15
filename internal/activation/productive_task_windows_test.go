@@ -148,7 +148,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			timeout = 145 * time.Second
 		}
 		if mixedOpenEndedFixture() {
-			timeout = 240 * time.Second
+			timeout = 315 * time.Second
 		}
 		if approvalTrial {
 			timeout = 190 * time.Second
@@ -286,7 +286,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		timeout = 135 * time.Second
 	}
 	if mixedOpenEndedFixture() {
-		timeout = 230 * time.Second
+		timeout = 305 * time.Second
 	}
 	if approvalTrial {
 		timeout = 180 * time.Second

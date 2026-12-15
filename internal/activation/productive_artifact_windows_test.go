@@ -1115,11 +1115,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		if mode := os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE"); mode == "1" || mode == "single" || mode == "mixed" {
 			args = append(args, "--integration-target", "refs/heads/agent-harness/integration-continuation", "--allow-integration-acceptance")
 			if mode == "mixed" {
-				budget := "5"
-				if openEnded {
-					budget = "8"
-				}
-				args = append(args, "--max-provision-attempts", budget)
+				args = append(args, "--max-provision-attempts", "5")
 			}
 		}
 		if mode := os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE"); mode == "1" || mode == "replacement" {
