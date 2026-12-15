@@ -89,6 +89,13 @@ func validateProductiveHeadlessClaimPolicy(servers map[string]productiveMCPServe
 			return errors.New("headless handoff requires the claim tool to be the only preauthorized MCP tool")
 		}
 	}
+	readApproval := worker.Tools[readTool].ApprovalMode
+	if readApproval == "" {
+		readApproval = worker.DefaultApproval
+	}
+	if readApproval == "prompt" {
+		return errors.New("headless handoff cannot require a prompt for the read-only delivery lookup")
+	}
 	return nil
 }
 
@@ -98,13 +105,25 @@ func TestProductiveHeadlessClaimPolicy(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		change func(map[string]productiveMCPServerPolicy, *productiveMCPServerPolicy)
+		wantOK bool
 	}{
-		{name: "exact claim only"},
+		{name: "exact claim only", wantOK: true},
 		{name: "missing claim approval", change: func(_ map[string]productiveMCPServerPolicy, worker *productiveMCPServerPolicy) {
 			delete(worker.Tools, productiveFreshHandoffTool)
 		}},
 		{name: "blanket approval", change: func(_ map[string]productiveMCPServerPolicy, worker *productiveMCPServerPolicy) {
 			worker.DefaultApproval = "approve"
+		}},
+		{name: "inherited delivery lookup prompt", change: func(_ map[string]productiveMCPServerPolicy, worker *productiveMCPServerPolicy) {
+			worker.DefaultApproval = "prompt"
+		}},
+		{name: "explicit delivery lookup prompt", change: func(_ map[string]productiveMCPServerPolicy, worker *productiveMCPServerPolicy) {
+			worker.DefaultApproval = "writes"
+			worker.Tools["task_delivery_status"] = productiveMCPToolPolicy{ApprovalMode: "prompt"}
+		}},
+		{name: "delivery lookup uses read-only behavior", wantOK: true, change: func(_ map[string]productiveMCPServerPolicy, worker *productiveMCPServerPolicy) {
+			worker.DefaultApproval = "prompt"
+			worker.Tools["task_delivery_status"] = productiveMCPToolPolicy{ApprovalMode: "writes"}
 		}},
 		{name: "extra tool approval", change: func(_ map[string]productiveMCPServerPolicy, worker *productiveMCPServerPolicy) {
 			worker.Tools["acceptance_evaluate"] = productiveMCPToolPolicy{ApprovalMode: "approve"}
@@ -131,7 +150,7 @@ func TestProductiveHeadlessClaimPolicy(t *testing.T) {
 			}
 			servers["agent_harness"] = worker
 			err := validateProductiveHeadlessClaimPolicy(servers, executable, args)
-			if (err == nil) != (tc.change == nil) {
+			if (err == nil) != tc.wantOK {
 				t.Fatalf("headless policy validation returned %v", err)
 			}
 		})

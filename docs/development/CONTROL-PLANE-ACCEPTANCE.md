@@ -18,6 +18,8 @@ The anonymous capacity-one `handoff` fixture with the claim-policy opt-in passed
 
 If the headless probe stops on a confirmed approval wait, it attempts to correlate the original request without answering it. A known request identifies whether an ordinary worker MCP operation or a native permission blocked progress. A wait whose request cannot be recovered remains unclassified.
 
+The headless preflight rejects a configured prompt for the read-only delivery lookup, including one inherited from the worker MCP server. The disposable claim opt-in uses Codex's `writes` default and retains the explicit exception for the handoff claim only. Focused tests covered the inherited prompt, per-tool override and blanket preauthorization. The installed anonymous capacity-one fixture passed in 10.71 seconds with the opt-in and a fixture review that remained `FAIL/CLAIM`. This confirms effective configuration readback and fixture settlement. [Codex MCP approval modes](https://learn.chatgpt.com/docs/extend/mcp)
+
 ## Team and graph extension
 
 The design package reviewed `844d173`. This increment starts at `dea9abd` and keeps the intervening restore, team retirement, blocker reporting and wake registration work. Software v2 still requires the independently expected SHA-256 at admission. Writing v3 shares exact draft and editorial inputs. The current schema already indexes both dependency directions and stores workflow and ordinary task pins separately. The extension adds one evidence index to serve the current assignment lookup. It adds no graph tables, writes, worker instructions or eligibility rules.

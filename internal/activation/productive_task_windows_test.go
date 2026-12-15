@@ -411,7 +411,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if productiveWorktreeWriters() || headlessPolicyOnly || anonymousClaim {
 		policy := ""
 		if os.Getenv(productiveHeadlessClaimPolicy) == "claim" {
-			policy = `,tools={task_complete_native_handoff={approval_mode="approve"}}`
+			policy = `,default_tools_approval_mode="writes",tools={task_complete_native_handoff={approval_mode="approve"}}`
 		}
 		argv, err := json.Marshal(mcpArgs)
 		if err != nil {
