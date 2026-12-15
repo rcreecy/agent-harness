@@ -123,9 +123,15 @@ func ArchiveDelegatedSnapshotReviewer(binding CoordinatorBinding, grant store.Co
 					return db.ReserveSnapshotReviewerGoal(grant, reservation, worker.NativeSessionID)
 				}
 			}
+			var authorizeReload func() error
+			if !archiveOnly && !grant.WriterArchiveRecoveryOnly() {
+				authorizeReload = func() error {
+					return ValidateSnapshotReviewerRoute(current.Manifest, route.Workspace, route.Profile)
+				}
+			}
 			if err := nativecontrol.WithDirectoryIdentity(route.Workspace.Directory, route.Workspace.AdminID, func() error {
 				observed, err := nativecontrol.ArchiveSnapshotReviewer(context.Background(), route.Socket, route.Workspace.Directory, route.Profile,
-					worker.NativeSessionID, route.ArchiveTurnID, !archiveOnly && !grant.WriterArchiveRecoveryOnly(), func(archived bool) (bool, error) {
+					worker.NativeSessionID, route.ArchiveTurnID, authorizeReload, func(archived bool) (bool, error) {
 						return db.ReserveSnapshotReviewerArchive(grant, reservation, archived)
 					}, reserveGoal, archiveOnly && route.GoalAttempted)
 				if err != nil {

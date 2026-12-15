@@ -2,6 +2,7 @@ package activation
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"io"
 	"os"
@@ -209,6 +210,16 @@ func AdoptUnassignedWorkspaceWriter(binding CoordinatorBinding, grant store.Coor
 }
 
 func ValidateManagedWriterWorkspace(m Manifest, workspace store.Workspace, profile string) error {
+	return validateManagedWriterWorkspace(m, workspace, profile, true)
+}
+
+// ValidateManagedWriterReload permits a detached HEAD advanced by a writer.
+// Reload only restores an existing terminal session's activity view.
+func ValidateManagedWriterReload(m Manifest, workspace store.Workspace, profile string) error {
+	return validateManagedWriterWorkspace(m, workspace, profile, false)
+}
+
+func validateManagedWriterWorkspace(m Manifest, workspace store.Workspace, profile string, requireBaseHead bool) error {
 	if err := ValidateManagedWriterRoute(m, workspace, profile); err != nil {
 		return err
 	}
@@ -217,13 +228,17 @@ func ValidateManagedWriterWorkspace(m Manifest, workspace store.Workspace, profi
 		dotGit := filepath.Join(workspace.Directory, ".git")
 		for path, expected := range map[string]string{
 			dotGit: "gitdir: " + filepath.ToSlash(admin), filepath.Join(admin, "gitdir"): filepath.ToSlash(dotGit),
-			filepath.Join(admin, "commondir"): "../..", filepath.Join(admin, "HEAD"): workspace.BaseRevision,
+			filepath.Join(admin, "commondir"):           "../..",
 			filepath.Join(admin, "locked"):              "AgentHarness workspace " + workspace.ID,
 			filepath.Join(admin, "agent-harness-owner"): "AgentHarness workspace " + workspace.ID,
 		} {
-			if !workspaceWriterMetadataMatches(path, expected) {
+			if actual, ok := readWorkspaceWriterMetadata(path); !ok || filepath.ToSlash(actual) != expected {
 				return errors.New("native writer worktree registration differs from its pinned identity")
 			}
+		}
+		head, ok := readWorkspaceWriterMetadata(filepath.Join(admin, "HEAD"))
+		if !ok || !validManagedWriterHead(head, workspace.BaseRevision, requireBaseHead) {
+			return errors.New("native writer worktree HEAD differs from its required detached revision")
 		}
 	}
 	// Dispatch may resume the session and load its local configuration.
@@ -279,26 +294,33 @@ func ValidateManagedWriterRoute(m Manifest, workspace store.Workspace, profile s
 	return ValidateWritableWorkspace(m, profile)
 }
 
-func workspaceWriterMetadataMatches(path, expected string) bool {
+func readWorkspaceWriterMetadata(path string) (string, bool) {
 	if requireDirectCoordinatorPath(path) != nil {
-		return false
+		return "", false
 	}
 	before, err := os.Lstat(path)
 	if err != nil || !before.Mode().IsRegular() || before.Size() < 1 || before.Size() > 4096 {
-		return false
+		return "", false
 	}
 	file, err := os.Open(path)
 	if err != nil {
-		return false
+		return "", false
 	}
 	defer file.Close()
 	current, err := file.Stat()
 	if err != nil || !os.SameFile(before, current) {
-		return false
+		return "", false
 	}
 	content, err := io.ReadAll(io.LimitReader(file, 4097))
 	actual := strings.TrimSuffix(strings.TrimSuffix(string(content), "\n"), "\r")
-	return err == nil && len(content) <= 4096 && filepath.ToSlash(actual) == expected
+	return actual, err == nil && len(content) <= 4096
+}
+func validManagedWriterHead(head, base string, requireBase bool) bool {
+	if requireBase {
+		return head == base
+	}
+	_, err := hex.DecodeString(head)
+	return (len(head) == 40 || len(head) == 64) && len(head) == len(base) && err == nil
 }
 
 func provisionDelegatedWorker(binding CoordinatorBinding, grant store.CoordinatorGrant, requestID, role string,

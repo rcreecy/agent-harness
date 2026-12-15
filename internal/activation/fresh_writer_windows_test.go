@@ -1296,6 +1296,9 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 		}
 		stopCaptureFixtureTurn(t, ctx, grant, control, review.Workspace, review.ReservationID, review.Assignment.SessionID, review.TurnID, "coordinator_interrupt_reviewer")
 	}
+	if mixedOpenEndedFixture() {
+		waitForColdRepairSource(t, ctx, db, grant, reservations[repair.Rejected.SourceTaskID])
+	}
 	if output, err := exec.CommandContext(ctx, harness, closeArgs...).CombinedOutput(); err == nil ||
 		!strings.Contains(string(output), "requires explicit approval to rebind dependent tasks") {
 		t.Fatalf("repair closeout silently rewired the dependent: %s, %v", output, err)
@@ -1437,6 +1440,54 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 	checkSupersededTeamRetirement(t, ctx, control, root, result, rejected.SnapshotRevision)
 	if mixed {
 		checkMixedRepairIntegration(t, ctx, db, grant, control, root, revised, result, peer, successor, preparedSuccessor.ID, report)
+	}
+}
+
+func waitForColdRepairSource(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, reservation string) {
+	t.Helper()
+	source, err := db.FreshRecoveryTarget(grant, reservation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		observation, err := nativecontrol.InspectQuiescentManagedWorker(ctx, grant.NativeSocket,
+			source.Workspace.Directory, source.Profile, source.Assignment.SessionID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if observation.State == nativecontrol.Unknown && observation.Reason == "native_archive_background_terminals_unconfirmed" &&
+			observation.Thread != nil && observation.Thread.Status == "notLoaded" &&
+			observation.Turn != nil && observation.Turn.ID == source.StartedTurnID {
+			observer, err := connectProductiveTaskObserverWithCapabilities(ctx, grant.NativeSocket, source.Profile, true, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer observer.conn.CloseNow()
+			frame, err := observer.requestFrame(ctx, "thread/backgroundTerminals/list",
+				map[string]any{"threadId": source.Assignment.SessionID, "limit": 1})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reply struct {
+				Code    int
+				Message string
+			}
+			if json.Unmarshal(frame.Error, &reply) != nil || len(reply.Message) > 240 {
+				t.Fatalf("cold background-terminal inventory did not return a bounded RPC error")
+			}
+			t.Logf("Cold native inventory returned %d %q (result present: %t)", reply.Code,
+				strings.ReplaceAll(reply.Message, source.Assignment.SessionID, "<thread>"), frame.Result != nil)
+			return
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("repair source did not reach the cold native inventory boundary: %s", store.Marshal(observation))
+		case <-ticker.C:
+		}
 	}
 }
 

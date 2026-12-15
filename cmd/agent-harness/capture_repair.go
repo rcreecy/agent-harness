@@ -133,16 +133,32 @@ func runCloseCaptureRepair(args []string) error {
 				}
 				return g.observeIntegratedCapture(c.Revision, c)
 			}, func(old store.FreshRecoveryTarget) error {
+				validateReload := func() error {
+					if old.Role == core.RoleReviewer {
+						return activation.ValidateSnapshotReviewerRoute(binding.Manifest, old.Workspace, old.Profile)
+					}
+					return activation.ValidateManagedWriterReload(binding.Manifest, old.Workspace, old.Profile)
+				}
 				if old.Role == core.RoleReviewer {
-					err = activation.ValidateSnapshotReviewerRoute(binding.Manifest, old.Workspace, old.Profile)
+					err = validateReload()
 				} else {
 					err = activation.ValidateManagedWriterRoute(binding.Manifest, old.Workspace, old.Profile)
 				}
 				if err != nil {
 					return err
 				}
-				observed, err := nativecontrol.InspectQuiescentManagedWorker(context.Background(), grant.NativeSocket,
-					old.Workspace.Directory, old.Profile, old.Assignment.SessionID)
+				var observed nativecontrol.Inspection
+				recheck := func() error {
+					var err error
+					observed, err = nativecontrol.RecheckRepairCloseoutWorker(context.Background(), grant.NativeSocket,
+						old.Workspace.Directory, old.Profile, old.Assignment.SessionID, old.StartedTurnID, validateReload)
+					return err
+				}
+				if old.Role == core.RoleReviewer {
+					err = nativecontrol.WithDirectoryIdentity(old.Workspace.Directory, old.Workspace.AdminID, recheck)
+				} else {
+					err = recheck()
+				}
 				if err != nil {
 					return err
 				}

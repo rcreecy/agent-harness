@@ -362,7 +362,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		// A TOML inline table preserves the exact Windows path as one key. The
 		// CLI's dotted key handling can split or retain quotes in path segments.
 		"-c", "projects={" + trustedProjects + "}"}
-	if productiveFreshDeliveryMode(os.Getenv(productiveTaskWriter)) || isCaptureRepairFixture(os.Getenv(freshWriterProbe)) {
+	if productiveFreshDeliveryMode(os.Getenv(productiveTaskWriter)) || (isCaptureRepairFixture(os.Getenv(freshWriterProbe)) && !mixedOpenEndedFixture()) {
 		// The review and repair sequence can outlast the default idle unload window. The native
 		// background-terminal inventory needs a loaded thread. Retain it only
 		// inside this disposable server, which exits at the trial deadline.

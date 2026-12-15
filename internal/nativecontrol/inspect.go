@@ -357,12 +357,16 @@ func (c *rpcClient) call(method string, params any, dst any) error {
 		if envelope.Error != nil {
 			// Recognize only the installed runtime boundaries used for
 			// recovery. Other server errors remain opaque.
-			if envelope.Result == nil && method == "thread/backgroundTerminals/list" && isArchiveThreadNotLoaded(envelope.Error) {
-				return errArchiveThreadNotLoaded
-			}
-			if envelope.Result == nil && method == "thread/turns/list" {
-				if args, ok := params.(map[string]any); ok {
-					if threadID, ok := args["threadId"].(string); ok && isUnmaterializedTurnList(envelope.Error, threadID) {
+			if envelope.Result == nil {
+				args, _ := params.(map[string]any)
+				threadID, _ := args["threadId"].(string)
+				switch method {
+				case "thread/backgroundTerminals/list":
+					if isArchiveThreadNotLoaded(envelope.Error, threadID) {
+						return errArchiveThreadNotLoaded
+					}
+				case "thread/turns/list":
+					if isUnmaterializedTurnList(envelope.Error, threadID) {
 						return errUnmaterializedTurnList
 					}
 				}

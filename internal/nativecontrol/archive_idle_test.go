@@ -2,6 +2,7 @@ package nativecontrol
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -87,6 +88,7 @@ func TestManagedWriterQuiescenceRejectsGoalAddedBetweenReads(t *testing.T) {
 }
 
 func TestArchiveReloadsOnlyExactColdTerminalWorker(t *testing.T) {
+	permitReload := func() error { return nil }
 	workspace, profile := t.TempDir(), t.TempDir()
 	thread := func(id int, threadID, status string) string {
 		return strings.Replace(threadReply(threadID, workspace, fmt.Sprintf("%q", status), "[]"), `"id":2`, fmt.Sprintf(`"id":%d`, id), 1)
@@ -105,19 +107,19 @@ func TestArchiveReloadsOnlyExactColdTerminalWorker(t *testing.T) {
 		snapshot, fresh, resume, submit                       bool
 		want                                                  string
 	}{
-		{"settled writer", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, true, true, true, ""},
-		{"reconciled snapshot reviewer", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{allowReload: true}, true, true, true, true, ""},
+		{"settled writer", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, authorizeReload: permitReload}, false, true, true, true, ""},
+		{"reconciled snapshot reviewer", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{authorizeReload: permitReload}, true, true, true, true, ""},
 		{"readback authority only", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn}, false, false, false, false, "native_archive_background_terminals_unconfirmed"},
-		{"prior archive uncertainty", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, false, true, false, "prior_archive_attempt_unconfirmed"},
-		{"different expected turn", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: otherTurn, allowReload: true}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
-		{"expected interrupted", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, interrupted: true, allowReload: true}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
-		{"paused Goal", "notLoaded", provisionGoalReply(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
-		{"already loaded", "idle", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
-		{"generic terminal error", "notLoaded", noGoal(6), `{"id":9,"error":{"code":-32603,"message":"unavailable"}}`, testThread, testTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
-		{"native approval request", "notLoaded", noGoal(6), `{"id":9,"method":"item/commandExecution/requestApproval","params":{}}`, testThread, testTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
-		{"outstanding terminal", "notLoaded", noGoal(6), `{"id":9,"result":{"data":[{}]}}`, testThread, testTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, true, false, false, "native_archive_outstanding_activity"},
-		{"resumed wrong native thread", "notLoaded", noGoal(6), coldTerminals, anotherThread, testTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, true, true, false, "archive_thread_reload_binding_mismatch"},
-		{"turn changed during reload", "notLoaded", noGoal(6), coldTerminals, testThread, otherTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, true, true, false, "archive_thread_reload_history_mismatch"},
+		{"prior archive uncertainty", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, authorizeReload: permitReload}, false, false, true, false, "prior_archive_attempt_unconfirmed"},
+		{"different expected turn", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: otherTurn, authorizeReload: permitReload}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
+		{"expected interrupted", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, interrupted: true, authorizeReload: permitReload}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
+		{"paused Goal", "notLoaded", provisionGoalReply(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, authorizeReload: permitReload}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
+		{"already loaded", "idle", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, authorizeReload: permitReload}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
+		{"generic terminal error", "notLoaded", noGoal(6), `{"id":9,"error":{"code":-32603,"message":"unavailable"}}`, testThread, testTurn, archiveTurnConstraint{id: testTurn, authorizeReload: permitReload}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
+		{"native approval request", "notLoaded", noGoal(6), `{"id":9,"method":"item/commandExecution/requestApproval","params":{}}`, testThread, testTurn, archiveTurnConstraint{id: testTurn, authorizeReload: permitReload}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
+		{"outstanding terminal", "notLoaded", noGoal(6), `{"id":9,"result":{"data":[{}]}}`, testThread, testTurn, archiveTurnConstraint{id: testTurn, authorizeReload: permitReload}, false, true, false, false, "native_archive_outstanding_activity"},
+		{"resumed wrong native thread", "notLoaded", noGoal(6), coldTerminals, anotherThread, testTurn, archiveTurnConstraint{id: testTurn, authorizeReload: permitReload}, false, true, true, false, "archive_thread_reload_binding_mismatch"},
+		{"turn changed during reload", "notLoaded", noGoal(6), coldTerminals, testThread, otherTurn, archiveTurnConstraint{id: testTurn, authorizeReload: permitReload}, false, true, true, false, "archive_thread_reload_history_mismatch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			replies := append(workspaceProbeReplies(profile, "mxc", "ready"),
@@ -151,6 +153,56 @@ func TestArchiveReloadsOnlyExactColdTerminalWorker(t *testing.T) {
 			}
 			if tc.resume && !strings.Contains(calls, fmt.Sprintf(`"params":{"excludeTurns":true,"threadId":%q}`, testThread)) {
 				t.Fatalf("resume did not use the exact thread and exclude turns: %s", calls)
+			}
+		})
+	}
+}
+
+func TestRepairCloseoutReloadsOnlyItsBoundTerminalTurn(t *testing.T) {
+	workspace := t.TempDir()
+	thread := func(id int, status string) string {
+		return strings.Replace(threadReply(testThread, workspace, fmt.Sprintf("%q", status), "[]"), `"id":2`, fmt.Sprintf(`"id":%d`, id), 1)
+	}
+	list := func(id int) string { return fmt.Sprintf(`{"id":%d,"result":{"data":[]}}`, id) }
+	noGoal := func(id int) string { return fmt.Sprintf(`{"id":%d,"result":{"goal":null}}`, id) }
+	latest := func(id int) string {
+		return fmt.Sprintf(`{"id":%d,"result":{"data":[{"id":%q,"status":"interrupted","items":[]}]}}`, id, testTurn)
+	}
+	const unknownInventory = "native_archive_background_terminals_unconfirmed"
+	const coldInventory = `{"id":5,"error":{"code":-32600,"message":"thread not found"}}`
+	denied := errors.New("workspace config did not pass reload validation")
+	archived := fmt.Sprintf(`{"id":6,"result":{"data":[{"id":%q,"cwd":%q,"ephemeral":false}]}}`, testThread, workspace)
+	for _, tc := range []struct {
+		name, expectedTurn, inventory, archiveListing, reason string
+		authorize                                             func() error
+		wantError                                             error
+		reload                                                bool
+	}{
+		{"protected closeout", testTurn, coldInventory, list(6), "", func() error { return nil }, nil, true},
+		{"read-only inspection", "", coldInventory, list(6), unknownInventory, nil, nil, false},
+		{"wrong turn", anotherThread, coldInventory, list(6), unknownInventory, func() error { return nil }, nil, false},
+		{"matching thread in the error", testTurn, `{"id":5,"error":{"code":-32600,"message":"thread not found: ` + testThread + `"}}`, list(6), "", func() error { return nil }, nil, true},
+		{"different thread in the error", testTurn, `{"id":5,"error":{"code":-32600,"message":"thread not found: ` + anotherThread + `"}}`, list(6), unknownInventory, func() error { return nil }, nil, false},
+		{"already archived", testTurn, coldInventory, archived, "repair_closeout_requires_reconciling_observed_archive", func() error { return nil }, nil, false},
+		{"invalid writer configuration", testTurn, coldInventory, list(6), "", func() error { return denied }, denied, false},
+		{"generic RPC failure", testTurn, `{"id":5,"error":{"code":-32603,"message":"unavailable"}}`, list(6), unknownInventory, func() error { return nil }, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replies := []string{thread(1, "notLoaded"), noGoal(2), latest(3), list(4), tc.inventory, tc.archiveListing,
+				thread(7, "idle"), thread(8, "idle"), noGoal(9), latest(10), list(11), list(12), list(13), list(14),
+				thread(15, "idle"), noGoal(16), latest(17)}
+			var sent bytes.Buffer
+			client := newRPCClient(strings.NewReader(strings.Join(replies, "\n")+"\n"), &sent)
+			result, err := inspectManagedWorkerWithTerminalReload(client, workspace, testThread, tc.expectedTurn, tc.authorize)
+			wantCalls := 0
+			if tc.reload {
+				wantCalls = 1
+			}
+			calls := sent.String()
+			if !errors.Is(err, tc.wantError) || result.Reason != tc.reason || (result.State == Observed) != tc.reload ||
+				strings.Count(calls, `"method":"thread/resume"`) != wantCalls ||
+				strings.Contains(calls, `"method":"thread/archive"`) || strings.Contains(calls, `"method":"turn/start"`) {
+				t.Fatalf("unexpected closeout readback %+v, %v; calls: %s", result, err, calls)
 			}
 		})
 	}
