@@ -6,6 +6,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-15. The attended disposable software v2 calculator trial passed from native writer approval through protected integration, fresh successor validation, retirement, cleanup, and mission completion. The Director attested both static reports against the accepted revision. Productive open-ended software, connected Desktop coordinator replacement, writing, and recurring continuation remain open. [Exact trial evidence](CONTROL-PLANE-ACCEPTANCE.md#attended-calculator-handoffs)
+
 2026-12-14. The [revised roadmap](../ROADMAP.md#profile-driven-delivery) governs new work. The first scoped coordinator launch reserves a pinned implementation task and starts a fresh native thread without an intake Goal. Existing gates govern capture, review and promotion. See the [task-first evidence](CONTROL-PLANE-ACCEPTANCE.md#task-first-execution).
 
 R1 remains partial. Windows Codex 0.177.4 confirmed allocation and queue replay in an anonymous lab. The initial productive probe stopped before launch because it did not have the dedicated signed-in profile path. R2 has fixture evidence for reservation, replay, mode isolation and slot settlement. The new path uses existing managed worktree, capture and activation authority. No live project or scheduler was used.

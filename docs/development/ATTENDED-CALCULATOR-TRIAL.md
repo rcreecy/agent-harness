@@ -34,6 +34,6 @@ In a new plain PowerShell tab, run this command from the Harness checkout. Paste
 .\scripts\attest-calculator-trial.ps1
 ```
 
-The selected route is designed to prove one complete signed-in known-answer software delivery, from fresh writer to accepted result, independent successor validation, retirement and cleanup. Disposable fixture activation does not exercise connected writing, scheduler delivery or sustained continuation. The [attended evidence](CONTROL-PLANE-ACCEPTANCE.md#attended-calculator-handoffs) covers both native handoffs. Protected acceptance and successor validation remain open.
+The [attended result](CONTROL-PLANE-ACCEPTANCE.md#attended-calculator-handoffs) completed the signed-in known-answer workflow through native handoffs, protected acceptance, successor validation, retirement, cleanup, and mission completion. The independent checks in this trial inspected source and matched the pinned digest. Connected writing, scheduler delivery, and sustained continuation remain open.
 
 On timeout or client exit, record the last observation and let the probe clean up its disposable workspace. Close an expired tab without restarting it. An unresolved approval is not a denial. Check the original lab disposition before a fresh authorized attempt. Do not resubmit in the old tab or schedule a retry. [Writer capture boundary](../../internal/activation/fresh_writer_windows_test.go#L318) · [Terminal restart guard](../../internal/activation/reviewer_readiness_windows_test.go#L150)
