@@ -339,9 +339,9 @@ handoff needing a decision and dispatch a replacement after authorization.
 Use `coordinator_team_set_state` with the instance's `lifecycle_version`
 to set `PAUSED` or `ACTIVE`. Pausing fences new assignments and native
 launches for that team. Current assignments can finish and hand off. A team
-sharing its workstream stays eligible. Use `RETIRED` after all stages have
-been accepted and assignment ownership has settled. Retirement keeps the
-team and its task history available.
+sharing its workstream stays eligible. Use `RETIRED` once assignment ownership
+has settled and every stage is accepted or superseded by verified repair
+closeout. Retirement keeps the original stage outcomes and task history available.
 For a stage with gate `COMMITTED_ARTIFACT`, specify the repository-relative
 `artifact.path` and exact lowercase `artifact.expected_sha256` when publishing
 the definition. To admit its tasks, the operator grant must include

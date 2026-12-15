@@ -71,7 +71,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	)
 	if !s.Coordinator.WorkspaceCleanupOnly() && !s.Coordinator.WriterArchiveRecoveryOnly() {
 		available = append(available, map[string]interface{}{
-			"name": "coordinator_team_set_state", "description": "Pause or resume future dispatch for one team, or retire it once all stages are accepted and assignments settled. Requires its current lifecycle version.",
+			"name": "coordinator_team_set_state", "description": "Pause or resume future dispatch for one team. Retire it once all stages are accepted or superseded by verified repair closeout and all stage assignments are settled. Requires its current lifecycle version.",
 			"inputSchema": objectSchemaRequired(map[string]string{"team_id": "string", "expected_version": "integer", "state": "string"}, "team_id", "expected_version", "state"),
 		},
 			map[string]interface{}{

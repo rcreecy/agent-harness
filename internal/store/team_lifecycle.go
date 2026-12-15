@@ -37,8 +37,8 @@ type TeamLifecycle struct {
 }
 
 // CoordinatorSetTeamState changes future dispatch eligibility without touching
-// task or assignment versions. Retirement is terminal and requires accepted
-// stages so it cannot silently cancel work or satisfy outstanding dependencies.
+// task or assignment versions. Retirement requires acceptance or a verified
+// repair closeout for every stage and all stage assignments to be settled.
 func (s *Store) CoordinatorSetTeamState(grant CoordinatorGrant, id string, expectedVersion int, state string) (TeamInstance, error) {
 	if err := validateCoordinatorIdentifier("team", id); err != nil {
 		return TeamInstance{}, err
@@ -81,10 +81,14 @@ func (s *Store) CoordinatorSetTeamState(grant CoordinatorGrant, id string, expec
 			return errors.New("retired teams cannot resume")
 		}
 		if state == teamRetired {
-			for _, stage := range current.Stages {
-				if stage.State != core.Accepted {
-					return errors.New("team retirement requires all stages to be accepted")
-				}
+			var unfinished bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM team_stage_tasks st JOIN tasks t ON t.id=st.task_id
+				WHERE st.team_id=? AND NOT (t.state='ACCEPTED' OR (t.state='SUPERSEDED' AND `+confirmedCaptureSupersession+`)))`, id).
+				Scan(&unfinished); err != nil {
+				return err
+			}
+			if unfinished {
+				return errors.New("team retirement requires accepted stages or verified repair closeout")
 			}
 			var live bool
 			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM team_stage_tasks st JOIN assignments a ON a.task_id=st.task_id

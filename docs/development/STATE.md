@@ -114,6 +114,8 @@ Director decision pending for Git tasks with unknown output bytes at admission. 
 
 New database restores retain a custody marker until copied active assignments and native effects are resolved and the resumed generation is verified. The mixed native fixture confirmed local resume after quarantine and retained the source bindings. The restored copy issued no native action. [Mixed restore evidence](CONTROL-PLANE-ACCEPTANCE.md#paused-restore-of-mixed-native-work)
 
+The original software team can retire after verified repair supersedes its rejected stage and settles its assignments. The mixed Windows probe refused inconsistent closeout evidence, retained the superseded stage on retirement, and then completed the software mission. [Team retirement evidence](CONTROL-PLANE-ACCEPTANCE.md#retire-a-team-after-verified-repair)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

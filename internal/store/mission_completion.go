@@ -18,6 +18,15 @@ const missionBlockingFindings = `f.project_id=?1 AND f.impact IN ('P0','P1') AND
 		WHERE t.id=f.task_id AND m.project_id=f.project_id AND m.id=?2
 	))`
 
+const confirmedCaptureSupersession = `EXISTS(
+	SELECT 1 FROM capture_repair_closeouts c JOIN tasks repair ON repair.id=c.task_id AND repair.mission_id=t.mission_id
+	JOIN events disposition ON disposition.task_id=t.id AND disposition.generation=t.generation
+		AND disposition.kind='TASK_SUPERSEDED' AND disposition.payload=c.response
+	JOIN assignments prior ON prior.id=disposition.assignment_id AND prior.task_id=t.id
+		AND prior.generation=t.generation AND prior.state='RELEASED'
+	WHERE (c.source_task_id=t.id OR c.review_task_id=t.id) AND repair.state='ACCEPTED'
+)`
+
 func requireTaskFindingsResolved(tx *sql.Tx, taskID string) error {
 	var blocked bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks t JOIN missions m ON m.id=t.mission_id
@@ -53,9 +62,7 @@ func missionCompletionBlockers(tx *sql.Tx, projectID, missionID string) (map[str
 	blockers := map[string]int{"unresolved_directives": directives, "blocking_findings": findings, "unresolved_worker_provisions": provisions}
 	var unconfirmedSupersession int
 	if err := tx.QueryRow(`SELECT count(*) FROM tasks t JOIN missions m ON m.id=t.mission_id
-		WHERE m.project_id=? AND m.id=? AND t.state='SUPERSEDED' AND NOT EXISTS(
-			SELECT 1 FROM capture_repair_closeouts c JOIN tasks repair ON repair.id=c.task_id AND repair.mission_id=t.mission_id
-			WHERE (c.source_task_id=t.id OR c.review_task_id=t.id) AND repair.state='ACCEPTED')`, projectID, missionID).
+		WHERE m.project_id=? AND m.id=? AND t.state='SUPERSEDED' AND NOT `+confirmedCaptureSupersession, projectID, missionID).
 		Scan(&unconfirmedSupersession); err != nil {
 		return nil, err
 	}

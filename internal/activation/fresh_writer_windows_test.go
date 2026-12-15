@@ -1045,9 +1045,62 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 		}
 	}
 	grant, control = checkCaptureCleanupAfterReplacement(t, ctx, db, grant, control, root, rejected, revised, report, review.TurnID, reservations)
+	checkSupersededTeamRetirement(t, ctx, control, root, result, rejected.SnapshotRevision)
 	if mixed {
 		checkMixedRepairIntegration(t, ctx, db, grant, control, root, revised, result, peer, successor, preparedSuccessor.ID, report)
 	}
+}
+
+func checkSupersededTeamRetirement(t *testing.T, ctx context.Context, control *productiveTaskObserver, root string,
+	closeout store.CaptureRepairCloseout, oldRevision string,
+) {
+	t.Helper()
+	var inventory store.TeamInventory
+	if err := callProductiveCoordinator(ctx, control, "coordinator_teams", map[string]string{}, &inventory); err != nil || inventory.Truncated {
+		t.Fatalf("could not discover the repaired team's lifecycle: %+v, %v", inventory, err)
+	}
+	var team store.TeamInstance
+	for _, candidate := range inventory.Teams {
+		if slices.ContainsFunc(candidate.Stages, func(stage store.TeamStageTask) bool { return stage.TaskID == closeout.SourceTaskID }) {
+			team = candidate
+			break
+		}
+	}
+	if team.ID == "" || len(team.Stages) != 1 || team.Stages[0].State != core.Superseded {
+		t.Fatalf("repaired team's original stage is missing: %+v", team)
+	}
+	binding, err := BindCoordinator(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture, err := sql.Open("sqlite", binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Close()
+	if _, err := fixture.Exec(`UPDATE capture_repair_closeouts SET response=json_set(response,'$.revision',?) WHERE task_id=?`, oldRevision, closeout.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	const tool = "coordinator_team_set_state"
+	args := map[string]any{"team_id": team.ID, "expected_version": team.Lifecycle.Version, "state": "RETIRED"}
+	var retired store.TeamInstance
+	if err := callProductiveCoordinator(ctx, control, tool, args, &retired); err == nil || !strings.Contains(err.Error(), "verified repair closeout") {
+		t.Fatalf("team retired with inconsistent supersession evidence: %+v, %v", retired, err)
+	}
+	if _, err := fixture.Exec(`UPDATE capture_repair_closeouts SET response=? WHERE task_id=?`, store.Marshal(closeout), closeout.TaskID); err != nil {
+		t.Fatal(err)
+	}
+	if err := callProductiveCoordinator(ctx, control, tool, args, &retired); err != nil || retired.ID != team.ID ||
+		retired.Lifecycle.State != "RETIRED" || retired.Lifecycle.Version != team.Lifecycle.Version+1 || !slices.Equal(retired.Stages, team.Stages) {
+		t.Fatalf("verified repair did not support retirement of the original team: %+v, %v", retired, err)
+	}
+	args["expected_version"] = retired.Lifecycle.Version
+	var replay store.TeamInstance
+	if err := callProductiveCoordinator(ctx, control, tool, args, &replay); err != nil || replay.Lifecycle != retired.Lifecycle || !slices.Equal(replay.Stages, retired.Stages) {
+		t.Fatalf("retired team replay changed the original stage: %+v, %v", replay, err)
+	}
+	t.Logf("coordinator retired team %s at version %d after verified repair of superseded stage %s",
+		team.ID, retired.Lifecycle.Version, closeout.SourceTaskID)
 }
 
 func checkCaptureCleanupAfterReplacement(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
