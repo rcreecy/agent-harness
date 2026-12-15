@@ -1048,6 +1048,19 @@ func checkCaptureCleanupAfterReplacement(t *testing.T, ctx context.Context, db *
 	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]any{}, &view); err != nil || !view.Available {
 		t.Fatalf("replacement coordinator not available: %+v, %v", view, err)
 	}
+	var inventory NativeAssignmentInventory
+	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]string{}, &inventory); err != nil ||
+		inventory.Truncated || len(inventory.Assignments) != 2 || inventory.Assignments[0].ReservationID != reservations[acceptedReport.TaskID] {
+		t.Fatalf("replacement did not retain reviewer archive priority: %+v, %v", inventory, err)
+	}
+	writerObligation := inventory.Assignments[1]
+	if writerObligation.ReservationID != reservations[accepted.TaskID] || !writerObligation.ArchiveRequired || writerObligation.CurrentGrant ||
+		writerObligation.ExecutionSlot != "RELEASED" || writerObligation.WorkspaceID != accepted.WorkspaceID ||
+		writerObligation.TurnID == "" || writerObligation.TurnID != writerObligation.SettledTurnID {
+		t.Fatalf("replacement did not discover the original settled writer: %+v", writerObligation)
+	}
+	t.Logf("replacement grant %d discovered prior writer reservation %s on settled turn %s after the accepted reviewer",
+		grant.Version, writerObligation.ReservationID, writerObligation.TurnID)
 	archive := func(task, tool string) {
 		t.Helper()
 		if reservations[task] == "" {
@@ -1104,7 +1117,7 @@ func checkCaptureCleanupAfterReplacement(t *testing.T, ctx context.Context, db *
 	if err != nil || writer.State != "READY" {
 		t.Fatalf("accepted worktree lost custody before archive: %+v, %v", writer, err)
 	}
-	reservation := reservations[accepted.TaskID]
+	reservation := writerObligation.ReservationID
 	fixture, err := sql.Open("sqlite", binding.Database)
 	if err != nil {
 		t.Fatal(err)

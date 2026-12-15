@@ -35,6 +35,12 @@ type NativeAssignmentInventoryItem struct {
 	ArchiveRequired         bool `json:"archive_required,omitempty"`
 }
 
+const freshAcceptedWriterNeedsArchive = `a.state='RELEASED' AND t.state='ACCEPTED'
+	AND ww.reservation_id IS NOT NULL AND w.state='READY' AND s.status='ENROLLED'
+	AND f.started_turn_id<>'' AND f.started_turn_id=f.settled_turn_id`
+
+const freshAssignmentNeedsArchive = `(` + freshAcceptedReviewerNeedsArchive + ` OR (` + freshAcceptedWriterNeedsArchive + `))`
+
 // CoordinatorNativeAssignmentInventory returns recorded, generation-bound
 // ownership independently of any runtime observation.
 func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant CoordinatorGrant) ([]NativeAssignmentInventoryItem, bool, error) {
@@ -69,7 +75,7 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		COALESCE(w.version,0),f.reservation_id IS NOT NULL,COALESCE(f.started_turn_id,''),COALESCE(f.settled_turn_id,''),
 		f.start_directive_digest IS NOT NULL AND f.started_turn_id IS NULL AND count(d.id)=1
 			AND min(d.state) IN ('PENDING','UNKNOWN'),
-		COALESCE((`+freshAcceptedReviewerNeedsArchive+`),0),
+		COALESCE(`+freshAssignmentNeedsArchive+`,0),
 		CASE WHEN length(CAST(f.manifest AS BLOB)) BETWEEN 1 AND ?11 THEN f.manifest ELSE '' END,
 		CASE WHEN length(f.digest)=71 THEN f.digest ELSE '' END
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
@@ -84,10 +90,11 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		LEFT JOIN directive_bindings d ON d.assignment_id=a.id AND d.project_id=m.project_id AND d.mission_id=m.id
 		LEFT JOIN fresh_writer_contexts f ON f.reservation_id=p.id AND f.generation=a.generation
 		WHERE m.project_id=?1 AND m.id=?2 AND p.state='OBSERVED'
-		AND (a.state IN ('CLAIMED','ACTIVE','HANDOFF') OR (`+freshAcceptedReviewerNeedsArchive+`))
+		AND (a.state IN ('CLAIMED','ACTIVE','HANDOFF') OR `+freshAssignmentNeedsArchive+`)
 		AND (ww.reservation_id IS NULL OR (ww.assignment_id=a.id AND ww.task_id=t.id AND w.id IS NOT NULL))
 		AND (sr.reservation_id IS NULL OR (sr.assignment_id=a.id AND sr.task_id=t.id AND w.id IS NOT NULL))
-		GROUP BY a.id ORDER BY f.settled_turn_id IS NOT NULL,a.id LIMIT ?5`, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, instanceConcurrencyLimit+1,
+		GROUP BY a.id ORDER BY COALESCE((`+freshAcceptedWriterNeedsArchive+`),0),f.settled_turn_id IS NOT NULL,a.id LIMIT ?5`,
+		grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, instanceConcurrencyLimit+1,
 		grant.WorkspaceWriters && grant.WritableCodexProfile != "", grant.NativeSocket, grant.WritableCodexProfile,
 		artifactPoolPrefix, grant.SnapshotReviewerProfile, maxFreshExecutionManifestBytes)
 	if err != nil {

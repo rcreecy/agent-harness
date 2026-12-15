@@ -431,6 +431,19 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 		t.Fatalf("could not clean up the archived combined snapshot: %+v, %v", removed, err)
 	}
 
+	var inventory NativeAssignmentInventory
+	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]string{}, &inventory); err != nil || inventory.Truncated {
+		t.Fatalf("could not discover accepted writer archive obligations: %+v, %v", inventory, err)
+	}
+	obligations := make(map[string]NativeAssignmentStatus, len(inventory.Assignments))
+	for _, item := range inventory.Assignments {
+		if item.ArchiveRequired && item.Role == core.RoleImplementation {
+			obligations[item.WorkspaceID] = item
+		}
+	}
+	if len(obligations) != 2 {
+		t.Fatalf("expected exactly two accepted writers awaiting archive: %+v", inventory)
+	}
 	for _, writer := range []struct {
 		reservation, turn string
 		workspace         store.Workspace
@@ -441,7 +454,12 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 		{launch.Reservation.ID, launch.Turn, workspace, peer, candidate, result.Acceptance},
 		{successor.Reservation.ID, successor.Turn, successorWorkspace, successorCapture, combined, successorAccepted},
 	} {
-		args := map[string]any{"reservation_id": writer.reservation, "cleanup_workspace": true}
+		item := obligations[writer.workspace.ID]
+		if item.ReservationID != writer.reservation || item.StartedTurnID != writer.turn || item.SettledTurnID != writer.turn ||
+			item.TaskState != core.Accepted || item.AssignmentState != "RELEASED" || item.ExecutionSlot != "RELEASED" {
+			t.Fatalf("archive inventory did not identify the exact accepted writer: %+v", item)
+		}
+		args := map[string]any{"reservation_id": item.ReservationID, "cleanup_workspace": true}
 		for _, execution := range []string{"OBSERVED_ARCHIVED", "ARCHIVE_RECORDED"} {
 			var retired struct {
 				WorkerStatus
@@ -482,6 +500,10 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 		}
 		t.Logf("archived integrated writer turn %s, removed worktree %s once and retained capture %s and acceptance %s",
 			writer.turn, writer.workspace.ID, writer.capture.Revision, writer.accepted.LeftEvidence)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]string{}, &inventory); err != nil ||
+		inventory.Truncated || len(inventory.Assignments) != 0 {
+		t.Fatalf("retired integrated writers still occupied native inventory: %+v, %v", inventory, err)
 	}
 	retained, err := db.CoordinatorNativeReviewArtifact(grant, validator.TaskID, report.EvidenceID)
 	if err != nil || retained.AttestedRevision != combined.Revision || retained.Text != report.Text {
