@@ -987,7 +987,7 @@ func approveMixedOpenEndedFixture(t *testing.T, ctx context.Context, db *store.S
 	run func(string, ...string),
 ) captureReviewRun {
 	t.Helper()
-	review := checkFreshCapturedReview(t, ctx, db, grant, control, writer, capture, "", request, false, false)
+	review := checkFreshCapturedReview(t, ctx, db, grant, control, writer, capture, "", request, false, false, nil)
 	checkProductiveWriterFile(t, filepath.Join(review.Workspace.Directory, path), content)
 	attestMixedOpenEndedFixture(t, ctx, db, grant, control, review, capture.Revision, root, check, run)
 	return review

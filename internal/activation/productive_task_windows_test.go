@@ -70,6 +70,10 @@ func productiveHeadlessHandoff(writerMode, approvalMode string) bool {
 	return writerMode == productiveFreshHandoff && approvalMode == ""
 }
 
+func productiveAnonymousClaimHandoff(preflight, recovery, mode string) bool {
+	return preflight == "anonymous" && recovery == "workspace-writers" && mode == "handoff"
+}
+
 func productiveFreshWriterMode(mode string) bool {
 	return mode == productiveFreshWriter || mode == productiveFreshHandoff || productiveFreshDeliveryMode(mode)
 }
@@ -111,8 +115,9 @@ func TestProductiveHarnessTask(t *testing.T) {
 		}
 	}
 	if value := os.Getenv(productiveHeadlessClaimPolicy); value != "" &&
-		(value != "claim" || !productiveHeadlessHandoff(os.Getenv(productiveTaskWriter), trialSetting) && preflight != anonymousHeadlessPolicy) {
-		t.Fatal("the disposable claim policy is restricted to the headless handoff probe or anonymous policy preflight")
+		(value != "claim" || (!productiveHeadlessHandoff(os.Getenv(productiveTaskWriter), trialSetting) &&
+			preflight != anonymousHeadlessPolicy && !productiveAnonymousClaimHandoff(preflight, os.Getenv(productiveTaskRecovery), os.Getenv(freshWriterProbe)))) {
+		t.Fatal("the disposable claim policy requires the signed-in headless probe or an exact anonymous policy fixture")
 	}
 	if mode := os.Getenv(productiveTaskApprovalBoundary); mode != "" &&
 		(mode != "1" || preflight != "" || approvalTrial || writerTrial || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) != "") {
@@ -400,8 +405,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	}
 	headlessPolicyOnly := preflight == anonymousHeadlessPolicy
 	headlessHandoff := productiveHeadlessHandoff(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial))
-	mcpArgs := []string{"mcp", "--project", manifest.ProjectID, "--db", filepath.Join(manifest.StateRoot, "agent-harness.db")}
-	if productiveWorktreeWriters() || headlessPolicyOnly {
+	anonymousClaim := os.Getenv(productiveHeadlessClaimPolicy) == "claim" &&
+		productiveAnonymousClaimHandoff(preflight, os.Getenv(productiveTaskRecovery), os.Getenv(freshWriterProbe))
+	mcpArgs := productiveClaimMCPArgs(manifest.ProjectID, filepath.Join(manifest.StateRoot, "agent-harness.db"))
+	if productiveWorktreeWriters() || headlessPolicyOnly || anonymousClaim {
 		policy := ""
 		if os.Getenv(productiveHeadlessClaimPolicy) == "claim" {
 			policy = `,tools={task_complete_native_handoff={approval_mode="approve"}}`
@@ -451,7 +458,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		t.Fatal(err)
 	}
 	defer observer.conn.CloseNow()
-	if headlessHandoff || headlessPolicyOnly {
+	if headlessHandoff || headlessPolicyOnly || anonymousClaim {
 		if err := checkProductiveHeadlessClaimPolicy(ctx, observer, workspace, harness, mcpArgs); err != nil {
 			t.Fatal(err)
 		}

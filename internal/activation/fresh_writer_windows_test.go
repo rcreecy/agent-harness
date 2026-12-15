@@ -172,6 +172,18 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", map[string]string{"request_id": "fresh-worktree"}, &workspace); err != nil || workspace.State != "READY" {
 		t.Fatalf("prepare fresh writer worktree: %+v, %v", workspace, err)
 	}
+	var checkClaimPolicy func(string) error
+	if headlessHandoff || (anonymous && mode == "handoff" && os.Getenv(productiveHeadlessClaimPolicy) == "claim") {
+		executable := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS")
+		mcpArgs := productiveClaimMCPArgs(grant.ProjectID, binding.Database)
+		checkClaimPolicy = func(directory string) error {
+			return checkProductiveHeadlessClaimPolicy(ctx, control, directory, executable, mcpArgs)
+		}
+		if err := checkClaimPolicy(workspace.Directory); err != nil {
+			t.Fatalf("headless writer worktree policy: %v", err)
+		}
+		t.Log("confirmed effective claim policy in the prepared writer worktree before provision")
+	}
 	pool, err := db.UnassignedBoundNativeWorkersForTask(grant, core.RoleImplementation, stage.TaskID)
 	if err != nil || len(pool) != 0 {
 		t.Fatalf("probe requires no implementation worker: %v, %v", pool, err)
@@ -472,7 +484,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	}
 	if handoff {
 		review := checkFreshCapturedReview(t, ctx, db, grant, control, worker, capture, content, "fresh-capture-review", anonymous,
-			anonymous && mode != "replacement-handoff" && (!openEnded || mode == freshOpenEndedRepair))
+			anonymous && mode != "replacement-handoff" && (!openEnded || mode == freshOpenEndedRepair), checkClaimPolicy)
 		if headlessHandoff {
 			report := settleProductiveCaptureReview(t, ctx, db, grant, control, capture, review, lab, appData)
 			current, err := db.CoordinatorNativeReviewArtifact(grant, review.Assignment.TaskID, report.EvidenceID)
@@ -640,7 +652,7 @@ type captureReviewRun struct {
 }
 
 func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
-	writer string, capture store.WorkspaceArtifactCapture, content, request string, anonymous, failedFixture bool,
+	writer string, capture store.WorkspaceArtifactCapture, content, request string, anonymous, failedFixture bool, checkClaimPolicy func(string) error,
 ) captureReviewRun {
 	t.Helper()
 	var profile store.AgentDefinition
@@ -676,6 +688,12 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 		snapshot.BaseRevision != capture.Revision || snapshot.State != "READY" ||
 		(recovered.ID != "" && (snapshot.ID != recovered.ID || snapshot.AdminID != recovered.AdminID)) {
 		t.Fatalf("could not prepare the exact capture snapshot: %+v, %v", snapshot, err)
+	}
+	if checkClaimPolicy != nil {
+		if err := checkClaimPolicy(snapshot.Directory); err != nil {
+			t.Fatalf("headless reviewer snapshot policy: %v", err)
+		}
+		t.Log("confirmed effective claim policy in the prepared reviewer snapshot before provision")
 	}
 	if capture.ScopeJSON != "" && anonymous {
 		checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, "calculator.go"), content)
@@ -1195,7 +1213,7 @@ func checkAuthorizedCaptureRepair(t *testing.T, ctx context.Context, db *store.S
 	}); err == nil || err.Error() != "repair acceptance requires protected capture repair closeout" {
 		t.Fatalf("generic repair acceptance bypassed protected closeout: %v", err)
 	}
-	reviewer := checkFreshCapturedReview(t, ctx, db, grant, control, a.SessionID, revised, corrected, "repaired-capture-review", true, false)
+	reviewer := checkFreshCapturedReview(t, ctx, db, grant, control, a.SessionID, revised, corrected, "repaired-capture-review", true, false, nil)
 	checkCaptureRepairCloseout(t, ctx, db, grant, control, source.Repository, report, repair, revised, reviewer, peer)
 }
 

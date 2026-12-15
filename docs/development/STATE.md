@@ -6,6 +6,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-15. An anonymous Windows App Server probe verified the scoped claim policy at the actual prepared writer worktree and read-only reviewer snapshot before provisioning. The signed-in diagnostic now checks those same directories. Synthetic handoffs retained claim-only assurance and released live capacity after exact settlement. Signed-in model handoffs remain open. [Headless coordinator delivery](CONTROL-PLANE-ACCEPTANCE.md#headless-coordinator-delivery)
+
 2026-12-15. The headless probe now verifies the effective Codex claim policy before provisioning and checks the issued grant for one live slot and two provisioning attempts. An anonymous installed runtime accepted the exact process-scoped rule and rejected missing claim authorization before allocating any workers. The signed-in scope still requires separate approval and evidence. [Headless coordinator delivery](CONTROL-PLANE-ACCEPTANCE.md#headless-coordinator-delivery)
 
 2026-12-15. Protected repair closeout now preserves a rejected integration target when it rebinds a workflow validator. The installed anonymous Windows probe verified that the validator waits through standalone repair acceptance and promotion, then starts on the exact integrated revision after acceptance and reviewer snapshot cleanup. The repaired capture retains its original acceptance. The connected guide repair still requires new authority. [Rebound validator evidence](CONTROL-PLANE-ACCEPTANCE.md#workflow-validator-after-rejected-integration)

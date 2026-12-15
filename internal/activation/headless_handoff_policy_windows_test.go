@@ -42,6 +42,10 @@ type productiveMCPServerPolicy struct {
 	Tools           map[string]productiveMCPToolPolicy `json:"tools"`
 }
 
+func productiveClaimMCPArgs(project, database string) []string {
+	return []string{"mcp", "--project", project, "--db", database}
+}
+
 func checkProductiveHeadlessClaimPolicy(ctx context.Context, observer *productiveTaskObserver, workspace, executable string, args []string) error {
 	var readback struct {
 		Config struct {
@@ -90,7 +94,7 @@ func validateProductiveHeadlessClaimPolicy(servers map[string]productiveMCPServe
 
 func TestProductiveHeadlessClaimPolicy(t *testing.T) {
 	executable := filepath.Join(t.TempDir(), "agent-harness.exe")
-	args := []string{"mcp", "--project", "disposable", "--db", "fixture.db"}
+	args := productiveClaimMCPArgs("disposable", "fixture.db")
 	for _, tc := range []struct {
 		name   string
 		change func(map[string]productiveMCPServerPolicy, *productiveMCPServerPolicy)
@@ -162,5 +166,22 @@ func TestProductiveHeadlessRejectsConflictingFixtureSelectors(t *testing.T) {
 				t.Fatalf("expected conflicting selector %s, got %s", tc.key, got)
 			}
 		})
+	}
+}
+
+func TestProductiveAnonymousClaimHandoffSelection(t *testing.T) {
+	for _, tc := range []struct {
+		preflight, recovery, mode string
+		want                      bool
+	}{
+		{"anonymous", "workspace-writers", "handoff", true},
+		{"signed-in", "workspace-writers", "handoff", false},
+		{"anonymous", "", "handoff", false},
+		{"anonymous", "workspace-writers", "replacement-handoff", false},
+		{"anonymous-tui", "workspace-writers", "handoff", false},
+	} {
+		if got := productiveAnonymousClaimHandoff(tc.preflight, tc.recovery, tc.mode); got != tc.want {
+			t.Fatalf("claim handoff selection for %q, %q, %q = %t, want %t", tc.preflight, tc.recovery, tc.mode, got, tc.want)
+		}
 	}
 }
