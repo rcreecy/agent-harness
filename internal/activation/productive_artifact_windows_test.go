@@ -1048,9 +1048,16 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if os.Getenv(productiveTaskWriter) == productiveThreeWorkstreams || os.Getenv(snapshotReviewerPolicyProbe) == "capture" || parallelGit {
 		ceiling = "3"
 	}
+	headlessHandoff := productiveHeadlessHandoff(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial))
+	if headlessHandoff {
+		ceiling = "1"
+	}
 	args := []string{"coordinator", "enable", "--project-root", manifest.ProjectRoot,
 		"--mission", plan.MissionID, "--expected-version", fmt.Sprint(plan.Version), "--max-concurrency", ceiling, "--dispatch-codex", codex,
 		"--worker-socket", socket, "--artifact-git", git, "--confirm"}
+	if headlessHandoff {
+		args = append(args, "--max-provision-attempts", "2")
+	}
 	freshWriting := os.Getenv(freshWriterProbe) == "writing"
 	writerMode := os.Getenv(productiveTaskWriter)
 	openEndedFixture := isOpenEndedFixture(os.Getenv(freshWriterProbe))
@@ -1165,6 +1172,9 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		response.Grant.AllowReviewerInterrupt != interrupt || response.Grant.AllowWriterInterrupt != writerInterrupt ||
 		response.Grant.WritableCodexProfile != writerProfile {
 		t.Fatalf("disposable artifact grant was not confirmed: %v", err)
+	}
+	if headlessHandoff && (response.Grant.MaxConcurrency != 1 || response.Grant.MaxProvisionAttempts != 2) {
+		t.Fatal("headless handoff requires one live slot and exactly two worker provisioning attempts")
 	}
 	return response.Grant
 }

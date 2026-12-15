@@ -57,6 +57,8 @@ const productiveFreshDelivery = "fresh-delivery"
 const productiveFreshOpenEnded = "fresh-open-ended"
 const productiveFreshApprovalTimeout = 6 * time.Minute
 const productiveHeadlessHandoffTimeout = 3 * time.Minute
+const productiveHeadlessClaimPolicy = "AGENT_HARNESS_PRODUCTIVE_HEADLESS_CLAIM_POLICY"
+const anonymousHeadlessPolicy = "anonymous-headless-policy"
 
 // TestProductiveHarnessTask requires separate authorization for one reviewer
 // turn and trust for its one disposable generated project MCP registration.
@@ -93,7 +95,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 		t.Skip("signed-in Harness Queue/MCP test requires explicit opt-in and a disposable authenticated profile")
 	}
 	preflight := os.Getenv(productiveTaskPreflight)
-	if preflight != "" && preflight != "anonymous" && preflight != "anonymous-tui" && preflight != "signed-in" && preflight != "signed-in-terminal" && preflight != "native-budget" {
+	if preflight != "" && !productiveTaskAnonymous(preflight) && preflight != "signed-in" && preflight != "signed-in-terminal" && preflight != "native-budget" {
 		t.Fatal("unsupported disposable MCP preflight")
 	}
 	trialSetting := os.Getenv(productiveTaskApprovalTrial)
@@ -103,6 +105,15 @@ func TestProductiveHarnessTask(t *testing.T) {
 	approvalTrial := trialSetting != ""
 	directTrial := trialSetting == "direct"
 	writerTrial := productiveTaskWriterEnabled()
+	if productiveHeadlessHandoff(os.Getenv(productiveTaskWriter), trialSetting) {
+		if selector := conflictingProductiveHeadlessFixture(); selector != "" {
+			t.Fatalf("headless handoff requires %s to be unset", selector)
+		}
+	}
+	if value := os.Getenv(productiveHeadlessClaimPolicy); value != "" &&
+		(value != "claim" || !productiveHeadlessHandoff(os.Getenv(productiveTaskWriter), trialSetting) && preflight != anonymousHeadlessPolicy) {
+		t.Fatal("the disposable claim policy is restricted to the headless handoff probe or anonymous policy preflight")
+	}
 	if mode := os.Getenv(productiveTaskApprovalBoundary); mode != "" &&
 		(mode != "1" || preflight != "" || approvalTrial || writerTrial || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) != "") {
 		t.Fatal("approval-boundary observation requires a single signed-in reviewer with no approval client")
@@ -179,6 +190,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			"TEMP="+os.TempDir(), "TMP="+os.TempDir(),
 			productiveTaskPreflight+"="+preflight,
 			productiveTaskApprovalTrial+"="+trialSetting,
+			productiveHeadlessClaimPolicy+"="+os.Getenv(productiveHeadlessClaimPolicy),
 			productiveTaskApprovalBoundary+"="+os.Getenv(productiveTaskApprovalBoundary),
 			productiveTaskReadyFile+"="+os.Getenv(productiveTaskReadyFile),
 			productiveTaskArtifactGit+"="+os.Getenv(productiveTaskArtifactGit),
@@ -226,7 +238,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 }
 
 func productiveTaskAnonymous(preflight string) bool {
-	return preflight == "anonymous" || preflight == "anonymous-tui"
+	return preflight == "anonymous" || preflight == "anonymous-tui" || preflight == anonymousHeadlessPolicy
 }
 
 func productiveTaskOSEnv() []string {
@@ -386,9 +398,20 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if productiveTaskAnonymous(preflight) {
 		args = append(args, "-c", `openai_base_url="http://127.0.0.1:0/v1"`, "-c", `chatgpt_base_url="http://127.0.0.1:0/backend-api/"`)
 	}
-	if productiveWorktreeWriters() {
-		args = append(args, "-c", fmt.Sprintf(`mcp_servers={agent_harness={command=%q,args=["mcp","--project",%q,"--db",%q],cwd=%q,enabled_tools=["task_delivery_status","task_complete_native_handoff"]}}`,
-			harness, manifest.ProjectID, filepath.Join(manifest.StateRoot, "agent-harness.db"), filepath.Dir(harness)))
+	headlessPolicyOnly := preflight == anonymousHeadlessPolicy
+	headlessHandoff := productiveHeadlessHandoff(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial))
+	mcpArgs := []string{"mcp", "--project", manifest.ProjectID, "--db", filepath.Join(manifest.StateRoot, "agent-harness.db")}
+	if productiveWorktreeWriters() || headlessPolicyOnly {
+		policy := ""
+		if os.Getenv(productiveHeadlessClaimPolicy) == "claim" {
+			policy = `,tools={task_complete_native_handoff={approval_mode="approve"}}`
+		}
+		argv, err := json.Marshal(mcpArgs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		args = append(args, "-c", fmt.Sprintf(`mcp_servers={agent_harness={command=%q,args=%s,cwd=%q,enabled_tools=["task_delivery_status","task_complete_native_handoff"]%s}}`,
+			harness, argv, filepath.Dir(harness), policy))
 	}
 	if productiveTaskWritableRecovery() || productiveTaskWriterEnabled() {
 		args = append(args, "-c", `windows.sandbox="mxc"`, "-c", "sandbox_workspace_write.network_access=false",
@@ -428,6 +451,15 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		t.Fatal(err)
 	}
 	defer observer.conn.CloseNow()
+	if headlessHandoff || headlessPolicyOnly {
+		if err := checkProductiveHeadlessClaimPolicy(ctx, observer, workspace, harness, mcpArgs); err != nil {
+			t.Fatal(err)
+		}
+		t.Log("effective Codex policy confirmed the project-bound two-tool allowlist and a single preauthorized claim tool")
+		if headlessPolicyOnly {
+			return
+		}
+	}
 	coordinator, err := nativecontrol.ProvisionPaused(ctx, socket, workspace)
 	if err != nil || coordinator.State != nativecontrol.Observed {
 		t.Fatalf("disposable native coordinator provision was not confirmed (%s)", coordinator.Reason)

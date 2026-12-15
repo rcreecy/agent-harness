@@ -6,6 +6,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-15. The headless probe now verifies the effective Codex claim policy before provisioning and checks the issued grant for one live slot and two provisioning attempts. An anonymous installed runtime accepted the exact process-scoped rule and rejected missing claim authorization before allocating any workers. The signed-in scope still requires separate approval and evidence. [Headless coordinator delivery](CONTROL-PLANE-ACCEPTANCE.md#headless-coordinator-delivery)
+
 2026-12-15. Protected repair closeout now preserves a rejected integration target when it rebinds a workflow validator. The installed anonymous Windows probe verified that the validator waits through standalone repair acceptance and promotion, then starts on the exact integrated revision after acceptance and reviewer snapshot cleanup. The repaired capture retains its original acceptance. The connected guide repair still requires new authority. [Rebound validator evidence](CONTROL-PLANE-ACCEPTANCE.md#workflow-validator-after-rejected-integration)
 
 2026-12-15. The disposable `fresh-handoff` probe now requires both exact worker handoffs when run without an approval client. It stops on an observed native interaction and checks after settlement that the report remains pending protected attestation. The installed anonymous fixture transferred a slot from writer to reviewer and confirmed bounded negative-path behavior. Effective configuration readback preserved the per-tool policy across launcher configuration layers. Real headless tool calls remain unverified. [Headless coordinator delivery](CONTROL-PLANE-ACCEPTANCE.md#headless-coordinator-delivery)
