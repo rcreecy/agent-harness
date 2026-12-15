@@ -164,6 +164,11 @@ type NativeWorkerReservation struct {
 	Fresh                         bool   `json:"fresh"`
 }
 
+type NativeWorkerRequest struct {
+	NativeWorkerReservation
+	UnclaimedFresh *FreshUnclaimedLaunch `json:"unclaimed_fresh,omitempty"`
+}
+
 // CoordinatorNativeWorker returns one scoped allocation and its current local
 // registration. It only enables native readback under the original grant.
 func (s *Store) CoordinatorNativeWorker(grant CoordinatorGrant, reservationID string) (NativeWorkerReservation, string, error) {
@@ -213,7 +218,7 @@ func (s *Store) CoordinatorNativeWorkerWithContext(ctx context.Context, grant Co
 
 // CoordinatorNativeWorkerRequests prioritizes fresh pre-assignment obligations
 // over recent provisions. Readback never authorizes another attempt.
-func (s *Store) CoordinatorNativeWorkerRequests(grant CoordinatorGrant) ([]NativeWorkerReservation, error) {
+func (s *Store) CoordinatorNativeWorkerRequests(grant CoordinatorGrant) ([]NativeWorkerRequest, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -221,7 +226,8 @@ func (s *Store) CoordinatorNativeWorkerRequests(grant CoordinatorGrant) ([]Nativ
 		return nil, err
 	}
 	defer tx.Rollback()
-	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+	mission, err := requireCoordinatorGrantBinding(tx, grant)
+	if err != nil {
 		return nil, err
 	}
 	rows, err := tx.QueryContext(ctx, `SELECT `+nativeWorkerColumns+` FROM native_worker_provisions p
@@ -229,19 +235,20 @@ func (s *Store) CoordinatorNativeWorkerRequests(grant CoordinatorGrant) ([]Nativ
 			SELECT 1 FROM fresh_writer_contexts f WHERE f.reservation_id=p.id AND f.outbox_id IS NULL
 			AND p.state<>'FAILED_DEFINITE'
 			AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.reservation_id=p.id AND r.archived=1)
+			AND NOT EXISTS(SELECT 1 FROM writable_worker_retirements r WHERE r.reservation_id=p.id AND r.finished_at IS NOT NULL)
 		) DESC,rtrim(created_at,'Z') DESC,id DESC LIMIT ?`,
 		grant.ProjectID, grant.MissionID, nativeWorkerReadbackLimit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	result := make([]NativeWorkerReservation, 0, nativeWorkerReadbackLimit)
+	result := make([]NativeWorkerRequest, 0, nativeWorkerReadbackLimit)
 	for rows.Next() {
 		item, err := readNativeWorker(rows)
 		if err != nil {
 			return nil, err
 		}
-		result = append(result, item)
+		result = append(result, NativeWorkerRequest{NativeWorkerReservation: item})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -250,8 +257,15 @@ func (s *Store) CoordinatorNativeWorkerRequests(grant CoordinatorGrant) ([]Nativ
 		return nil, err
 	}
 	for i := range result {
-		if err := loadNativeWorkerWorkspace(tx, &result[i]); err != nil {
+		item := &result[i].NativeWorkerReservation
+		if err := loadNativeWorkerWorkspace(tx, item); err != nil {
 			return nil, err
+		}
+		if item.WorkspaceID != "" && item.State != NativeWorkerFailedDefinite {
+			result[i].UnclaimedFresh, err = readUnclaimedFreshLaunch(tx, grant, mission, *item)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	return result, nil

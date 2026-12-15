@@ -1431,15 +1431,71 @@ func resumeFreshClaimFixture(t *testing.T, ctx context.Context, database string,
 		!readback.Unclaimed || readback.Delivery != nil || readback.Reservation.ID != paused.Reservation.ID {
 		t.Fatalf("ordinary replay changed preclaim custody: %+v, %v", readback, err)
 	}
+	discover := func() store.NativeWorkerRequest {
+		t.Helper()
+		var view struct {
+			Requests []store.NativeWorkerRequest `json:"recent_worker_requests"`
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &view); err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range view.Requests {
+			if item.ID == paused.Reservation.ID {
+				return item
+			}
+		}
+		t.Fatalf("coordinator lost the allocation from durable readback: %+v", view)
+		return store.NativeWorkerRequest{}
+	}
+	mission, err := db.CoordinatorMissionAvailability(grant)
+	if err != nil {
+		t.Fatal(err)
+	}
+	setPaused := func(version int, held bool) {
+		t.Helper()
+		var outcome map[string]any
+		if err := callProductiveCoordinator(ctx, control, "coordinator_set_mission_paused",
+			map[string]any{"expected_version": version, "paused": held}, &outcome); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setPaused(mission.Version, true)
+	if held := discover(); held.UnclaimedFresh == nil || held.UnclaimedFresh.ResumeUnclaimed {
+		t.Fatalf("paused mission lost the allocation or advertised a resume: %+v", held)
+	}
+	setPaused(mission.Version+1, false)
+	if paused.Reservation.Role == core.RoleReviewer {
+		var hold store.WorkerDispatchHold
+		setHold := func(version int, held bool) {
+			t.Helper()
+			if err := callProductiveCoordinator(ctx, control, "coordinator_set_worker_dispatch_hold", map[string]any{
+				"reservation_id": paused.Reservation.ID, "expected_version": version, "held": held,
+			}, &hold); err != nil || hold.Held != held {
+				t.Fatalf("could not update the original reviewer's dispatch hold: %+v, %v", hold, err)
+			}
+		}
+		setHold(0, true)
+		if held := discover(); held.UnclaimedFresh == nil || held.UnclaimedFresh.ResumeUnclaimed {
+			t.Fatalf("worker hold lost the allocation or advertised a resume: %+v", held)
+		}
+		setHold(hold.Version, false)
+	}
+	recovered := discover()
+	if recovered.UnclaimedFresh == nil || !recovered.UnclaimedFresh.ResumeUnclaimed ||
+		recovered.UnclaimedFresh.TaskID != args["task_id"] || recovered.UnclaimedFresh.ExpectedVersion != args["expected_version"] ||
+		recovered.WorkspaceID != args["workspace_id"] || recovered.RequestID != args["request_id"] {
+		t.Fatalf("coordinator could not reconstruct the exact fresh launch: %+v", recovered)
+	}
 	wrong := map[string]any{"request_id": "unrelated-resume", "workspace_id": args["workspace_id"], "task_id": args["task_id"],
 		"expected_version": args["expected_version"], "resume_unclaimed": true}
 	if err := callProductiveCoordinator(ctx, control, launch, wrong, &readback); err == nil {
 		t.Fatal("resume accepted an unrelated launch request")
 	}
-	args["resume_unclaimed"] = true
-	defer delete(args, "resume_unclaimed")
+	resume := map[string]any{"request_id": recovered.RequestID, "workspace_id": recovered.WorkspaceID,
+		"task_id": recovered.UnclaimedFresh.TaskID, "expected_version": recovered.UnclaimedFresh.ExpectedVersion,
+		"resume_unclaimed": recovered.UnclaimedFresh.ResumeUnclaimed}
 	var resumed result
-	if err := callProductiveCoordinator(ctx, control, launch, args, &resumed); err != nil ||
+	if err := callProductiveCoordinator(ctx, control, launch, resume, &resumed); err != nil ||
 		resumed.Reservation.ID != paused.Reservation.ID || resumed.Reservation.NativeSessionID != paused.Reservation.NativeSessionID ||
 		resumed.Unclaimed || resumed.StartedTurn == "" {
 		t.Fatalf("resuming did not start the original native allocation: %+v, %v", resumed, err)
@@ -1448,8 +1504,11 @@ func resumeFreshClaimFixture(t *testing.T, ctx context.Context, database string,
 	if err != nil || budget.Used != 1 {
 		t.Fatalf("resuming the allocation spent another provision attempt: %+v, %v", budget, err)
 	}
-	if err := callProductiveCoordinator(ctx, control, launch, args, &readback); err == nil {
+	if err := callProductiveCoordinator(ctx, control, launch, resume, &readback); err == nil {
 		t.Fatal("resume accepted a previously claimed allocation")
+	}
+	if claimed := discover(); claimed.UnclaimedFresh != nil {
+		t.Fatalf("claimed execution still advertised unclaimed recovery: %+v", claimed)
 	}
 	t.Logf("exact resume used original %s reservation %s, thread %s and turn %s with one provision attempt",
 		resumed.Reservation.Role, resumed.Reservation.ID, resumed.Reservation.NativeSessionID, resumed.StartedTurn)

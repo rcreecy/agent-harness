@@ -16,6 +16,8 @@ R0–R6 govern new product work. The earlier sequences record the baseline and i
 
 The [task-first acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md#task-first-execution) records the current checkpoints. R3's runtime requirements bind to the operator's delegated Codex configuration. The installed anonymous runtime verifies distinct sessions and immutable pins. Signed-in handoff and revision-bound replacement remain required for productive acceptance. The R4 development reference pins a fresh Git writer and a read-only validator. A fresh writer can read bounded verified Git inputs from its accepted direct prerequisites under the current managed Git grant. The coordinator prepares the validator snapshot from the implementation's recorded acceptance revision, including an accepted combined integration revision. The connected demonstration MUST carry both stages through their existing acceptance gates. R5 replacement readback includes the original request needed to resume an unfinished coordinator workspace preparation. Fresh writer planning can reuse matching unbound workspaces already prepared under the current delegation.
 
+R5 also exposes the exact request, workspace, task and version for an unclaimed fresh allocation. Same-grant recovery MUST recheck dispatch eligibility and the original native thread before submitting the first turn.
+
 ## Historical milestones
 
 | Milestone | Objective and scope | Exit gate |

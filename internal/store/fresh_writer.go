@@ -336,18 +336,104 @@ func (s *Store) FreshAllocationUnclaimed(grant CoordinatorGrant, reservation Nat
 	if err := requireNativeWorkerGrant(tx, grant); err != nil {
 		return false, err
 	}
+	return freshAllocationUnclaimed(tx, grant, reservation)
+}
+
+func freshAllocationUnclaimed(tx *sql.Tx, grant CoordinatorGrant, reservation NativeWorkerReservation) (bool, error) {
 	var unused bool
-	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM native_worker_provisions p
+	err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM native_worker_provisions p
 		JOIN fresh_writer_contexts f ON f.reservation_id=p.id
 		JOIN sessions s ON s.id=p.native_session_id AND s.project_id=p.project_id AND s.role=p.role
 		WHERE p.id=?1 AND p.project_id=?2 AND p.mission_id=?3 AND p.grant_version=?4 AND p.coordinator_session_id=?5
 		AND p.native_session_id=?6 AND p.state='OBSERVED' AND s.status='ENROLLED'
 		AND f.outbox_id IS NULL AND f.start_directive_digest IS NULL AND f.started_turn_id IS NULL AND f.settled_turn_id IS NULL
+		AND `+noUnresolvedNativeGoalForRoute+` AND `+noUnresolvedNativeInterruptForRoute+`
 		AND NOT EXISTS(SELECT 1 FROM assignments a WHERE a.session_id=p.native_session_id)
 		AND NOT EXISTS(SELECT 1 FROM writable_worker_retirements r WHERE r.reservation_id=p.id)
 		AND NOT EXISTS(SELECT 1 FROM snapshot_reviewer_archive_attempts r WHERE r.reservation_id=p.id))`,
 		reservation.ID, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, reservation.NativeSessionID).Scan(&unused)
 	return unused, err
+}
+
+type FreshUnclaimedLaunch struct {
+	TaskID          string `json:"task_id"`
+	ExpectedVersion int    `json:"expected_version"`
+	ResumeUnclaimed bool   `json:"resume_unclaimed,omitempty"`
+}
+
+// readUnclaimedFreshLaunch supplies the original launch bindings. The resume
+// hint covers durable eligibility only. The launch checks native custody.
+func readUnclaimedFreshLaunch(tx *sql.Tx, grant CoordinatorGrant, mission coordinatorMissionRecord,
+	reservation NativeWorkerReservation,
+) (*FreshUnclaimedLaunch, error) {
+	var launch FreshUnclaimedLaunch
+	var task core.Task
+	var taskGeneration, recordedGeneration int
+	var workspace Workspace
+	var body, digest, socket, profile string
+	var observed sql.NullString
+	var available bool
+	err := tx.QueryRow(`SELECT COALESCE(ww.task_id,sr.task_id),COALESCE(ww.requested_version,sr.requested_version),
+		t.state,t.version,t.generation,w.state,w.strategy,w.directory,w.base_revision,COALESCE(w.workstream_id,''),
+		CASE WHEN length(CAST(f.manifest AS BLOB))<=?5 THEN f.manifest ELSE '' END,f.digest,f.generation,f.observed_runtime,
+		COALESCE(wr.socket_path,sr.socket_path,''),COALESCE(wr.profile_path,sr.profile_path,''),
+		(`+noDispatchHold+` AND NOT EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks p ON p.id=d.prerequisite_id
+			WHERE d.task_id=t.id AND (p.state<>'ACCEPTED' OR p.mission_id<>t.mission_id)))
+		FROM fresh_writer_contexts f
+		LEFT JOIN workspace_native_writers ww ON ww.reservation_id=f.reservation_id
+		LEFT JOIN workspace_writer_runtime_routes wr ON wr.reservation_id=ww.reservation_id
+		LEFT JOIN workspace_native_reviewers sr ON sr.reservation_id=f.reservation_id AND sr.archived=0
+		JOIN tasks t ON t.id=COALESCE(ww.task_id,sr.task_id) AND t.mission_id=?2 AND t.required_role=?6
+		JOIN workspaces w ON w.id=COALESCE(ww.workspace_id,sr.workspace_id) AND w.id=?3 AND w.mission_id=?2 AND w.project_id=?4
+		WHERE f.reservation_id=?1 AND f.outbox_id IS NULL AND f.start_directive_digest IS NULL
+		AND NOT EXISTS(SELECT 1 FROM writable_worker_retirements r WHERE r.reservation_id=f.reservation_id AND r.finished_at IS NOT NULL)`,
+		reservation.ID, grant.MissionID, reservation.WorkspaceID, grant.ProjectID, maxFreshExecutionManifestBytes, reservation.Role).
+		Scan(&launch.TaskID, &launch.ExpectedVersion, &task.State, &task.Version, &taskGeneration, &workspace.State,
+			&workspace.Strategy, &workspace.Directory, &workspace.BaseRevision, &workspace.WorkstreamID, &body, &digest, &recordedGeneration, &observed, &socket, &profile, &available)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	manifest, err := decodeFreshExecutionManifest(body, digest)
+	if err != nil || manifest.TaskID != launch.TaskID || manifest.TaskVersion != launch.ExpectedVersion || manifest.Generation != recordedGeneration ||
+		manifest.Context.AgentDefinition.Role != reservation.Role {
+		return nil, nil
+	}
+	if reservation.GrantVersion != grant.Version || reservation.CoordinatorSessionID != grant.SessionID ||
+		reservation.State != NativeWorkerObserved || grant.NativeSocket == "" || socket != grant.NativeSocket ||
+		(mission.status != core.MissionActive && mission.status != core.MissionBlocked) ||
+		task.State != core.Ready || task.Version != launch.ExpectedVersion || taskGeneration+1 != manifest.Generation || !available ||
+		workspace.State != "READY" || workspace.Strategy != manifest.Context.WorkspaceStrategy ||
+		workspace.Directory != manifest.Context.Execution.Workspace || workspace.BaseRevision != manifest.Context.Execution.BaseRevision ||
+		workspace.WorkstreamID != manifest.Context.Execution.WorkstreamID {
+		return &launch, nil
+	}
+	switch workspace.Strategy {
+	case "GIT_WORKTREE":
+		available = grant.FreshWriterDelegated() && grant.AllowWorkspaceCapture && profile == grant.WritableCodexProfile
+	case "ARTIFACT_DIRECTORY":
+		available = grant.FreshWriterDelegated() && directoryWorkspaceInGrant(grant, workspace) && profile == grant.WritableCodexProfile
+	case "READ_ONLY_SNAPSHOT":
+		available = grant.SnapshotReviewerProfile != "" && profile == grant.SnapshotReviewerProfile
+	default:
+		available = false
+	}
+	if !available || ensureDispatchEnabled(tx) != nil ||
+		requireWorkerDispatchAvailable(tx, grant.ProjectID, reservation.NativeSessionID) != nil ||
+		requireAssignmentCapacityExcept(tx, grant.ProjectID, reservation.NativeSessionID, reservation.ID) != nil {
+		return &launch, nil
+	}
+	runtime, err := decodeObservedRuntime(observed)
+	if err != nil || runtime == nil || runtime.Provider == "" || runtime.Model == "" || runtime.ReasoningEffort == "" {
+		return &launch, nil
+	}
+	if !manifest.Context.AgentDefinition.Runtime.Matches(*runtime) {
+		return &launch, nil
+	}
+	launch.ResumeUnclaimed, err = freshAllocationUnclaimed(tx, grant, reservation)
+	return &launch, err
 }
 
 func (s *Store) FreshExecutionReadback(grant CoordinatorGrant, reservation NativeWorkerReservation) (map[string]any, error) {

@@ -70,6 +70,8 @@ R4 TM-06 and R5 DR-02 now have installed fixture evidence for three overlapping 
 
 R2 EX-03 and EX-05 have installed fixture evidence for an aborted fresh claim and explicit resume before any start intent commits. Writer and reviewer claims roll back with the intent when persistence fails. Ordinary replay retains custody. Exact resume under the current provisioning grant uses the original idle worker, rechecks its history and runtime on the send connection, and applies the scoped native policy. The lost-receipt probe still recovered an acknowledged turn under replacement. Signed-in recovery remains open. [Fresh preclaim recovery evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-claim-intent-and-unclaimed-allocation-recovery)
 
+R5 DR-02 has installed fixture evidence for rediscovering the original launch inputs in coordinator context. The same grant recovered both fresh roles after an interrupted claim. A mission pause and a reviewer hold each withheld the resume hint. Clearing the controls restored the hint. After claim the inventory cleared the unclaimed launch entry. Signed-in supervision remains open. [Coordinator readback evidence](CONTROL-PLANE-ACCEPTANCE.md#discover-unclaimed-fresh-launches-in-coordinator-context)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.
