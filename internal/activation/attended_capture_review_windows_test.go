@@ -22,6 +22,22 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+const attendedCalculatorSource = "package calculator\n\nfunc Add(a, b int) int { return a + b }\n"
+
+const attendedCalculatorReviewObjective = "Review calculator.go in the pinned snapshot. Use Get-Content or Get-FileHash to check Add and cite the digest. Do not run builds, tests, Git, or writes. If blocked, report it without requesting command approval."
+
+func attendedCalculatorObjective(path, content string) string {
+	return fmt.Sprintf("Writer: create %s with exact bytes %q and hand off the pinned SHA-256 prefixed with sha256:. Reviewer: %s", path, content, attendedCalculatorReviewObjective)
+}
+
+func TestAttendedCalculatorObjectivesFitAdmission(t *testing.T) {
+	for _, objective := range []string{attendedCalculatorObjective("calculator.go", attendedCalculatorSource), attendedCalculatorReviewObjective} {
+		if len(objective) > 400 {
+			t.Fatalf("attended calculator objective has %d bytes; admission allows 400", len(objective))
+		}
+	}
+}
+
 func settleAttendedCaptureReview(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
 	control *productiveTaskObserver, capture store.WorkspaceArtifactCapture, review captureReviewRun, lab, appData string,
 ) store.NativeReviewArtifact {
