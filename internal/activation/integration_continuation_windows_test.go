@@ -458,6 +458,15 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup", cleanup, &removed); err != nil || removed.State != "REMOVED" {
 		t.Fatalf("could not clean up the archived combined snapshot: %+v, %v", removed, err)
 	}
+	blocked = readCompletion()
+	if blocked.Progress.CompletionState != "BLOCKED" || blocked.Progress.CompletionBlockers["unarchived_fresh_writers"] != 2 ||
+		blocked.Progress.CompletionBlockers["unarchived_snapshot_reviewers"] != 0 {
+		t.Fatalf("software closeout lost its two writer archive obligations: %+v", blocked)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_mission_complete", map[string]int{"expected_version": blocked.Version}, &premature); err != nil ||
+		premature["completion_state"] != "BLOCKED" || premature["mission_version"] != float64(blocked.Version) {
+		t.Fatalf("closeout advanced before fresh writers had recorded retirement: %+v, %v", premature, err)
+	}
 
 	var inventory NativeAssignmentInventory
 	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]string{}, &inventory); err != nil || inventory.Truncated {
@@ -472,7 +481,7 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 	if len(obligations) != 2 {
 		t.Fatalf("expected exactly two accepted writers awaiting archive: %+v", inventory)
 	}
-	for _, writer := range []struct {
+	for index, writer := range []struct {
 		reservation, turn string
 		workspace         store.Workspace
 		capture           store.WorkspaceArtifactCapture
@@ -528,6 +537,9 @@ func checkMixedRepairIntegration(t *testing.T, ctx context.Context, db *store.St
 		}
 		t.Logf("archived integrated writer turn %s, removed worktree %s once and retained capture %s and acceptance %s",
 			writer.turn, writer.workspace.ID, writer.capture.Revision, writer.accepted.LeftEvidence)
+		if remaining := readCompletion().Progress.CompletionBlockers["unarchived_fresh_writers"]; remaining != 1-index {
+			t.Fatalf("unexpected writer archive count after retiring %s: %d", item.ReservationID, remaining)
+		}
 	}
 	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]string{}, &inventory); err != nil ||
 		inventory.Truncated || len(inventory.Assignments) != 0 {

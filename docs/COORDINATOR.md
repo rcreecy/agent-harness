@@ -8,6 +8,8 @@ Read `mission_progress` in `coordinator_context` for mission task-state counts, 
 
 When `mission_progress.completion_state` is `READY` and `mission_completion_delegated` is true, call `coordinator_mission_complete` with `mission_version` as `expected_version`. If closeout reports blockers, reconcile those obligations under their existing gates. Read `coordinator_context` after an uncertain closeout response.
 
+For `unarchived_fresh_writers`, read `coordinator_native_assignments` and use the original reservation of each eligible accepted or superseded writer marked `archive_required`. If the inventory is truncated, settle the visible obligations and reread it. Report any remaining count whose reservation or runtime cannot be confirmed.
+
 ## Start a fresh implementation task
 
 Publish an implementation profile and pin its revision in a workflow stage with a committed-artifact policy. Instantiate the workflow, prepare the worktree in the task's workstream and read the current READY task version. Call `coordinator_launch_fresh_writer` with `request_id`, `workspace_id`, `task_id` and `expected_version`. The action uses the existing verified activation, private runtime, managed writer grant and capture delegation.

@@ -1081,30 +1081,40 @@ func checkCaptureCleanupAfterReplacement(t *testing.T, ctx context.Context, db *
 	}
 	var inventory NativeAssignmentInventory
 	if err := callProductiveCoordinator(ctx, control, "coordinator_native_assignments", map[string]string{}, &inventory); err != nil ||
-		inventory.Truncated || len(inventory.Assignments) != 2 || inventory.Assignments[0].ReservationID != reservations[acceptedReport.TaskID] {
+		inventory.Truncated || len(inventory.Assignments) != 3 || inventory.Assignments[0].ReservationID != reservations[acceptedReport.TaskID] {
 		t.Fatalf("replacement did not retain reviewer archive priority: %+v, %v", inventory, err)
 	}
-	writerObligation := inventory.Assignments[1]
-	if writerObligation.ReservationID != reservations[accepted.TaskID] || !writerObligation.ArchiveRequired || writerObligation.CurrentGrant ||
-		writerObligation.ExecutionSlot != "RELEASED" || writerObligation.WorkspaceID != accepted.WorkspaceID ||
-		writerObligation.TurnID == "" || writerObligation.TurnID != writerObligation.SettledTurnID {
-		t.Fatalf("replacement did not discover the original settled writer: %+v", writerObligation)
+	var writerObligation, supersededWriter NativeAssignmentStatus
+	for _, item := range inventory.Assignments[1:] {
+		if !item.ArchiveRequired || item.CurrentGrant || item.ExecutionSlot != "RELEASED" || item.TurnID == "" || item.TurnID != item.SettledTurnID {
+			t.Fatalf("replacement did not discover the exact settled writer: %+v", item)
+		}
+		if item.TaskState == core.Accepted {
+			writerObligation = item
+		} else if item.TaskState == core.Superseded {
+			supersededWriter = item
+		}
+	}
+	if writerObligation.ReservationID != reservations[accepted.TaskID] || writerObligation.WorkspaceID != accepted.WorkspaceID ||
+		supersededWriter.ReservationID != reservations[rejected.SnapshotCapture.SourceTaskID] ||
+		supersededWriter.WorkspaceID != rejected.SnapshotCapture.SourceWorkspaceID {
+		t.Fatalf("replacement lost an accepted or superseded writer obligation: %+v", inventory)
 	}
 	t.Logf("replacement grant %d discovered prior writer reservation %s on settled turn %s after the accepted reviewer",
 		grant.Version, writerObligation.ReservationID, writerObligation.TurnID)
-	archive := func(task, tool string) {
+	archive := func(reservation, tool string) {
 		t.Helper()
-		if reservations[task] == "" {
-			t.Fatalf("missing original reservation for %s", task)
+		if reservation == "" {
+			t.Fatal("missing original reservation")
 		}
 		var result WorkerStatus
-		err := callProductiveCoordinator(ctx, control, tool, map[string]string{"reservation_id": reservations[task]}, &result)
+		err := callProductiveCoordinator(ctx, control, tool, map[string]string{"reservation_id": reservation}, &result)
 		if err != nil || result.Execution != "OBSERVED_ARCHIVED" {
-			t.Fatalf("superseded archive failed for %s: %+v, %v", task, result, err)
+			t.Fatalf("superseded archive failed for %s: %+v, %v", reservation, result, err)
 		}
 	}
-	archive(rejected.TaskID, "coordinator_retire_reviewer")
-	archive(rejected.SnapshotCapture.SourceTaskID, "coordinator_retire_completed_managed_writer")
+	archive(reservations[rejected.TaskID], "coordinator_retire_reviewer")
+	archive(supersededWriter.ReservationID, "coordinator_retire_completed_managed_writer")
 	snapshot, err := db.Workspace(grant.ProjectID, rejected.SnapshotWorkspaceID)
 	if err != nil {
 		t.Fatal(err)

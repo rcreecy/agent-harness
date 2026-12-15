@@ -35,11 +35,11 @@ type NativeAssignmentInventoryItem struct {
 	ArchiveRequired         bool `json:"archive_required,omitempty"`
 }
 
-const freshAcceptedWriterNeedsArchive = `a.state='RELEASED' AND t.state='ACCEPTED'
+const freshWriterNeedsArchive = `a.state='RELEASED' AND (t.state='ACCEPTED' OR ` + supersededCaptureWriterProof + `)
 	AND ww.reservation_id IS NOT NULL AND w.state='READY' AND s.status='ENROLLED'
 	AND f.started_turn_id<>'' AND f.started_turn_id=f.settled_turn_id`
 
-const freshAssignmentNeedsArchive = `(` + freshAcceptedReviewerNeedsArchive + ` OR (` + freshAcceptedWriterNeedsArchive + `))`
+const freshAssignmentNeedsArchive = `(` + freshAcceptedReviewerNeedsArchive + ` OR (` + freshWriterNeedsArchive + `))`
 
 // CoordinatorNativeAssignmentInventory returns recorded, generation-bound
 // ownership independently of any runtime observation.
@@ -93,7 +93,7 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		AND (a.state IN ('CLAIMED','ACTIVE','HANDOFF') OR `+freshAssignmentNeedsArchive+`)
 		AND (ww.reservation_id IS NULL OR (ww.assignment_id=a.id AND ww.task_id=t.id AND w.id IS NOT NULL))
 		AND (sr.reservation_id IS NULL OR (sr.assignment_id=a.id AND sr.task_id=t.id AND w.id IS NOT NULL))
-		GROUP BY a.id ORDER BY COALESCE((`+freshAcceptedWriterNeedsArchive+`),0),f.settled_turn_id IS NOT NULL,a.id LIMIT ?5`,
+		GROUP BY a.id ORDER BY COALESCE((`+freshWriterNeedsArchive+`),0),f.settled_turn_id IS NOT NULL,a.id LIMIT ?5`,
 		grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, instanceConcurrencyLimit+1,
 		grant.WorkspaceWriters && grant.WritableCodexProfile != "", grant.NativeSocket, grant.WritableCodexProfile,
 		artifactPoolPrefix, grant.SnapshotReviewerProfile, maxFreshExecutionManifestBytes)

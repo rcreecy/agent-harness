@@ -96,6 +96,8 @@ Accepted fresh writers now stay discoverable by their original reservation throu
 
 The installed mixed software fixture now uses its real integration successor for the protected dependency rebind and reaches mission completion after validator archive and Git cleanup. The completed mission records five accepted tasks and two superseded tasks. A new coordinator connection recovers the same terminal disposition. [Software mission closeout evidence](CONTROL-PLANE-ACCEPTANCE.md#complete-a-software-mission-after-repair-and-integration)
 
+Mission closeout now counts accepted and superseded fresh writers until recorded native archive and durable retirement. The coordinator inventory also exposes the superseded writer when the recorded repair closeout verifies its binding. [Software writer closeout evidence](CONTROL-PLANE-ACCEPTANCE.md#wait-for-fresh-writer-retirement-before-closeout)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

@@ -83,6 +83,22 @@ func missionCompletionBlockers(tx *sql.Tx, projectID, missionID string) (map[str
 	if retirements != 0 {
 		blockers["unresolved_writer_retirements"] = retirements
 	}
+	var freshWriters int
+	if err := tx.QueryRow(`SELECT count(*) FROM workspace_native_writers ww
+		JOIN native_worker_provisions p ON p.id=ww.reservation_id
+		JOIN tasks t ON t.id=ww.task_id AND t.mission_id=p.mission_id
+		JOIN assignments a ON a.id=ww.assignment_id AND a.task_id=t.id AND a.session_id=p.native_session_id AND a.generation=t.generation
+		JOIN fresh_writer_contexts f ON f.reservation_id=p.id AND f.generation=a.generation
+		WHERE p.project_id=? AND p.mission_id=? AND p.state='OBSERVED' AND p.role='implementation'
+		AND t.state IN ('ACCEPTED','SUPERSEDED')
+		AND NOT EXISTS(SELECT 1 FROM writable_worker_retirements r JOIN sessions s ON s.id=p.native_session_id
+			WHERE r.reservation_id=p.id AND r.finished_at IS NOT NULL AND s.status='RETIRED' AND s.project_id=p.project_id)`,
+		projectID, missionID).Scan(&freshWriters); err != nil {
+		return nil, err
+	}
+	if freshWriters != 0 {
+		blockers["unarchived_fresh_writers"] = freshWriters
+	}
 	var snapshotReviewers int
 	if err := tx.QueryRow(`SELECT count(*) FROM workspace_native_reviewers r JOIN native_worker_provisions p ON p.id=r.reservation_id
 		WHERE p.project_id=? AND p.mission_id=? AND p.state<>'FAILED_DEFINITE' AND r.archived=0`, projectID, missionID).Scan(&snapshotReviewers); err != nil {

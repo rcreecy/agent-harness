@@ -153,7 +153,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	}
 	if s.InspectNativeAssignments != nil {
 		available = append(available, map[string]interface{}{
-			"name": "coordinator_native_assignments", "description": "List active assignments, recorded delivery and fresh native wait observations. Include accepted fresh workers awaiting archive with their original reservations. For an exact confirmed wait, report the native worker and turn so the operator can find the request in the native client. Prompt contents and decisions stay in Codex.",
+			"name": "coordinator_native_assignments", "description": "List active assignments, recorded delivery and fresh native wait observations. Include accepted fresh workers and superseded fresh writers awaiting archive with their original reservations. For an exact confirmed wait, report the native worker and turn so the operator can find the request in the native client. Prompt contents and decisions stay in Codex.",
 			"inputSchema": objectSchemaRequired(map[string]string{}),
 		})
 	}
