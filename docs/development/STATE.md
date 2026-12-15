@@ -108,6 +108,10 @@ The installed anonymous native retry probe observed interruption and archive of 
 
 Mission progress reports durable provisioning attempts, fresh start intents and exact fresh receipts across grant replacement and archive. The active grant's remaining allowance is reported separately. [Mission execution accounting evidence](CONTROL-PLANE-ACCEPTANCE.md#mission-execution-accounting-across-grants)
 
+The next direct approval trial will advertise the verified live window and UTC deadline after rechecking the original native wait. The disposable Terminal launcher refuses a restart of the same trial before opening another native client. The unattended PowerShell regression passed. [Attended trial evidence](CONTROL-PLANE-ACCEPTANCE.md#productive-fresh-writer-at-the-handoff-gate)
+
+Director decision pending for Git tasks with unknown output bytes at admission. The proposed opt-in path would establish the digest at verified capture and require protected independent attestation of the exact revision before acceptance or promotion. Current Git admission still requires the predeclared digest.
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

@@ -106,16 +106,17 @@ func openDirectReviewerTerminal(t *testing.T, ctx context.Context, codex, socket
 	return openDirectWorkerTerminal(t, ctx, codex, socket, workspace, profile, appData, lab, reviewer, limit, "Agent Harness native readiness", message)
 }
 
-func openDirectWorkerTerminal(t *testing.T, ctx context.Context, codex, socket, workspace, profile, appData, lab, thread, limit, title, message string) (windows.Handle, func()) {
-	t.Helper()
-	terminal, err := exec.LookPath("wt.exe")
-	if err != nil {
-		t.Fatal("Windows Terminal is unavailable")
-	}
-	powershell := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
-	script := filepath.Join(lab, "open-reviewer.ps1")
-	const launch = `param([string]$Codex,[string]$Socket,[string]$Workspace,[string]$Profile,[string]$AppData,[string]$Lab,[string]$Reviewer,[int]$Limit,[string]$Message)
+const directWorkerTerminalScript = `param([string]$Codex,[string]$Socket,[string]$Workspace,[string]$Profile,[string]$AppData,[string]$Lab,[string]$Reviewer,[int]$Limit,[string]$Message)
 $ErrorActionPreference = 'Stop'
+try {
+    $launch = [IO.File]::Open((Join-Path $Lab 'terminal-launch.claim'), [IO.FileMode]::CreateNew)
+    $launch.Dispose()
+} catch [IO.IOException] {
+    if ([IO.File]::Exists((Join-Path $Lab 'terminal-launch.claim'))) {
+        throw 'This disposable approval tab was already launched. Close it instead of restarting it.'
+    }
+    throw
+}
 Get-ChildItem Env: | Where-Object { $_.Name -notin @('SystemRoot','WINDIR','COMSPEC','PATH','PATHEXT','WT_SESSION') } | ForEach-Object { Remove-Item -LiteralPath ('Env:' + $_.Name) }
 $env:CODEX_HOME = $Profile
 $env:LOCALAPPDATA = $AppData
@@ -145,14 +146,53 @@ try {
 Write-Host ('Codex exited with code ' + $exitCode)
 exit $exitCode
 `
-	if err := os.WriteFile(script, []byte(launch), 0600); err != nil {
+
+func TestDirectWorkerTerminalLauncherRejectsRestart(t *testing.T) {
+	powershell := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	if _, err := os.Stat(powershell); errors.Is(err, os.ErrNotExist) {
+		t.Skip("Windows PowerShell is required for the native terminal launcher")
+	} else if err != nil {
+		t.Fatal(err)
+	}
+	lab := t.TempDir()
+	script := filepath.Join(lab, "open-reviewer.ps1")
+	if err := os.WriteFile(script, []byte(directWorkerTerminalScript), 0600); err != nil {
+		t.Fatal(err)
+	}
+	args := []string{"-NoLogo", "-NoProfile", "-File", script, filepath.Join(lab, "missing.exe"), filepath.Join(lab, "s.sock"),
+		lab, lab, lab, lab, "12345678-abcd-7abc-8abc-123456789abc", "1000", "Disposable test command"}
+	if output, err := exec.CommandContext(t.Context(), powershell, args...).CombinedOutput(); err == nil || !strings.Contains(string(output), "Disposable test command") {
+		t.Fatalf("first launcher invocation did not reach native client startup: %s, %v", output, err)
+	}
+	if output, err := exec.CommandContext(t.Context(), powershell, args...).CombinedOutput(); err == nil ||
+		!strings.Contains(string(output), "Close it instead of restarting it") || strings.Contains(string(output), "Disposable test command") {
+		t.Fatalf("restart was not stopped before native client startup: %s, %v", output, err)
+	}
+	if _, err := os.Lstat(filepath.Join(lab, "terminal-ready")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed launch wrote a false terminal readiness marker: %v", err)
+	}
+}
+
+func openDirectWorkerTerminal(t *testing.T, ctx context.Context, codex, socket, workspace, profile, appData, lab, thread, limit, title, message string) (windows.Handle, func()) {
+	t.Helper()
+	terminal, err := exec.LookPath("wt.exe")
+	if err != nil {
+		t.Fatal("Windows Terminal is unavailable")
+	}
+	powershell := filepath.Join(os.Getenv("SystemRoot"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	script := filepath.Join(lab, "open-reviewer.ps1")
+	if err := os.WriteFile(script, []byte(directWorkerTerminalScript), 0600); err != nil {
 		t.Fatal("could not prepare the disposable native readiness command")
 	}
 	startCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
 	// Windows Terminal requires exact quoting for its child command line.
+	startDirectory := filepath.Dir(lab)
+	if err := requireDirectCoordinatorPath(startDirectory); err != nil {
+		t.Fatal("terminal requires the stable parent of the disposable lab")
+	}
 	args := []string{terminal, "-w", "new", "new-tab", "--title", title,
-		"--suppressApplicationTitle", "-d", workspace, powershell, "-NoLogo", "-NoProfile", "-File", script,
+		"--suppressApplicationTitle", "-d", startDirectory, powershell, "-NoLogo", "-NoProfile", "-File", script,
 		codex, socket, workspace, profile, appData, lab, thread, limit, message}
 	cmd := exec.CommandContext(startCtx, args[0], args[1:]...)
 	if err := cmd.Run(); err != nil {
@@ -183,6 +223,10 @@ exit $exitCode
 					windows.QueryFullProcessImageName(handle, 0, &image[0], &size) != nil || !samePath(windows.UTF16ToString(image[:size]), codex) {
 					_ = windows.CloseHandle(handle)
 					t.Fatal("could not correlate the visible official native process")
+				}
+				if state, err := windows.WaitForSingleObject(handle, 0); err != nil || state != uint32(windows.WAIT_TIMEOUT) {
+					_ = windows.CloseHandle(handle)
+					t.Fatal("the official native client exited before terminal readiness could be announced")
 				}
 				fmt.Printf("HARNESS_DIRECT_TERMINAL_STARTED thread=%s title=%q\n", thread, title)
 				return handle, func() {

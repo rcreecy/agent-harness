@@ -140,6 +140,8 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	}
 	var terminalTurn string
 	var approvalTerminal windows.Handle
+	var approvalTitle, observedRequest string
+	var announcedApproval bool
 	var inspectedApproval bool
 	var latest nativecontrol.Inspection
 	for {
@@ -163,6 +165,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 					}
 					t.Logf("fresh writer approval request replay unconfirmed: %v", err)
 				} else {
+					observedRequest = kind
 					t.Logf("fresh writer native approval replayed for %s on turn %s; no response sent", kind, outcome.StartedTurn)
 					if kind == "task_complete_native_handoff" {
 						checkProductiveWriterFile(t, filepath.Join(workspace.Directory, path), content)
@@ -191,17 +194,23 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 				t.Fatalf("native approval is pending on fresh thread %s turn %s", worker, observed.Turn.ID)
 			}
 			if approvalTerminal == 0 {
-				fmt.Printf("HARNESS_FRESH_WRITER_APPROVAL_WAIT thread=%s turn=%s\n", worker, outcome.StartedTurn)
-				title := "Agent Harness calculator handoff " + outcome.StartedTurn[len(outcome.StartedTurn)-8:]
+				approvalTitle = "Agent Harness calculator handoff " + outcome.StartedTurn[len(outcome.StartedTurn)-8:]
 				terminal, closeTerminal := openDirectWorkerTerminal(t, ctx, grant.CodexExecutable, grant.NativeSocket,
 					workspace.Directory, grant.WritableCodexProfile, appData, lab, worker,
-					strconv.FormatInt(productiveFreshApprovalTimeout.Milliseconds(), 10), title,
+					strconv.FormatInt(productiveFreshApprovalTimeout.Milliseconds(), 10), approvalTitle,
 					"Review the disposable fresh writer's native request. Use the native prompt if you authorize it. Leave the chat input empty.")
 				defer closeTerminal()
 				approvalTerminal = terminal
+				continue
 			}
 			if state, err := windows.WaitForSingleObject(approvalTerminal, 0); err != nil || state != uint32(windows.WAIT_TIMEOUT) {
 				t.Fatal("the official terminal exited while the fresh writer's approval was pending")
+			}
+			if !announcedApproval && ctx.Err() == nil {
+				deadline, _ := ctx.Deadline()
+				fmt.Printf("HARNESS_FRESH_WRITER_APPROVAL_WAIT thread=%s turn=%s title=%q previously_observed_request=%q expires_at=%s\n",
+					worker, observed.Turn.ID, approvalTitle, observedRequest, deadline.UTC().Format(time.RFC3339Nano))
+				announcedApproval = true
 			}
 		}
 		if observed.State == nativecontrol.Observed && observed.Turn != nil && observed.Turn.Status != "inProgress" {
