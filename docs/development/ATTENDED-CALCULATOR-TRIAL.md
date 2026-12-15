@@ -28,53 +28,12 @@ go test ./internal/activation -run '^TestProductiveHarnessTask$' -count=1 -v
 6. When the gate file includes `integration`, verify and promote the exact candidate using the same review evidence. The branch is dedicated to the disposable trial. The coordinator then accepts the promoted result, archives the first reviewer and writer, removes their workspaces and starts a fresh validator at the accepted revision.
 7. If the validator requests approval, use the same exact reviewer marker and deadline. The final operator gate has no integration object. Inspect and attest the validator report. The coordinator retires the validator, removes its snapshot and emits `HARNESS_ATTENDED_DELIVERY_COMPLETED` only after mission completion.
 
-Use the exact values from the live marker. Run these commands only after independently confirming the report and revision.
+In a new plain PowerShell tab, run this command from the Harness checkout. Paste only the live marker's JSON when the script prompts. Inspect the displayed report and exact candidate before supplying an independent reviewer and attestation.
 
 ```powershell
-$notice = Read-Host 'Paste only the JSON after HARNESS_ATTENDED_OPERATOR_GATE' | ConvertFrom-Json
-if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$notice.deadline_unix_ms) { throw 'The trial expired.' }
-$gate = Get-Content -LiteralPath $notice.path -Raw -Encoding utf8 | ConvertFrom-Json
-if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$gate.deadline_unix_ms) { throw 'The trial expired.' }
-$previousAppData = $env:LOCALAPPDATA
-$env:LOCALAPPDATA = $gate.local_app_data
-try {
-    $harness = (Resolve-Path ./bin/agent-harness.exe).Path
-    $display = $gate.review_text.Replace([string][char]13 + [char]10, [string][char]10)
-    [regex]::Replace($display, '[\p{Cf}\x00-\x08\x0B-\x1F\x7F-\x9F]', [System.Text.RegularExpressions.MatchEvaluator] {
-        param($character)
-        '\u{0:X4}' -f [int][char]$character.Value
-    })
-    & $gate.git -C $gate.project_root show ($gate.revision + ':calculator.go')
-    if ($LASTEXITCODE -ne 0) { throw 'Exact candidate readback failed.' }
-    $reviewer = Read-Host 'Observed independent reviewer session for the disposable project'
-    if (-not $reviewer -or $reviewer -eq $gate.review_worker) { throw 'Supply the separately observed reviewer.' }
-    if ((Read-Host 'Type enroll to approve this reviewer for the disposable project, or press Enter if already approved') -eq 'enroll') {
-        if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$gate.deadline_unix_ms) { throw 'The trial expired.' }
-        $pending = & $harness enroll self --project-root $gate.project_root --session $reviewer --role reviewer
-        if ($LASTEXITCODE -ne 0) { throw 'Reviewer enrollment failed.' }
-        $enrollment = $pending | ConvertFrom-Json
-        if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$gate.deadline_unix_ms) { throw 'The trial expired.' }
-        & $harness activate approve --project-root $gate.project_root --code $enrollment.approval_code | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Reviewer enrollment approval failed.' }
-    }
-    $reason = Read-Host 'Independent verification observed on this exact revision'
-    if (-not $reason -or [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$gate.deadline_unix_ms) { throw 'The operator gate is incomplete or expired.' }
-    & $harness task approve-review --project-root $gate.project_root --git $gate.git --task $gate.task_id --expected-version $gate.expected_version --evidence $gate.evidence_id --reviewer $reviewer --revision $gate.revision --review-sha256 $gate.report_sha256 --submitted-artifact --explanation $reason --confirm
-    if ($LASTEXITCODE -ne 0) { throw 'Review approval failed.' }
-    if ($gate.integration) {
-        if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$gate.deadline_unix_ms) { throw 'The trial expired.' }
-        $candidate = $gate.integration
-        & $harness integration verify --project-root $gate.project_root --git $gate.git --id $candidate.id --revision $candidate.candidate_revision --evidence $gate.evidence_id --pass --confirm
-        if ($LASTEXITCODE -ne 0) { throw 'Independent verification failed.' }
-        if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$gate.deadline_unix_ms) { throw 'The trial expired.' }
-        & $harness integration promote --project-root $gate.project_root --git $gate.git --id $candidate.id --target $candidate.target_ref --base $candidate.target_revision --revision $candidate.candidate_revision --confirm-exclusive-git-custody --confirm
-        if ($LASTEXITCODE -ne 0) { throw 'Protected promotion failed.' }
-    }
-} finally {
-    $env:LOCALAPPDATA = $previousAppData
-}
+.\scripts\attest-calculator-trial.ps1
 ```
 
-The selected route is designed to prove one complete signed-in known-answer software delivery, from fresh writer to accepted result, independent successor validation, retirement and cleanup. Disposable fixture activation does not exercise connected writing, scheduler delivery or sustained continuation. The signed-in result remains pending.
+The selected route is designed to prove one complete signed-in known-answer software delivery, from fresh writer to accepted result, independent successor validation, retirement and cleanup. Disposable fixture activation does not exercise connected writing, scheduler delivery or sustained continuation. The [attended evidence](CONTROL-PLANE-ACCEPTANCE.md#attended-calculator-handoffs) covers both native handoffs. Protected acceptance and successor validation remain open.
 
 On timeout or client exit, record the last observation and let the probe clean up its disposable workspace. Close an expired tab without restarting it. An unresolved approval is not a denial. Check the original lab disposition before a fresh authorized attempt. Do not resubmit in the old tab or schedule a retry. [Writer capture boundary](../../internal/activation/fresh_writer_windows_test.go#L318) · [Terminal restart guard](../../internal/activation/reviewer_readiness_windows_test.go#L150)

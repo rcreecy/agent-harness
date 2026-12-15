@@ -59,6 +59,10 @@ Run `go test ./internal/mcp -run '^TestCoordinatorGraphRetrievalEvaluation$' -co
 
 The graph retained the exact upstream acceptance and prior assignment and returned byte-identical results after replacement. The superseded failed claim stays outside current evidence. An exact failed-review-to-finding-to-repair relationship would make remediation discovery possible from the same query. An accepted-output-to-combined-revision relationship would improve integration provenance when the coordinator starts from the successor. Measure each addition against a scenario where the existing task neighborhood cannot answer the question. Model performance, token use, coordination time and cost remain unmeasured.
 
+### Attended calculator handoffs
+
+On 2026-12-15 at `70258a2`, an attended `fresh-delivery` trial used two one-time native approvals. The writer's terminal handoff preserved the independently measured known-answer calculator at `e95c238a97b78ca437a4ca002019b9859f4650e7`. A distinct fresh reviewer submitted a revision-bound PASS as evidence `255b54f8-0ee6-4b5d-8cdc-b9196bf84ac4`. The report checked the exact source and formatting and did not run behavioral tests. The protected operator gate expired while awaiting attestation. Promotion, successor execution and mission completion were unobserved. The probe reported incomplete lab cleanup. A subsequent read found only the `LocalLow` directory in the disposable root. The [run card](ATTENDED-CALCULATOR-TRIAL.md) now launches the operator block as a script so a multiline paste cannot feed script text into the JSON prompt.
+
 ### ADR-020 disposable capture and review
 
 | Gate | Evidence class | Observed result |
