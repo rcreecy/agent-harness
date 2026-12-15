@@ -6,6 +6,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-15. The attended `fresh-open-ended` calculator completed direct acceptance of five real model-produced files with no predicted digest, followed by successor validation, retirement, cleanup, and mission completion. The Director attested the named checks by source inspection on the exact revision. Productive open-ended promotion, connected Desktop coordinator replacement, writing, and recurring continuation remain open. [ADR-020 evidence](CONTROL-PLANE-ACCEPTANCE.md#adr-020-disposable-capture-and-review)
+
 2026-12-15. The attended disposable software v2 calculator trial passed from native writer approval through protected integration, fresh successor validation, retirement, cleanup, and mission completion. The Director attested both static reports against the accepted revision. Productive open-ended software, connected Desktop coordinator replacement, writing, and recurring continuation remain open. [Exact trial evidence](CONTROL-PLANE-ACCEPTANCE.md#attended-calculator-handoffs)
 
 2026-12-14. The [revised roadmap](../ROADMAP.md#profile-driven-delivery) governs new work. The first scoped coordinator launch reserves a pinned implementation task and starts a fresh native thread without an intake Goal. Existing gates govern capture, review and promotion. See the [task-first evidence](CONTROL-PLANE-ACCEPTANCE.md#task-first-execution).
