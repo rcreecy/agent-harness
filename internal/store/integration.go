@@ -216,6 +216,8 @@ func (s *Store) ReserveIntegrationCheckExecution(c IntegrationCandidate, recipe,
 		if grant.IntegrationRecipeSHA256 != recipe {
 			return "", errors.New("requested recipe is outside the current integration grant")
 		}
+	} else if err := rejectUnscopedOpenEndedCheck(tx, c); err != nil {
+		return "", err
 	}
 	id := core.NewID()
 	result, err := tx.Exec(`INSERT INTO integration_check_leases(candidate_id,operation_id,recipe_sha256,snapshot_path,created_at)
@@ -335,6 +337,11 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 		}
 		if pending {
 			return IntegrationCandidate{}, errors.New("integration check execution still requires reconciliation")
+		}
+	}
+	if state == "VERIFIED" && (grant == nil || check == nil) {
+		if err := rejectUnscopedOpenEndedCheck(tx, c); err != nil {
+			return IntegrationCandidate{}, err
 		}
 	}
 	if state == "PROMOTING" {

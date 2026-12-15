@@ -17,6 +17,19 @@ import (
 	"agent-harness/internal/store"
 )
 
+func TestOpenEndedIntegrationGrantRequiresPinnedRecipe(t *testing.T) {
+	originalArgs := os.Args
+	t.Cleanup(func() { os.Args = originalArgs })
+	os.Args = []string{"agent-harness", "coordinator", "enable", "--expected-version", "0", "--max-concurrency", "1",
+		"--allow-open-ended-git", "--allow-team-artifact-admission", "--allow-workspace-capture", "--workspace-writers",
+		"--mission", "mission", "--worker-socket", "socket", "--dispatch-codex", "codex", "--artifact-git", "git",
+		"--writable-worker-profile", "private", "--snapshot-reviewer-profile", "private", "--workspace-base", "base",
+		"--workspace-pool", "pool", "--integration-target", "refs/heads/agent-harness/fixture", "--allow-integration-acceptance", "--confirm"}
+	if err := runCoordinator(); err == nil || !strings.Contains(err.Error(), "requires a pinned --integration-recipe") {
+		t.Fatalf("open-ended integration grant did not enforce the recipe before setup: %v", err)
+	}
+}
+
 func TestIntegrationVerifiesCombinedRevisionAndRetainsRejectedWork(t *testing.T) {
 	f := newWorkspaceFixture(t)
 	const target = "refs/heads/agent-harness/fixture-integration"

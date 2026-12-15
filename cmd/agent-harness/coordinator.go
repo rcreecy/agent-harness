@@ -83,6 +83,9 @@ func runCoordinator() error {
 		*writableProfile == "" || *snapshotProfile == "" || *workspaceBase == "") {
 		return errors.New("open-ended Git requires explicit artifact admission, managed capture, approved base and fresh writers and reviewers")
 	}
+	if *openEndedGit && *integrationAccept && *integrationRecipePath == "" {
+		return errors.New("open-ended Git integration acceptance requires a pinned --integration-recipe before enabling the grant")
+	}
 	if *teamArtifacts && (operation != "enable" || *mission == "" || *artifactGit == "" || *recoverWriterProfile != "" ||
 		(*cleanupWorkspaces && !*workspaceWriters)) {
 		return errors.New("team artifact admission requires coordinator enable with an initialized mission and --artifact-git")

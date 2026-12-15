@@ -289,6 +289,24 @@ func requireOpenEndedCombinedCheck(tx *sql.Tx, grant CoordinatorGrant, c Integra
 	return nil
 }
 
+func rejectUnscopedOpenEndedCheck(tx *sql.Tx, c IntegrationCandidate) error {
+	var openEnded bool
+	if err := tx.QueryRow(`SELECT EXISTS(
+		SELECT 1 FROM integration_candidates c
+		JOIN workspaces w ON w.project_id=c.project_id AND w.mission_id=c.mission_id
+			AND w.id IN (c.left_workspace,c.right_workspace)
+		JOIN workspace_artifact_captures a ON a.workspace_id=w.id
+		JOIN committed_artifact_policies p ON p.task_id=a.task_id
+		WHERE c.project_id=? AND c.mission_id=? AND c.id=? AND p.open_ended_scope IS NOT NULL
+	)`, c.ProjectID, c.MissionID, c.ID).Scan(&openEnded); err != nil {
+		return err
+	}
+	if openEnded {
+		return errors.New("open-ended Git verification requires coordinator_integration_check with the current pinned recipe")
+	}
+	return nil
+}
+
 func authorizeOpenEndedIntegrationPromotion(tx *sql.Tx, grant CoordinatorGrant, c IntegrationCandidate, input WorkspaceArtifactCapture, proof openEndedPromotionProof) error {
 	if err := requireOpenEndedNonRepairCapture(tx, input); err != nil {
 		return err

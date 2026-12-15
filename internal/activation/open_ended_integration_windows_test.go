@@ -102,6 +102,18 @@ func checkOpenEndedFixtureIntegration(t *testing.T, ctx context.Context, binding
 		return exec.CommandContext(ctx, harness, append(args, checks...)...).CombinedOutput()
 	}
 	first := prepare("open-ended-drift", target)
+	manual := exec.CommandContext(ctx, harness, "integration", "verify", "--project-root", root,
+		"--git", grant.ArtifactGitExecutable, "--id", first.ID, "--revision", first.Revision, "--pass", "--evidence", "fixture-manual-verdict", "--confirm")
+	if output, err := manual.CombinedOutput(); err == nil || !strings.Contains(string(output), "current pinned recipe") {
+		t.Fatalf("manual PASS replaced the required integration check: %v\n%s", err, output)
+	}
+	if current, found, err := db.IntegrationCandidate(grant.ProjectID, first.ID); err != nil || !found || current != first {
+		t.Fatalf("failed manual verification changed the ready candidate: %+v, %v", current, err)
+	}
+	if lease, err := db.ReserveIntegrationCheckExecution(first, strings.Repeat("a", 64), root, nil); err == nil ||
+		lease != "" || !strings.Contains(err.Error(), "current pinned recipe") {
+		t.Fatalf("unscoped verification reserved an open-ended check: %q, %v", lease, err)
+	}
 	if err := check(first, capture.Revision); err == nil {
 		t.Fatal("combined verification accepted the source revision")
 	}
@@ -345,7 +357,7 @@ func retireDeliveryWriter(t *testing.T, ctx context.Context, db *store.Store, gr
 	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_completed_managed_writer", map[string]any{
 		"reservation_id": writer.ReservationID, "cleanup_workspace": true,
 	}, &retired); err != nil || retired.Execution != "OBSERVED_ARCHIVED" || retired.Cleanup.State != "REMOVED" {
-		t.Fatalf("retire and clean the exact integrated writer: %+v, %v", retired, err)
+		t.Fatalf("retire and clean the exact integrated writer: %+v, native observation: %s, error: %v", retired, store.Marshal(retired.Observation), err)
 	}
 	if _, err := os.Lstat(sourceWorkspace.Directory); !os.IsNotExist(err) {
 		t.Fatalf("retired writer directory must be absent: %v", err)
