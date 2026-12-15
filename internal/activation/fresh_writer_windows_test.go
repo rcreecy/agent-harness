@@ -141,7 +141,7 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		missionObjective = attendedCalculatorObjective(path, content)
 	}
 	var workflow store.TeamDefinition
-	if mode == freshOpenEndedIntegration || attendedDelivery {
+	if mode == freshOpenEndedIntegration || attendedDelivery || reboundValidatorFixture() {
 		example := readSpecialistExample(t, "code-reviewer")
 		reviewer, err := db.CoordinatorPublishAgentDefinition(grant, example.Name, example.ExpectedVersion, example.AgentDefinitionInput)
 		if err != nil {
@@ -1030,6 +1030,9 @@ func checkAuthorizedCaptureRepair(t *testing.T, ctx context.Context, db *store.S
 	if err != nil {
 		t.Fatal(err)
 	}
+	if reboundValidatorFixture() {
+		rejectReboundValidatorFixtureIntegration(t, ctx, grant, control, source.Repository, capture)
+	}
 	const corrected = "package calculator\n\n// Add returns the sum of a and b.\nfunc Add(a, b int) int { return a + b }\n"
 	sha := fmt.Sprintf("%x", sha256.Sum256([]byte(corrected)))
 	reason := "Add a documentation comment to the exported addition function."
@@ -1382,8 +1385,12 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 		}
 	}
 	result := closeRepair(withRebind)
+	wantRebound := 2
+	if reboundValidatorFixture() {
+		wantRebound = 3
+	}
 	if result.EvidenceID == "" || result.SourceTaskID != repair.Rejected.SourceTaskID ||
-		result.ReviewTaskID != rejected.TaskID || result.ReboundEdges != 2 || closeRepair(withRebind) != result {
+		result.ReviewTaskID != rejected.TaskID || result.ReboundEdges != wantRebound || closeRepair(withRebind) != result {
 		t.Fatalf("repair closeout or replay lost exact task and evidence bindings: %+v", result)
 	}
 	for _, id := range []string{result.SourceTaskID, result.ReviewTaskID} {
@@ -1439,6 +1446,9 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 	}
 	t.Logf("fixture repair accepted exact capture %s with evidence %s; superseded tasks %s and %s; disposed finding %s",
 		result.Revision, result.EvidenceID, result.SourceTaskID, result.ReviewTaskID, result.FindingID)
+	if reboundValidatorFixture() {
+		checkReboundValidatorFixtureIntegration(t, ctx, db, grant, control, root, revised, result, review)
+	}
 	if revised.ScopeJSON != "" && !mixed {
 		return
 	}

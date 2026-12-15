@@ -305,20 +305,25 @@ func (s *Store) AcceptCoordinatorIntegratedArtifacts(grant CoordinatorGrant, c I
 		}
 		latest = i
 	}
-	if latest < 0 {
+	closedRepairOnly := latest < 0 && len(inputs) == 1 && inputs[0].ScopeJSON != ""
+	if latest < 0 && (!closedRepairOnly || continueAfter) {
 		return IntegrationAcceptance{}, errors.New("integration acceptance requires at least one pending captured handoff")
 	}
 	result := IntegrationAcceptance{CandidateID: c.ID, Revision: c.Revision, LeftEvidence: evidence[0], RightEvidence: evidence[1], VerificationEvidence: c.Evidence}
-	var rightRepairEvidence string
-	if result.ContinuationEvidence() != evidence[latest] {
-		result.ContinuationEvidenceID = evidence[latest]
-		rightRepairEvidence = result.RightEvidence
+	indexedEvidence := evidence[0]
+	var continuationEvidence, rightRepairEvidence string
+	if !closedRepairOnly {
+		indexedEvidence = evidence[latest]
+		continuationEvidence = indexedEvidence
+		if result.ContinuationEvidence() != indexedEvidence {
+			result.ContinuationEvidenceID = indexedEvidence
+			rightRepairEvidence = result.RightEvidence
+		}
 	}
-	// right_evidence is the established index for the newly accepted input
-	// that owns continuation. Keep that index even when the right input
-	// already has repair evidence, which is stored separately.
+	// right_evidence indexes the new acceptance for continuation, or the
+	// original acceptance when only a protected repair is being integrated.
 	if _, err := tx.Exec(`INSERT INTO integration_acceptances(candidate_id,left_evidence,right_evidence,verification_evidence,created_at,right_repair_evidence)
-		VALUES(?,?,?,?,?,NULLIF(?,''))`, c.ID, evidence[0], evidence[latest], c.Evidence,
+		VALUES(?,?,?,?,?,NULLIF(?,''))`, c.ID, evidence[0], indexedEvidence, c.Evidence,
 		time.Now().UTC().Format(time.RFC3339Nano), rightRepairEvidence); err != nil {
 		return IntegrationAcceptance{}, err
 	}
@@ -330,7 +335,7 @@ func (s *Store) AcceptCoordinatorIntegratedArtifacts(grant CoordinatorGrant, c I
 	if err := insertMissionEvent(tx, c.MissionID, "INTEGRATION_ARTIFACTS_ACCEPTED", map[string]any{
 		"project_id": c.ProjectID, "candidate_id": c.ID, "candidate_revision": c.Revision, "verification_evidence": c.Evidence,
 		"left_evidence_id": evidence[0], "right_evidence_id": evidence[1], "grant_version": grant.Version, "coordinator_session_id": grant.SessionID,
-		"continuation_evidence_id": result.ContinuationEvidence(),
+		"continuation_evidence_id": continuationEvidence,
 	}); err != nil {
 		return IntegrationAcceptance{}, err
 	}

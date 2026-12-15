@@ -179,6 +179,12 @@ Independent Git review confirmed the target and rejected tree. Source inspection
 
 In the follow-up, both archived reviewer clients had exited and the exact formatting and guide snapshot directories were empty. The installed scoped cleanup operation moved both from `CLEANUP_RETRY` at version 6 to `REMOVED` at version 7, with one recorded attempt each. The coordinator retrieved both reports with unchanged bytes and digests. This cleared the existing snapshot reservation obstacle without a fresh worker or Director action. A Windows regression checks the new read-only `EMPTY_SNAPSHOT_AFTER_CLEANUP` preview and rejects an unattempted empty snapshot, a populated root and an empty replacement identity. The mission still needs a supported guide disposition and exact final validator binding.
 
+### Workflow validator after rejected integration
+
+An installed anonymous Windows Codex 0.177.4 lab ran `TestProductiveHarnessTask` with `AGENT_HARNESS_MXC_FRESH_WRITER_PROBE=open-ended-repair` and `AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE=rebound`. The probe passed in 110.93 seconds using fixture files, reviewer claims and attestations, with five fresh provisions and one live slot. The verifier rejected the original fixture candidate `8f5f90a91984595edd5ec9969be6d83a10b21619`. Protected closeout accepted repaired capture `37e7045cc44e1c66c4888ff952de09e42f3e1b22` with evidence `00a8e221-390e-4170-824b-65b3d5f4bb02`, rebound the workflow dependency, and pinned the historical rejected target.
+
+The validator stayed blocked after standalone repair acceptance and after protected CLI promotion. The exact integration record replayed with unchanged repair evidence. After managed archive and cleanup of the repair reviewer, the coordinator prepared the validator's snapshot at combined revision `b42e1d909b77275904946be5c90e6db0f1ad9f6a` and received a fresh native turn. The fixture disposed of the runtime and repository. This verifies recovery and exact source binding with anonymous native execution. Signed-in final validation, connected Desktop delivery and the live guide disposition remain open.
+
 ### Connected calculator timing baseline
 
 A read-only SQLite snapshot of the completed disposable connected calculator mission was selected by the exact promoted revision `4b9998bd7f7c847f9a7b0ab008af70ae1c51e7e1`. It recorded three accepted tasks and four observed fresh worker provisions between first task admission and mission completion. The following intervals use the persisted UTC timestamps from that one run.

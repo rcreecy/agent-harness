@@ -154,14 +154,20 @@ func freshReviewArtifactRevision(tx *sql.Tx, task string, stage *TeamStage) (rev
 	if stage == nil || stage.AcceptedArtifactFrom == "" {
 		return "", "", 0, nil
 	}
-	var prerequisite string
+	var original, prerequisite, repairEvidence, integrationTarget string
 	var generation int
-	err = tx.QueryRow(`SELECT p.id,p.generation FROM team_stage_tasks review
+	err = tx.QueryRow(`SELECT original.id,p.id,p.generation,COALESCE(json_extract(repair.response,'$.acceptance_evidence_id'),''),
+		COALESCE(json_extract(repair.response,'$.review_integration_target'),'')
+		FROM team_stage_tasks review
 		JOIN team_stage_tasks producer ON producer.team_id=review.team_id AND producer.stage_id=?
-		JOIN task_dependencies d ON d.task_id=review.task_id AND d.prerequisite_id=producer.task_id
-		JOIN tasks t ON t.id=review.task_id JOIN tasks p ON p.id=producer.task_id AND p.mission_id=t.mission_id
+		JOIN tasks t ON t.id=review.task_id
+		JOIN tasks original ON original.id=producer.task_id AND original.mission_id=t.mission_id
+		LEFT JOIN capture_repair_closeouts repair ON repair.source_task_id=original.id AND original.state='SUPERSEDED'
+			AND json_extract(repair.request,'$.rebind_dependents')=1 AND json_extract(repair.response,'$.rebound_dependency_edges')>0
+		JOIN tasks p ON p.id=COALESCE(repair.task_id,original.id) AND p.mission_id=t.mission_id
+		JOIN task_dependencies d ON d.task_id=t.id AND d.prerequisite_id=p.id
 		WHERE review.task_id=? AND p.state='ACCEPTED' AND p.required_gate=?`,
-		stage.AcceptedArtifactFrom, task, CommittedArtifactGate).Scan(&prerequisite, &generation)
+		stage.AcceptedArtifactFrom, task, CommittedArtifactGate).Scan(&original, &prerequisite, &generation, &repairEvidence, &integrationTarget)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", 0, errFreshReviewArtifactUnavailable
 	}
@@ -175,7 +181,40 @@ func freshReviewArtifactRevision(tx *sql.Tx, task string, stage *TeamStage) (rev
 	if acceptance.Status != "RECORDED" || !reviewRevisionPattern.MatchString(acceptance.Revision) {
 		return "", "", 0, errFreshReviewArtifactUnavailable
 	}
-	return acceptance.Revision, prerequisite, generation, nil
+	revision = acceptance.Revision
+	if original != prerequisite {
+		if acceptance.EvidenceID != repairEvidence {
+			return "", "", 0, errFreshReviewArtifactUnavailable
+		}
+		if integrationTarget != "" {
+			revision, err = reboundValidatorIntegrationRevision(tx, integrationTarget, prerequisite, acceptance)
+			if err != nil {
+				return "", "", 0, err
+			}
+		}
+	}
+	return revision, prerequisite, generation, nil
+}
+
+// A rejected integration on the original handoff leaves the workflow's
+// validator waiting for a promoted replacement on the same local target.
+func reboundValidatorIntegrationRevision(tx *sql.Tx, target, repair string, acceptance taskAcceptance) (string, error) {
+	var revision sql.NullString
+	err := tx.QueryRow(`SELECT CASE WHEN count(*)=1 THEN max(i.candidate_revision) END FROM workspace_artifact_captures c
+			JOIN tasks t ON t.id=c.task_id AND t.generation=c.generation
+			JOIN missions m ON m.id=t.mission_id
+			JOIN workspace_candidates w ON w.workspace_id=c.workspace_id AND w.revision=?3 AND w.state='PRESERVED'
+			JOIN integration_candidates i ON i.project_id=m.project_id AND i.mission_id=m.id AND i.state='PROMOTED'
+				AND i.target_ref=?1
+			JOIN integration_acceptances a ON a.candidate_id=i.id AND a.verification_evidence=i.evidence
+			WHERE t.id=?2 AND i.evidence<>''
+				AND ((i.left_workspace=c.workspace_id AND i.left_revision=w.revision AND a.left_evidence=?4)
+				OR (i.right_workspace=c.workspace_id AND i.right_revision=w.revision AND a.right_repair_evidence=?4))`,
+		target, repair, acceptance.Revision, acceptance.EvidenceID).Scan(&revision)
+	if err == nil && !reviewRevisionPattern.MatchString(revision.String) {
+		return "", errFreshReviewArtifactUnavailable
+	}
+	return revision.String, err
 }
 
 var errFreshInputsUnavailable = errors.New("fresh execution requires a compatible pinned profile and bounded prerequisites")

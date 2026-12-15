@@ -1058,8 +1058,11 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if openEnded {
 		args = append(args, "--allow-open-ended-git")
 	}
-	if mode := os.Getenv(freshWriterProbe); mode == freshOpenEndedIntegration || (mode == freshOpenEndedRepair && os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed") {
+	if os.Getenv(freshWriterProbe) == freshOpenEndedIntegration || mixedOpenEndedFixture() || reboundValidatorFixture() {
 		args = append(args, openEndedFixtureRecipe(t, codex, manifest)...)
+	}
+	if reboundValidatorFixture() {
+		args = append(args, "--max-provision-attempts", "5")
 	}
 	freshSteering := os.Getenv(freshWriterProbe) == "steering"
 	interrupt := os.Getenv(productiveTaskRecovery) == "reviewer-interrupt" || os.Getenv(snapshotReviewerPolicyProbe) == "capture" ||

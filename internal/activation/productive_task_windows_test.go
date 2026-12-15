@@ -76,6 +76,10 @@ func mixedOpenEndedFixture() bool {
 	return os.Getenv(freshWriterProbe) == freshOpenEndedRepair && os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed"
 }
 
+func reboundValidatorFixture() bool {
+	return os.Getenv(freshWriterProbe) == freshOpenEndedRepair && os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "rebound"
+}
+
 func productiveFreshDeliveryMode(mode string) bool {
 	return mode == productiveFreshDelivery || mode == productiveFreshOpenEnded
 }

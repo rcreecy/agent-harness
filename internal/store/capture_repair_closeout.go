@@ -20,11 +20,12 @@ type CaptureRepairCloseoutInput struct {
 
 type CaptureRepairCloseout struct {
 	CaptureRepairCloseoutInput
-	EvidenceID   string `json:"acceptance_evidence_id"`
-	FindingID    string `json:"finding_id"`
-	SourceTaskID string `json:"superseded_source_task_id"`
-	ReviewTaskID string `json:"superseded_review_task_id"`
-	ReboundEdges int    `json:"rebound_dependency_edges,omitempty"`
+	EvidenceID              string `json:"acceptance_evidence_id"`
+	FindingID               string `json:"finding_id"`
+	SourceTaskID            string `json:"superseded_source_task_id"`
+	ReviewTaskID            string `json:"superseded_review_task_id"`
+	ReboundEdges            int    `json:"rebound_dependency_edges,omitempty"`
+	ReviewIntegrationTarget string `json:"review_integration_target,omitempty"`
 }
 
 // CloseCaptureRepairWithLockHeld records verified acceptance of the repaired
@@ -200,6 +201,19 @@ func (s *Store) CloseCaptureRepairWithLockHeld(grant CoordinatorGrant, input Cap
 		result.ReboundEdges, err = rebindCaptureRepairDependents(tx, result, correctedReview.Assignment.TaskID, now)
 		if err != nil {
 			return result, err
+		}
+		if result.ReboundEdges > 0 {
+			var targets int
+			if err := tx.QueryRow(`SELECT count(DISTINCT target_ref),COALESCE(min(target_ref),'') FROM integration_candidates
+				WHERE project_id=? AND mission_id=? AND state='REJECTED'
+					AND ((left_workspace=? AND left_revision=?) OR (right_workspace=? AND right_revision=?))`,
+				grant.ProjectID, grant.MissionID, source.WorkspaceID, source.Revision,
+				source.WorkspaceID, source.Revision).Scan(&targets, &result.ReviewIntegrationTarget); err != nil {
+				return result, err
+			}
+			if targets > 1 {
+				return result, errors.New("repair closeout has multiple rejected integration targets")
+			}
 		}
 		ref := "revision=" + corrected.Revision + ";applies_to=" + source.Revision + ";ref=" + result.EvidenceID + ";assurance=OBSERVED"
 		update, err := tx.Exec(`UPDATE findings SET status='DISPOSED',disposition='VERIFIED',evidence=?,version=version+1,updated_at=?

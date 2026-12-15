@@ -161,11 +161,15 @@ func readCaptureIntegrationID(tx *sql.Tx, source Workspace, capture WorkspaceArt
 	var id string
 	err := tx.QueryRow(`SELECT i.id FROM integration_candidates i
 		JOIN integration_acceptances ia ON ia.candidate_id=i.id AND ia.verification_evidence=i.evidence
-		JOIN committed_artifact_verifications v ON v.task_id=?1 AND v.revision=?2 AND v.blob_sha256=?3
+		JOIN committed_artifact_verifications v ON v.task_id=?1 AND v.blob_sha256=?3
 		JOIN evidence e ON e.id=v.evidence_id AND e.task_id=?1 AND e.assignment_id=?4 AND e.generation=?5
 		WHERE i.project_id=?6 AND i.mission_id=?7 AND i.candidate_revision=?2 AND i.state='PROMOTED' AND i.evidence<>''
+		AND (v.revision=?2 OR (v.revision=?9 AND EXISTS(SELECT 1 FROM capture_repair_closeouts r
+			WHERE r.task_id=v.task_id AND json_extract(r.response,'$.workspace_id')=?8
+				AND json_extract(r.response,'$.revision')=v.revision
+				AND json_extract(r.response,'$.acceptance_evidence_id')=v.evidence_id)))
 		AND ((i.left_workspace=?8 AND i.left_revision=?9 AND ia.left_evidence=v.evidence_id)
-		OR (i.right_workspace=?8 AND i.right_revision=?9 AND ia.right_repair_evidence IS NULL AND ia.right_evidence=v.evidence_id))
+		OR (i.right_workspace=?8 AND i.right_revision=?9 AND COALESCE(ia.right_repair_evidence,ia.right_evidence)=v.evidence_id))
 		ORDER BY i.id LIMIT 1`, capture.TaskID, revision, capture.SHA256, capture.AssignmentID, capture.Generation,
 		source.ProjectID, source.MissionID, source.ID, capture.Revision).Scan(&id)
 	return id, err

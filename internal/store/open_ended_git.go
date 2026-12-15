@@ -324,16 +324,21 @@ func authorizeOpenEndedIntegrationPromotion(tx *sql.Tx, grant CoordinatorGrant, 
 		if err := requireUnusedOpenEndedPromotion(tx, grant, input); err != nil {
 			return err
 		}
-		if len(inputs) == 2 && i == 0 {
+		closedRepair := false
+		if i == 0 {
 			evidence, err := readIntegrationRepairAcceptance(tx, c, input, observation.Size)
 			if err != nil {
 				return err
 			}
-			if evidence == "" {
+			closedRepair = evidence != ""
+			if len(inputs) == 2 && !closedRepair {
 				return errors.New("combined open-ended promotion requires a protected repair closeout on its left input")
 			}
-		} else if err := requirePendingOpenEndedPromotion(tx, grant, input); err != nil {
-			return err
+		}
+		if !closedRepair {
+			if err := requirePendingOpenEndedPromotion(tx, grant, input); err != nil {
+				return err
+			}
 		}
 		checks, err := openEndedCheckIDs(input)
 		if err != nil {

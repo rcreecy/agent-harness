@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -21,6 +22,119 @@ import (
 )
 
 const openEndedFixtureTarget = "refs/heads/agent-harness/open-ended-fixture"
+
+func checkReboundValidatorFixtureCandidate(t *testing.T, ctx context.Context, control *productiveTaskObserver, workspace, base, request, want string) store.IntegrationCandidate {
+	t.Helper()
+	var response struct{ Candidate store.IntegrationCandidate }
+	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_prepare", map[string]string{
+		"request_id": request, "left_workspace_id": workspace, "target_revision": base,
+	}, &response); err != nil || response.Candidate.State != "READY" {
+		t.Fatalf("prepare rebound validator integration: %+v, %v", response, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_check", map[string]string{
+		"candidate_id": response.Candidate.ID, "candidate_revision": response.Candidate.Revision,
+	}, &response); err != nil || response.Candidate.State != want {
+		t.Fatalf("expected integration state %s: %+v, %v", want, response, err)
+	}
+	return response.Candidate
+}
+
+func rejectReboundValidatorFixtureIntegration(t *testing.T, ctx context.Context, grant store.CoordinatorGrant, control *productiveTaskObserver, root string, rejected store.WorkspaceArtifactCapture) {
+	t.Helper()
+	git := func(args ...string) string {
+		t.Helper()
+		out, err := exec.CommandContext(ctx, grant.ArtifactGitExecutable, append([]string{"-C", root}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("rebound validator fixture Git command failed: %s, %v", out, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	target := git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false",
+		"commit-tree", grant.WorkspacePrepareBase+"^{tree}", "-p", grant.WorkspacePrepareBase, "-m", "Advanced fixture target")
+	git("update-ref", grant.IntegrationTarget, target)
+	checkReboundValidatorFixtureCandidate(t, ctx, control, rejected.WorkspaceID, target, "rejected-workflow-input", "REJECTED")
+}
+
+func checkReboundValidatorFixtureIntegration(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
+	root string, corrected store.WorkspaceArtifactCapture, closeout store.CaptureRepairCloseout, reviewer captureReviewRun,
+) {
+	t.Helper()
+	teams, err := db.CoordinatorTeams(grant)
+	if err != nil || len(teams.Teams) != 1 || len(teams.Teams[0].Stages) != 2 || closeout.ReviewIntegrationTarget != grant.IntegrationTarget {
+		t.Fatalf("protected closeout did not pin the rebound validator's target: %+v, %+v, %v", closeout, teams, err)
+	}
+	validator := teams.Teams[0].Stages[1]
+	work, err := db.CoordinatorFreshWork(grant, false, true)
+	if err != nil || !slices.ContainsFunc(work.Blocked, func(item store.FreshWorkBlock) bool {
+		return item.TaskID == validator.TaskID && item.Cause == "ACCEPTED_ARTIFACT_REVISION_UNAVAILABLE"
+	}) {
+		t.Fatalf("unpromoted repair unexpectedly released the final validator: %+v, %v", work, err)
+	}
+	target, err := exec.CommandContext(ctx, grant.ArtifactGitExecutable, "-C", root, "rev-parse", grant.IntegrationTarget).Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidate := checkReboundValidatorFixtureCandidate(t, ctx, control, corrected.WorkspaceID,
+		strings.TrimSpace(string(target)), "replacement-workflow-input", "VERIFIED")
+	if candidate.Revision == corrected.Revision {
+		t.Fatal("fixture requires a distinct combined revision")
+	}
+	args := []string{"integration", "promote", "--project-root", root, "--git", grant.ArtifactGitExecutable,
+		"--id", candidate.ID, "--target", candidate.TargetRef, "--base", candidate.TargetRevision, "--revision", candidate.Revision,
+		"--confirm-exclusive-git-custody", "--confirm"}
+	args = append(args, openEndedFixtureCheckFlags()...)
+	if out, err := exec.CommandContext(ctx, os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"), args...).CombinedOutput(); err != nil {
+		t.Fatalf("promote the exact corrected integration: %s, %v", out, err)
+	}
+	var snapshot store.Workspace
+	snapshotArgs := map[string]string{
+		"request_id": "rebound-validator-snapshot", "source_workspace_id": corrected.WorkspaceID, "review_task_id": validator.TaskID,
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_prepare_capture_snapshot", snapshotArgs, &snapshot); err == nil ||
+		!strings.Contains(err.Error(), "requires its exact accepted artifact revision") {
+		t.Fatalf("promotion alone released the exact validator snapshot: %+v, %v", snapshot, err)
+	}
+	var accepted store.IntegrationAcceptance
+	accept := map[string]string{"candidate_id": candidate.ID, "candidate_revision": candidate.Revision}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_accept", accept, &accepted); err != nil ||
+		accepted.LeftEvidence != closeout.EvidenceID || accepted.Revision != candidate.Revision {
+		t.Fatalf("integration did not retain the original repair acceptance: %+v, %v", accepted, err)
+	}
+	var replay store.IntegrationAcceptance
+	if err := callProductiveCoordinator(ctx, control, "coordinator_integration_accept", accept, &replay); err != nil || replay != accepted {
+		t.Fatalf("integration replay changed repair evidence: %+v, %v", replay, err)
+	}
+	var retired WorkerStatus
+	if err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", map[string]string{
+		"reservation_id": reviewer.ReservationID,
+	}, &retired); err != nil || retired.Execution != "OBSERVED_ARCHIVED" {
+		t.Fatalf("retire the accepted repair reviewer: %+v, %v", retired, err)
+	}
+	original, err := db.Workspace(grant.ProjectID, reviewer.Workspace.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cleanup struct{ State string }
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup", map[string]any{
+		"workspace_id": original.ID, "expected_version": original.Version,
+	}, &cleanup); err != nil || cleanup.State != "REMOVED" {
+		t.Fatalf("remove the accepted repair snapshot: %+v, %v", cleanup, err)
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_prepare_capture_snapshot", snapshotArgs, &snapshot); err != nil ||
+		snapshot.BaseRevision != candidate.Revision || snapshot.State != "READY" {
+		t.Fatalf("validator did not bind the accepted combined revision: %+v, %v", snapshot, err)
+	}
+	var launched struct {
+		Reservation store.NativeWorkerReservation
+		Turn        string `json:"started_turn_id"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", map[string]any{
+		"request_id": "rebound-validator-launch", "workspace_id": snapshot.ID, "task_id": validator.TaskID, "expected_version": validator.Version,
+	}, &launched); err != nil || launched.Turn == "" || launched.Reservation.State != store.NativeWorkerObserved {
+		t.Fatalf("launch validator on accepted combined revision: %+v, %v", launched, err)
+	}
+	t.Logf("rebound validator turn %s pins promoted combined revision %s and retains prior acceptance %s", launched.Turn, candidate.Revision, closeout.EvidenceID)
+}
 
 func openEndedFixtureRecipe(t *testing.T, codex string, manifest Manifest) []string {
 	t.Helper()
