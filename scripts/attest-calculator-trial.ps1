@@ -34,8 +34,13 @@ try {
         }
         foreach ($check in $gate.open_ended_scope.checks) {
             Write-Host "Check $($check.id) - $($check.requirement)"
-            $confirmed = Read-Host 'Type the check ID only if you independently verified it on the exact revision, or press Enter to stop'
-            if ($confirmed -cne $check.id) { throw 'Required Git check was not attested.' }
+            do {
+                if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$gate.deadline_unix_ms) { throw 'The trial expired.' }
+                $confirmed = (Read-Host "Independently verified $($check.id) on $($gate.revision)? Type yes to attest, or press Enter to stop").Trim()
+                if ([DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() -ge [long]$gate.deadline_unix_ms) { throw 'The trial expired.' }
+                if (-not $confirmed -or $confirmed -ieq 'no') { throw 'Required Git check was not attested.' }
+                if ($confirmed -ine 'yes') { Write-Host 'Enter yes or no for the displayed check.' }
+            } until ($confirmed -ieq 'yes')
             $checkFlags += '--passed-git-check', $check.id
         }
     } else {
