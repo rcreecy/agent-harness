@@ -50,6 +50,19 @@ func readSpecialistExample(t *testing.T, name string) specialistExample {
 	return specialistExample{}
 }
 
+const freshOpenEnded = "open-ended"
+
+const openEndedCalculatorTest = `package calculator
+
+import "testing"
+
+func TestAdd(t *testing.T) {
+	if Add(13, -6) != 7 {
+		t.Fatal("incorrect sum")
+	}
+}
+`
+
 func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant,
 	control *productiveTaskObserver, lab, appData string, anonymous bool,
 ) {
@@ -60,7 +73,8 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	}
 	defer db.Close()
 	mode := os.Getenv(freshWriterProbe)
-	handoff := mode == "handoff" || mode == "repair" || mode == "replacement-handoff" || os.Getenv(productiveTaskWriter) == productiveFreshHandoff
+	openEnded := mode == freshOpenEnded
+	handoff := openEnded || mode == "handoff" || mode == "repair" || mode == "replacement-handoff" || os.Getenv(productiveTaskWriter) == productiveFreshHandoff
 	if handoff {
 		var limit map[string]int
 		if err := callProductiveCoordinator(ctx, control, "coordinator_set_concurrency",
@@ -76,9 +90,22 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	const path, content = "calculator.go", "package calculator\n\nfunc Add(a, b int) int { return a + b }\n"
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(content)))
 	objective := fmt.Sprintf("Create only %s in cwd using apply_patch, with exact bytes %q. Read task_delivery_status, then use task_complete_native_handoff with kind COMMITTED_ARTIFACT and the admitted digest prefixed with sha256:. Omit receipt_digest. Do not use the shell, network, or make commits.", path, content)
+	artifact := &store.TeamStageArtifact{Path: path, ExpectedSHA256: digest}
+	workspaceKind := ""
+	claimDigest := "sha256:" + digest
+	if openEnded {
+		artifact = &store.TeamStageArtifact{OpenEnded: &store.OpenEndedGitScope{
+			Version: 1, BaseRevision: grant.WorkspacePrepareBase, MaxFiles: 2, MaxBytes: 4096,
+			Paths:  []store.OpenEndedGitPath{{Path: path, Mode: "100644"}, {Path: "calculator_test.go", Mode: "100644"}},
+			Checks: []store.OpenEndedGitCheck{{ID: "integer-sum", Requirement: "Add(13, -6) returns 7 and is covered by a repeatable test."}},
+		}}
+		objective = "Implement and test an exported Add function that sums two integers. Report the exact changes without asserting acceptance."
+		workspaceKind, claimDigest = "GIT_WORKTREE", ""
+	}
+
 	workflow, err := db.CoordinatorPublishTeamDefinition(grant, "fresh-team", 0, []store.TeamStage{{
 		ID: "write", Objective: objective, Role: core.RoleImplementation, Gate: store.CommittedArtifactGate,
-		AgentDefinition: &profile.AgentDefinitionRef, Artifact: &store.TeamStageArtifact{Path: path, ExpectedSHA256: digest},
+		AgentDefinition: &profile.AgentDefinitionRef, Artifact: artifact, FreshWorkspace: workspaceKind,
 	}})
 	if err != nil {
 		t.Fatal(err)
@@ -309,10 +336,15 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		if err := os.WriteFile(filepath.Join(workspace.Directory, path), []byte(content), 0600); err != nil {
 			t.Fatal(err)
 		}
+		if openEnded {
+			if err := os.WriteFile(filepath.Join(workspace.Directory, "calculator_test.go"), []byte(openEndedCalculatorTest), 0600); err != nil {
+				t.Fatal(err)
+			}
+		}
 		if claim, err := db.CompleteNativeHandoff(store.NativeHandoff{
 			ProjectID: grant.ProjectID, Assignment: assignment, OutboxID: outcome.Delivery["outbox_id"], QueueID: outcome.StartedTurn,
 			Payload: "Fixture bytes after the exact anonymous writer was interrupted. No model output or approval.",
-			Kind:    store.CommittedArtifactGate, Outcome: "UNKNOWN", Digest: "sha256:" + digest,
+			Kind:    store.CommittedArtifactGate, Outcome: "UNKNOWN", Digest: claimDigest,
 		}); err != nil || claim["assurance"] != "CLAIM" {
 			t.Fatalf("anonymous fixture produced no bounded handoff claim: %+v, %v", claim, err)
 		}
@@ -322,6 +354,14 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 	if err != nil {
 		t.Fatalf("fresh output lacks its native handoff: %v", err)
 	}
+	if openEnded {
+		if _, err := db.ReserveWorkspaceCandidate(workspace, workspace.BaseRevision); err == nil {
+			t.Fatal("generic preservation bypassed the open-ended capture gate")
+		}
+		if candidate, found, err := db.WorkspaceCandidate(workspace); err != nil || found {
+			t.Fatalf("rejected generic preservation left a candidate: %+v, %v", candidate, err)
+		}
+	}
 	var capture store.WorkspaceArtifactCapture
 	captureArgs := map[string]any{
 		"workspace_id": workspace.ID, "task_id": stage.TaskID, "expected_version": target.Version,
@@ -330,9 +370,22 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		checkPriorFreshCaptureRecovery(t, ctx, db, binding, grant, control, workspace, outcome.Reservation.ID, captureArgs)
 	}
 	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_capture_artifact", captureArgs, &capture); err != nil ||
-		capture.State != "PRESERVED" || capture.SHA256 != digest || capture.AssignmentID != assignment.ID {
+		capture.State != "PRESERVED" || (!openEnded && capture.SHA256 != digest) || capture.AssignmentID != assignment.ID {
 		t.Fatalf("could not preserve observed fresh output: %+v, %v", capture, err)
 	}
+	if openEnded {
+		var found bool
+		capture, found, err = db.WorkspaceArtifactCapture(workspace)
+		if err != nil || !found {
+			t.Fatalf("read back open-ended capture: %+v, %v", capture, err)
+		}
+		measurement, err := capture.OpenEndedMeasurement()
+		if err != nil || len(measurement.Files) != 2 || measurement.Files[0].SHA256 != digest {
+			t.Fatalf("read back independently measured files: %+v, %v", measurement, err)
+		}
+		checkFreshCaptureReadback(t, ctx, control, captureArgs, "PRESERVED", capture.Revision)
+	}
+
 	t.Logf("preserved exact fresh handoff %s at %s. Independent acceptance remains a separate gate.", capture.AssignmentID, capture.Revision)
 	if mode == "replacement-handoff" {
 		checkFreshCaptureReadback(t, ctx, control, captureArgs, "PRESERVED", capture.Revision)
@@ -341,8 +394,11 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		t.Fatalf("capture did not settle the exact fresh execution: %+v, %v", replay, err)
 	}
 	if handoff {
-		checkFreshCapturedReview(t, ctx, db, grant, control, worker, capture, content, "fresh-capture-review", anonymous,
-			anonymous && mode != "replacement-handoff")
+		review := checkFreshCapturedReview(t, ctx, db, grant, control, worker, capture, content, "fresh-capture-review", anonymous,
+			anonymous && mode != "replacement-handoff" && !openEnded)
+		if openEnded {
+			checkOpenEndedFixtureAcceptance(t, ctx, binding, db, grant, control, capture, review)
+		}
 	}
 }
 
@@ -502,7 +558,12 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 		(recovered.ID != "" && (snapshot.ID != recovered.ID || snapshot.AdminID != recovered.AdminID)) {
 		t.Fatalf("could not prepare the exact capture snapshot: %+v, %v", snapshot, err)
 	}
-	checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, capture.Path), content)
+	if capture.ScopeJSON != "" {
+		checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, "calculator.go"), content)
+		checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, "calculator_test.go"), openEndedCalculatorTest)
+	} else {
+		checkProductiveWriterFile(t, filepath.Join(snapshot.Directory, capture.Path), content)
+	}
 	if mode := os.Getenv(freshWriterProbe); mode == "handoff" || mode == "replacement-handoff" {
 		var view struct {
 			Work store.FreshWork `json:"fresh_work"`
@@ -542,7 +603,8 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 	context, ok := status["task_context"].(store.DirectiveTaskContext)
 	if err != nil || !ok || context.AgentDefinition == nil || *context.AgentDefinition != profile || context.SnapshotRevision != capture.Revision ||
 		context.SnapshotCapture == nil || context.SnapshotCapture.SourceTaskID != capture.TaskID ||
-		context.SnapshotCapture.SHA256 != capture.SHA256 || context.SnapshotCapture.Path != capture.Path {
+		context.SnapshotCapture.SHA256 != capture.SHA256 || context.SnapshotCapture.Path != capture.Path ||
+		context.SnapshotCapture.OpenEndedScope != capture.ScopeJSON || context.SnapshotCapture.OpenEndedMeasurement != capture.MeasurementJSON {
 		t.Fatalf("fresh reviewer did not get the exact capture binding: %+v, %v", status, err)
 	}
 	var acceptance map[string]any
@@ -2125,4 +2187,103 @@ func checkFreshCaptureReadback(t *testing.T, ctx context.Context, control *produ
 		t.Fatalf("capture readback did not retain the exact handoff and %s disposition: %+v, capture=%+v", state, item, item.Capture)
 	}
 	t.Logf("coordinator context reported capture %s for handoff version %d, revision %q", state, item.Capture.ExpectedVersion, revision)
+}
+
+func checkOpenEndedFixtureAcceptance(t *testing.T, ctx context.Context, binding CoordinatorBinding, db *store.Store,
+	grant store.CoordinatorGrant, control *productiveTaskObserver, capture store.WorkspaceArtifactCapture, review captureReviewRun,
+) {
+	t.Helper()
+	// Check the exact snapshot source with a trusted test owned by the fixture.
+	// The worker's submitted test is preserved as part of the candidate.
+	source, err := os.ReadFile(filepath.Join(review.Workspace.Directory, "calculator.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkDir := t.TempDir()
+	for name, content := range map[string]string{
+		"calculator.go":       string(source),
+		"independent_test.go": "package calculator\nimport \"testing\"\nfunc TestSum(t *testing.T) { if Add(13, -6) != 7 { t.Fatal(\"wrong sum\") } }\n",
+	} {
+		if err := os.WriteFile(filepath.Join(checkDir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := exec.CommandContext(ctx, "go", "test", "calculator.go", "independent_test.go")
+	check.Dir = checkDir
+	check.Env = append(os.Environ(), "GOWORK=off", "GOTOOLCHAIN=local", "GOPROXY=off")
+	if output, err := check.CombinedOutput(); err != nil {
+		t.Fatalf("independent fixture check: %v\n%s", err, output)
+	}
+	claim, err := db.CompleteNativeHandoff(store.NativeHandoff{
+		ProjectID: grant.ProjectID, Assignment: review.Assignment, OutboxID: review.OutboxID, QueueID: review.TurnID,
+		Payload: "Disposable substitute for an exact-revision review report", Kind: store.IndependentReviewGate, Outcome: "PASS",
+		ReviewText: "An independently supplied Go test verified the requested integer sum for the exact snapshot.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	report, err := db.CoordinatorNativeReviewArtifact(grant, review.Assignment.TaskID, claim["review_artifact_id"])
+	if err != nil || report.SnapshotRevision != capture.Revision {
+		t.Fatalf("review report lost the exact capture revision: %+v, %v", report, err)
+	}
+	stopCaptureFixtureTurn(t, ctx, grant, control, review.Workspace, review.ReservationID,
+		review.Assignment.SessionID, review.TurnID, "coordinator_interrupt_reviewer")
+	var settled map[string]string
+	if err := callProductiveCoordinator(ctx, control, "coordinator_settle_capture_review", map[string]string{
+		"reservation_id": review.ReservationID, "evidence_id": report.EvidenceID,
+	}, &settled); err != nil || settled["settled_turn_id"] != review.TurnID {
+		t.Fatalf("settle the exact review turn: %+v, %v", settled, err)
+	}
+	attester := core.NewID()
+	if err := db.EnrollSessionForProjectRole(attester, grant.ProjectID, core.RoleReviewer); err != nil {
+		t.Fatal(err)
+	}
+	approve := func(revision string, version int, additional ...string) ([]byte, error) {
+		args := []string{"task", "approve-review", "--project-root", binding.Manifest.ProjectRoot,
+			"--git", grant.ArtifactGitExecutable, "--task", report.TaskID, "--expected-version", fmt.Sprint(version),
+			"--reviewer", attester, "--revision", revision, "--evidence", report.EvidenceID, "--review-sha256", report.SHA256,
+			"--submitted-artifact", "--explanation", "Test fixture attestation of the independent check", "--confirm"}
+		return exec.CommandContext(ctx, os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"), append(args, additional...)...).CombinedOutput()
+	}
+	if output, err := approve(capture.Revision, report.Version); err == nil {
+		t.Fatalf("approval without the delegated behavioral result succeeded: %s", output)
+	}
+	if output, err := approve(grant.WorkspacePrepareBase, report.Version, "--passed-git-check", "integer-sum"); err == nil {
+		t.Fatalf("approval of the wrong revision succeeded: %s", output)
+	}
+	if output, err := approve(capture.Revision, report.Version-1, "--passed-git-check", "integer-sum"); err == nil {
+		t.Fatalf("stale approval succeeded: %s", output)
+	}
+	if output, err := approve(capture.Revision, report.Version, "--passed-git-check", "integer-sum"); err != nil {
+		t.Fatalf("approve fixture review: %v\n%s", err, output)
+	}
+	verify := func(revision string) (map[string]any, error) {
+		var result map[string]any
+		err := callProductiveCoordinator(ctx, control, "coordinator_verify_artifact", map[string]any{
+			"task_id": capture.TaskID, "expected_version": capture.TaskVersion, "revision": revision,
+		}, &result)
+		return result, err
+	}
+	if result, err := verify(grant.WorkspacePrepareBase); err == nil {
+		t.Fatalf("the attestation unlocked a different revision: %+v", result)
+	}
+	target, err := db.CommittedArtifactTarget(grant.ProjectID, capture.TaskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered, err := capture.OpenEndedMeasurement()
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered.Files[0].SHA256 = strings.Repeat("a", 64)
+	if _, err := db.AcceptCoordinatorOpenEndedCapture(grant, target, tampered, func() error {
+		t.Fatal("altered manifest reached Git ref confirmation")
+		return nil
+	}, false); err == nil {
+		t.Fatal("accepted a modified manifest under the old attestation")
+	}
+	if result, err := verify(capture.Revision); err != nil || result["state"] != "ACCEPTED" {
+		t.Fatalf("could not accept the exact independently reviewed capture: %+v, %v", result, err)
+	}
+	t.Log("Installed anonymous runtime supplied the fresh sessions and terminal turns. Files, report, and protected attestation were disposable fixture inputs.")
 }

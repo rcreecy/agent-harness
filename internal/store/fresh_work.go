@@ -210,6 +210,10 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 				block(item.TaskID, "ARTIFACT_POLICY_UNAVAILABLE")
 				continue
 			}
+			if context.Artifact.OpenEnded != nil && grant.authorizeOpenEndedGit(context.Artifact) != nil {
+				block(item.TaskID, "OPEN_ENDED_SCOPE_UNAVAILABLE")
+				continue
+			}
 			item.BaseRevision = grant.WorkspacePrepareBase
 			if context.CaptureRepair != nil {
 				source, _, err := captureRepairSource(tx, grant, *context.CaptureRepair)

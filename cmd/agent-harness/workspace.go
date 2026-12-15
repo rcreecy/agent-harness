@@ -625,6 +625,5 @@ func verifyPreservedCleanupArtifact(g committedArtifactGit, w store.Workspace, c
 	if err != nil || ref != capture.Revision {
 		return errors.New("cleanup requires the exact preserved candidate reference")
 	}
-	_, err = g.verifyArtifactCandidate(store.CommittedArtifactVerificationTarget{Path: capture.Path, ExpectedSHA256: capture.SHA256}, w.BaseRevision, capture.Revision)
-	return err
+	return g.verifyCapturedWorkspaceCandidate(w.BaseRevision, capture)
 }

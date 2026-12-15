@@ -14,15 +14,17 @@ import (
 
 func prepareWorkspaceArtifact(db *store.Store, m activation.Manifest, git, id, task string, version int, base string) (store.WorkspaceArtifactCapture, error) {
 	return captureWorkspaceArtifact(db, m, git, id, task, version, base, workspaceCaptureAuthority{
-		effect:  func(action func() error) error { return action() },
-		reserve: db.ReserveWorkspaceArtifactCapture,
+		effect: func(action func() error) error { return action() },
+		reserve: func(w store.Workspace, target store.CommittedArtifactVerificationTarget, revision string, _ *store.OpenEndedGitMeasurement) (store.WorkspaceArtifactCapture, error) {
+			return db.ReserveWorkspaceArtifactCapture(w, target, revision)
+		},
 		confirm: db.ConfirmWorkspaceArtifactCapture,
 	})
 }
 
 type workspaceCaptureAuthority struct {
 	effect  func(func() error) error
-	reserve func(store.Workspace, store.CommittedArtifactVerificationTarget, string) (store.WorkspaceArtifactCapture, error)
+	reserve func(store.Workspace, store.CommittedArtifactVerificationTarget, string, *store.OpenEndedGitMeasurement) (store.WorkspaceArtifactCapture, error)
 	confirm func(store.Workspace, store.WorkspaceArtifactCapture) error
 	fresh   func() error
 }
@@ -102,7 +104,10 @@ func prepareCoordinatorWorkspaceArtifact(db *store.Store, binding activation.Coo
 						return action()
 					})
 				},
-				reserve: func(_ store.Workspace, _ store.CommittedArtifactVerificationTarget, revision string) (store.WorkspaceArtifactCapture, error) {
+				reserve: func(_ store.Workspace, _ store.CommittedArtifactVerificationTarget, revision string, measurement *store.OpenEndedGitMeasurement) (store.WorkspaceArtifactCapture, error) {
+					if measurement != nil {
+						return db.ReserveOpenEndedWorkspaceCapture(grant, source, *measurement)
+					}
 					return db.ReserveCoordinatorWorkspaceArtifactCapture(grant, source, revision)
 				},
 				confirm: func(_ store.Workspace, capture store.WorkspaceArtifactCapture) error {
@@ -136,7 +141,7 @@ func replayCoordinatorWorkspaceCapture(db *store.Store, binding activation.Coord
 	if (capture.State != "PENDING" && capture.State != "PRESERVED") || !artifactGitOID.MatchString(capture.Revision) {
 		return false, errors.New("recorded workspace capture state or revision is invalid")
 	}
-	if _, err := g.verifyArtifactCandidate(store.CommittedArtifactVerificationTarget{Path: capture.Path, ExpectedSHA256: capture.SHA256}, w.BaseRevision, capture.Revision); err != nil {
+	if err := g.verifyCapturedWorkspaceCandidate(w.BaseRevision, capture); err != nil {
 		return false, err
 	}
 	err = db.WithDispatchLock(func() error {
@@ -224,9 +229,12 @@ func captureWorkspaceArtifact(db *store.Store, m activation.Manifest, git, id, t
 		if err != nil || !accepted {
 			return store.WorkspaceArtifactCapture{}, errors.New("artifact replay requires the same accepted handoff")
 		}
-		target.Path, target.ExpectedSHA256 = capture.Path, capture.SHA256
+		target.Path, target.ExpectedSHA256, target.OpenEndedScope = capture.Path, capture.SHA256, capture.ScopeJSON
 	} else if target.Version != version || target.MissionID != w.MissionID {
 		return store.WorkspaceArtifactCapture{}, errors.New("capture requires the current handoff in the workspace mission")
+	}
+	if target.OpenEndedScope != "" && authority.fresh == nil {
+		return store.WorkspaceArtifactCapture{}, errors.New("open-ended Git capture is available only through the fresh delegated native route")
 	}
 	if reserved && !artifactGitOID.MatchString(capture.Revision) {
 		return store.WorkspaceArtifactCapture{}, errors.New("workspace capture revision is invalid")
@@ -250,14 +258,13 @@ func captureWorkspaceArtifact(db *store.Store, m activation.Manifest, git, id, t
 		}
 	}
 	if reserved {
-		if targetErr == nil && (capture.AssignmentID != target.Assignment.ID || capture.Generation != target.Assignment.Generation ||
-			capture.Path != target.Path || capture.SHA256 != target.ExpectedSHA256) {
+		if targetErr == nil && !capture.MatchesTarget(target) {
 			return store.WorkspaceArtifactCapture{}, errors.New("workspace is already bound to a different artifact handoff")
 		}
 		if observed == "" && capture.State == "PRESERVED" {
 			return store.WorkspaceArtifactCapture{}, errors.New("preserved artifact reference is missing")
 		}
-		if _, err := g.verifyArtifactCandidate(target, base, capture.Revision); err != nil {
+		if err := g.verifyCapturedWorkspaceCandidate(base, capture); err != nil {
 			return store.WorkspaceArtifactCapture{}, err
 		}
 		if capture.State == "PRESERVED" && observed == capture.Revision {
@@ -291,7 +298,18 @@ func captureWorkspaceArtifact(db *store.Store, m activation.Manifest, git, id, t
 				return errors.New("workspace registration changed before capture")
 			}
 			revision := current.Head
-			if revision == base {
+			var measurement *store.OpenEndedGitMeasurement
+			if target.OpenEndedScope != "" {
+				scope, err := store.ParseOpenEndedGitScope(target.OpenEndedScope)
+				if err != nil {
+					return err
+				}
+				observed, err := g.buildOpenEndedGitCandidate(scope, w, m.StateRoot)
+				if err != nil {
+					return err
+				}
+				revision, measurement = observed.Revision, &observed
+			} else if revision == base {
 				artifact, err := g.buildArtifactCandidate(target, w.Directory, base, m.StateRoot)
 				if err != nil {
 					return err
@@ -300,7 +318,7 @@ func captureWorkspaceArtifact(db *store.Store, m activation.Manifest, git, id, t
 			} else if _, err := g.verifyArtifactCandidate(target, base, revision); err != nil {
 				return err
 			}
-			capture, err = authority.reserve(w, target, revision)
+			capture, err = authority.reserve(w, target, revision, measurement)
 			return err
 		})
 		if err != nil {
@@ -316,6 +334,12 @@ func captureWorkspaceArtifact(db *store.Store, m activation.Manifest, git, id, t
 		if err := authority.effect(func() error {
 			if current, err := db.CommittedArtifactTarget(m.ProjectID, task); err != nil || current != target {
 				return errors.New("artifact handoff changed before publishing its reserved local ref")
+			}
+			if target.OpenEndedScope != "" {
+				state, err := compareWorkspaceFiles(g, w, capture.Revision, true)
+				if err != nil || state != "ELIGIBLE" {
+					return errors.New("open-ended worktree changed before candidate publication")
+				}
 			}
 			_, _ = g.workspaceGit(4096, "update-ref", "--no-deref", ref, capture.Revision, strings.Repeat("0", len(base)))
 			return nil

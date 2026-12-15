@@ -355,18 +355,18 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 				return IntegrationCandidate{}, err
 			}
 			if !found {
-				var repair bool
-				if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspace_native_writers writer
-					JOIN capture_repairs repair ON repair.task_id=writer.task_id
-					JOIN workspaces w ON w.id=writer.workspace_id AND w.project_id=? AND w.mission_id=?
-					WHERE w.id=?)`, c.ProjectID, c.MissionID, workspace).Scan(&repair); err != nil {
+				var specialized bool
+				if err := tx.QueryRow(`SELECT EXISTS(`+specializedWorkspaceCapture+`?)`, workspace).Scan(&specialized); err != nil {
 					return IntegrationCandidate{}, err
 				}
-				if repair {
-					return IntegrationCandidate{}, errors.New("repair promotion requires an exact capture and fresh independent review")
+				if specialized {
+					return IntegrationCandidate{}, errors.New("promotion requires the specialized writer's exact capture and fresh independent review")
 				}
 			}
 			if found {
+				if capture.ScopeJSON != "" {
+					return IntegrationCandidate{}, errors.New("open-ended Git promotion requires combined-manifest verification")
+				}
 				repair, err := readCaptureRepairContext(tx, capture.TaskID)
 				if err != nil {
 					return IntegrationCandidate{}, err

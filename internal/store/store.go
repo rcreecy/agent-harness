@@ -1126,6 +1126,8 @@ CREATE TABLE IF NOT EXISTS mission_dispatch_links (
 		{"tasks", "required_role", "TEXT NOT NULL DEFAULT 'coordinator'"},
 		{"tasks", "priority", "INTEGER NOT NULL DEFAULT 0"},
 		{"tasks", "native_required", "INTEGER NOT NULL DEFAULT 0 CHECK(native_required IN (0,1))"},
+		{"committed_artifact_policies", "open_ended_scope", "TEXT"},
+		{"workspace_artifact_captures", "open_ended_measurement", "TEXT"},
 		{"committed_artifact_continuations", "request_id", "TEXT"},
 		{"committed_artifact_continuations", "capacity_limit", "INTEGER NOT NULL DEFAULT 0 CHECK(capacity_limit BETWEEN 0 AND 4)"},
 		{"integration_acceptances", "right_repair_evidence", "TEXT REFERENCES evidence(id) CHECK(right_repair_evidence IS NULL OR (left_evidence=right_evidence AND right_repair_evidence<>left_evidence))"},

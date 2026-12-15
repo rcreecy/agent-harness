@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -28,6 +29,7 @@ type ReviewAttestation struct {
 	ShareWithDependents  bool
 	ShareDeliverable     bool
 	UseSubmittedArtifact bool
+	PassedGitChecks      []string
 }
 
 var reviewRevisionPattern = regexp.MustCompile("^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
@@ -65,9 +67,9 @@ func recordReviewAttestation(tx *sql.Tx, projectID string, a core.Assignment, ev
 		(stage.RequiredShare == "REVIEW_REPORT" && !attestation.ShareWithDependents)) {
 		return "", errors.New("workflow approval must share its required output with dependents")
 	}
-	var snapshotRevision string
-	err = tx.QueryRow(`SELECT w.base_revision FROM workspace_native_reviewers r JOIN workspaces w ON w.id=r.workspace_id
-		WHERE r.assignment_id=?`, a.ID).Scan(&snapshotRevision)
+	var snapshotRevision, snapshotID string
+	err = tx.QueryRow(`SELECT w.base_revision,w.id FROM workspace_native_reviewers r JOIN workspaces w ON w.id=r.workspace_id
+		WHERE r.assignment_id=?`, a.ID).Scan(&snapshotRevision, &snapshotID)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return "", err
 	}
@@ -181,6 +183,42 @@ func recordReviewAttestation(tx *sql.Tx, projectID string, a core.Assignment, ev
 	if sharedDeliverable != nil {
 		fields["shared_deliverable_workspace_id"] = sharedDeliverable.WorkspaceID
 		fields["shared_deliverable_sha256"] = sharedDeliverable.SHA256
+	}
+	var capture *DirectiveSnapshotCapture
+	if snapshotID != "" {
+		capture, err = readDirectiveSnapshotCapture(tx, snapshotID, a.TaskID)
+		if err != nil {
+			return "", err
+		}
+	}
+	if capture != nil && capture.OpenEndedScope != "" {
+		scope, err := ParseOpenEndedGitScope(capture.OpenEndedScope)
+		if err != nil {
+			return "", err
+		}
+		expected := make([]string, 0, len(scope.Checks))
+		for _, check := range scope.Checks {
+			expected = append(expected, check.ID)
+		}
+		slices.Sort(expected)
+		provided := slices.Clone(attestation.PassedGitChecks)
+		slices.Sort(provided)
+		if !slices.Equal(provided, expected) {
+			return "", errors.New("protected review must attest every approved behavioral check for the open-ended capture")
+		}
+		var fresh bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspace_native_reviewers r
+			JOIN fresh_writer_contexts f ON f.reservation_id=r.reservation_id AND f.generation=?
+			WHERE r.assignment_id=? AND f.started_turn_id IS NOT NULL AND f.started_turn_id=f.settled_turn_id)`, a.Generation, a.ID).Scan(&fresh); err != nil {
+			return "", err
+		}
+		if !fresh {
+			return "", errors.New("open-ended review requires settlement of the exact fresh reviewer turn")
+		}
+		fields["open_ended_capture_sha256"] = capture.SHA256
+		fields["passed_git_checks"] = provided
+	} else if len(attestation.PassedGitChecks) != 0 {
+		return "", errors.New("behavioral check attestation requires a bound open-ended Git review")
 	}
 	payload := Marshal(fields)
 	if _, err := tx.Exec(`INSERT INTO events(id,kind,task_id,assignment_id,generation,payload,created_at)

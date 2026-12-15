@@ -55,6 +55,7 @@ type CoordinatorGrant struct {
 	WorkspacePrepareBase       string `json:"workspace_prepare_base,omitempty"`
 	AllowUnusedWorktreeCleanup bool   `json:"allow_unused_worktree_cleanup,omitempty"`
 	AllowTeamArtifactAdmission bool   `json:"allow_team_artifact_admission,omitempty"`
+	AllowOpenEndedGit          bool   `json:"allow_open_ended_git,omitempty"`
 	SnapshotReviewerProfile    string `json:"snapshot_reviewer_profile,omitempty"`
 }
 
@@ -92,7 +93,7 @@ func readCoordinatorGrant(db interface {
 		(grant.AllowWorkspaceCleanup && !validWorkspaceCleanupGrant(grant)) ||
 		(grant.AllowSnapshotCleanup && !validSnapshotCleanupGrant(grant)) ||
 		!validWorkspacePreparationGrant(grant) || !validUnusedWorktreeCleanupGrant(grant) || !validScratchWorkspaceGrant(grant) ||
-		!validTeamArtifactAdmissionGrant(grant) ||
+		!validTeamArtifactAdmissionGrant(grant) || !validOpenEndedGitGrant(grant) ||
 		!validIntegrationPreparationGrant(grant) || !validIntegrationCheckGrant(grant) || (grant.AllowIntegrationAccept && grant.IntegrationTarget == "") ||
 		(grant.AllowWriterInterrupt && (grant.WritableCodexProfile == "" || grant.CodexExecutable == "")) ||
 		(grant.CodexExecutable != "" && (grant.InitializeMission || len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) ||
@@ -274,7 +275,7 @@ func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion in
 		!filepath.IsAbs(grant.ArtifactGitExecutable) || grant.WorkspaceCleanupOnly() || grant.WriterArchiveRecoveryOnly()) {
 		return CoordinatorGrant{}, errors.New("snapshot reviewers require an initialized dispatch grant, private runtime, and approved Git")
 	}
-	if !validTeamArtifactAdmissionGrant(grant) {
+	if !validTeamArtifactAdmissionGrant(grant) || !validOpenEndedGitGrant(grant) {
 		return CoordinatorGrant{}, errors.New("team artifact admission requires an initialized mission with delegated Git verification")
 	}
 	if !validWorkspacePreparationGrant(grant) || !validScratchWorkspaceGrant(grant) {
@@ -665,7 +666,10 @@ func (s *Store) CoordinatorAdmitTaskWithArtifact(grant CoordinatorGrant, request
 		if profile == nil || role != core.RoleImplementation || !grant.FreshGitTaskAdmissionDelegated() {
 			return core.Task{}, errors.New("committed artifact admission requires a pinned implementation profile and fresh Git task delegation")
 		}
-		if err := committedArtifactPolicy(*artifact).validate(); err != nil {
+		if err := artifact.validate(); err != nil {
+			return core.Task{}, err
+		}
+		if err := grant.authorizeOpenEndedGit(artifact); err != nil {
 			return core.Task{}, err
 		}
 	} else if artifact != nil {

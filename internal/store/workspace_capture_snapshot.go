@@ -30,7 +30,7 @@ func requireCapturedArtifactReview(tx *sql.Tx, target CommittedArtifactVerificat
 		JOIN coordinator_capture_snapshot_requests r ON r.source_workspace_id=f.workspace_id
 		JOIN tasks t ON t.id=r.review_task_id AND t.mission_id=r.mission_id
 		WHERE f.task_id=? AND f.assignment_id=? AND f.generation=? AND r.project_id=? AND r.mission_id=?`,
-		repair != nil, target.TaskID, target.Assignment.ID, target.Assignment.Generation, target.ProjectID, target.MissionID)
+		repair != nil || target.OpenEndedScope != "", target.TaskID, target.Assignment.ID, target.Assignment.Generation, target.ProjectID, target.MissionID)
 	if err != nil {
 		return err
 	}
@@ -61,13 +61,25 @@ func requireCapturedArtifactReview(tx *sql.Tx, target CommittedArtifactVerificat
 			if accepted.Assurance != OperatorAttestedAssurance || accepted.Revision != revision {
 				return errors.New("captured artifact needs an operator-attested review of its exact revision")
 			}
+			if target.OpenEndedScope != "" {
+				var matches bool
+				err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM events att
+					JOIN workspace_artifact_captures c ON c.task_id=? AND c.assignment_id=? AND c.generation=?
+					WHERE att.kind='REVIEW_ATTESTED' AND att.task_id=? AND att.generation=?
+					AND json_extract(att.payload,'$.evidence_id')=?
+					AND json_extract(att.payload,'$.open_ended_capture_sha256')=c.sha256)`,
+					target.TaskID, target.Assignment.ID, target.Assignment.Generation, task, generation, accepted.EvidenceID).Scan(&matches)
+				if err != nil || !matches {
+					return errors.New("open-ended Git requires the attestation of this exact capture manifest")
+				}
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if len(obligations) == 0 && repair != nil {
-		return errors.New("repaired artifact requires a new independent capture review")
+	if len(obligations) == 0 && (repair != nil || target.OpenEndedScope != "") {
+		return errors.New("artifact requires a fresh independent capture review")
 	}
 	for _, accepted := range obligations {
 		if !accepted {

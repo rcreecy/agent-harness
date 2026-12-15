@@ -41,7 +41,7 @@ func (s *Store) CompleteNativeHandoff(h NativeHandoff) (map[string]string, error
 			h.Digest = "sha256:" + reviewTextDigest(h.ReviewText)
 		}
 	}
-	for name, value := range map[string]string{"project": h.ProjectID, "task": a.TaskID, "assignment": a.ID, "session": a.SessionID, "outbox": h.OutboxID, "queued message": h.QueueID, "receipt": h.Receipt, "evidence kind": h.Kind, "evidence digest": h.Digest} {
+	for name, value := range map[string]string{"project": h.ProjectID, "task": a.TaskID, "assignment": a.ID, "session": a.SessionID, "outbox": h.OutboxID, "queued message": h.QueueID, "receipt": h.Receipt, "evidence kind": h.Kind} {
 		if err := validateBoundedIdentifier(name, value); err != nil {
 			return nil, err
 		}
@@ -70,6 +70,23 @@ func (s *Store) CompleteNativeHandoff(h NativeHandoff) (map[string]string, error
 	}
 	if !directive.matches(h.ProjectID, a) || directive.QueuedMessageID != h.QueueID {
 		return nil, errors.New("handoff requires the exact native directive with a recorded queue acknowledgement")
+	}
+	if h.Digest == "" && h.Kind == CommittedArtifactGate && h.Outcome == "UNKNOWN" {
+		var scoped bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM committed_artifact_policies p JOIN fresh_writer_contexts f
+			ON f.outbox_id=? AND f.generation=? WHERE p.task_id=? AND p.open_ended_scope IS NOT NULL)`,
+			h.OutboxID, a.Generation, a.TaskID).Scan(&scoped); err != nil {
+			return nil, err
+		}
+		if scoped {
+			sum := sha256.Sum256([]byte(h.Payload))
+			h.Digest = openEndedReportDigestPrefix + hex.EncodeToString(sum[:])
+		}
+	} else if strings.HasPrefix(h.Digest, openEndedReportDigestPrefix) {
+		return nil, errors.New("reserved digest prefix is assigned only by Harness")
+	}
+	if err := validateBoundedIdentifier("evidence digest", h.Digest); err != nil {
+		return nil, err
 	}
 	sum := sha256.Sum256([]byte(Marshal(h)))
 	hash := hex.EncodeToString(sum[:])

@@ -1,6 +1,6 @@
 # ADR-020 — Capture-time identity for open-ended Git work
 
-Proposed. Requires a Director decision before implementation or activation. The existing known-answer policy remains the selected policy for the calculator and all current tasks.
+Accepted for implementation and disposable local validation. Production activation and external project enrollment require a separate decision. Existing tasks and the attended calculator retain the known-answer policy.
 
 ## Current digest contract
 
@@ -12,7 +12,7 @@ Proposed. Requires a Director decision before implementation or activation. The 
 | Integration | The integration record carries input revisions and an exact checked candidate. Acceptance binds retained digest and size. Promotion verifies the target revision and uses a ref compare-and-set. [Integration acceptance](../../internal/store/integration_accept.go#L88) · [Promotion](../../cmd/agent-harness/integration.go#L566) |
 | Replay | Pre-acceptance capture replay requires the original task version, assignment, generation, path and digest. Accepted replay uses the recorded accepted assignment. Git readback independently verifies the preserved revision and bytes. [Capture replay](../../internal/store/workspace_artifact_capture.go#L186) · [Replay verification](../../cmd/agent-harness/workspace_artifact.go#L123) |
 
-## Proposed opt-in
+## Opt-in policy
 
 Define a separate versioned Git artifact policy. The Director explicitly delegates it for specific tasks. Before dispatch, pin the repository and approved base, exact allowed paths and file modes, change budget, and named behavioral checks. A profile or worker claim cannot select this policy or update those limits.
 
@@ -22,7 +22,7 @@ Require an independently attested verdict and applicable check results on the ca
 
 Exact replay returns the recorded observation or disposition after checking its binding. A replay cannot replace a manifest, reuse a decision for another generation, or promote again after an ambiguous result.
 
-## Proposed acceptance matrix
+## Acceptance matrix
 
 | Fixture | Required result |
 |---|---|
@@ -33,4 +33,10 @@ Exact replay returns the recorded observation or disposition after checking its 
 | Combined revision drift | A changed integration candidate or target invalidates readiness. The exact candidate is reverified and the protected promotion check must pass again. |
 | Exact replay and existing policy | Exact replay retains the same evidence and outcome without a new effect. Known-answer admission still rejects an absent or wrong digest. |
 
-Before implementation, approve whether to add this policy and the smallest supported path/change scope. Before enabling it, prove the matrix in disposable Git fixtures, including failure and replay, and obtain independent review. This proposal changes no production admission, capture, review or integration behavior.
+## Implementation status
+
+The disposable coordinator opt-in is `coordinator enable --allow-open-ended-git` alongside the existing team artifact, Git worktree capture, pinned base, and snapshot reviewer delegations. Admission selects `artifact.open_ended` explicitly. Version 1 admits at most eight named repository-relative paths, with mode `100644`, a changed-file count and aggregate byte limit, and named behavioral checks. It supports adding and modifying files. The scope excludes deletion, mode changes and symlinks. The writer hands off a report. Candidate capture measures the changed file identities independently.
+
+The pre-acceptance capture reviewer observes the exact measured snapshot. Protected `task approve-review` requires one `--passed-git-check` for every frozen check ID on that revision. The separate software v2 validation stage retains its existing post-acceptance role.
+
+See the [acceptance ledger](../development/CONTROL-PLANE-ACCEPTANCE.md#adr-020-disposable-capture-and-review). Combined promotion remains fenced pending combined-manifest verification. Accepted multi-file input readback and scoped fresh repair remain open.

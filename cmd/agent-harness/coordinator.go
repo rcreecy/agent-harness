@@ -52,6 +52,7 @@ func runCoordinator() error {
 	captureWorkspaces := f.Bool("allow-workspace-capture", false, "delegate capture of approved managed writer handoffs under exclusive private runtime custody")
 	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
 	teamArtifacts := f.Bool("allow-team-artifact-admission", false, "delegate admission of pinned committed-artifact policies for team workflow stages")
+	openEndedGit := f.Bool("allow-open-ended-git", false, "delegate ADR-020 scope admission in a disposable project")
 	integrationTarget := f.String("integration-target", "", "delegate candidate preparation for this exact dedicated Harness local branch using --artifact-git")
 	integrationAccept := f.Bool("allow-integration-acceptance", false, "delegate task acceptance from an exact operator-promoted integration revision")
 	integrationRecipePath := f.String("integration-recipe", "", "delegate the exact locally approved JSON verification recipe")
@@ -77,6 +78,10 @@ func runCoordinator() error {
 		*artifactGit == "" || *recoverWriterProfile != "" || (*cleanupWorkspaces && !*workspaceWriters) ||
 		(*writableProfile != "" && *writableProfile != *snapshotProfile)) {
 		return errors.New("snapshot reviewer delegation requires an existing mission, private worker runtime, dispatch and approved Git")
+	}
+	if *openEndedGit && (operation != "enable" || !*teamArtifacts || !*captureWorkspaces || !*workspaceWriters ||
+		*writableProfile == "" || *snapshotProfile == "" || *workspaceBase == "") {
+		return errors.New("open-ended Git requires explicit artifact admission, managed capture, approved base and fresh writers and reviewers")
 	}
 	if *teamArtifacts && (operation != "enable" || *mission == "" || *artifactGit == "" || *recoverWriterProfile != "" ||
 		(*cleanupWorkspaces && !*workspaceWriters)) {
@@ -116,6 +121,9 @@ func runCoordinator() error {
 	var workspace string
 	switch operation {
 	case "enable":
+		if *openEndedGit && binding.Manifest.Profile != "disposable" {
+			return errors.New("open-ended Git is restricted to disposable projects")
+		}
 		if *expected != current.Version {
 			return errors.New("coordinator grant version changed")
 		}
@@ -241,6 +249,7 @@ func runCoordinator() error {
 				WorkspacePrepareRoot: *workspacePool, WorkspacePrepareBase: *workspaceBase,
 				AllowUnusedWorktreeCleanup: *cleanupUnusedWorktrees,
 				AllowTeamArtifactAdmission: *teamArtifacts,
+				AllowOpenEndedGit:          *openEndedGit,
 				SnapshotReviewerProfile:    *snapshotProfile,
 			}, *expected)
 		} else if *snapshotProfile != "" {
@@ -490,6 +499,9 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 				return nil, err
 			}
 			reader := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: current.Manifest.ProjectRoot}
+			if target.OpenEndedScope != "" {
+				return verifyOpenEndedGitAcceptance(db, reader, grant, target, version, revision, continuation)
+			}
 			return reader.verify(target, version, revision, func(observation store.CommittedArtifactObservation, confirmHead func() error) (string, error) {
 				if continuation {
 					return db.CoordinatorAcceptArtifactForContinuation(grant, target, observation, confirmHead)

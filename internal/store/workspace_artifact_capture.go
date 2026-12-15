@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -14,12 +15,14 @@ var errPreservedCleanupRequiresEvidence = errors.New("used worktree cleanup requ
 // for an exact handoff. It establishes neither native ownership nor acceptance.
 type WorkspaceArtifactCapture struct {
 	WorkspaceCandidate
-	TaskID       string `json:"task_id"`
-	AssignmentID string `json:"assignment_id"`
-	Generation   int    `json:"generation"`
-	TaskVersion  int    `json:"expected_version"`
-	Path         string `json:"path"`
-	SHA256       string `json:"sha256"`
+	TaskID          string `json:"task_id"`
+	AssignmentID    string `json:"assignment_id"`
+	Generation      int    `json:"generation"`
+	TaskVersion     int    `json:"expected_version"`
+	Path            string `json:"path"`
+	SHA256          string `json:"sha256"`
+	ScopeJSON       string `json:"-"`
+	MeasurementJSON string `json:"open_ended_measurement,omitempty"`
 }
 
 func (s *Store) CheckNewWorkspaceArtifactCapture(w Workspace, target CommittedArtifactVerificationTarget) error {
@@ -69,10 +72,12 @@ func (s *Store) WorkspaceArtifactCapture(w Workspace) (WorkspaceArtifactCapture,
 
 func readWorkspaceArtifactCapture(db interface{ QueryRow(string, ...any) *sql.Row }, w Workspace) (WorkspaceArtifactCapture, bool, error) {
 	var c WorkspaceArtifactCapture
-	err := db.QueryRow(`SELECT c.workspace_id,c.revision,c.git_ref,c.state,a.task_id,a.assignment_id,a.generation,a.task_version,a.path,a.sha256
+	err := db.QueryRow(`SELECT c.workspace_id,c.revision,c.git_ref,c.state,a.task_id,a.assignment_id,a.generation,a.task_version,a.path,a.sha256,
+		COALESCE(substr(p.open_ended_scope,1,4097),''),COALESCE(substr(a.open_ended_measurement,1,8193),'')
 		FROM workspace_artifact_captures a JOIN workspace_candidates c ON c.workspace_id=a.workspace_id
+		LEFT JOIN committed_artifact_policies p ON p.task_id=a.task_id
 		JOIN workspaces w ON w.id=c.workspace_id WHERE w.id=? AND w.project_id=?`, w.ID, w.ProjectID).
-		Scan(&c.WorkspaceID, &c.Revision, &c.Ref, &c.State, &c.TaskID, &c.AssignmentID, &c.Generation, &c.TaskVersion, &c.Path, &c.SHA256)
+		Scan(&c.WorkspaceID, &c.Revision, &c.Ref, &c.State, &c.TaskID, &c.AssignmentID, &c.Generation, &c.TaskVersion, &c.Path, &c.SHA256, &c.ScopeJSON, &c.MeasurementJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return WorkspaceArtifactCapture{}, false, nil
 	}
@@ -203,8 +208,7 @@ func coordinatorWorkspaceCaptureReplay(tx *sql.Tx, grant CoordinatorGrant, works
 		return Workspace{}, WorkspaceArtifactCapture{}, false, errors.New("recorded capture belongs to another handoff or version")
 	}
 	target, err := readCommittedArtifactTarget(tx, w.ProjectID, w.MissionID, task)
-	if err == nil && target.Version == c.TaskVersion && target.Assignment.ID == c.AssignmentID && target.Assignment.Generation == c.Generation &&
-		target.Path == c.Path && target.ExpectedSHA256 == c.SHA256 {
+	if err == nil && c.MatchesTarget(target) {
 		return w, c, true, nil
 	}
 	if accepted, err := acceptedWorkspaceArtifact(tx, w, c); err == nil && accepted {
@@ -268,6 +272,9 @@ func coordinatorWorkspaceCaptureSource(tx *sql.Tx, grant CoordinatorGrant, works
 	if err != nil || deliveries != 1 || delivered != 1 {
 		return WorkspaceCaptureSource{}, errors.New("workspace capture requires the exact combined native handoff and settled delivery")
 	}
+	if target.OpenEndedScope != "" && (!fresh || !grant.AllowOpenEndedGit) {
+		return WorkspaceCaptureSource{}, errors.New("open-ended Git capture requires explicit delegation and an exact fresh writer")
+	}
 	if fresh {
 		directive, state, err := readDirectiveBinding(tx, outbox)
 		if err != nil || !directive.matches(grant.ProjectID, target.Assignment) || state != "DELIVERED" ||
@@ -284,14 +291,18 @@ func coordinatorWorkspaceCaptureSource(tx *sql.Tx, grant CoordinatorGrant, works
 }
 
 func (s *Store) ReserveWorkspaceArtifactCapture(w Workspace, target CommittedArtifactVerificationTarget, revision string) (WorkspaceArtifactCapture, error) {
-	return s.reserveWorkspaceArtifactCapture(w, target, revision, nil)
+	return s.reserveWorkspaceArtifactCapture(w, target, revision, nil, nil)
 }
 
 func (s *Store) ReserveCoordinatorWorkspaceArtifactCapture(grant CoordinatorGrant, source WorkspaceCaptureSource, revision string) (WorkspaceArtifactCapture, error) {
-	return s.reserveWorkspaceArtifactCapture(source.Workspace, source.Target, revision, &grant)
+	return s.reserveWorkspaceArtifactCapture(source.Workspace, source.Target, revision, &grant, nil)
 }
 
-func (s *Store) reserveWorkspaceArtifactCapture(w Workspace, target CommittedArtifactVerificationTarget, revision string, grant *CoordinatorGrant) (WorkspaceArtifactCapture, error) {
+func (s *Store) ReserveOpenEndedWorkspaceCapture(grant CoordinatorGrant, source WorkspaceCaptureSource, measurement OpenEndedGitMeasurement) (WorkspaceArtifactCapture, error) {
+	return s.reserveWorkspaceArtifactCapture(source.Workspace, source.Target, measurement.Revision, &grant, &measurement)
+}
+
+func (s *Store) reserveWorkspaceArtifactCapture(w Workspace, target CommittedArtifactVerificationTarget, revision string, grant *CoordinatorGrant, measurement *OpenEndedGitMeasurement) (WorkspaceArtifactCapture, error) {
 	if !reviewRevisionPattern.MatchString(revision) || revision != strings.ToLower(revision) {
 		return WorkspaceArtifactCapture{}, errors.New("artifact capture requires a full Git revision")
 	}
@@ -323,12 +334,26 @@ func (s *Store) reserveWorkspaceArtifactCapture(w Workspace, target CommittedArt
 		TaskID:             target.TaskID, AssignmentID: target.Assignment.ID, Generation: target.Assignment.Generation,
 		TaskVersion: target.Version, Path: target.Path, SHA256: target.ExpectedSHA256,
 	}
+	if target.OpenEndedScope != "" {
+		if grant == nil || measurement == nil {
+			return WorkspaceArtifactCapture{}, errors.New("open-ended Git capture requires the delegated measured candidate")
+		}
+		c.ScopeJSON, c.MeasurementJSON, c.SHA256 = target.OpenEndedScope, Marshal(measurement), openEndedDigest(measurement)
+		if !c.MatchesTarget(target) || measurement.BaseRevision != w.BaseRevision {
+			return WorkspaceArtifactCapture{}, errors.New("candidate measurement does not match the approved capture")
+		}
+		if err := requireOpenEndedHandoffDigest(tx, target, *measurement); err != nil {
+			return WorkspaceArtifactCapture{}, err
+		}
+	} else if measurement != nil {
+		return WorkspaceArtifactCapture{}, errors.New("known-answer capture cannot use open-ended measurement")
+	}
 	if _, err := tx.Exec(`INSERT INTO workspace_candidates(workspace_id,revision,git_ref,state,created_at) VALUES(?,?,?,'PENDING',?)`,
 		c.WorkspaceID, c.Revision, c.Ref, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 		return WorkspaceArtifactCapture{}, err
 	}
-	if _, err := tx.Exec(`INSERT INTO workspace_artifact_captures(workspace_id,task_id,assignment_id,generation,task_version,path,sha256)
-		VALUES(?,?,?,?,?,?,?)`, c.WorkspaceID, c.TaskID, c.AssignmentID, c.Generation, c.TaskVersion, c.Path, c.SHA256); err != nil {
+	if _, err := tx.Exec(`INSERT INTO workspace_artifact_captures(workspace_id,task_id,assignment_id,generation,task_version,path,sha256,open_ended_measurement)
+		VALUES(?,?,?,?,?,?,?,nullif(?,''))`, c.WorkspaceID, c.TaskID, c.AssignmentID, c.Generation, c.TaskVersion, c.Path, c.SHA256, c.MeasurementJSON); err != nil {
 		return WorkspaceArtifactCapture{}, err
 	}
 	return c, tx.Commit()
@@ -366,12 +391,12 @@ func (s *Store) confirmWorkspaceArtifactCapture(w Workspace, c WorkspaceArtifact
 			}
 		}
 	}
-	active := CommittedArtifactVerificationTarget{ProjectID: w.ProjectID, MissionID: w.MissionID, TaskID: c.TaskID,
-		Version: c.TaskVersion, Path: c.Path, ExpectedSHA256: c.SHA256}
+	if c.ScopeJSON != "" && grant == nil {
+		return errors.New("open-ended Git preservation requires the delegated native capture route")
+	}
 	current, targetErr := readCommittedArtifactTarget(tx, w.ProjectID, w.MissionID, c.TaskID)
 	if targetErr == nil {
-		active.Assignment = current.Assignment
-		if active != current || active.Assignment.ID != c.AssignmentID || active.Assignment.Generation != c.Generation {
+		if !c.MatchesTarget(current) {
 			return errors.New("workspace artifact handoff changed before confirmation")
 		}
 	} else if historical, err := acceptedWorkspaceArtifact(tx, w, c); err != nil || !historical {
@@ -390,9 +415,10 @@ func (s *Store) confirmWorkspaceArtifactCapture(w Workspace, c WorkspaceArtifact
 		WHERE workspace_id=? AND revision=? AND git_ref=?
 		AND EXISTS(SELECT 1 FROM workspaces WHERE id=? AND project_id=? AND version=? AND state IN ('READY','QUARANTINED'))
 		AND EXISTS(SELECT 1 FROM workspace_artifact_captures a WHERE a.workspace_id=workspace_candidates.workspace_id
-			AND a.task_id=? AND a.assignment_id=? AND a.generation=? AND a.task_version=? AND a.path=? AND a.sha256=?)`,
+			AND a.task_id=? AND a.assignment_id=? AND a.generation=? AND a.task_version=? AND a.path=? AND a.sha256=?
+			AND COALESCE(a.open_ended_measurement,'')=?)`,
 		time.Now().UTC().Format(time.RFC3339Nano), w.ID, c.Revision, c.Ref, w.ID, w.ProjectID, w.Version,
-		c.TaskID, c.AssignmentID, c.Generation, c.TaskVersion, c.Path, c.SHA256)
+		c.TaskID, c.AssignmentID, c.Generation, c.TaskVersion, c.Path, c.SHA256, c.MeasurementJSON)
 	if err != nil {
 		return err
 	}
@@ -429,4 +455,40 @@ func (s *Store) confirmWorkspaceArtifactCapture(w Workspace, c WorkspaceArtifact
 		}
 	}
 	return tx.Commit()
+}
+
+func (c WorkspaceArtifactCapture) MatchesTarget(target CommittedArtifactVerificationTarget) bool {
+	if c.TaskID != target.TaskID || c.TaskVersion != target.Version || c.AssignmentID != target.Assignment.ID || c.Generation != target.Assignment.Generation ||
+		c.ScopeJSON != target.OpenEndedScope || c.Path != target.Path {
+		return false
+	}
+	if c.ScopeJSON == "" {
+		return c.MeasurementJSON == "" && c.SHA256 == target.ExpectedSHA256
+	}
+	_, err := c.OpenEndedMeasurement()
+	return err == nil
+}
+
+func (c WorkspaceArtifactCapture) OpenEndedMeasurement() (OpenEndedGitMeasurement, error) {
+	scope, err := ParseOpenEndedGitScope(c.ScopeJSON)
+	var measured OpenEndedGitMeasurement
+	if err != nil || len(c.MeasurementJSON) > 8192 ||
+		json.Unmarshal([]byte(c.MeasurementJSON), &measured) != nil || Marshal(measured) != c.MeasurementJSON ||
+		measured.validate(scope, c.Revision) != nil || c.SHA256 != openEndedDigest(measured) {
+		return OpenEndedGitMeasurement{}, errors.New("capture has an invalid or unbound open-ended Git measurement")
+	}
+	return measured, nil
+}
+
+func requireOpenEndedHandoffDigest(tx *sql.Tx, target CommittedArtifactVerificationTarget, measurement OpenEndedGitMeasurement) error {
+	var digest string
+	err := tx.QueryRow(`SELECT e.digest FROM fresh_writer_contexts f JOIN native_handoffs h ON h.outbox_id=f.outbox_id
+		JOIN evidence e ON e.id=json_extract(h.response,'$.evidence_id') AND e.task_id=? AND e.assignment_id=?
+		AND e.generation=f.generation AND e.kind='COMMITTED_ARTIFACT' AND e.assurance='CLAIM' AND e.source='WORKER'
+		JOIN workspace_native_writers w ON w.reservation_id=f.reservation_id AND w.assignment_id=e.assignment_id
+		WHERE w.task_id=e.task_id AND f.generation=?`, target.TaskID, target.Assignment.ID, target.Assignment.Generation).Scan(&digest)
+	if err != nil || (!strings.HasPrefix(digest, openEndedReportDigestPrefix) && digest != "sha256:"+openEndedDigest(measurement.Files)) {
+		return errors.New("worker-supplied output digest differs from the independently measured files")
+	}
+	return nil
 }

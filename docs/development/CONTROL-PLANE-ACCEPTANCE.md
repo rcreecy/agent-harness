@@ -45,6 +45,21 @@ For a measured collaboration comparison, use the same disposable base, profile v
 
 Keep accepted outcomes and escape rates at least as good as the baseline. Require zero observed scope leaks, false acceptance, dropped required inputs or duplicate dispatch. Consider a follow-up only when paired results show fewer incompatible handoffs or lower cost per accepted outcome. Inference tokens, collaboration benefit, judgment quality, intervention savings and cost per accepted outcome remain unmeasured.
 
+### ADR-020 disposable capture and review
+
+| Gate | Evidence class | Observed result |
+|---|---|---|
+| Opt-in and compatibility | Store fixture | Open-ended admission requires the scoped grant and approved base. Ordinary tasks and workflows retain the frozen scope. An earlier known-answer task retains its original digest. |
+| Independent measurement | Disposable Git fixture | Two changed paths produce a measured candidate without predicted output bytes. Extra tracked and untracked paths, excessive size or count, and an unauthorized mode are rejected. |
+| Exact fresh capture and review | Installed Windows anonymous App Server and coordinator MCP with fixture inputs | At concurrency one, a fresh writer handed off to a distinct fresh reviewer. Capture measured two files and retained the exact revision on readback. The reviewer received the exact scope and measurement. Generic preservation was rejected before the scoped capture. |
+| Protected acceptance | Independent fixture Go test, anonymous runtime and local protected CLI | A trusted test checked the calculator snapshot. Approval rejected a missing check, a different revision and a stale review version. Acceptance rejected a modified manifest and the wrong revision, then accepted the exact capture after settled review and protected approval. |
+| Combined integration, repair and downstream artifact readback | Open | Promotion of open-ended inputs is fenced. Complete combined-revision and target-drift checks, repair and exact retained multi-file consumption before crediting the full ADR matrix. |
+| Productive signed-in delivery | Pending attendance | The anonymous probe observed native sessions and terminality. The files, report and protected attestation were fixture inputs. |
+
+Verified with Go 1.27.4 on Windows, Git 2.52.0.windows.1 and Codex CLI 0.177.4. The opt-in probe is `TestProductiveHarnessTask` with `AGENT_HARNESS_PRODUCTIVE_MCP_PREFLIGHT=anonymous`, `AGENT_HARNESS_PRODUCTIVE_MCP_RECOVERY=workspace-writers` and `AGENT_HARNESS_MXC_FRESH_WRITER_PROBE=open-ended`. Use the locally built Harness, installed Codex executable and Git in the existing disposable probe configuration. The probe rejects signed-in use.
+
+Independent source review identified the generic preservation bypass. Reservation, confirmation and promotion fallback now fence specialized writers. Milestone statuses are unchanged.
+
 ## Task-first execution
 
 | Gate | Disposition | Evidence and remaining work |

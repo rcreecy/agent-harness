@@ -28,7 +28,7 @@ R5 also exposes the exact request, workspace, task and version for an unclaimed 
 | D | R4–R6 | Complete connected development, writing and sustained continuation. Keep native and operator gates open until observed. |
 | E–F | Follow-up evaluation | Require a measured gap before adding worker context, history, technical indexing, UI or shared catalog import. |
 
-The [extension evidence](development/CONTROL-PLANE-ACCEPTANCE.md#team-and-graph-extension) preserves the existing R0–R6 gates. The known-answer Git reference still pins expected bytes at admission. The [open-ended Git policy proposal](decisions/020-open-ended-git-artifacts.md) awaits a Director decision. Start the [attended calculator run card](development/ATTENDED-CALCULATOR-TRIAL.md) only after the Director confirms readiness.
+The [extension evidence](development/CONTROL-PLANE-ACCEPTANCE.md#team-and-graph-extension) preserves the existing R0–R6 gates. The known-answer Git reference still pins expected bytes at admission. [ADR-020](decisions/020-open-ended-git-artifacts.md) authorizes disposable implementation. The first open-ended slice covers admission, capture and protected review. The next R4 slice MUST bind combined promotion to independently verified behavior and exact captured bytes, followed by scoped repair and downstream readback. Start the [attended calculator run card](development/ATTENDED-CALCULATOR-TRIAL.md) only after the Director confirms readiness.
 
 ## Historical milestones
 

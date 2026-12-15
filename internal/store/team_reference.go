@@ -19,13 +19,16 @@ func (s *Store) CoordinatorPublishReferenceTeam(grant CoordinatorGrant, name str
 			return TeamDefinition{}, errors.New("software-development reference version is unavailable")
 		}
 		if artifact == nil {
-			return TeamDefinition{}, errors.New("software development requires a pinned implementation artifact path and SHA-256")
+			return TeamDefinition{}, errors.New("software development requires an explicit implementation artifact policy")
 		}
 		stages = []TeamStage{
 			{ID: "implement", Role: core.RoleImplementation, Gate: CommittedArtifactGate, Artifact: artifact,
 				Objective: "Implement the bounded change and hand off the pinned artifact. Use COMMITTED_ARTIFACT as the evidence kind. The pinned Git observation and any authorized integration are handled separately."},
 			{ID: "validate", Role: core.RoleReviewer, Gate: IndependentReviewGate, Prerequisites: []string{"implement"},
 				Objective: "Independently inspect the accepted change and record the exact tested revision, verification results and findings. Use INDEPENDENT_REVIEW as the evidence kind. Include the report in review_text and omit digest so Harness hashes the exact text."},
+		}
+		if artifact.OpenEnded != nil {
+			stages[0].Objective = "Implement the requested behavior within the pinned paths and budgets. Hand off as COMMITTED_ARTIFACT. Report checks and unverified behavior. Omit the output digest and submit UNKNOWN with a checkpoint of the work and checks. Harness measures the exact candidate independently."
 		}
 		if referenceVersion == 2 {
 			stages[0].FreshWorkspace = "GIT_WORKTREE"

@@ -46,10 +46,7 @@ type TeamStage struct {
 	AcceptedArtifactFrom string              `json:"accepted_artifact_from,omitempty"`
 }
 
-type TeamStageArtifact struct {
-	Path           string `json:"path"`
-	ExpectedSHA256 string `json:"expected_sha256"`
-}
+type TeamStageArtifact = committedArtifactPolicy
 
 func validTeamArtifactAdmissionGrant(grant CoordinatorGrant) bool {
 	return !grant.AllowTeamArtifactAdmission || (!grant.InitializeMission && grant.ArtifactGitExecutable != "" &&
@@ -89,7 +86,10 @@ func (stage TeamStage) validateGate() error {
 		if stage.Artifact == nil {
 			return errCommittedArtifactPolicyRequired
 		}
-		return committedArtifactPolicy(*stage.Artifact).validate()
+		if stage.Artifact.OpenEnded != nil && stage.FreshWorkspace != "GIT_WORKTREE" {
+			return errors.New("open-ended Git stages require the fresh managed worktree route")
+		}
+		return stage.Artifact.validate()
 	case "TEST", IndependentReviewGate:
 		if stage.Artifact != nil {
 			return errors.New("artifact policy requires COMMITTED_ARTIFACT")
@@ -206,6 +206,9 @@ func (s *Store) CoordinatorPublishTeamDefinition(grant CoordinatorGrant, name st
 		return TeamDefinition{}, err
 	}
 	for _, stage := range stages {
+		if err := grant.authorizeOpenEndedGit(stage.Artifact); err != nil {
+			return TeamDefinition{}, fmt.Errorf("workflow stage %s: %w", stage.ID, err)
+		}
 		if _, err := stageAgentRequiresFreshRuntime(tx, mission.ProjectID, stage); err != nil {
 			return TeamDefinition{}, fmt.Errorf("workflow stage %s: %w", stage.ID, err)
 		}
@@ -367,6 +370,9 @@ func (s *Store) CoordinatorInstantiateTeam(grant CoordinatorGrant, requestID str
 		if stage.Gate == CommittedArtifactGate {
 			if !grant.AllowTeamArtifactAdmission {
 				return TeamInstance{}, errors.New("coordinator grant does not delegate team artifact admission")
+			}
+			if err := grant.authorizeOpenEndedGit(stage.Artifact); err != nil {
+				return TeamInstance{}, err
 			}
 			if err := validateArtifactGitExecutable(grant.ArtifactGitExecutable); err != nil {
 				return TeamInstance{}, err

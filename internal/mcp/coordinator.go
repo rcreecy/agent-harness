@@ -308,8 +308,21 @@ func (s *Server) coordinatorTools() []interface{} {
 	}
 	admitSchema["properties"].(map[string]interface{})["agent_definition"] =
 		objectSchemaRequired(map[string]string{"name": "string", "version": "integer"}, "name", "version")
-	admitSchema["properties"].(map[string]interface{})["artifact"] =
-		objectSchemaRequired(map[string]string{"path": "string", "expected_sha256": "string"}, "path", "expected_sha256")
+	knownAnswerArtifact := objectSchemaRequired(map[string]string{"path": "string", "expected_sha256": "string"}, "path", "expected_sha256")
+	var artifactSchema any = knownAnswerArtifact
+	if s.Coordinator.AllowOpenEndedGit {
+		scope := objectSchemaRequired(map[string]string{"version": "integer", "base_revision": "string",
+			"max_files": "integer", "max_bytes": "integer"}, "version", "base_revision", "paths", "max_files", "max_bytes", "checks")
+		fields := scope["properties"].(map[string]interface{})
+		fields["paths"] = map[string]any{"type": "array", "minItems": 1, "maxItems": 8,
+			"items": objectSchemaRequired(map[string]string{"path": "string", "mode": "string"}, "path", "mode")}
+		fields["checks"] = map[string]any{"type": "array", "minItems": 1, "maxItems": 8,
+			"items": objectSchemaRequired(map[string]string{"id": "string", "requirement": "string"}, "id", "requirement")}
+		artifactSchema = map[string]any{"oneOf": []any{knownAnswerArtifact, map[string]any{
+			"type": "object", "additionalProperties": false, "required": []string{"open_ended"}, "properties": map[string]any{"open_ended": scope},
+		}}}
+	}
+	admitSchema["properties"].(map[string]interface{})["artifact"] = artifactSchema
 	publishTeamSchema := objectSchemaRequired(map[string]string{"name": "string", "expected_version": "integer", "stages": "array"},
 		"name", "expected_version", "stages")
 	teamStageSchema := objectSchemaRequired(map[string]string{"id": "string", "objective": "string", "role": "string", "gate": "string"},
@@ -317,8 +330,7 @@ func (s *Server) coordinatorTools() []interface{} {
 	teamStageSchema["properties"].(map[string]interface{})["prerequisites"] = map[string]interface{}{
 		"type": "array", "items": map[string]string{"type": "string"}, "maxItems": 11,
 	}
-	teamStageSchema["properties"].(map[string]interface{})["artifact"] = objectSchemaRequired(
-		map[string]string{"path": "string", "expected_sha256": "string"}, "path", "expected_sha256")
+	teamStageSchema["properties"].(map[string]interface{})["artifact"] = artifactSchema
 	agentReferenceSchema := objectSchemaRequired(map[string]string{"name": "string", "version": "integer"}, "name", "version")
 	teamStageSchema["properties"].(map[string]interface{})["agent_definition"] = agentReferenceSchema
 	teamStageSchema["properties"].(map[string]interface{})["fresh_workspace"] = map[string]any{

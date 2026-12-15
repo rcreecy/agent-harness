@@ -35,10 +35,12 @@ type DirectiveExecutionContext struct {
 }
 
 type DirectiveSnapshotCapture struct {
-	SourceWorkspaceID string `json:"source_workspace_id,omitempty"`
-	SourceTaskID      string `json:"source_task_id"`
-	Path              string `json:"relative_path"`
-	SHA256            string `json:"sha256"`
+	SourceWorkspaceID    string `json:"source_workspace_id,omitempty"`
+	SourceTaskID         string `json:"source_task_id"`
+	Path                 string `json:"relative_path"`
+	SHA256               string `json:"sha256"`
+	OpenEndedScope       string `json:"open_ended_scope,omitempty"`
+	OpenEndedMeasurement string `json:"open_ended_measurement,omitempty"`
 }
 
 type DirectivePrerequisite struct {
@@ -198,18 +200,26 @@ func readDirectiveTaskContext(tx *sql.Tx, taskID string) (DirectiveTaskContext, 
 func readDirectiveSnapshotCapture(tx *sql.Tx, workspaceID, taskID string) (*DirectiveSnapshotCapture, error) {
 	var capture DirectiveSnapshotCapture
 	var revision, captureRevision, project, mission string
-	err := tx.QueryRow(`SELECT c.workspace_id,c.task_id,c.path,c.sha256,w.base_revision,p.revision,w.project_id,w.mission_id
+	err := tx.QueryRow(`SELECT c.workspace_id,c.task_id,c.path,c.sha256,w.base_revision,p.revision,w.project_id,w.mission_id,
+		COALESCE(substr(policy.open_ended_scope,1,4097),''),COALESCE(substr(c.open_ended_measurement,1,8193),'')
 		FROM coordinator_capture_snapshot_requests s
 		JOIN workspaces w ON w.id=s.workspace_id AND w.project_id=s.project_id AND w.mission_id=s.mission_id
 		JOIN workspace_artifact_captures c ON c.workspace_id=s.source_workspace_id
 		JOIN workspace_candidates p ON p.workspace_id=c.workspace_id AND p.state='PRESERVED'
+		LEFT JOIN committed_artifact_policies policy ON policy.task_id=c.task_id
 		WHERE s.workspace_id=? AND s.review_task_id=?`, workspaceID, taskID).
-		Scan(&capture.SourceWorkspaceID, &capture.SourceTaskID, &capture.Path, &capture.SHA256, &revision, &captureRevision, &project, &mission)
+		Scan(&capture.SourceWorkspaceID, &capture.SourceTaskID, &capture.Path, &capture.SHA256, &revision, &captureRevision, &project, &mission, &capture.OpenEndedScope, &capture.OpenEndedMeasurement)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
+	}
+	if capture.OpenEndedScope != "" {
+		if _, err := (WorkspaceArtifactCapture{ScopeJSON: capture.OpenEndedScope, MeasurementJSON: capture.OpenEndedMeasurement,
+			Revision: captureRevision, SHA256: capture.SHA256}).OpenEndedMeasurement(); err != nil {
+			return nil, err
+		}
 	}
 	if revision != captureRevision {
 		source, err := scanWorkspace(tx.QueryRow(`SELECT `+workspaceColumns+` FROM workspaces WHERE id=? AND project_id=? AND mission_id=?`,

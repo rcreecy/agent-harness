@@ -93,6 +93,12 @@ func reserveFreshExecutionContext(tx *sql.Tx, grant CoordinatorGrant, reservatio
 			if !grant.AllowWorkspaceCapture || context.RequiredGate != CommittedArtifactGate || context.Artifact == nil {
 				return errors.New("fresh Git writer requires capture delegation and a committed artifact policy")
 			}
+			if context.Artifact.OpenEnded != nil && (!grant.AllowOpenEndedGit ||
+				execution.BaseRevision != context.Artifact.OpenEnded.BaseRevision ||
+				grant.WorkspacePrepareBase != execution.BaseRevision ||
+				filepath.Dir(execution.Workspace) != grant.WorkspacePrepareRoot) {
+				return errors.New("open-ended Git launch requires its delegated base and managed pool")
+			}
 		case "ARTIFACT_DIRECTORY":
 			if !directoryWorkspaceInGrant(grant, Workspace{Strategy: strategy, Directory: execution.Workspace}) ||
 				context.RequiredGate != IndependentReviewGate || execution.BaseRevision != "" {

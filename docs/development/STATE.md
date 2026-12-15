@@ -132,7 +132,7 @@ At checkpoint `ad30495`, the live process inventory had no match for the last at
 
 The bounded local follow-up proves that a replacement grant recovers both the original v1 ordinary task and a new task pinned explicitly to v2. The task neighborhood now includes current blocker release conditions and labels earlier assignment generations, keeping their evidence separate from the current attempt. [Extension ledger](CONTROL-PLANE-ACCEPTANCE.md#bounded-local-follow-up)
 
-[ADR-020](../decisions/020-open-ended-git-artifacts.md) traces the current known-answer policy and proposes a separate opt-in. No acceptance behavior changed. The [attended calculator run card](ATTENDED-CALCULATOR-TRIAL.md) covers the existing direct writer command through capture and settlement. Independent review and successor execution need a separate bounded trial.
+[ADR-020](../decisions/020-open-ended-git-artifacts.md) now permits disposable validation. The opt-in supports frozen multi-file scope, independently measured capture, fresh snapshot review and protected acceptance. Combined promotion, scoped repair and downstream multi-file input readback remain open. The [attended calculator run card](ATTENDED-CALCULATOR-TRIAL.md) still covers the existing direct writer through capture and settlement. No signed-in run was started for this checkpoint.
 
 ## Historical current state
 
