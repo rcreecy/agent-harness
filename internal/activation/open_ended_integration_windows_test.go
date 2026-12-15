@@ -251,15 +251,15 @@ func retireDeliveryReviewer(t *testing.T, ctx context.Context, control *producti
 	}
 	var retired WorkerStatus
 	err := callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", args, &retired)
-	if err == nil && snapshotArchiveAttemptRecorded(retired) {
-		t.Logf("reconciling the recorded reviewer archive attempt after %s", retired.Observation.Reason)
+	if err == nil && canRecheckSnapshotArchive(retired) {
+		t.Logf("rechecking the reviewer archive after %s", retired.Observation.Reason)
 		select {
 		case <-ctx.Done():
 			t.Fatal("trial expired before reviewer archive reconciliation")
 		case <-time.After(250 * time.Millisecond):
 		}
-		// Only post-reservation reasons reach this call. The durable reservation
-		// permits native readback while fencing a second archive write.
+		// The first call either stopped during read-only activity checks or
+		// reserved the archive. The durable reservation fences a second write.
 		retired = WorkerStatus{}
 		err = callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", args, &retired)
 	}
@@ -277,19 +277,20 @@ func retireDeliveryReviewer(t *testing.T, ctx context.Context, control *producti
 	}
 }
 
-func snapshotArchiveAttemptRecorded(status WorkerStatus) bool {
+func canRecheckSnapshotArchive(status WorkerStatus) bool {
 	if status.Execution != "ARCHIVE_UNCONFIRMED" || status.Observation == nil || status.Observation.State != nativecontrol.Unknown {
 		return false
 	}
 	switch status.Observation.Reason {
-	case "archive_write_unconfirmed", "archive_readback_unconfirmed", "archived_snapshot_reviewer_turn_unconfirmed", "prior_archive_attempt_unconfirmed":
+	case "archive_write_unconfirmed", "archive_readback_unconfirmed", "archived_snapshot_reviewer_turn_unconfirmed", "prior_archive_attempt_unconfirmed",
+		"native_archive_queue_unconfirmed", "native_archive_background_terminals_unconfirmed":
 		return true
 	default:
 		return false
 	}
 }
 
-func TestSnapshotArchiveReconciliationRequiresRecordedAttempt(t *testing.T) {
+func TestSnapshotArchiveRecheckRequiresEligibleObservation(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		state  nativecontrol.State
@@ -301,12 +302,14 @@ func TestSnapshotArchiveReconciliationRequiresRecordedAttempt(t *testing.T) {
 		{"archived history incomplete", nativecontrol.Unknown, "archived_snapshot_reviewer_turn_unconfirmed", true},
 		{"prior attempt already spent", nativecontrol.Unknown, "prior_archive_attempt_unconfirmed", true},
 		{"preflight listing unavailable", nativecontrol.Unknown, "archived_worker_listing_unconfirmed", false},
-		{"preflight activity unavailable", nativecontrol.Unknown, "native_archive_activity_unconfirmed", false},
+		{"preflight queue unavailable", nativecontrol.Unknown, "native_archive_queue_unconfirmed", true},
+		{"preflight terminal list unavailable", nativecontrol.Unknown, "native_archive_background_terminals_unconfirmed", true},
+		{"preflight outstanding activity", nativecontrol.Unknown, "native_archive_outstanding_activity", false},
 		{"wrong settled turn", nativecontrol.Mismatch, "archived_settled_turn_mismatch", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			status := WorkerStatus{Execution: "ARCHIVE_UNCONFIRMED", Observation: &nativecontrol.Inspection{State: tc.state, Reason: tc.reason}}
-			if got := snapshotArchiveAttemptRecorded(status); got != tc.want {
+			if got := canRecheckSnapshotArchive(status); got != tc.want {
 				t.Fatalf("got reconciliation eligibility %t, want %t", got, tc.want)
 			}
 		})

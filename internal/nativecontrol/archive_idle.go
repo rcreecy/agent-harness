@@ -301,13 +301,16 @@ func confirmArchiveTurnHistory(client *rpcClient, result Inspection, threadID st
 }
 
 func outstandingArchiveActivity(client *rpcClient, threadID string) string {
-	for _, method := range []string{"thread/queue/list", "thread/backgroundTerminals/list"} {
+	for _, check := range []struct{ method, unconfirmed string }{
+		{"thread/queue/list", "native_archive_queue_unconfirmed"},
+		{"thread/backgroundTerminals/list", "native_archive_background_terminals_unconfirmed"},
+	} {
 		var list struct {
 			Data       []json.RawMessage
 			NextCursor *string
 		}
-		if err := client.call(method, map[string]any{"threadId": threadID, "limit": 1}, &list); err != nil || list.Data == nil || len(list.Data) > 1 {
-			return "native_archive_activity_unconfirmed"
+		if err := client.call(check.method, map[string]any{"threadId": threadID, "limit": 1}, &list); err != nil || list.Data == nil || len(list.Data) > 1 {
+			return check.unconfirmed
 		}
 		if len(list.Data) != 0 || list.NextCursor != nil {
 			return "native_archive_outstanding_activity"

@@ -49,7 +49,8 @@ func TestManagedWriterArchiveRejectsReportedOutstandingActivity(t *testing.T) {
 		{"queued work", []string{`{"id":1,"result":{"data":[{}]}}`}, "native_archive_outstanding_activity"},
 		{"background terminal", []string{`{"id":1,"result":{"data":[]}}`, `{"id":2,"result":{"data":[{}]}}`}, "native_archive_outstanding_activity"},
 		{"incomplete list", []string{`{"id":1,"result":{"data":[],"nextCursor":"later"}}`}, "native_archive_outstanding_activity"},
-		{"unsupported list", []string{`{"id":1,"error":{"code":-32601,"message":"unavailable"}}`}, "native_archive_activity_unconfirmed"},
+		{"unsupported queue list", []string{`{"id":1,"error":{"code":-32601,"message":"unavailable"}}`}, "native_archive_queue_unconfirmed"},
+		{"missing background terminal list", []string{`{"id":1,"result":{"data":[]}}`, `{"id":2,"result":{}}`}, "native_archive_background_terminals_unconfirmed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var sent bytes.Buffer
