@@ -6,6 +6,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-15. The Director-authorized disposable signed-in check at `667845a` passed. One fresh writer and one fresh reviewer used one live slot, opened zero worker terminals and needed zero routine approvals. Harness captured the known-answer artifact, recovered the exact reviewer PASS claim and observed both original turns settle. Protected acceptance remained pending at disposal. Connected Desktop headless delivery remains open. [Signed-in headless handoff evidence](CONTROL-PLANE-ACCEPTANCE.md#headless-coordinator-delivery)
+
 2026-12-15. Coordinator planning identifies the accepted repair and pinned target when a downstream validator needs recorded integration. The installed anonymous Windows probe checked the blocker through the coordinator API and started a fresh validator on the exact combined revision after recording integration. [Rebound validator evidence](CONTROL-PLANE-ACCEPTANCE.md#workflow-validator-after-rejected-integration)
 
 2026-12-15. An anonymous Windows App Server probe verified the scoped claim policy at the actual prepared writer worktree and read-only reviewer snapshot before provisioning. The signed-in diagnostic now checks those same directories. Synthetic handoffs retained claim-only assurance and released live capacity after exact settlement. Signed-in model handoffs remain open. [Headless coordinator delivery](CONTROL-PLANE-ACCEPTANCE.md#headless-coordinator-delivery)

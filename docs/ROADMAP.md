@@ -18,7 +18,7 @@ The [task-first acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md#task-
 
 R5 also exposes the exact request, workspace, task and version for an unclaimed fresh allocation. Same-grant recovery MUST recheck dispatch eligibility and the original native thread before submitting the first turn.
 
-The next connected delivery gate is DR-05. First prove a bounded writer handoff and an independent reviewer handoff through the existing private runtime without an interactive worker client. Investigate whether the installed Codex supports a project-approved policy for only the scoped worker claim operation. Retain all native permission checks and existing protected acceptance boundaries. If the runtime requires an interactive worker prompt for routine work, record the route as unsupported for normal delivery. Then exercise two dependent stages from one Desktop outcome and count worker windows, routine Director actions and material decisions.
+The next connected delivery gate is DR-05. The disposable signed-in check proved a writer handoff and an independent reviewer handoff through the existing private runtime with an approval policy limited to the scoped worker claim. Exercise two dependent stages from one connected Desktop outcome and count worker windows, routine Director actions and material decisions. Keep native permission checks and protected acceptance in force. [Signed-in handoff evidence](development/CONTROL-PLANE-ACCEPTANCE.md#headless-coordinator-delivery)
 
 ## Team and graph extension
 
