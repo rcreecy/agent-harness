@@ -621,7 +621,12 @@ func promoteIntegrationWithChecks(db *store.Store, g committedArtifactGit, c sto
 			if err := checkIntegrationTargetUnattached(g, current.TargetRef); err != nil {
 				return err
 			}
-			_, updateErr := g.workspaceGit(4096, "update-ref", "--no-deref", current.TargetRef, current.Revision, current.TargetRevision)
+			var updateErr error
+			if len(passedGitChecks) > 0 {
+				updateErr = updateOpenEndedIntegrationTarget(g, current)
+			} else {
+				_, updateErr = g.workspaceGit(4096, "update-ref", "--no-deref", current.TargetRef, current.Revision, current.TargetRevision)
+			}
 			observed, err = workspaceCandidateRef(g, current.TargetRef)
 			if err != nil {
 				return err
@@ -772,6 +777,10 @@ type gitRefExpectation struct {
 }
 
 func holdGitRefExpectations(g committedArtifactGit, refs []gitRefExpectation, run func(func() error) error) error {
+	return runGitRefTransaction(g, refs, "", run)
+}
+
+func runGitRefTransaction(g committedArtifactGit, refs []gitRefExpectation, update string, run func(func() error) error) error {
 	args, err := g.scopedGitArgs(g.root, "", "-")
 	if err != nil {
 		return err
@@ -805,25 +814,33 @@ func holdGitRefExpectations(g committedArtifactGit, refs []gitRefExpectation, ru
 	for _, ref := range refs {
 		commands += "option no-deref\nverify " + ref.ref + " " + ref.revision + "\n"
 	}
-	commands += "prepare\n"
+	commands += update + "prepare\n"
 	if _, err := io.WriteString(in, commands); err != nil || !readback.Scan() || readback.Text() != "start: ok" ||
 		!readback.Scan() || readback.Text() != "prepare: ok" {
 		return errors.New("could not lock the exact Git refs for verification")
 	}
 	prepared := time.Now()
-	runErr := run(func() error {
+	confirm := func() error {
 		if ctx.Err() != nil || time.Since(prepared) >= 5*time.Second {
 			return errors.New("Git ref verification exceeded its bounded window")
 		}
 		return nil
-	})
-	_, writeErr := io.WriteString(in, "abort\n")
+	}
+	runErr := run(confirm)
+	finish := "abort"
+	if update != "" && runErr == nil {
+		runErr = confirm()
+		if runErr == nil {
+			finish = "commit"
+		}
+	}
+	_, writeErr := io.WriteString(in, finish+"\n")
 	_ = in.Close()
-	aborted := readback.Scan() && readback.Text() == "abort: ok"
+	acknowledged := readback.Scan() && readback.Text() == finish+": ok"
 	waitErr := cmd.Wait()
 	finished = true
-	if writeErr != nil || waitErr != nil || !aborted {
-		return errors.Join(runErr, errors.New("Git ref verification lock release was unconfirmed; reconcile before retry"))
+	if writeErr != nil || waitErr != nil || !acknowledged {
+		return errors.Join(runErr, fmt.Errorf("Git ref transaction %s was unconfirmed; reconcile before retry", finish))
 	}
 	return runErr
 }

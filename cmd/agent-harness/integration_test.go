@@ -196,6 +196,59 @@ func TestIntegrationVerifiesCombinedRevisionAndRetainsRejectedWork(t *testing.T)
 	t.Logf("combined %s failed the semantic gate; remediated %s passed; candidate %s was marked stale after target drift", combined.Revision, corrected.Revision, drift.Revision)
 }
 
+func TestOpenEndedPromotionChecksRefsInTargetTransaction(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	w := preserveIntegrationFixture(t, f, "open-ended-promotion", "a.txt", "7")
+	source := "refs/agent-harness/candidates/" + w.ID
+	left := fixtureGitRun(t, f.git, f.repo, "rev-parse", source)
+	combined := fixtureGitRun(t, f.git, f.repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+		"-c", "commit.gpgSign=false", "commit-tree", left+"^{tree}", "-p", left, "-m", "combined fixture")
+	c := store.IntegrationCandidate{
+		ID: "1b0295c0-0000-4000-8000-000000000000", LeftWorkspace: w.ID, LeftRevision: left,
+		TargetRef: "refs/heads/agent-harness/open-ended-fixture", TargetRevision: f.base, Revision: combined,
+	}
+	g := committedArtifactGit{executable: f.git, root: f.repo}
+	set := func(ref, revision string) { fixtureGitRun(t, f.git, f.repo, "update-ref", "--no-deref", ref, revision) }
+	set(c.TargetRef, f.base)
+	set(c.Ref(), combined)
+	for _, drift := range []struct{ ref, original, moved string }{
+		{source, left, f.base}, {c.Ref(), combined, f.base}, {c.TargetRef, f.base, left},
+	} {
+		t.Run(drift.ref, func(t *testing.T) {
+			set(drift.ref, drift.moved)
+			defer set(drift.ref, drift.original)
+			before := fixtureGitRun(t, f.git, f.repo, "rev-parse", c.TargetRef)
+			if err := updateOpenEndedIntegrationTarget(g, c); err == nil {
+				t.Fatal("promotion accepted a moved ref")
+			}
+			if after := fixtureGitRun(t, f.git, f.repo, "rev-parse", c.TargetRef); after != before {
+				t.Fatalf("failed promotion changed target from %s to %s", before, after)
+			}
+		})
+		t.Run("symbolic/"+drift.ref, func(t *testing.T) {
+			const alias = "refs/heads/agent-harness/promotion-alias"
+			set(alias, drift.original)
+			fixtureGitRun(t, f.git, f.repo, "symbolic-ref", drift.ref, alias)
+			defer set(drift.ref, drift.original)
+			if err := updateOpenEndedIntegrationTarget(g, c); err == nil {
+				t.Fatal("promotion accepted a symbolic ref resolving to the expected revision")
+			}
+			if got := fixtureGitRun(t, f.git, f.repo, "symbolic-ref", drift.ref); got != alias {
+				t.Fatalf("failed promotion rewrote symbolic ref to %s", got)
+			}
+			if got := fixtureGitRun(t, f.git, f.repo, "rev-parse", c.TargetRef); got != f.base {
+				t.Fatalf("failed promotion moved target to %s", got)
+			}
+		})
+	}
+	if err := updateOpenEndedIntegrationTarget(g, c); err != nil {
+		t.Fatal(err)
+	}
+	if got := fixtureGitRun(t, f.git, f.repo, "rev-parse", c.TargetRef); got != combined {
+		t.Fatalf("promotion moved target to %s, want %s", got, combined)
+	}
+}
+
 func preserveIntegrationFixture(t *testing.T, f workspaceFixture, request, name, value string) store.Workspace {
 	t.Helper()
 	w := f.prepare(t, request)

@@ -275,6 +275,30 @@ func beginOpenEndedGitPromotion(db *store.Store, g committedArtifactGit, c store
 	return result, err
 }
 
+// Recheck the preserved source and combined refs atomically with the target CAS.
+// The earlier verification lock ends before the durable intent can be applied.
+func updateOpenEndedIntegrationTarget(g committedArtifactGit, c store.IntegrationCandidate) error {
+	if !store.IsIntegrationPreparationRef(c.TargetRef) || !workspaceIDPattern.MatchString(c.ID) ||
+		!workspaceIDPattern.MatchString(c.LeftWorkspace) || c.RightWorkspace != "" ||
+		!artifactGitOID.MatchString(c.Revision) || !artifactGitOID.MatchString(c.LeftRevision) || !artifactGitOID.MatchString(c.TargetRevision) {
+		return errors.New("invalid open-ended integration promotion identity")
+	}
+	refs := []gitRefExpectation{{ref: c.Ref(), revision: c.Revision},
+		{ref: "refs/agent-harness/candidates/" + c.LeftWorkspace, revision: c.LeftRevision}}
+	update := fmt.Sprintf("option no-deref\nupdate %s %s %s\n", c.TargetRef, c.Revision, c.TargetRevision)
+	return runGitRefTransaction(g, refs, update, func(confirm func() error) error {
+		// Git can compare a symbolic ref's resolved OID even with no-deref.
+		// Require each direct ref while the prepared transaction holds its lock.
+		for _, expected := range append(refs, gitRefExpectation{ref: c.TargetRef, revision: c.TargetRevision}) {
+			observed, err := workspaceCandidateRef(g, expected.ref)
+			if err != nil || observed != expected.revision {
+				return errors.New("open-ended promotion requires direct refs at the reviewed revisions")
+			}
+		}
+		return confirm()
+	})
+}
+
 func checkLocalOpenEndedPromotionBinding(binding activation.CoordinatorBinding, grant store.CoordinatorGrant) error {
 	current, err := activation.BindCoordinator(binding.Manifest.ProjectRoot)
 	if err != nil || current.Manifest.Profile != "disposable" || current.Database != binding.Database || current.Manifest.ProjectID != grant.ProjectID {
