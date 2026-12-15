@@ -126,6 +126,8 @@ The replacement graph probe now observes the original assignment while its start
 
 The graph now reports an accepted task's evidence attribution when requested. Legacy acceptance without attributable evidence stays visible as `EVIDENCE_UNATTRIBUTED`. The mixed Windows probe still matched exact acceptance and retained artifact readback after cleanup. [Attribution evidence](CONTROL-PLANE-ACCEPTANCE.md#installed-extension-probes)
 
+G04 now has deterministic two-connection SQLite evidence. An in-flight graph read kept the original dependency and task version together through a concurrent commit. Mid-read grant replacement returned no graph. [Concurrency evidence](CONTROL-PLANE-ACCEPTANCE.md#installed-extension-probes)
+
 ## Historical current state
 
 - Specification extracted to `C:\dev\agent-harness`; product source and deterministic M1 tests now exist. No host configuration, native session, scheduler job, winbin-mcp workspace or remote was modified.

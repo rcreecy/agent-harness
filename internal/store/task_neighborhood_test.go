@@ -2,14 +2,18 @@ package store
 
 import (
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"agent-harness/internal/core"
+
+	"modernc.org/sqlite"
 )
 
 func TestTaskNeighborhoodDiamondAndScope(t *testing.T) {
@@ -210,4 +214,90 @@ func TestTaskNeighborhoodBoundsMalformedAnchor(t *testing.T) {
 	if err != nil || len(view.Nodes) != 1 || view.Nodes[0].State != "UNKNOWN" || len(Marshal(view)) > maxNeighborhoodBytes {
 		t.Fatalf("invalid stored anchor exceeded scope: nodes=%d, %v", len(view.Nodes), err)
 	}
+}
+
+// The fixture makes a synchronous change on a second connection as SQLite
+// projects a task row. Normal production queries use the real tasks table.
+var graphFixtureChange atomic.Pointer[func() error]
+
+func init() {
+	sqlite.MustRegisterScalarFunction("test_graph_fixture_change", 1, func(_ *sqlite.FunctionContext, args []driver.Value) (driver.Value, error) {
+		if change := graphFixtureChange.Swap(nil); change != nil {
+			if err := (*change)(); err != nil {
+				return nil, err
+			}
+		}
+		return args[0], nil
+	})
+}
+
+func TestTaskNeighborhoodConcurrentCommitAndGrantReplacement(t *testing.T) {
+	s, grant, _ := sessionAuthorityFixture(t)
+	admit := func(name string, prerequisites ...string) core.Task {
+		t.Helper()
+		task, err := s.CoordinatorAdmitTask(grant, name, name, "TEST", core.RoleImplementation, prerequisites)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	oldInput := admit("old-input")
+	newInput := admit("new-input")
+	task := admit("integration", oldInput.ID)
+
+	writer, err := Open(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err := s.db.Exec(`CREATE TEMP VIEW tasks AS SELECT id,mission_id,required_gate,version,generation,
+		test_graph_fixture_change(state) AS state FROM main.tasks`); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { graphFixtureChange.Store(nil) })
+	input := TaskNeighborhoodInput{TaskID: task.ID, Direction: "inputs", Relations: []string{"DEPENDS_ON"}}
+	check := func(view TaskNeighborhood, err error, expectedVersion int, parent string) {
+		t.Helper()
+		if err != nil || view.TaskVersion != expectedVersion || len(view.Nodes) != 2 ||
+			len(view.Edges) != 1 || view.Edges[0].To != "task:"+parent {
+			t.Fatalf("inconsistent task version and dependency: %s, %v", Marshal(view), err)
+		}
+	}
+	update := func() error {
+		tx, err := writer.db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		if _, err := tx.Exec("UPDATE task_dependencies SET prerequisite_id=? WHERE task_id=? AND prerequisite_id=?", newInput.ID, task.ID, oldInput.ID); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("UPDATE tasks SET version=version+1 WHERE id=?", task.ID); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	graphFixtureChange.Store(&update)
+	during, err := s.CoordinatorTaskNeighborhood(grant, input)
+	check(during, err, task.Version, oldInput.ID)
+	if graphFixtureChange.Load() != nil {
+		t.Fatal("SQLite did not commit the fixture change during projection")
+	}
+	after, err := s.CoordinatorTaskNeighborhood(grant, input)
+	check(after, err, task.Version+1, newInput.ID)
+
+	var replacement CoordinatorGrant
+	replace := func() error {
+		var err error
+		replacement, err = writer.IssueCoordinatorGrant(grant.ProjectID, grant.MissionID, grant.SessionID, grant.Version, 1)
+		return err
+	}
+	graphFixtureChange.Store(&replace)
+	stale, err := s.CoordinatorTaskNeighborhood(grant, input)
+	if !errors.Is(err, core.ErrStaleVersion) || stale.Anchor != "" || len(stale.Nodes) != 0 || len(stale.Edges) != 0 ||
+		replacement.Version != grant.Version+1 {
+		t.Fatalf("grant replaced mid-read exposed the old projection: %s, %v", Marshal(stale), err)
+	}
+	current, err := s.CoordinatorTaskNeighborhood(replacement, input)
+	check(current, err, task.Version+1, newInput.ID)
 }
