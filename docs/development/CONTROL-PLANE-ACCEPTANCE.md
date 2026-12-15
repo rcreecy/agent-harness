@@ -115,6 +115,12 @@ The next attended `fresh-open-ended` trial passed at `886a5a0` in 242.6 seconds.
 
 Verified with Go 1.27.4 on Windows, Git 2.52.0.windows.1 and Codex CLI 0.177.4. The opt-in probe is `TestProductiveHarnessTask` with `AGENT_HARNESS_PRODUCTIVE_MCP_PREFLIGHT=anonymous`, `AGENT_HARNESS_PRODUCTIVE_MCP_RECOVERY=workspace-writers` and `AGENT_HARNESS_MXC_FRESH_WRITER_PROBE=open-ended`. Use the locally built Harness, installed Codex executable and Git in the existing disposable probe configuration. The probe rejects signed-in use. Select `open-ended-integration` in the same probe to exercise protected integration through completion. Select `open-ended-repair` to exercise failed review, remediation and rollback.
 
+### Terminal worker retirement after runtime restart
+
+During connected calculator closeout, the restarted private App Server could read the terminal writer and reviewer turns but could not list their background terminals while the threads were unloaded. An operator loaded the exact native threads without starting another turn. Scoped retirement then verified archive.
+
+`TestArchiveReloadsOnlyExactColdTerminalWorker` uses RPC fixtures for the same boundary. The mutating retirement path can reload an exact persistent, Goal-free terminal thread once after the installed runtime's explicit cold-inventory error. It repeats the normal turn, Goal, queue, background-terminal and related-thread checks before reserving archive, then checks the same terminal turn after archive. Readback-only grants, reported activity, generic errors and native approval requests send no reload. A changed resumed thread or turn blocks archive, and an uncertain prior archive never triggers a second archive request. The new reload path has local fixture evidence. Exact connected closeout after a runtime restart remains to be observed.
+
 ### Connected Desktop open-ended calculator
 
 On 2026-12-15, the Windows disposable trial ran Harness at `f6eb7fe`, Codex CLI 0.177.4 and Go 1.27.4. The Director supplied one calculator outcome. The enrolled Desktop chat received both one-time activation canaries, then its delegated workspace published software v2 with exact engineer and reviewer pins and launched a fresh writer at capacity one. Native handoff supplied no expected output digest. Harness measured five scoped files at `4b9998bd7f7c847f9a7b0ab008af70ae1c51e7e1`. The delivered and independently authored Go tests both passed against exact Git blobs. The usage guide matched the tested behavior.

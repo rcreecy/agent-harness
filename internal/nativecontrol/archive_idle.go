@@ -22,30 +22,30 @@ func ArchiveUnusedWritableWorker(ctx context.Context, socket, workspace, profile
 
 // ArchiveCompletedManagedWriter archives the exact quiescent writer. The
 // caller must independently validate assignment and delivery before reserving.
-func ArchiveCompletedManagedWriter(ctx context.Context, socket, workspace, profile, threadID, settledTurn string,
+func ArchiveCompletedManagedWriter(ctx context.Context, socket, workspace, profile, threadID, settledTurn string, allowReload bool,
 	reserve func(alreadyArchived bool) (bool, error),
 ) (Inspection, error) {
-	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, true, archiveTurnConstraint{id: settledTurn}, nil)
+	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, true, archiveTurnConstraint{id: settledTurn, allowReload: allowReload}, nil)
 }
 
 // ArchiveInterruptedManagedWriter requires the same interrupted turn before
 // archive submission and during archive readback.
-func ArchiveInterruptedManagedWriter(ctx context.Context, socket, workspace, profile, threadID, turnID string,
+func ArchiveInterruptedManagedWriter(ctx context.Context, socket, workspace, profile, threadID, turnID string, allowReload bool,
 	reserve func(alreadyArchived bool) (bool, error),
 ) (Inspection, error) {
 	if !validTurnIdentifier(turnID) {
 		return Inspection{}, errors.New("archive requires the exact interrupted turn UUID")
 	}
-	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, true, archiveTurnConstraint{id: turnID, interrupted: true}, nil)
+	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, true, archiveTurnConstraint{id: turnID, interrupted: true, allowReload: allowReload}, nil)
 }
 
 // ArchiveSnapshotReviewer retires a quiescent snapshot reviewer. Empty and
 // terminal turn histories are supported. The durable callback fences resend.
-func ArchiveSnapshotReviewer(ctx context.Context, socket, workspace, profile, threadID, settledTurn string,
+func ArchiveSnapshotReviewer(ctx context.Context, socket, workspace, profile, threadID, settledTurn string, allowReload bool,
 	reserve func(alreadyArchived bool) (bool, error), beforeHistory func() (bool, error), goalAttempted bool,
 ) (Inspection, error) {
 	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, false,
-		archiveTurnConstraint{id: settledTurn}, &snapshotArchiveGoal{beforeHistory, goalAttempted})
+		archiveTurnConstraint{id: settledTurn, allowReload: allowReload}, &snapshotArchiveGoal{beforeHistory, goalAttempted})
 }
 
 type snapshotArchiveGoal struct {
@@ -86,6 +86,7 @@ func InspectQuiescentManagedWorker(ctx context.Context, socket, workspace, profi
 type archiveTurnConstraint struct {
 	id          string
 	interrupted bool
+	allowReload bool
 }
 
 func archiveWorkerAtSocket(ctx context.Context, socket, workspace, profile, threadID string,
@@ -138,6 +139,7 @@ func archiveWorker(client *rpcClient, workspace, profile, threadID string, reser
 		return Inspection{State: Unknown, Reason: "archived_worker_listing_unconfirmed"}, nil
 	}
 	verifyRecoveryGoal := snapshot != nil && snapshot.attempted
+	var reloadedTurn *TurnState
 	if !archived {
 		var before Inspection
 		if snapshot != nil {
@@ -157,6 +159,10 @@ func archiveWorker(client *rpcClient, workspace, profile, threadID string, reser
 			before = inspectQuiescentWorker(client, workspace, threadID)
 		} else {
 			before = inspectIdleWriterWithHistory(client, workspace, threadID, false)
+		}
+		if turn.allowReload && !verifyRecoveryGoal && (snapshot != nil || (completed && turn.id != "")) && before.canReloadForArchive(turn) {
+			reloadedTurn = before.Turn
+			before = reloadTerminalWorkerForArchive(client, workspace, threadID, *reloadedTurn, snapshot != nil)
 		}
 		if before.State != Observed {
 			return before, nil
@@ -207,7 +213,38 @@ func archiveWorker(client *rpcClient, workspace, profile, threadID string, reser
 	if after.State == Observed && turn.id != "" && !turn.interrupted && (after.Turn == nil || after.Turn.ID != turn.id) {
 		after.State, after.Reason = Mismatch, "archived_settled_turn_mismatch"
 	}
+	if after.State == Observed && reloadedTurn != nil && (after.Turn == nil || *after.Turn != *reloadedTurn) {
+		after.State, after.Reason = Mismatch, "archived_reloaded_turn_mismatch"
+	}
 	return after, nil
+}
+
+func (before Inspection) canReloadForArchive(expected archiveTurnConstraint) bool {
+	return before.State == Unknown && before.archiveThreadNotLoaded &&
+		before.Thread != nil && before.Thread.Status == "notLoaded" &&
+		!before.Thread.Ephemeral && len(before.Thread.ActiveFlags) == 0 && before.Goal == nil &&
+		before.Turn != nil && (before.Turn.Status == "completed" || before.Turn.Status == "interrupted") &&
+		(expected.id == "" || before.Turn.ID == expected.id) &&
+		(!expected.interrupted || before.Turn.Status == "interrupted")
+}
+
+// App Server can report a terminal turn while its background terminal view
+// is unavailable until the thread is loaded. Reload only an exact, Goal-free
+// terminal thread on the archive path, then repeat normal quiescence checks.
+func reloadTerminalWorkerForArchive(client *rpcClient, workspace, threadID string, terminal TurnState, allowEmpty bool) Inspection {
+	client.frameLimit = 2 * maxFrames
+	var reply struct{ Thread pausedThreadMetadata }
+	if err := client.call("thread/resume", map[string]any{"threadId": threadID, "excludeTurns": true}, &reply); err != nil {
+		return Inspection{State: Unknown, Reason: "archive_thread_reload_unconfirmed"}
+	}
+	if !strings.EqualFold(reply.Thread.ID, threadID) || !reply.Thread.matchesWorkspace(workspace) || !reply.Thread.isIdlePersistentThread() {
+		return Inspection{State: Mismatch, Reason: "archive_thread_reload_binding_mismatch"}
+	}
+	after := inspectQuiescentWorkerHistory(client, workspace, threadID, allowEmpty)
+	if after.State == Observed && (after.Goal != nil || after.Turn == nil || *after.Turn != terminal) {
+		after.State, after.Reason = Mismatch, "archive_thread_reload_history_mismatch"
+	}
+	return after
 }
 
 func inspectIdleWriterWithHistory(client *rpcClient, workspace, threadID string, completed bool) Inspection {
@@ -256,8 +293,9 @@ func inspectQuiescentWorkerHistory(client *rpcClient, workspace, threadID string
 	if before.State != Observed {
 		return before
 	}
-	if reason := outstandingArchiveActivity(client, threadID); reason != "" {
-		return Inspection{State: Unknown, Reason: reason, Thread: before.Thread}
+	if reason, notLoaded := readArchiveActivity(client, threadID); reason != "" {
+		before.State, before.Reason, before.archiveThreadNotLoaded = Unknown, reason, notLoaded
+		return before
 	}
 	if observed := noRelatedArchiveThreads(client, threadID); observed.State != Observed {
 		return observed
@@ -300,7 +338,22 @@ func confirmArchiveTurnHistory(client *rpcClient, result Inspection, threadID st
 	return result
 }
 
+var errArchiveThreadNotLoaded = errors.New("native background-terminal listing requires a loaded thread")
+
+func isArchiveThreadNotLoaded(raw json.RawMessage) bool {
+	var reply struct {
+		Code    int
+		Message string
+	}
+	return json.Unmarshal(raw, &reply) == nil && reply.Code == -32600 && reply.Message == "thread not found"
+}
+
 func outstandingArchiveActivity(client *rpcClient, threadID string) string {
+	reason, _ := readArchiveActivity(client, threadID)
+	return reason
+}
+
+func readArchiveActivity(client *rpcClient, threadID string) (reason string, notLoaded bool) {
 	for _, check := range []struct{ method, unconfirmed string }{
 		{"thread/queue/list", "native_archive_queue_unconfirmed"},
 		{"thread/backgroundTerminals/list", "native_archive_background_terminals_unconfirmed"},
@@ -310,13 +363,13 @@ func outstandingArchiveActivity(client *rpcClient, threadID string) string {
 			NextCursor *string
 		}
 		if err := client.call(check.method, map[string]any{"threadId": threadID, "limit": 1}, &list); err != nil || list.Data == nil || len(list.Data) > 1 {
-			return check.unconfirmed
+			return check.unconfirmed, errors.Is(err, errArchiveThreadNotLoaded)
 		}
 		if len(list.Data) != 0 || list.NextCursor != nil {
-			return "native_archive_outstanding_activity"
+			return "native_archive_outstanding_activity", false
 		}
 	}
-	return ""
+	return "", false
 }
 
 func listedArchivedWorker(client *rpcClient, workspace, threadID string) (bool, error) {

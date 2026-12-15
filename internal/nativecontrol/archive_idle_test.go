@@ -85,3 +85,73 @@ func TestManagedWriterQuiescenceRejectsGoalAddedBetweenReads(t *testing.T) {
 		t.Fatalf("Goal changed during quiescence readback: %+v, calls: %s", got, &sent)
 	}
 }
+
+func TestArchiveReloadsOnlyExactColdTerminalWorker(t *testing.T) {
+	workspace, profile := t.TempDir(), t.TempDir()
+	thread := func(id int, threadID, status string) string {
+		return strings.Replace(threadReply(threadID, workspace, fmt.Sprintf("%q", status), "[]"), `"id":2`, fmt.Sprintf(`"id":%d`, id), 1)
+	}
+	list := func(id int) string { return fmt.Sprintf(`{"id":%d,"result":{"data":[]}}`, id) }
+	noGoal := func(id int) string { return fmt.Sprintf(`{"id":%d,"result":{"goal":null}}`, id) }
+	latest := func(id int, turnID string) string {
+		return fmt.Sprintf(`{"id":%d,"result":{"data":[{"id":%q,"status":"completed","items":[]}]}}`, id, turnID)
+	}
+	const otherTurn = "00000000-0000-0000-0000-000000000002"
+	const coldTerminals = `{"id":9,"error":{"code":-32600,"message":"thread not found"}}`
+	archived := fmt.Sprintf(`{"id":23,"result":{"data":[{"id":%q,"cwd":%q,"ephemeral":false}]}}`, testThread, workspace)
+	for _, tc := range []struct {
+		name, status, goal, terminals, binding, recoveredTurn string
+		expected                                              archiveTurnConstraint
+		snapshot, fresh, resume, submit                       bool
+		want                                                  string
+	}{
+		{"settled writer", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, true, true, true, ""},
+		{"reconciled snapshot reviewer", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{allowReload: true}, true, true, true, true, ""},
+		{"readback authority only", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn}, false, false, false, false, "native_archive_background_terminals_unconfirmed"},
+		{"prior archive uncertainty", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, false, true, false, "prior_archive_attempt_unconfirmed"},
+		{"different expected turn", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: otherTurn, allowReload: true}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
+		{"expected interrupted", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, interrupted: true, allowReload: true}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
+		{"paused Goal", "notLoaded", provisionGoalReply(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
+		{"already loaded", "idle", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
+		{"generic terminal error", "notLoaded", noGoal(6), `{"id":9,"error":{"code":-32603,"message":"unavailable"}}`, testThread, testTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
+		{"native approval request", "notLoaded", noGoal(6), `{"id":9,"method":"item/commandExecution/requestApproval","params":{}}`, testThread, testTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, true, false, false, "native_archive_background_terminals_unconfirmed"},
+		{"outstanding terminal", "notLoaded", noGoal(6), `{"id":9,"result":{"data":[{}]}}`, testThread, testTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, true, false, false, "native_archive_outstanding_activity"},
+		{"resumed wrong native thread", "notLoaded", noGoal(6), coldTerminals, anotherThread, testTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, true, true, false, "archive_thread_reload_binding_mismatch"},
+		{"turn changed during reload", "notLoaded", noGoal(6), coldTerminals, testThread, otherTurn, archiveTurnConstraint{id: testTurn, allowReload: true}, false, true, true, false, "archive_thread_reload_history_mismatch"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			replies := append(workspaceProbeReplies(profile, "mxc", "ready"),
+				list(4), thread(5, testThread, tc.status), tc.goal, latest(7, testTurn), list(8), tc.terminals,
+				thread(10, tc.binding, "idle"),
+				thread(11, testThread, "idle"), noGoal(12), latest(13, tc.recoveredTurn),
+				list(14), list(15), list(16), list(17),
+				thread(18, testThread, "idle"), noGoal(19), latest(20, tc.recoveredTurn),
+				`{"id":21,"result":{}}`, thread(22, testThread, "notLoaded"), archived, latest(24, testTurn))
+			var sent bytes.Buffer
+			client := newRPCClient(strings.NewReader(strings.Join(replies, "\n")+"\n"), &sent)
+			var snapshot *snapshotArchiveGoal
+			if tc.snapshot {
+				snapshot = &snapshotArchiveGoal{}
+			}
+			reserved := false
+			result, err := archiveWorker(client, workspace, profile, testThread, func(alreadyArchived bool) (bool, error) {
+				if alreadyArchived || reserved {
+					t.Fatal("unexpected archive reservation")
+				}
+				reserved = true
+				return tc.fresh, nil
+			}, !tc.snapshot, tc.expected, snapshot)
+			calls := sent.String()
+			if err != nil || result.Reason != tc.want || (result.State == Observed) != tc.submit ||
+				reserved != (tc.submit || tc.want == "prior_archive_attempt_unconfirmed") ||
+				(strings.Count(calls, `"method":"thread/resume"`) == 1) != tc.resume ||
+				strings.Contains(calls, `"method":"thread/archive"`) != tc.submit ||
+				strings.Contains(calls, `"method":"turn/start"`) {
+				t.Fatalf("unexpected reload or archive: %+v, %v, reserved=%t; calls: %s", result, err, reserved, calls)
+			}
+			if tc.resume && !strings.Contains(calls, fmt.Sprintf(`"params":{"excludeTurns":true,"threadId":%q}`, testThread)) {
+				t.Fatalf("resume did not use the exact thread and exclude turns: %s", calls)
+			}
+		})
+	}
+}

@@ -158,7 +158,7 @@ func RetireCompletedManagedWriter(binding CoordinatorBinding, grant store.Coordi
 			return errors.New("retirement requires the exact managed worktree route")
 		}
 		observed, err := nativecontrol.ArchiveCompletedManagedWriter(context.Background(), grant.NativeSocket,
-			workspace.Directory, grant.WritableCodexProfile, worker.NativeSessionID, settledTurn, func(alreadyArchived bool) (bool, error) {
+			workspace.Directory, grant.WritableCodexProfile, worker.NativeSessionID, settledTurn, !recovery, func(alreadyArchived bool) (bool, error) {
 				if recovery {
 					return false, nil
 				}
@@ -216,7 +216,7 @@ func ArchiveManagedWriterForRepair(binding CoordinatorBinding, outbox, turn, aba
 		}
 		abandoned := false
 		observed, err := nativecontrol.ArchiveInterruptedManagedWriter(context.Background(), target.Socket,
-			target.Workspace.Directory, target.Profile, worker.NativeSessionID, turn, func(alreadyArchived bool) (bool, error) {
+			target.Workspace.Directory, target.Profile, worker.NativeSessionID, turn, abandonAttempt == "" && target.Attempt == "", func(alreadyArchived bool) (bool, error) {
 				if abandonAttempt != "" && !alreadyArchived {
 					if err := db.AbandonManagedWriterRepairArchiveWithLockHeld(target); err != nil {
 						return false, err

@@ -48,6 +48,8 @@ type Inspection struct {
 	Turn            *TurnState   `json:"latest_turn,omitempty"`
 	TurnUnavailable bool         `json:"latest_turn_unavailable,omitempty"`
 	WaitConfirmed   bool         `json:"native_wait_confirmed,omitempty"`
+
+	archiveThreadNotLoaded bool
 }
 
 type ThreadState struct {
@@ -353,8 +355,11 @@ func (c *rpcClient) call(method string, params any, dst any) error {
 			return errors.New("uncorrelated native RPC reply")
 		}
 		if envelope.Error != nil {
-			// Recognize only the installed runtime's explicit first-message
-			// history boundary. Other server errors remain opaque.
+			// Recognize only the installed runtime boundaries used for
+			// recovery. Other server errors remain opaque.
+			if envelope.Result == nil && method == "thread/backgroundTerminals/list" && isArchiveThreadNotLoaded(envelope.Error) {
+				return errArchiveThreadNotLoaded
+			}
 			if envelope.Result == nil && method == "thread/turns/list" {
 				if args, ok := params.(map[string]any); ok {
 					if threadID, ok := args["threadId"].(string); ok && isUnmaterializedTurnList(envelope.Error, threadID) {
