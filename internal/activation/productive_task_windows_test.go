@@ -347,6 +347,12 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		// A TOML inline table preserves the exact Windows path as one key. The
 		// CLI's dotted key handling can split or retain quotes in path segments.
 		"-c", "projects={" + trustedProjects + "}"}
+	if os.Getenv(productiveTaskWriter) == productiveFreshDelivery {
+		// The operator gate outlasts the default idle unload window. The native
+		// background-terminal inventory needs a loaded thread. Retain it only
+		// inside this disposable server, which exits at the trial deadline.
+		args = append(args, "-c", fmt.Sprintf("thread_unload_delay_secs=%d", timeout/time.Second+1))
+	}
 	if productiveTaskAnonymous(preflight) {
 		args = append(args, "-c", `openai_base_url="http://127.0.0.1:0/v1"`, "-c", `chatgpt_base_url="http://127.0.0.1:0/backend-api/"`)
 	}

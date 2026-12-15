@@ -257,7 +257,7 @@ func inspectQuiescentWorkerHistory(client *rpcClient, workspace, threadID string
 		return before
 	}
 	if reason := outstandingArchiveActivity(client, threadID); reason != "" {
-		return Inspection{State: Unknown, Reason: reason}
+		return Inspection{State: Unknown, Reason: reason, Thread: before.Thread}
 	}
 	if observed := noRelatedArchiveThreads(client, threadID); observed.State != Observed {
 		return observed

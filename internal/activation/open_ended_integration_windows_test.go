@@ -264,7 +264,7 @@ func retireDeliveryReviewer(t *testing.T, ctx context.Context, control *producti
 		err = callProductiveCoordinator(ctx, control, "coordinator_retire_reviewer", args, &retired)
 	}
 	if err != nil || retired.Execution != "OBSERVED_ARCHIVED" {
-		t.Fatalf("retire exact reviewer: %+v, native observation: %+v, error: %v", retired, retired.Observation, err)
+		t.Fatalf("retire exact reviewer: %+v, native observation: %s, error: %v", retired, store.Marshal(retired.Observation), err)
 	}
 	var removed store.Workspace
 	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_cleanup", map[string]any{
