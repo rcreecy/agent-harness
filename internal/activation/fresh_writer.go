@@ -184,7 +184,10 @@ func claimAndStartFreshExecution(db *store.Store, grant store.CoordinatorGrant, 
 	var outbox string
 	claim := func() (string, string, error) {
 		_, id, directive, err := db.ClaimFreshExecution(grant, reservation, taskID, version,
-			func(assignment core.Assignment, outbox, objective string) string {
+			func(assignment core.Assignment, outbox, objective string, compact bool) string {
+				if compact {
+					return taskDirectiveHeader(grant.ProjectID, assignment, outbox) + ";next=Read receipt and task_context with task_delivery_status. Retry pending receipt once. Inspect JSON files. No commands. Use task_complete_native_handoff."
+				}
 				return taskDirective(grant.ProjectID, assignment, outbox, objective) +
 					". If the first delivery read is pending without a receipt, repeat that exact read once. If still pending, report the missing receipt. Do not invent one."
 			})

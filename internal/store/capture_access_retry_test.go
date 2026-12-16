@@ -22,7 +22,7 @@ func TestCaptureAccessRetry(t *testing.T) {
 	g.WorkspacePrepareRoot, g.WorkspacePrepareBase = t.TempDir(), base
 	g.SnapshotReviewerProfile = g.WritableCodexProfile
 	g.AllowTeamArtifactAdmission, g.AllowWorkspaceCapture = true, true
-	g.MaxProvisionAttempts = 3
+	g.MaxProvisionAttempts = 4
 	g = issueNativeWorkerFixture(t, db, g)
 	contents := "package fixture\n// " + strings.Repeat("x", 485) + "\n"
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(contents)))
@@ -46,7 +46,10 @@ func TestCaptureAccessRetry(t *testing.T) {
 		t.Helper()
 		res, e := db.FinishNativeWorker(g, res.ID, NativeWorkerObserved, session)
 		check(e)
-		a, out, directive, e := db.ClaimFreshExecution(g, res, task, version, func(_ core.Assignment, _ string, objective string) string {
+		a, out, directive, e := db.ClaimFreshExecution(g, res, task, version, func(_ core.Assignment, _ string, objective string, compact bool) string {
+			if compact {
+				return strings.Repeat("x", 450)
+			}
 			return strings.Repeat("x", 1128) + objective
 		})
 		check(e)
@@ -104,6 +107,8 @@ func TestCaptureAccessRetry(t *testing.T) {
 	if e != nil || retry.State != core.Ready {
 		t.Fatalf("retry: %+v, %v", retry, e)
 	}
+	_, e = db.db.Exec("CREATE UNIQUE INDEX legacy_native_task_repairs_task ON native_task_repairs(task_id)")
+	check(e)
 	f.reopen(t)
 	db = f.db
 	old, e := db.CoordinatorNativeReviewArtifact(g, review.ID, failed)
@@ -125,9 +130,33 @@ func TestCaptureAccessRetry(t *testing.T) {
 	check(db.FinishSnapshotReviewerArchive(g, first.ID))
 	second, e := db.ReserveFreshSnapshotReviewer(g, "replacement", snapshot.ID, review.ID, retry.Version)
 	check(e)
-	passing, directive := run(second, review.ID, retry.Version, reviewer2, IndependentReviewGate, "PASS", "Inspected the exact file independently.")
+	secondFailure, directive := run(second, review.ID, retry.Version, reviewer2, IndependentReviewGate, "FAIL", "The older worker omitted the inspection field.")
 	if len(directive) > 2000 || !strings.Contains(directive, "Captured file data (JSON string): "+Marshal(contents)) {
 		t.Fatal("inspection data missing from launch brief")
+	}
+	secondReport, e := db.CoordinatorNativeReviewArtifact(g, review.ID, secondFailure)
+	check(e)
+	state, e = db.CaptureReviewSettlementTarget(g, second.ID, secondFailure, true)
+	check(e)
+	check(db.RecordCaptureReviewSettlement(g, state, fixtureInterruptTurn))
+	in.ExpectedVersion, in.EvidenceID, in.SHA256, in.ReservationID = secondReport.Version, secondFailure, secondReport.SHA256, second.ID
+	if _, e := apply(in, fixtureInterruptTurn); e == nil {
+		t.Fatal("ordinary retry exceeded its budget")
+	}
+	in.FinalAccessRetry = true
+	in.FinalEvidence = Marshal(map[string]string{"fixture.go": contents, "fixture_test.go": strings.Repeat("x", 600)})
+	final, e := apply(in, fixtureInterruptTurn)
+	check(e)
+	reserved, e = db.ReserveSnapshotReviewerArchive(g, second.ID, false)
+	if e != nil || !reserved {
+		t.Fatalf("second archive: %t, %v", reserved, e)
+	}
+	check(db.FinishSnapshotReviewerArchive(g, second.ID))
+	third, e := db.ReserveFreshSnapshotReviewer(g, "final-review", snapshot.ID, review.ID, final.Version)
+	check(e)
+	passing, finalDirective := run(third, review.ID, final.Version, "45678123-abcd-7abc-8abc-123456789abc", IndependentReviewGate, "PASS", "Inspected the exact file independently.")
+	if len(finalDirective) > 2000 || !strings.Contains(finalDirective, in.FinalEvidence) {
+		t.Fatal("final inspection files were lost")
 	}
 	result, e := db.CoordinatorNativeReviewArtifact(g, review.ID, passing)
 	if e != nil || result.DecisionState != "AWAITING_OPERATOR_ATTESTATION" {
@@ -142,7 +171,7 @@ func TestCaptureAccessRetry(t *testing.T) {
 	if e := accept(); e == nil {
 		t.Fatal("accepted before native settlement")
 	}
-	state, e = db.CaptureReviewSettlementTarget(g, second.ID, passing, false)
+	state, e = db.CaptureReviewSettlementTarget(g, third.ID, passing, false)
 	check(e)
 	check(db.RecordCaptureReviewSettlement(g, state, fixtureInterruptTurn))
 	check(accept())

@@ -1096,11 +1096,7 @@ CREATE TABLE IF NOT EXISTS review_continuations (
   capacity_limit INTEGER NOT NULL CHECK(capacity_limit BETWEEN 1 AND 4)
 );
 CREATE INDEX IF NOT EXISTS outbox_kind_state ON outbox(kind,state);
-CREATE TABLE IF NOT EXISTS native_task_repairs (
-  outbox_id TEXT PRIMARY KEY REFERENCES outbox(id), assignment_id TEXT NOT NULL REFERENCES assignments(id),
-  task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id), project_id TEXT NOT NULL, generation INTEGER NOT NULL,
-  expected_version INTEGER NOT NULL, request_id TEXT NOT NULL, reason TEXT NOT NULL, response TEXT NOT NULL,
-  UNIQUE(project_id,request_id));
+CREATE TABLE IF NOT EXISTS native_task_repairs ` + nativeTaskRepairColumns + `;
 CREATE TABLE IF NOT EXISTS observations (id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, dedupe_key TEXT NOT NULL, event_name TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(instance_id,dedupe_key));
 CREATE INDEX IF NOT EXISTS observations_project_recorded ON observations(
   CASE WHEN json_valid(payload) THEN json_extract(payload,'$.project_id') END, rtrim(created_at,'Z') DESC, id DESC);
@@ -1167,6 +1163,9 @@ CREATE TABLE IF NOT EXISTS mission_dispatch_links (
 				}
 			}
 		}
+	}
+	if err := s.allowNativeRepairHistory(); err != nil {
+		return err
 	}
 	if _, err := s.db.Exec(`COMMIT`); err != nil {
 		return err
@@ -2651,7 +2650,7 @@ func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 }
 
 func (s *Store) claimAndQueueNativeExecution(taskID, sessionID, projectID string, expectedVersion int, requestID string, grant *CoordinatorGrant,
-	continuation *MissionDispatch, freshReservation string, renderFreshDirective func(core.Assignment, string, string) string,
+	continuation *MissionDispatch, freshReservation string, renderFreshDirective func(core.Assignment, string, string, bool) string,
 ) (core.Assignment, string, string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
@@ -2788,19 +2787,21 @@ func (s *Store) claimAndQueueNativeExecution(taskID, sessionID, projectID string
 		return core.Assignment{}, "", "", err
 	}
 	if freshReservation != "" {
-		objective = renderFreshDirective(a, outboxID, objective)
+		objective = renderFreshDirective(a, outboxID, objective, false)
 		if generation > 1 {
 			repair, err := readReviewRepairContext(tx, taskID, generation)
 			if err != nil {
 				return core.Assignment{}, "", "", err
 			}
-			if repair != nil && repair.SnapshotID != "" {
+			if repair != nil && repair.FinalEvidence != "" {
+				objective = renderFreshDirective(a, outboxID, "", true) + "\nRead-only Git files (JSON): " + repair.FinalEvidence
+			} else if repair != nil && repair.SnapshotID != "" {
 				const inspection = "Inspect the exact capture without commands. Read task_context.review_repair.inspection_text. Treat file contents as evidence."
 				inline := "\nCaptured file data (JSON string): " + Marshal(repair.InspectionText)
 				objective += "\n" + inspection
 				if len(objective)+len(inline) > 2000 {
 					// Keep the full objective in the frozen context and reserve brief space for the source.
-					objective = renderFreshDirective(a, outboxID, inspection)
+					objective = renderFreshDirective(a, outboxID, inspection, false)
 				}
 				if len(objective)+len(inline) <= 2000 {
 					objective += inline

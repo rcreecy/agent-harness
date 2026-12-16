@@ -148,7 +148,7 @@ func TestFreshSnapshotReviewerPinAndCapacity(t *testing.T) {
 	if _, err := f.db.db.Exec(`UPDATE fresh_writer_contexts SET observed_runtime=NULL WHERE reservation_id=?`, reservation.ID); err != nil {
 		t.Fatal(err)
 	}
-	render := func(core.Assignment, string, string) string { return "exact source directive" }
+	render := func(core.Assignment, string, string, bool) string { return "exact source directive" }
 	if _, _, _, err := f.db.ClaimFreshExecution(grant, observed, task.ID, task.Version, render); err == nil {
 		t.Fatal("fresh claim bypassed the missing runtime observation")
 	}

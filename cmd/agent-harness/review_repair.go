@@ -5,6 +5,9 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
+	"strings"
+	"unicode/utf8"
 
 	"agent-harness/internal/activation"
 	"agent-harness/internal/nativecontrol"
@@ -23,6 +26,8 @@ func runReviewRepair(args []string) error {
 	f.StringVar(&input.Reason, "reason", "", "required repair for the next attempt")
 	f.StringVar(&input.ReservationID, "reservation", "", "assigned worker's native reviewer reservation ID")
 	f.StringVar(&input.SnapshotID, "capture-access-retry", "", "original read-only snapshot ID, for one access-only retry of a failed capture review")
+	f.BoolVar(&input.FinalAccessRetry, "final-capture-access-retry", false, "explicitly authorize one final same-snapshot review after the original access retry failed")
+	supportingFiles := f.String("inspection-files", "", "comma-separated additional exact Git blobs for the final read-only brief")
 	root := f.String("project-root", "", "installed project root")
 	git := f.String("git", "", "absolute approved Git executable")
 	confirm := f.Bool("confirm", false, "operator rejects the exact artifact and authorizes one new attempt")
@@ -31,6 +36,9 @@ func runReviewRepair(args []string) error {
 	}
 	if !*confirm || f.NArg() != 0 || *root == "" || *git == "" {
 		return errors.New("review repair requires installed project root, approved Git executable and operator confirmation")
+	}
+	if *supportingFiles != "" && !input.FinalAccessRetry {
+		return errors.New("inspection files require final capture access retry")
 	}
 	binding, err := activation.BindCoordinator(*root)
 	if err != nil {
@@ -91,6 +99,25 @@ func runReviewRepair(args []string) error {
 					return err
 				}
 				input.InspectionText = string(contents)
+				if input.FinalAccessRetry {
+					files := map[string]string{proof.Capture.Path: input.InspectionText}
+					if *supportingFiles != "" {
+						for _, p := range strings.Split(*supportingFiles, ",") {
+							if !fs.ValidPath(p) || strings.ContainsAny(p, ":\\") || p == "." {
+								return errors.New("invalid inspection file path")
+							}
+							body, err := gitReader.readArtifactBlob(input.Revision, p, store.MaxReviewInspectionBytes)
+							if err != nil {
+								return err
+							}
+							if !utf8.Valid(body) || strings.ContainsRune(string(body), 0) {
+								return errors.New("inspection file must be UTF-8 text")
+							}
+							files[p] = string(body)
+						}
+					}
+					input.FinalEvidence = store.Marshal(files)
+				}
 			}
 			observe := func(worker store.NativeWorkerReservation) (string, error) {
 				var observed nativecontrol.Inspection

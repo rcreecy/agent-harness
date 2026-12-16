@@ -111,7 +111,7 @@ func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
 		BEGIN SELECT RAISE(ABORT,'fixture start intent failure'); END`); err != nil {
 		t.Fatal(err)
 	}
-	render := func(core.Assignment, string, string) string { return "fixture first directive" }
+	render := func(core.Assignment, string, string, bool) string { return "fixture first directive" }
 	if _, _, _, err := f.db.ClaimFreshExecution(grant, observed, task.TaskID, task.Version, render); err == nil {
 		t.Fatal("claim committed without the first-send intent")
 	}

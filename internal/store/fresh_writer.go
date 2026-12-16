@@ -390,7 +390,7 @@ func decodeObservedRuntime(raw sql.NullString) (*core.ProfileRuntime, error) {
 // ClaimFreshExecution commits assignment, outbox and exact first-send intent
 // together. The renderer must only construct the directive bytes.
 func (s *Store) ClaimFreshExecution(grant CoordinatorGrant, reservation NativeWorkerReservation, task string, version int,
-	render func(core.Assignment, string, string) string,
+	render func(core.Assignment, string, string, bool) string,
 ) (core.Assignment, string, string, error) {
 	if reservation.ID == "" || render == nil {
 		return core.Assignment{}, "", "", errors.New("fresh claim requires a reservation and first-directive renderer")

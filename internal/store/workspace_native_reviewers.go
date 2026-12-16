@@ -356,7 +356,7 @@ func reserveSnapshotReviewer(tx *sql.Tx, grant CoordinatorGrant, reservation, wo
 		AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers other JOIN native_worker_provisions p ON p.id=other.reservation_id
 			WHERE (other.workspace_id=w.id OR other.task_id=t.id) AND p.state<>'FAILED_DEFINITE' AND other.archived=0)
  AND NOT EXISTS(SELECT 1 FROM native_task_repairs r JOIN workspace_native_reviewers attempt ON attempt.task_id=r.task_id
- WHERE r.task_id=t.id AND json_extract(r.response,'$.snapshot_id')=w.id AND `+isReviewRepair+`
+ WHERE r.task_id=t.id AND r.generation=t.generation AND json_extract(r.response,'$.snapshot_id')=w.id AND `+isReviewRepair+`
  AND attempt.requested_version>r.expected_version)`,
 		reservation, grant.NativeSocket, grant.SnapshotReviewerProfile, task, workspace, grant.ProjectID, grant.MissionID, version)
 	if err != nil {
