@@ -10,6 +10,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-16. The staged disposable Desktop writing project now has the validated `6991fae` binary with recorded SHA-256 and a current run card. The exact binary passed the installed anonymous four-stage rehearsal. Read-only project inspection confirmed MANUAL activation and zero tasks, provisions or wake registration. The connected run remains pending authorization. [Writing readiness evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-technical-writing-workflow)
+
 2026-12-16. Recurring wake readiness has a read-only CLI preflight using the registration path's authority and native route checks. The staged writing project's MANUAL state blocked the check, and the default Codex control socket was absent. The local fixture passed exact-route readback and rejected grant revocation during inspection. [Wake readiness evidence](CONTROL-PLANE-ACCEPTANCE.md#recurring-wake-input-for-fresh-work)
 
 2026-12-16. Recurring wake stop requires the scheduler record to match the enrolled coordinator, registration and revision before clearing the local binding. The scheduler adapter fixture verified refusal of an unconfirmed cancellation and safe readback after an already confirmed cancellation. No live scheduler job changed. [Wake recovery evidence](CONTROL-PLANE-ACCEPTANCE.md#recurring-wake-registration-in-the-verified-scheduler-namespace)
