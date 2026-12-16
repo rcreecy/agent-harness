@@ -464,6 +464,7 @@ func runActivate() {
 	f := flag.NewFlagSet("activate "+subcommand, flag.ExitOnError)
 	root := f.String("project-root", "", "registered project root")
 	code := f.String("code", "", "pending enrollment approval code")
+	keepStable := f.Bool("keep-stable-workspace", false, "transfer the linked disposable fixture workspace to its native coordinator")
 	owner := f.String("owner", "", "rollback owner")
 	procedure := f.String("procedure", "", "rollback procedure")
 	evidence := f.String("evidence", "", "operator-observed native canary evidence reference")
@@ -477,6 +478,10 @@ func runActivate() {
 	limit := f.Int("limit", 1, "maximum tasks to reconcile (1-10)")
 	confirm := f.Bool("confirm", false, "explicit operator confirmation")
 	_ = f.Parse(os.Args[3:])
+	if *keepStable && (subcommand != "approve" || !*confirm) {
+		fmt.Fprintln(os.Stderr, "stable workspace transfer requires activate approve --confirm")
+		os.Exit(2)
+	}
 	if *projectScheduler && subcommand != "canary-start" {
 		fmt.Fprintln(os.Stderr, "--project-scheduler-namespace requires canary-start")
 		os.Exit(2)
@@ -490,7 +495,7 @@ func runActivate() {
 	case "preflight":
 		fmt.Println(store.Marshal(activation.PreflightReport(m)))
 	case "approve":
-		updated, enrollment, err := activation.Approve(m, *code)
+		updated, enrollment, err := activation.ApproveWithStableWorkspace(m, *code, *keepStable)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

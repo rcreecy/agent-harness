@@ -2,6 +2,7 @@ package activation
 
 import (
 	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -190,7 +191,17 @@ func (b CoordinatorBinding) stableWorkspace() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return filepath.Join(filepath.Dir(b.Database), fmt.Sprintf("coordinator-stable-%x", sha256.Sum256([]byte(session)))), nil
+	anchor := b.Manifest.StableWorkspaceAnchor
+	if anchor == "" {
+		anchor = stableCoordinatorAnchor(session)
+	} else if decoded, err := hex.DecodeString(anchor); err != nil || len(decoded) != sha256.Size {
+		return "", errors.New("invalid stable workspace anchor")
+	}
+	return filepath.Join(filepath.Dir(b.Database), "coordinator-stable-"+anchor), nil
+}
+
+func stableCoordinatorAnchor(session string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(session)))
 }
 
 // HasStableWorkspace selects an explicitly prepared workspace for the current enrollment.

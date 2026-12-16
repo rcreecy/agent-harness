@@ -1383,11 +1383,11 @@ func TestCoordinatorReplacementRevokesOldAuthority(t *testing.T) {
 		}
 		return scheduler.Result{ID: id, Status: wakeState}, nil
 	}
-	if _, _, err := approveEnrollment(m, replacement.Code, inspectWake); err == nil {
+	if _, _, err := approveEnrollment(m, replacement.Code, false, inspectWake); err == nil {
 		t.Fatal("an unconfirmed wake did not fence replacement")
 	}
 	wakeState = "completed_unknown"
-	updated, _, err := approveEnrollment(m, replacement.Code, inspectWake)
+	updated, _, err := approveEnrollment(m, replacement.Code, false, inspectWake)
 	if err != nil || updated.CoordinatorSession != replacement.SessionID || len(updated.ApprovedSessions) != 1 ||
 		updated.ApprovedSessions[0] != replacement.SessionID || updated.DispatchMode != "PAUSED" || updated.CanaryVerified ||
 		updated.TaskCanaryVerified || updated.CanaryScheduleID != "" || updated.CanaryEvidence != "" {

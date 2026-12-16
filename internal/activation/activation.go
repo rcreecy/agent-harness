@@ -56,6 +56,7 @@ type Manifest struct {
 	StateRoot               string   `json:"state_root"`
 	ArtifactRoot            string   `json:"artifact_root"`
 	CoordinatorSession      string   `json:"coordinator_session,omitempty"`
+	StableWorkspaceAnchor   string   `json:"stable_workspace_anchor,omitempty"`
 	ApprovedSessions        []string `json:"approved_sessions"`
 	RollbackOwner           string   `json:"rollback_owner,omitempty"`
 	DispatchMode            string   `json:"dispatch_mode"`
@@ -293,7 +294,11 @@ func SelfEnroll(m Manifest, sessionID, role string) (Enrollment, error) {
 }
 
 func Approve(m Manifest, code string) (Manifest, Enrollment, error) {
-	return approveEnrollment(m, code, func(ctx context.Context, current Manifest, coordinator, id string) (scheduler.Result, error) {
+	return ApproveWithStableWorkspace(m, code, false)
+}
+
+func ApproveWithStableWorkspace(m Manifest, code string, preserve bool) (Manifest, Enrollment, error) {
+	return approveEnrollment(m, code, preserve, func(ctx context.Context, current Manifest, coordinator, id string) (scheduler.Result, error) {
 		adapter, err := activationCanaryAdapter(current, coordinator)
 		if err != nil {
 			return scheduler.Result{}, err
@@ -302,7 +307,7 @@ func Approve(m Manifest, code string) (Manifest, Enrollment, error) {
 	})
 }
 
-func approveEnrollment(m Manifest, code string, inspectWake func(context.Context, Manifest, string, string) (scheduler.Result, error)) (Manifest, Enrollment, error) {
+func approveEnrollment(m Manifest, code string, preserve bool, inspectWake func(context.Context, Manifest, string, string) (scheduler.Result, error)) (Manifest, Enrollment, error) {
 	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
 	if err != nil {
 		return m, Enrollment{}, err
@@ -329,11 +334,22 @@ func approveEnrollment(m Manifest, code string, inspectWake func(context.Context
 			return err
 		}
 		if e.Status == "APPROVED" {
+			if preserve && (current.StableWorkspaceAnchor == "" || current.CoordinatorSession != e.SessionID) {
+				return errors.New("approved enrollment does not match a stable workspace transfer")
+			}
 			m = current
 			return db.RequireEnrolledRole(current.ProjectID, e.SessionID, e.Role)
 		}
 		if time.Now().UTC().After(parseTime(e.ExpiresAt)) {
 			return errors.New("enrollment code has expired")
+		}
+		if preserve {
+			prev := current.CoordinatorSession
+			binding := CoordinatorBinding{Manifest: current, Database: filepath.Join(current.StateRoot, "agent-harness.db")}
+			if current.Profile != "disposable" || current.DispatchMode != "MANUAL" || e.Role != core.RoleCoordinator || prev == "" || nativequeue.ValidThreadID(prev) || !nativequeue.ValidThreadID(e.SessionID) || current.StableWorkspaceAnchor != "" || !binding.HasStableWorkspace() {
+				return errors.New("stable workspace transfer requires a disposable manual fixture and a newly approved native coordinator")
+			}
+			current.StableWorkspaceAnchor = stableCoordinatorAnchor(prev)
 		}
 		var replacedCoordinator string
 		if e.Role == core.RoleCoordinator {
@@ -344,6 +360,9 @@ func approveEnrollment(m Manifest, code string, inspectWake func(context.Context
 				replacedCoordinator = current.CoordinatorSession
 			}
 			if replacedCoordinator != "" {
+				if !preserve {
+					current.StableWorkspaceAnchor = ""
+				}
 				if current.CanaryNamespacePinned && current.CanaryScheduleID == "" {
 					return errors.New("recover the pending activation wake before coordinator replacement")
 				}

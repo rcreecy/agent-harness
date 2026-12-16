@@ -582,7 +582,37 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 	if out := call("coordinator_context"); !strings.Contains(out, fmt.Sprintf(`"grant_version":%d`, reopened.Version)) {
 		t.Fatalf("stable coordinator did not recover an approved grant: %s", out)
 	}
-	approve(manifest, "replacement-coordinator")
+	retained, err := activation.SelfEnroll(manifest, "12345678-abcd-7abc-8abc-123456789abc", core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transferred, _, err := activation.ApproveWithStableWorkspace(manifest, retained.Code, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshBinding, err := activation.BindCoordinator(repo)
+	if err != nil || freshBinding.Workspace(reopened.Version) != workspace {
+		t.Fatalf("transfer changed workspace: %v", err)
+	}
+	if err := db.ValidateCoordinatorGrant(reopened); err == nil {
+		t.Fatal("previous enrollment still has a live grant")
+	}
+	rotated, err := db.CoordinatorGrant(manifest.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.IssueCoordinatorGrant(manifest.ProjectID, mission.MissionID, retained.SessionID, rotated.Version, 1); err != nil {
+		t.Fatal(err)
+	}
+	newServer, err := openFollowingCoordinatorMCP(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer newServer.Store.Close()
+	if out := coordinatorArtifactMCP(t, newServer, "tools/call", map[string]any{"name": "coordinator_context", "arguments": map[string]any{}}); !strings.Contains(out, `\"available\":true`) {
+		t.Fatalf("transferred chat cannot read its grant: %s", out)
+	}
+	approve(transferred, "replacement-coordinator")
 	if out := call("coordinator_context"); !strings.Contains(out, "stable coordinator enrollment changed") {
 		t.Fatalf("stable workspace crossed an enrollment change: %s", out)
 	}
