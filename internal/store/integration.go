@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"path/filepath"
@@ -55,6 +56,11 @@ type IntegrationCheckEvidence struct {
 	ExitCode         int    `json:"exit_code"`
 	DurationMs       int64  `json:"duration_ms"`
 	RecordedAt       string `json:"recorded_at"`
+}
+
+type IntegrationCandidateReadback struct {
+	IntegrationCandidate
+	ObservedCheck *IntegrationCheckEvidence `json:"observed_check,omitempty"`
 }
 
 func (c IntegrationCandidate) Ref() string { return "refs/agent-harness/integration/" + c.ID }
@@ -285,13 +291,17 @@ func validObservationDigest(value string) bool {
 }
 
 func (s *Store) IntegrationCheckEvidence(c IntegrationCandidate) (IntegrationCheckEvidence, bool, error) {
+	return readIntegrationCheckEvidence(s.db, c)
+}
+
+func readIntegrationCheckEvidence(db interface{ QueryRow(string, ...any) *sql.Row }, c IntegrationCandidate) (IntegrationCheckEvidence, bool, error) {
 	var check IntegrationCheckEvidence
 	var exists bool
-	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='integration_check_evidence')`).Scan(&exists)
+	err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='integration_check_evidence')`).Scan(&exists)
 	if err != nil || !exists {
 		return check, false, err
 	}
-	err = s.db.QueryRow(`SELECT e.id,e.candidate_id,e.candidate_revision,e.recipe_sha256,e.executable_sha256,e.exit_code,e.duration_ms,e.recorded_at
+	err = db.QueryRow(`SELECT e.id,e.candidate_id,e.candidate_revision,e.recipe_sha256,e.executable_sha256,e.exit_code,e.duration_ms,e.recorded_at
 		FROM integration_check_evidence e JOIN integration_candidates c ON c.id=e.candidate_id
 		WHERE c.project_id=? AND c.mission_id=? AND c.id=? AND e.candidate_revision=?`, c.ProjectID, c.MissionID, c.ID, c.Revision).
 		Scan(&check.ID, &check.CandidateID, &check.Revision, &check.RecipeSHA256, &check.ExecutableSHA256, &check.ExitCode, &check.DurationMs, &check.RecordedAt)
@@ -434,8 +444,10 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 	return c, tx.Commit()
 }
 
-func (s *Store) CoordinatorIntegrationCandidates(grant CoordinatorGrant) ([]IntegrationCandidate, bool, error) {
-	tx, err := s.db.Begin()
+func (s *Store) CoordinatorIntegrationCandidates(grant CoordinatorGrant) ([]IntegrationCandidateReadback, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, false, err
 	}
@@ -450,18 +462,39 @@ func (s *Store) CoordinatorIntegrationCandidates(grant CoordinatorGrant) ([]Inte
 		return nil, false, err
 	}
 	defer rows.Close()
-	items := make([]IntegrationCandidate, 0, limit)
+	items := make([]IntegrationCandidateReadback, 0, limit)
+	truncated := false
 	for rows.Next() {
 		if len(items) == limit {
-			return items, true, nil
+			truncated = true
+			break
 		}
 		c, _, err := scanIntegration(rows)
 		if err != nil {
 			return nil, false, err
 		}
-		items = append(items, c)
+		items = append(items, IntegrationCandidateReadback{IntegrationCandidate: c})
 	}
-	return items, false, rows.Err()
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, false, err
+	}
+	for i := range items {
+		item := &items[i]
+		check, found, err := readIntegrationCheckEvidence(tx, item.IntegrationCandidate)
+		if err != nil {
+			return nil, false, err
+		}
+		if found {
+			item.ObservedCheck = &check
+		}
+	}
+	if err := tx.Rollback(); err != nil {
+		return nil, false, err
+	}
+	if err := s.validateCoordinatorGrant(ctx, grant); err != nil {
+		return nil, false, err
+	}
+	return items, truncated, nil
 }
 
 type IntegrationInput struct {

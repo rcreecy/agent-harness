@@ -111,7 +111,7 @@ func (s *Server) coordinatorTools() []interface{} {
 		)
 	}
 	available = append(available, map[string]interface{}{
-		"name": "coordinator_integration_candidates", "description": "Read recent integration candidates and historical dispositions in the delegated mission. Target freshness is unobserved by this inventory.",
+		"name": "coordinator_integration_candidates", "description": "Read recent integration candidates and recorded exact-revision verifier results in the delegated mission. Target freshness is unobserved by this inventory.",
 		"inputSchema": objectSchemaRequired(map[string]string{}),
 	})
 	if stableDelivery || mission.MutationsAvailable && s.Coordinator.IntegrationTarget != "" && s.ObserveIntegrationInputs != nil {
