@@ -358,7 +358,9 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	trustedProjects := fmt.Sprintf(`%q={trust_level="trusted"}`, workspace)
 	stableWriting := os.Getenv(freshWriterProbe) == "writing"
 	if stableWriting {
-		trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, filepath.Join(manifest.StateRoot, "coordinator-stable-"+stableWritingAnchor))
+		for _, folder := range []string{"coordinator-stable-" + stableWritingAnchor, "coordinator-5"} {
+			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, filepath.Join(manifest.StateRoot, folder))
+		}
 	}
 	if artifactGit != "" {
 		artifactRevision, artifactDigest = prepareProductiveArtifact(t, ctx, artifactGit, workspace)

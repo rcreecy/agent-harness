@@ -305,11 +305,76 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 			t.Fatal("an active fresh writer's claim released capacity before exact quiescence")
 		}
 		stopCaptureFixtureTurn(t, ctx, grant, control, workspace, launch.Reservation.ID, session, launch.Turn, interrupt)
+		if stage.StageID == "draft" {
+			previousGrant, previousControl := grant, control
+			budget, err := db.CoordinatorNativeWorkerProvisionBudget(grant)
+			if err != nil || budget.Remaining != len(team.Stages)-1 {
+				t.Fatalf("unexpected remaining writing budget: %+v, %v", budget, err)
+			}
+			grant, control = replaceArtifactCoordinator(t, ctx, harness, git, binding, db, grant,
+				"--snapshot-reviewer-profile", grant.SnapshotReviewerProfile, "--allow-snapshot-cleanup",
+				"--allow-writer-interruption", "--allow-reviewer-interruption", "--max-provision-attempts", fmt.Sprint(budget.Remaining))
+			binding, err = BindCoordinator(root)
+			if err != nil || grant.SessionID == previousGrant.SessionID || grant.Version <= previousGrant.Version {
+				t.Fatalf("replacement did not acquire separate coordinator authority: %v", err)
+			}
+			if err := callProductiveCoordinator(ctx, previousControl, "coordinator_context", map[string]string{}, nil); err == nil ||
+				!strings.Contains(err.Error(), "enrollment changed") {
+				t.Fatalf("displaced writing coordinator was not rejected by the enrollment fence: %v", err)
+			}
+			var view struct {
+				Pending   []store.PendingNativeReview `json:"pending_native_reviews"`
+				Status    string                      `json:"pending_native_reviews_status"`
+				Truncated bool                        `json:"pending_native_reviews_truncated"`
+			}
+			call("coordinator_context", map[string]string{}, &view)
+			if view.Status != "PENDING" || view.Truncated || len(view.Pending) != 1 || view.Pending[0].TaskID != stage.TaskID ||
+				view.Pending[0].EvidenceID != evidence || view.Pending[0].Outcome != "PASS" {
+				t.Fatalf("replacement could not discover the pending draft claim: %+v", view)
+			}
+			claimRef := view.Pending[0]
+			var inventory NativeAssignmentInventory
+			call("coordinator_native_assignments", map[string]string{}, &inventory)
+			if inventory.Truncated || len(inventory.Assignments) != 1 {
+				t.Fatalf("replacement lost the exact pending assignment: %+v", inventory)
+			}
+			pending := inventory.Assignments[0]
+			if pending.CurrentGrant || pending.TaskID != stage.TaskID || pending.ReservationID != launch.Reservation.ID ||
+				pending.WorkspaceID != workspace.ID || pending.Generation != assignment.Generation || pending.StartedTurnID != launch.Turn {
+				t.Fatalf("replacement read back another assignment: %+v", pending)
+			}
+			var recovered store.NativeReviewArtifact
+			call("coordinator_review_artifact", map[string]string{"task_id": claimRef.TaskID, "evidence_id": claimRef.EvidenceID}, &recovered)
+			reference := recovered.DirectoryCapture
+			if recovered.EvidenceID != evidence || recovered.Version != claimRef.Version || recovered.SHA256 != claimRef.SHA256 ||
+				recovered.AssignmentID != assignment.ID ||
+				recovered.Generation != assignment.Generation || recovered.Text != reportText ||
+				recovered.DirectoryPreservation != "CAPTURE_REQUIRED" || reference == nil || reference.WorkspaceID != workspace.ID ||
+				reference.WorkspaceVersion != workspace.Version || reference.SHA256 != digest || reference.WriterReservationID != launch.Reservation.ID {
+				t.Fatalf("replacement lost the pending draft claim: %+v", recovered)
+			}
+			capture = map[string]any{"workspace_id": reference.WorkspaceID, "expected_version": reference.WorkspaceVersion, "sha256": reference.SHA256}
+			if actual, err := db.CoordinatorNativeWorkerProvisionBudget(grant); err != nil ||
+				actual.Used != 0 || actual.Limit != budget.Remaining {
+				t.Fatalf("replacement expanded or spent the inherited allowance: %+v, %v", actual, err)
+			}
+			t.Logf("replacement coordinator recovered draft turn %s and uncaptured handoff %s", launch.Turn, evidence)
+		}
 		if isWriter {
 			call(captureTool, capture, &saved)
-			call(tool, args, &launch)
-			if saved.EvidenceID != evidence || saved.SHA256 != digest || launch.Settled != launch.Turn {
-				t.Fatalf("directory capture lost the exact handoff or turn settlement: %+v, %+v", saved, launch)
+			if stage.StageID == "draft" {
+				settlement, err := db.FreshExecutionReadback(grant, launch.Reservation)
+				if err != nil || settlement["settled_turn_id"] != launch.Turn {
+					t.Fatalf("replacement did not settle the original draft turn: %+v, %v", settlement, err)
+				}
+			} else {
+				call(tool, args, &launch)
+				if launch.Settled != launch.Turn {
+					t.Fatalf("revision capture did not settle its exact turn: %+v", launch)
+				}
+			}
+			if saved.EvidenceID != evidence || saved.SHA256 != digest {
+				t.Fatalf("directory capture lost the exact handoff: %+v", saved)
 			}
 			project, err := db.ProjectSnapshot(grant.ProjectID)
 			task, taskErr := db.StatusForProject(stage.TaskID, grant.ProjectID)
@@ -409,7 +474,6 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 		t.Fatalf("coordinator did not close the ready fresh mission: %+v", closeout)
 	}
 	control = connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
-	control.grantVersion = grant.Version
 	var catalog productiveTaskCatalog
 	if err := control.call(ctx, "mcpServerStatus/list", map[string]any{
 		"threadId": control.threadID, "serverName": "agent_harness_control", "detail": "toolsAndAuthOnly", "limit": 10,
