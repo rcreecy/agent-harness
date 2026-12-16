@@ -10,6 +10,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-16. Connected Desktop completed the signed-in headless calculator mission at `2d6d3d4e5ef4`. The exact final review was operator-attested, the independently tested revision was promoted locally and accepted, the writer and all three reviewers retired, and the worktree and snapshot were removed. The two failed review reports and final PASS remain retrievable. DR-05 remains partial because replacement grant workspaces required manual Desktop linking. [Headless closeout evidence](CONTROL-PLANE-ACCEPTANCE.md#headless-coordinator-delivery)
+
 2026-12-16. Connected Desktop recovered the original calculator replacement provision after a SQLite receipt-write lock and settled one headless review without consuming a second provision. The reviewer reported FAIL because the delivered brief omitted captured source text. Native input readback matched the start-intent digest. Separate Go checks on the exact capture passed. The compact brief regression carries the captured file within the existing limit. Live use of the corrected brief, protected acceptance, and mission closeout remain open.
 
 2026-12-15. The capture access retry preserves the settled failed review and gives one fresh reviewer the exact known-answer Git file as bounded read-only evidence. The SQLite fixture confirms restart recovery, archive custody, exact-turn settlement and protected acceptance. Connected replacement delivery and mission closeout remain open.
