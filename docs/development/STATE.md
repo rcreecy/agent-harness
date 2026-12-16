@@ -10,6 +10,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-16. Recurring wake stop requires the scheduler record to match the enrolled coordinator, registration and revision before clearing the local binding. The scheduler adapter fixture verified refusal of an unconfirmed cancellation and safe readback after an already confirmed cancellation. No live scheduler job changed. [Wake recovery evidence](CONTROL-PLANE-ACCEPTANCE.md#recurring-wake-registration-in-the-verified-scheduler-namespace)
+
 2026-12-16. Mission progress now reports admission-to-acceptance wall time when the accepted task has valid recorded timing and attributable evidence. The installed anonymous writing rehearsal recovered the same four measured intervals after cleanup and reconnect. Inference time and separate approval and idle intervals remain unknown. [Measurement evidence](CONTROL-PLANE-ACCEPTANCE.md#connected-calculator-timing-baseline)
 
 2026-12-16. The anonymous installed writing rehearsal completed at one live slot and exactly four fresh provisions, including replacement after the draft. It verified source brief delivery to all four stages, exact source bytes in both editorial snapshots, and retention of the cited final guide after cleanup. The test used a separate fixture-enrolled attester. [Writing workflow evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-technical-writing-workflow)

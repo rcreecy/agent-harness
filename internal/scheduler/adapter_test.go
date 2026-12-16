@@ -29,7 +29,13 @@ func TestProjectAdapterUsesExactNamespaceAcrossWakeLifecycle(t *testing.T) {
 			t.Fatalf("wrong scheduler namespace: %v", args)
 		}
 		operations = append(operations, args[5])
-		return []byte(`{"ok":true,"schedule":{"id":"sch_1","status":"registered","revision":1,"thread":"thread-1","dedupeKey":"agent-harness/i/loop/1"}}`), nil
+		status := "registered"
+		if args[5] == "cancel" {
+			status = "canceled"
+		}
+		return json.Marshal(map[string]any{"ok": true, "schedule": map[string]any{
+			"id": "sch_1", "status": status, "revision": 1, "thread": "thread-1", "dedupeKey": "agent-harness/i/loop/1",
+		}})
 	}
 	now := time.Now().UTC()
 	spec := TriggerSpec{Instance: "i", Project: "project-1", Mission: "mission", TriggerID: "loop", Thread: "thread-1", Generation: 1,
@@ -43,6 +49,51 @@ func TestProjectAdapterUsesExactNamespaceAcrossWakeLifecycle(t *testing.T) {
 	}
 	if !slices.Equal(operations, []string{"schedule", "status", "cancel"}) {
 		t.Fatalf("unexpected scheduler operations: %v", operations)
+	}
+}
+
+func TestAdapterRequiresExactCancellationConfirmation(t *testing.T) {
+	const id, thread = "sch_loop", "thread-1"
+	registered := Result{ID: id, Revision: 7, Thread: thread, Status: "registered"}
+	canceled := Result{ID: id, Revision: 7, Thread: thread, Status: "canceled"}
+	for _, tc := range []struct {
+		name       string
+		status     Result
+		reply      Result
+		wantCancel bool
+		wantError  bool
+	}{
+		{"different coordinator", Result{ID: id, Revision: 7, Thread: "thread-2", Status: "registered"}, canceled, false, true},
+		{"stale revision", Result{ID: id, Revision: 6, Thread: thread, Status: "registered"}, canceled, false, true},
+		{"different result ID", registered, Result{ID: "sch_other", Revision: 7, Thread: thread, Status: "canceled"}, true, true},
+		{"different result revision", registered, Result{ID: id, Revision: 8, Thread: thread, Status: "canceled"}, true, true},
+		{"different result coordinator", registered, Result{ID: id, Revision: 7, Thread: "thread-2", Status: "canceled"}, true, true},
+		{"unconfirmed result", registered, Result{ID: id, Revision: 7, Thread: thread, Status: "cancel_requested"}, true, true},
+		{"already canceled", canceled, Result{}, false, false},
+		{"exact cancellation", registered, canceled, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var canceledCall bool
+			a := NewVerifiedAdapter(thread)
+			a.run = func(_ context.Context, args []string) ([]byte, error) {
+				result := tc.status
+				switch args[5] {
+				case "status":
+				case "cancel":
+					if canceledCall {
+						t.Fatal("a cancellation call was sent twice")
+					}
+					canceledCall, result = true, tc.reply
+				default:
+					t.Fatalf("unexpected scheduler operation %q", args[5])
+				}
+				return json.Marshal(map[string]any{"ok": true, "schedule": result})
+			}
+			result, err := a.Cancel(t.Context(), id, 7)
+			if (err != nil) != tc.wantError || canceledCall != tc.wantCancel || (!tc.wantError && result.Status != "canceled") {
+				t.Fatalf("unexpected cancellation result: %+v, sent=%t, err=%v", result, canceledCall, err)
+			}
+		})
 	}
 }
 

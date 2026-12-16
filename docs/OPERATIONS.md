@@ -43,6 +43,8 @@ The existing scheduler calls the default `codex queue` route. Before registering
 
 Coordinator replacement checks unanswered wake canaries against the old binding. Exact terminal scheduler status lets replacement proceed without crediting the old wake as successful delivery. A pending or unavailable readback keeps the replacement blocked while that effect is unresolved. Reconcile old task-canary delivery separately. A one-shot wake can remain registered if the scheduler accepted it and the manifest write failed. Preserve the returned registration details for exact readback before enabling another wake.
 
+Stopping a recorded recurring wake requires the scheduler record to match its enrolled coordinator, registration ID and revision. If cancellation is needed, Harness requires a `canceled` result for that exact record before clearing the local binding. A missing or mismatched result keeps the binding for reconciliation. An exact record already marked canceled requires no new cancellation.
+
 ## Restart and failure runbook
 
 | Condition | Response |

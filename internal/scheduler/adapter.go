@@ -141,7 +141,17 @@ func (a Adapter) Cancel(ctx context.Context, registrationID string, expectedRevi
 	if current.Revision != expectedRevision {
 		return Result{}, errors.New("stale scheduler revision")
 	}
-	return a.invoke(ctx, []string{"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", approvedScriptPath, "cancel", "-Id", registrationID, "-Revision", fmt.Sprint(expectedRevision)})
+	if current.Thread != a.coordinator {
+		return current, errors.New("scheduler wake does not match the enrolled coordinator")
+	}
+	if current.Status == "canceled" {
+		return current, nil
+	}
+	result, err := a.invoke(ctx, []string{"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", approvedScriptPath, "cancel", "-Id", registrationID, "-Revision", fmt.Sprint(expectedRevision)})
+	if err == nil && (result.ID != registrationID || result.Revision != expectedRevision || result.Thread != a.coordinator || result.Status != "canceled") {
+		err = errors.New("scheduler cancellation did not confirm the requested wake")
+	}
+	return result, err
 }
 
 func (a Adapter) invoke(ctx context.Context, args []string) (Result, error) {

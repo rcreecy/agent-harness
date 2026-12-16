@@ -974,6 +974,9 @@ func StopMissionLoop(m Manifest, confirm bool) (Manifest, scheduler.Result, erro
 	if result.Revision != m.LoopScheduleRevision {
 		return m, result, errors.New("stale mission loop scheduler revision")
 	}
+	if result.Thread != m.CoordinatorSession {
+		return m, result, errors.New("mission loop scheduler record does not match the enrolled coordinator")
+	}
 	if result.Status != "completed_unknown" && result.Status != "canceled" && result.Status != "failed" && result.Status != "expired" {
 		result, err = adapter.Cancel(ctx, m.LoopScheduleID, m.LoopScheduleRevision)
 		if err != nil {
