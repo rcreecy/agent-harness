@@ -10,6 +10,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-16. Fresh work planning now returns the exact ready standalone snapshot for a matching reviewer, including under a replacement grant. The installed anonymous writing probe launched both editorial stages from the recovered workspace IDs and completed the fixture mission. This closes a duplicate-preparation gap between coordinator turns. Signed-in writing and scheduled continuation remain open. [Writing workflow evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-technical-writing-workflow)
+
 2026-12-16. A read-only default daemon version check on Codex `0.178.0-alpha.5` still returned Windows socket error `10050`. DR-03 remains open. The recurring adapter now fits long trigger keys within the installed scheduler limit, verifies the returned target and registration identity, and tells stable coordinators to stamp actions with the current grant version. No daemon was started and no recurring schedule was registered. [Recurring wake evidence](CONTROL-PLANE-ACCEPTANCE.md#recurring-wake-input-for-fresh-work)
 
 2026-12-16. The stable startup catalog includes directory capture and retained deliverable readback for technical-writing v3. The cached-client fixture confirmed scoped writing workspace preparation and denied access on insufficient grants. An installed anonymous probe on Codex `0.178.0-alpha.5` completed all four fixture stages and read the final guide after cleanup. The connected writing project remains in MANUAL mode. [Writing workflow evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-technical-writing-workflow)

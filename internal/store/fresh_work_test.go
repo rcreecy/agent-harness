@@ -71,6 +71,85 @@ func TestFreshWorkRanksOnlyScopedReadyTasksAndCapsReadback(t *testing.T) {
 	}
 }
 
+func TestFreshWorkReusesPreparedEditorialSnapshot(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	grant := f.grant
+	grant.WorkspaceWriters = true
+	grant.WritableCodexProfile = t.TempDir()
+	grant.SnapshotReviewerProfile = grant.WritableCodexProfile
+	grant.ArtifactGitExecutable = grant.CodexExecutable
+	grant.WorkspacePrepareRoot = t.TempDir()
+	grant.WorkspacePrepareBase = strings.Repeat("a", 40)
+	grant = issueNativeWorkerFixture(t, f.db, grant)
+	profile, err := f.db.CoordinatorPublishAgentDefinition(grant, "editor", 0, AgentDefinitionInput{
+		Role: core.RoleReviewer, Description: "Fixture editor", Instructions: "Review the given source dossier.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writing, err := f.db.CoordinatorCreateWorkstream(grant, "writing", "Writing", "Review the guide")
+	if err != nil {
+		t.Fatal(err)
+	}
+	admit := func(request, workstream string, priority int) core.Task {
+		t.Helper()
+		task, err := f.db.CoordinatorAdmitTaskWithProfile(grant, request, "Verify the documented behavior", IndependentReviewGate,
+			core.RoleReviewer, nil, workstream, &profile.AgentDefinitionRef)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.CoordinatorSetTaskPriority(grant, task.ID, task.Version, priority); err != nil {
+			t.Fatal(err)
+		}
+		return task
+	}
+	other := admit("other-review", "", 30)
+	editor := admit("edit", writing.ID, 20)
+	peer := admit("validate", writing.ID, 10)
+	snapshot, err := f.db.CoordinatorReserveWorkspace(grant, writing.ID, "repo", "prepare-editorial", "READ_ONLY_SNAPSHOT")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = f.db.TransitionWorkspace(snapshot, "PROVISIONING", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = f.db.RecordRevisionSnapshotDirectory(snapshot, "fixture-identity")
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err = f.db.TransitionWorkspace(snapshot, "READY", snapshot.AdminID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement := issueNativeWorkerFixture(t, f.db, grant)
+	work, err := f.db.CoordinatorFreshWork(replacement, false, true)
+	if err != nil || len(work.Tasks) != 3 || work.Tasks[0].TaskID != other.ID || work.Tasks[1].TaskID != editor.ID || work.Tasks[2].TaskID != peer.ID ||
+		work.Tasks[0].PreparedWorkspaceID != "" || work.Tasks[2].PreparedWorkspaceID != "" ||
+		work.Tasks[1].PreparedWorkspaceID != snapshot.ID || work.Tasks[1].BaseRevision != snapshot.BaseRevision || work.Tasks[1].CaptureSnapshot != nil {
+		t.Fatalf("prepared snapshot must be suggested once to the highest matching reviewer: %+v, %v", work, err)
+	}
+	if budget, err := f.db.CoordinatorNativeWorkerProvisionBudget(replacement); err != nil || budget.Used != 0 {
+		t.Fatalf("advisory planning allocated a worker: %+v, %v", budget, err)
+	}
+	changed := replacement
+	changed.WorkspacePrepareBase = strings.Repeat("b", 40)
+	changed = issueNativeWorkerFixture(t, f.db, changed)
+	if next, err := f.db.CoordinatorFreshWork(changed, false, true); err != nil || len(next.Tasks) != 3 ||
+		next.Tasks[1].BaseRevision != changed.WorkspacePrepareBase || next.Tasks[1].PreparedWorkspaceID != "" {
+		t.Fatalf("replacement base must not reuse an old snapshot: %+v, %v", next, err)
+	}
+	replacement.Version = changed.Version
+	replacement = issueNativeWorkerFixture(t, f.db, replacement)
+	if _, err := f.db.ReserveFreshSnapshotReviewer(replacement, "launch-editor", snapshot.ID, editor.ID, work.Tasks[1].ExpectedVersion); err != nil {
+		t.Fatal(err)
+	}
+	work, err = f.db.CoordinatorFreshWork(replacement, false, true)
+	if err != nil || len(work.Tasks) != 2 || work.Tasks[1].TaskID != peer.ID || work.Tasks[1].PreparedWorkspaceID != "" {
+		t.Fatalf("a bound snapshot must not be suggested for another review: %+v, %v", work, err)
+	}
+}
+
 func TestFreshWorkSurfacesPeerBeyondOversizedInputs(t *testing.T) {
 	f := newWorkerHoldFixture(t)
 	f.grant.SnapshotReviewerProfile = t.TempDir()

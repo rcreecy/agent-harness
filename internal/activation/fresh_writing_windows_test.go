@@ -109,7 +109,21 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 		} else {
 			workspace = prepareWritingReviewSnapshot(t, ctx, binding.Database, control, stage.StageID, base)
 		}
-		args := map[string]any{"request_id": "write-guide-" + stage.StageID, "workspace_id": workspace.ID,
+		workspaceID := workspace.ID
+		if !isWriter {
+			var context struct {
+				FreshWork store.FreshWork `json:"fresh_work"`
+			}
+			call("coordinator_context", map[string]string{}, &context)
+			choices := context.FreshWork.Tasks
+			if context.FreshWork.State != "READY" || len(choices) != 1 || choices[0].TaskID != stage.TaskID ||
+				choices[0].ExpectedVersion != version || choices[0].PreparedWorkspaceID != workspace.ID ||
+				choices[0].BaseRevision != base || choices[0].CaptureSnapshot != nil {
+				t.Fatalf("stage %s could not recover its prepared editorial snapshot: %+v", stage.StageID, context.FreshWork)
+			}
+			workspaceID = choices[0].PreparedWorkspaceID
+		}
+		args := map[string]any{"request_id": "write-guide-" + stage.StageID, "workspace_id": workspaceID,
 			"task_id": stage.TaskID, "expected_version": version}
 		var launch struct {
 			Reservation store.NativeWorkerReservation

@@ -175,8 +175,10 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 		return FreshWork{}, err
 	}
 	var prepared []Workspace
-	if writers && !unresolved && grant.WorkspacePrepareRoot != "" && validWorkspacePreparationGrant(grant) {
-		prepared, err = readPreparedFreshWriterWorkspaces(ctx, tx, grant)
+	preparedWriters := writers && !unresolved && grant.WorkspacePrepareRoot != "" && validWorkspacePreparationGrant(grant)
+	preparedReviewers := reviewers && grant.AllowsBaseSnapshot()
+	if preparedWriters || preparedReviewers {
+		prepared, err = readPreparedFreshWorkspaces(ctx, tx, grant, preparedWriters, preparedReviewers)
 		if err != nil {
 			return FreshWork{}, err
 		}
@@ -206,6 +208,7 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 			continue
 		}
 		item.Profile, item.Objective = context.AgentDefinition.AgentDefinitionRef, context.Objective
+		canUsePreparedWorkspace := item.Role == core.RoleImplementation
 		switch item.WorkspaceStrategy {
 		case "GIT_WORKTREE":
 			if context.Artifact == nil {
@@ -275,6 +278,17 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 				if err != nil {
 					return FreshWork{}, err
 				}
+			} else if revision == "" && preparedReviewers {
+				var repair bool
+				if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM native_task_repairs r WHERE r.task_id=? AND r.generation=? AND `+isReviewRepair+`)`,
+					item.TaskID, item.Generation-1).Scan(&repair); err != nil {
+					return FreshWork{}, err
+				}
+				if !repair {
+					item.BaseRevision = grant.WorkspacePrepareBase
+					context.SnapshotRevision = item.BaseRevision
+					canUsePreparedWorkspace = true
+				}
 			}
 		case "ARTIFACT_DIRECTORY":
 			context.DeliverablePath = DirectoryDeliverableName
@@ -283,7 +297,7 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 		context.Execution = &DirectiveExecutionContext{Version: 1, Mission: mission.Objective, PolicyVersion: mission.PolicyVersion,
 			WorkstreamID: item.WorkstreamID, Workflow: item.Workflow, WorkflowVersion: item.WorkflowVersion, BaseRevision: item.BaseRevision}
 		preparedIndex := -1
-		if item.Role == core.RoleImplementation {
+		if canUsePreparedWorkspace {
 			for i, w := range prepared {
 				if w.Strategy == item.WorkspaceStrategy && w.WorkstreamID == item.WorkstreamID && w.BaseRevision == item.BaseRevision {
 					item.PreparedWorkspaceID = w.ID
@@ -321,20 +335,22 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 	return result, nil
 }
 
-// Only suggest workspaces prepared by the coordinator in the current pool.
-// Physical custody and task eligibility still require launch-time verification.
-func readPreparedFreshWriterWorkspaces(ctx context.Context, tx *sql.Tx, grant CoordinatorGrant) ([]Workspace, error) {
+// Suggest unused coordinator workspaces in the current pool. Launch rechecks physical custody and eligibility.
+func readPreparedFreshWorkspaces(ctx context.Context, tx *sql.Tx, grant CoordinatorGrant, writers, reviewers bool) ([]Workspace, error) {
 	rows, err := tx.QueryContext(ctx, `SELECT `+workspaceColumns+` FROM workspaces
 		WHERE project_id=?1 AND mission_id=?2 AND state='READY'
 		AND ((strategy='GIT_WORKTREE' AND ?3 AND base_revision=?4 AND admin_id=id)
-			OR (strategy='ARTIFACT_DIRECTORY' AND ?5 AND base_revision='' AND admin_id<>''))
+			OR (strategy='ARTIFACT_DIRECTORY' AND ?5 AND base_revision='' AND admin_id<>'')
+			OR (strategy='READ_ONLY_SNAPSHOT' AND ?6 AND base_revision=?4 AND admin_id<>''
+				AND NOT EXISTS(SELECT 1 FROM coordinator_capture_snapshot_requests s WHERE s.workspace_id=workspaces.id)
+				AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.workspace_id=workspaces.id)))
 		AND EXISTS(SELECT 1 FROM coordinator_worktree_requests r WHERE r.workspace_id=workspaces.id
 			AND r.project_id=workspaces.project_id AND r.mission_id=workspaces.mission_id)
 		AND NOT EXISTS(SELECT 1 FROM workspace_native_writers ww WHERE ww.workspace_id=workspaces.id)
 		AND NOT EXISTS(SELECT 1 FROM workspace_candidates c WHERE c.workspace_id=workspaces.id)
 		AND NOT EXISTS(SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=workspaces.id)
-		ORDER BY created_at,id LIMIT ?6`, grant.ProjectID, grant.MissionID, grant.AllowWorkspaceCapture, grant.WorkspacePrepareBase,
-		grant.AllowArtifactWorkspace, instanceConcurrencyLimit)
+		ORDER BY created_at,id LIMIT ?7`, grant.ProjectID, grant.MissionID, writers && grant.AllowWorkspaceCapture, grant.WorkspacePrepareBase,
+		writers && grant.AllowArtifactWorkspace, reviewers, instanceConcurrencyLimit)
 	if err != nil {
 		return nil, err
 	}

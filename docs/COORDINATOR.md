@@ -320,6 +320,11 @@ approval alone leaves the slot occupied. Use `coordinator_native_assignments`
 to recover the reservation with `archive_required`. The revised guide remains accessible
 through its recorded artifact directory ID after cleanup.
 
+After preparing a standalone editorial snapshot, reread `fresh_work`. If the
+editor task has a `prepared_workspace_id`, pass it as `workspace_id` to
+`coordinator_launch_fresh_reviewer` with that task and version. The suggestion
+does not reserve a worker or replace a capture-bound snapshot.
+
 On a stable connection, `coordinator_context` must report
 `artifact_workspace_delegated` before preparing a writing workspace, capturing
 its deliverable, or reading back the retained file. Check
