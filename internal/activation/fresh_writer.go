@@ -185,6 +185,9 @@ func claimAndStartFreshExecution(db *store.Store, grant store.CoordinatorGrant, 
 	claim := func() (string, string, error) {
 		_, id, directive, err := db.ClaimFreshExecution(grant, reservation, taskID, version,
 			func(assignment core.Assignment, outbox, objective string, compact bool) string {
+				if workspace.Strategy == "ARTIFACT_DIRECTORY" {
+					return taskDirectiveHeader(grant.ProjectID, assignment, outbox) + ";next=Read receipt and task_context with task_delivery_status. Retry pending receipt once. No shell commands. After writing deliverable, read its SHA-256 with measure_deliverable=true (string) on task_delivery_status. Include deliverable-sha256: <hex> in review_text for task_complete_native_handoff."
+				}
 				if compact {
 					return taskDirectiveHeader(grant.ProjectID, assignment, outbox) + ";next=Read receipt and task_context with task_delivery_status. Retry pending receipt once. Inspect JSON files. No commands. Use task_complete_native_handoff."
 				}

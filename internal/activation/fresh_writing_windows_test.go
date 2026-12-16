@@ -193,7 +193,26 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 			if err := os.WriteFile(filepath.Join(workspace.Directory, store.DirectoryDeliverableName), []byte(body), 0600); err != nil {
 				t.Fatal(err)
 			}
-			reportText = "Fixture guide handoff.\ndeliverable-sha256: " + digest
+			receipt["measure_deliverable"] = "true"
+			var measurement store.DirectoryDeliverableMeasurement
+			if _, hasPrerequisite := receipt["prerequisite_artifact_id"]; hasPrerequisite {
+				if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", receipt, &measurement); err == nil ||
+					!strings.Contains(err.Error(), "cannot select a prerequisite") {
+					t.Fatalf("stage %s allowed a mixed measurement and prerequisite request: %v", stage.StageID, err)
+				}
+				delete(receipt, "prerequisite_artifact_id")
+			}
+			receipt["session_id"] = grant.SessionID
+			if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", receipt, &measurement); err == nil {
+				t.Fatalf("stage %s measured through another session's binding", stage.StageID)
+			}
+			receipt["session_id"] = session
+			if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", receipt, &measurement); err != nil ||
+				measurement.SHA256 != digest || measurement.Size != len(body) {
+				t.Fatalf("stage %s could not measure its exact deliverable through the worker tool: %+v, %v", stage.StageID, measurement, err)
+			}
+			reportText = "Fixture guide handoff.\ndeliverable-sha256: " + measurement.SHA256
+			delete(receipt, "measure_deliverable")
 		}
 		claim, err := db.CompleteNativeHandoff(store.NativeHandoff{ProjectID: grant.ProjectID, Assignment: assignment, OutboxID: outbox,
 			QueueID: launch.Turn, Payload: "Disposable fixture handoff", Kind: store.IndependentReviewGate, Outcome: "PASS", ReviewText: reportText})
@@ -204,6 +223,14 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 		capture := map[string]any{"workspace_id": workspace.ID, "expected_version": workspace.Version, "sha256": digest}
 		const captureTool = "coordinator_capture_directory_deliverable"
 		var saved store.DirectoryDeliverable
+		if isWriter {
+			receipt["measure_deliverable"] = "true"
+			var retiredMeasurement store.DirectoryDeliverableMeasurement
+			if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", receipt, &retiredMeasurement); err == nil {
+				t.Fatalf("stage %s retained measurement after handing off its output", stage.StageID)
+			}
+			delete(receipt, "measure_deliverable")
+		}
 		if isWriter && callProductiveCoordinator(ctx, control, captureTool, capture, &saved) == nil {
 			t.Fatal("an active fresh writer's claim released capacity before exact quiescence")
 		}

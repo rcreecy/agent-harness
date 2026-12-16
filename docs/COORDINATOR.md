@@ -312,7 +312,10 @@ writer profiles to `draft` and `revise` and the reviewer profiles to `edit`
 and `validate`. Use delegated artifact directories for the writers and
 pinned read-only snapshots for the editors. Capture the sole `deliverable`
 after each writer's terminal handoff, then approve and share the file with
-dependents. Approve the editorial report with explicit text sharing.
+dependents. The fresh writer can obtain the digest for its handoff with
+`task_delivery_status` and `measure_deliverable: "true"`. The coordinator
+still captures the file independently. Approve the editorial report with
+explicit text sharing.
 The reviser reads the accepted draft and report through worker MCP, and the
 final editor reads those inputs and the revised file. Archive an accepted
 fresh editor to release its slot once native quiescence is observed. Review

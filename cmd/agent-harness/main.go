@@ -831,6 +831,9 @@ func runMCP(dbPath string) {
 		ProjectRuntime: func() (string, activation.SchedulerObservation) {
 			return activation.ObservedProjectRuntime(*db, *project)
 		}, ReviewArtifactRoot: func() (string, error) { return activation.ObservedReviewArtifactRoot(*db, *project) },
+		MeasureWorkerDeliverable: func(w store.Workspace) (store.DirectoryDeliverableMeasurement, error) {
+			return measureWorkerDeliverable(*db, *project, w)
+		},
 		ReadCommittedPrerequisite: func(target store.CommittedPrerequisiteTarget) ([]byte, error) {
 			root, err := activation.ObservedWorkerProjectRoot(*db, *project)
 			if err != nil || !sameArtifactPath(root, target.Repository) {

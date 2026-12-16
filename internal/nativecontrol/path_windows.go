@@ -15,12 +15,16 @@ import (
 
 // WithDirectoryDeliverable opens only the fixed leaf under already verified
 // directory custody. The handle excludes writers, replacements and aliases.
-func WithDirectoryDeliverable(path string, limit int, operation func([]byte, func() error) error) error {
+func WithDirectoryDeliverable(path string, limit int, allowRemove bool, operation func([]byte, func() error) error) error {
 	name, err := windows.UTF16PtrFromString(path)
 	if err != nil {
 		return err
 	}
-	handle, err := windows.CreateFile(name, windows.GENERIC_READ|windows.DELETE, windows.FILE_SHARE_READ,
+	access := uint32(windows.GENERIC_READ)
+	if allowRemove {
+		access |= windows.DELETE
+	}
+	handle, err := windows.CreateFile(name, access, windows.FILE_SHARE_READ,
 		nil, windows.OPEN_EXISTING, windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
 	if err != nil {
 		return err
@@ -41,6 +45,9 @@ func WithDirectoryDeliverable(path string, limit int, operation func([]byte, fun
 	body, err := io.ReadAll(io.LimitReader(file, int64(limit)+1))
 	if err != nil || len(body) != int(info.FileSizeLow) {
 		return errors.New("artifact deliverable could not be read exactly")
+	}
+	if !allowRemove {
+		return operation(body, nil)
 	}
 	return operation(body, func() error {
 		remove := byte(1)

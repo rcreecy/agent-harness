@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -13,7 +14,7 @@ import (
 	"agent-harness/internal/store"
 )
 
-func inspectDirectoryDeliverable(w store.Workspace, operation func([]byte, func() error) error) error {
+func inspectDirectoryDeliverable(w store.Workspace, allowRemove bool, operation func([]byte, func() error) error) error {
 	return nativecontrol.WithDirectoryIdentity(w.Directory, w.AdminID, func() error {
 		if !nativecontrol.IsDirectLocalDirectory(w.Directory) {
 			return errors.New("artifact directory is indirect")
@@ -31,13 +32,27 @@ func inspectDirectoryDeliverable(w store.Workspace, operation func([]byte, func(
 			return errors.New("artifact directory must contain only the fixed deliverable")
 		}
 		path := filepath.Join(w.Directory, store.DirectoryDeliverableName)
-		return nativecontrol.WithDirectoryDeliverable(path, store.MaxDirectoryDeliverableBytes, func(body []byte, remove func() error) error {
+		return nativecontrol.WithDirectoryDeliverable(path, store.MaxDirectoryDeliverableBytes, allowRemove, func(body []byte, remove func() error) error {
 			if named, err := hasNamedWorkspaceStream(path); err != nil || named {
 				return errors.New("artifact file streams were not confirmed empty")
 			}
 			return operation(body, remove)
 		})
 	})
+}
+
+func measureWorkerDeliverable(database, project string, w store.Workspace) (store.DirectoryDeliverableMeasurement, error) {
+	root, err := activation.ObservedWorkerProjectRoot(database, project)
+	if err != nil || !sameArtifactPath(w.Repository, root) || filepath.Base(w.Directory) != w.ID ||
+		pathContains(root, w.Directory) || pathContains(w.Directory, root) {
+		return store.DirectoryDeliverableMeasurement{}, errors.New("deliverable measurement requires an isolated workspace in the installed project")
+	}
+	var measured store.DirectoryDeliverableMeasurement
+	err = inspectDirectoryDeliverable(w, false, func(body []byte, _ func() error) error {
+		measured = store.DirectoryDeliverableMeasurement{SHA256: fmt.Sprintf("%x", sha256.Sum256(body)), Size: len(body)}
+		return nil
+	})
+	return measured, err
 }
 
 func captureDirectoryDeliverable(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant, id, digest string, version int) (store.DirectoryDeliverable, error) {
@@ -57,7 +72,7 @@ func captureDirectoryDeliverable(db *store.Store, binding activation.Coordinator
 				checkCoordinatorWorktreePool(binding.Manifest, pool, grant.WritableCodexProfile, grant.NativeSocket) != nil {
 				return errors.New("artifact capture requires the exact delegated pool and workspace")
 			}
-			return inspectDirectoryDeliverable(w, func(body []byte, _ func() error) error {
+			return inspectDirectoryDeliverable(w, false, func(body []byte, _ func() error) error {
 				worker, err := db.DirectoryDeliverableWriter(grant, w.ID)
 				if err != nil {
 					return err

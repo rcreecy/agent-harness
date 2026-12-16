@@ -227,7 +227,7 @@ func inspectDirectoryForCleanup(db *store.Store, w store.Workspace, root *os.Roo
 	if err != nil {
 		return "UNPRESERVED_FILES", nil
 	}
-	err = inspectDirectoryDeliverable(w, func(bytes []byte, remove func() error) error {
+	err = inspectDirectoryDeliverable(w, true, func(bytes []byte, remove func() error) error {
 		if fmt.Sprintf("%x", sha256.Sum256(bytes)) != retained.SHA256 {
 			return errors.New("artifact directory file differs from the preserved deliverable")
 		}

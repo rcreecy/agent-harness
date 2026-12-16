@@ -45,6 +45,65 @@ type SharedDirectoryDeliverable struct {
 	Base64 string `json:"base64"`
 }
 
+type DirectoryDeliverableMeasurement struct {
+	SHA256 string `json:"sha256"`
+	Size   int    `json:"size"`
+}
+
+// MeasureWorkerDirectoryDeliverable reads an advisory digest for the writer's own fixed file.
+// The handoff and separate capture still establish the exact preserved bytes.
+func (s *Store) MeasureWorkerDirectoryDeliverable(project string, a core.Assignment, outbox string,
+	measure func(Workspace) (DirectoryDeliverableMeasurement, error),
+) (DirectoryDeliverableMeasurement, error) {
+	if measure == nil || validateBoundedIdentifier("outbox", outbox) != nil {
+		return DirectoryDeliverableMeasurement{}, errors.New("deliverable measurement requires an installed reader and exact outbox")
+	}
+	w, err := s.liveDirectiveArtifactDirectory(project, a, outbox)
+	if err != nil {
+		return DirectoryDeliverableMeasurement{}, err
+	}
+	result, err := measure(w)
+	if err != nil {
+		return DirectoryDeliverableMeasurement{}, err
+	}
+	current, err := s.liveDirectiveArtifactDirectory(project, a, outbox)
+	if err != nil || current != w {
+		return DirectoryDeliverableMeasurement{}, errors.New("the deliverable assignment or workspace changed during measurement")
+	}
+	return result, nil
+}
+
+func (s *Store) liveDirectiveArtifactDirectory(project string, a core.Assignment, outbox string) (Workspace, error) {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return Workspace{}, err
+	}
+	defer tx.Rollback()
+	if _, err := assignmentTaskState(tx, project, a); err != nil {
+		return Workspace{}, err
+	}
+	directive, state, err := readDirectiveBinding(tx, outbox)
+	if err != nil || !directive.matches(project, a) || directive.ReceiptKind != "native_turn" ||
+		(state != "SUBMITTED_UNKNOWN" && state != "DELIVERED_UNKNOWN" && state != "DELIVERED") ||
+		validateBoundedIdentifier("queued message", directive.QueuedMessageID) != nil {
+		return Workspace{}, errors.New("deliverable measurement requires the exact acknowledged fresh writer directive")
+	}
+	w, err := scanWorkspace(tx.QueryRow(`SELECT `+workspaceColumns+` FROM workspaces
+		WHERE project_id=? AND strategy='ARTIFACT_DIRECTORY' AND state='READY' AND admin_id<>'' AND id=(
+			SELECT ww.workspace_id FROM workspace_native_writers ww
+			JOIN native_worker_provisions p ON p.id=ww.reservation_id
+			JOIN fresh_writer_contexts f ON f.reservation_id=p.id
+			JOIN assignments a ON a.id=ww.assignment_id JOIN tasks t ON t.id=a.task_id
+			WHERE a.id=? AND a.state IN ('CLAIMED','ACTIVE') AND t.mission_id=workspaces.mission_id
+			AND ww.task_id=t.id AND p.project_id=workspaces.project_id AND p.mission_id=t.mission_id
+			AND p.role='implementation' AND p.state='OBSERVED' AND p.native_session_id=a.session_id
+			AND f.generation=a.generation AND f.outbox_id=? AND f.started_turn_id=?)`, project, a.ID, outbox, directive.QueuedMessageID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Workspace{}, errors.New("deliverable measurement requires this writer's current artifact directory")
+	}
+	return w, err
+}
+
 // The assignment, direct dependency, approval and bytes are observed in the
 // same snapshot. The workspace directory may already have been removed.
 func (s *Store) ReadSharedDirectoryDeliverable(project string, a core.Assignment, outbox, id string) (SharedDirectoryDeliverable, error) {

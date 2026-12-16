@@ -10,6 +10,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-16. The writing worker can obtain its fixed deliverable digest through the existing `task_delivery_status` tool without a shell command. The anonymous installed writing probe used it before both writer handoffs and rejected measurement across sessions and after handoff. Capture and protected acceptance still verify the separately preserved bytes. Signed-in writing remains open. [Writing workflow evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-technical-writing-workflow)
+
 2026-12-16. Fresh work planning now returns the exact ready standalone snapshot for a matching reviewer, including under a replacement grant. The installed anonymous writing probe launched both editorial stages from the recovered workspace IDs and completed the fixture mission. This closes a duplicate-preparation gap between coordinator turns. Signed-in writing and scheduled continuation remain open. [Writing workflow evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-technical-writing-workflow)
 
 2026-12-16. A read-only default daemon version check on Codex `0.178.0-alpha.5` still returned Windows socket error `10050`. DR-03 remains open. The recurring adapter now fits long trigger keys within the installed scheduler limit, verifies the returned target and registration identity, and tells stable coordinators to stamp actions with the current grant version. No daemon was started and no recurring schedule was registered. [Recurring wake evidence](CONTROL-PLANE-ACCEPTANCE.md#recurring-wake-input-for-fresh-work)
