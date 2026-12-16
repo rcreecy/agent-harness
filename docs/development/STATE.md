@@ -10,6 +10,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-16. Mission progress now reports admission-to-acceptance wall time when the accepted task has valid recorded timing and attributable evidence. The installed anonymous writing rehearsal recovered the same four measured intervals after cleanup and reconnect. Inference time and separate approval and idle intervals remain unknown. [Measurement evidence](CONTROL-PLANE-ACCEPTANCE.md#connected-calculator-timing-baseline)
+
 2026-12-16. The anonymous installed writing rehearsal completed at one live slot and exactly four fresh provisions, including replacement after the draft. It verified source brief delivery to all four stages, exact source bytes in both editorial snapshots, and retention of the cited final guide after cleanup. The test used a separate fixture-enrolled attester. [Writing workflow evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-technical-writing-workflow)
 
 2026-12-16. Scoped integration inventory now returns exact historical verifier evidence after grant replacement, including for a reader without recipe execution authority. A read-only SQLite fixture covered a rejected check, and the installed Windows MXC test recovered a real passing receipt without rerunning the recipe or advancing the target. Connected Desktop replacement remains open. [Integration recovery evidence](CONTROL-PLANE-ACCEPTANCE.md#workflow-validator-after-rejected-integration)

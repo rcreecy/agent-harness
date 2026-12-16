@@ -239,6 +239,8 @@ The validator stayed blocked after standalone repair acceptance and after protec
 
 ### Connected calculator timing baseline
 
+Coordinator mission progress now returns elapsed wall time from task admission to the attributed acceptance event for each measured task in the bounded accepted-task page. The focused store regression measured 1,234 ms under a replacement grant, preserved a genuine zero, and omitted malformed, reversed and unattributed intervals. The installed anonymous Windows Codex `0.178.0-alpha.5` writing rehearsal reported intervals for 4 of 4 accepted stages: draft 1,494 ms, edit 3,905 ms, revise 6,479 ms and final validation 8,337 ms. The values were identical after cleanup and reconnect. The probe passed in 12.538 seconds. These are fixture wall-clock intervals and include dependency waits. Connected reporting, native inference time, and the separate execution, idle and approval intervals remain unmeasured by this projection.
+
 A read-only SQLite snapshot of the completed disposable connected calculator mission was selected by the exact promoted revision `4b9998bd7f7c847f9a7b0ab008af70ae1c51e7e1`. It recorded three accepted tasks and four observed fresh worker provisions between first task admission and mission completion. The following intervals use the persisted UTC timestamps from that one run.
 
 | Interval | Elapsed |

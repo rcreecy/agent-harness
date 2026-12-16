@@ -361,16 +361,18 @@ func snapshotTaskStates(ctx context.Context, tx *sql.Tx, projectID, missionID st
 }
 
 type missionAcceptedTask struct {
-	ID                   string         `json:"task_id,omitempty"`
-	Objective            string         `json:"objective"`
-	ObjectiveTruncated   bool           `json:"objective_truncated"`
-	Version              int            `json:"version"`
-	Generation           int            `json:"generation"`
-	RequiredGate         string         `json:"required_gate,omitempty"`
-	WorkstreamID         string         `json:"workstream_id,omitempty"`
-	Acceptance           taskAcceptance `json:"acceptance"`
-	DirectoryWorkspaceID string         `json:"directory_workspace_id,omitempty"`
-	DetailsOmitted       bool           `json:"details_omitted,omitempty"`
+	admittedAt              string
+	ID                      string         `json:"task_id,omitempty"`
+	Objective               string         `json:"objective"`
+	ObjectiveTruncated      bool           `json:"objective_truncated"`
+	Version                 int            `json:"version"`
+	Generation              int            `json:"generation"`
+	RequiredGate            string         `json:"required_gate,omitempty"`
+	WorkstreamID            string         `json:"workstream_id,omitempty"`
+	Acceptance              taskAcceptance `json:"acceptance"`
+	AdmissionToAcceptanceMs *int64         `json:"admission_to_acceptance_ms,omitempty"`
+	DirectoryWorkspaceID    string         `json:"directory_workspace_id,omitempty"`
+	DetailsOmitted          bool           `json:"details_omitted,omitempty"`
 }
 
 type missionFinding struct {
@@ -480,13 +482,14 @@ func (s *Store) CoordinatorMissionProgress(grant CoordinatorGrant) (MissionProgr
 	}
 	view.AcceptedTasks, err = readSnapshotPage(ctx, tx, `SELECT substr(CAST(t.id AS BLOB),1,?2),
 		substr(t.objective,1,?3),length(t.objective)>?3,t.version,t.generation,substr(CAST(t.required_gate AS BLOB),1,?2),
-		COALESCE(substr(CAST(tw.workstream_id AS BLOB),1,?2),'')
+		COALESCE(substr(CAST(tw.workstream_id AS BLOB),1,?2),''),
+		CASE WHEN length(CAST(t.created_at AS BLOB))<=40 THEN t.created_at ELSE '' END
 		FROM tasks t LEFT JOIN task_workstreams tw ON tw.task_id=t.id AND tw.mission_id=t.mission_id
 		WHERE t.mission_id=?1 AND t.state='ACCEPTED'
 		ORDER BY rtrim(t.created_at,'Z') DESC,t.id DESC LIMIT ?4`,
 		func(rows *sql.Rows, item *missionAcceptedTask) error {
 			err := rows.Scan(&item.ID, &item.Objective, &item.ObjectiveTruncated, &item.Version, &item.Generation,
-				&item.RequiredGate, &item.WorkstreamID)
+				&item.RequiredGate, &item.WorkstreamID, &item.admittedAt)
 			item.DetailsOmitted = omitLongSnapshotFields(&item.ID, &item.RequiredGate, &item.WorkstreamID)
 			return err
 		}, grant.MissionID, projectSnapshotFieldBytes+1, 160, projectSnapshotLimit+1)
@@ -500,6 +503,15 @@ func (s *Store) CoordinatorMissionProgress(grant CoordinatorGrant) (MissionProgr
 			return MissionProgress{}, err
 		}
 		item.Acceptance = acceptance
+		if acceptance.Status == "RECORDED" {
+			admitted, admissionErr := time.Parse(time.RFC3339Nano, item.admittedAt)
+			accepted, acceptanceErr := time.Parse(time.RFC3339Nano, acceptance.AcceptedAt)
+			elapsed := accepted.Sub(admitted)
+			if admissionErr == nil && acceptanceErr == nil && elapsed >= 0 && admitted.Add(elapsed).Equal(accepted) {
+				ms := elapsed.Milliseconds()
+				item.AdmissionToAcceptanceMs = &ms
+			}
+		}
 		if !grant.AllowArtifactWorkspace || acceptance.EvidenceID == "" {
 			continue
 		}

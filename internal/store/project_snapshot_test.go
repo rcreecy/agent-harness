@@ -169,6 +169,14 @@ func TestProjectSnapshotShowsAcceptanceDecisionAndCurrentBlocker(t *testing.T) {
 	if err := s.Accept(a, winner); err != nil {
 		t.Fatal(err)
 	}
+	const admission = "2026-12-16T12:00:00Z"
+	const decision = "2026-12-16T12:00:01.234Z"
+	if _, err := s.db.Exec(`UPDATE tasks SET created_at=? WHERE id=?`, admission, acceptedTask.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.db.Exec(`UPDATE events SET created_at=? WHERE kind='TASK_ACCEPTED' AND task_id=?`, decision, acceptedTask.ID); err != nil {
+		t.Fatal(err)
+	}
 	view, err := s.ProjectSnapshot(project)
 	if err != nil || len(view.Tasks.Items) != 2 {
 		t.Fatalf("missing task snapshot: %+v, %v", view, err)
@@ -224,6 +232,29 @@ func TestProjectSnapshotShowsAcceptanceDecisionAndCurrentBlocker(t *testing.T) {
 		progress.BlockingFindingCount != 1 || len(progress.BlockingFindings.Items) != 1 || progress.BlockingFindings.Items[0].ID != open["finding_id"] {
 		t.Fatalf("replacement progress lost exact acceptance or mission scope: %+v, %v", progress, err)
 	}
+	if latency := progress.AcceptedTasks.Items[0].AdmissionToAcceptanceMs; latency == nil || *latency != 1234 {
+		t.Fatalf("replacement progress lost the measured admission-to-acceptance interval: %+v", progress.AcceptedTasks)
+	}
+	for _, badTime := range []string{"invalid", "2026-12-16T12:01:00Z"} {
+		if _, err := s.db.Exec(`UPDATE tasks SET created_at=? WHERE id=?`, badTime, acceptedTask.ID); err != nil {
+			t.Fatal(err)
+		}
+		withoutTiming, err := s.CoordinatorMissionProgress(replacement)
+		if err != nil || len(withoutTiming.AcceptedTasks.Items) != 1 ||
+			withoutTiming.AcceptedTasks.Items[0].Acceptance.EvidenceID != winner || withoutTiming.AcceptedTasks.Items[0].AdmissionToAcceptanceMs != nil {
+			t.Fatalf("invalid timing changed or embellished the acceptance readback: %+v, %v", withoutTiming, err)
+		}
+	}
+	if _, err := s.db.Exec(`UPDATE tasks SET created_at=? WHERE id=?`, decision, acceptedTask.ID); err != nil {
+		t.Fatal(err)
+	}
+	sameTime, err := s.CoordinatorMissionProgress(replacement)
+	if err != nil || len(sameTime.AcceptedTasks.Items) != 1 {
+		t.Fatalf("missing acceptance at matching timestamps: %+v, %v", sameTime, err)
+	}
+	if latency := sameTime.AcceptedTasks.Items[0].AdmissionToAcceptanceMs; latency == nil || *latency != 0 {
+		t.Fatalf("observed zero interval was lost: %+v", sameTime.AcceptedTasks)
+	}
 	page := progress.TaskBlockers
 	if page.Truncated || len(page.Items) != 1 || page.Items[0].TaskID != blockedTask.ID || page.Items[0].TaskVersion != 2 ||
 		page.Items[0].Cause != "DEPENDENCY" || page.Items[0].UnblockCondition != condition || page.Items[0].DetailsOmitted ||
@@ -247,6 +278,11 @@ func TestProjectSnapshotShowsAcceptanceDecisionAndCurrentBlocker(t *testing.T) {
 	legacy := legacyStatus["acceptance"].(taskAcceptance)
 	if legacy.Status != "EVIDENCE_UNATTRIBUTED" || legacy.EventID == "" || legacy.EvidenceID != "" || legacyStatus["state"] != core.Accepted {
 		t.Fatalf("legacy decision misattributed: %+v", legacy)
+	}
+	unattributed, err := s.CoordinatorMissionProgress(replacement)
+	if err != nil || len(unattributed.AcceptedTasks.Items) != 1 ||
+		unattributed.AcceptedTasks.Items[0].AdmissionToAcceptanceMs != nil {
+		t.Fatalf("unattributed acceptance supplied a measured interval: %+v, %v", unattributed, err)
 	}
 	graph, err := s.CoordinatorTaskNeighborhood(replacement, TaskNeighborhoodInput{TaskID: acceptedTask.ID})
 	if err != nil || graph.Truncated || len(graph.Nodes) == 0 || graph.Nodes[0].State != core.Accepted ||

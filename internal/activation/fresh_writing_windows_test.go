@@ -470,7 +470,12 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 	}
 	progress := readProgress()
 	var retainedWorkspace string
+	latencies := make(map[string]int64, len(team.Stages))
 	for _, item := range progress.AcceptedTasks.Items {
+		if item.AdmissionToAcceptanceMs == nil {
+			t.Fatalf("accepted stage %s did not retain measured elapsed time", item.ID)
+		}
+		latencies[item.ID] = *item.AdmissionToAcceptanceMs
 		if item.ID == team.Stages[2].TaskID && item.Acceptance.Status == "RECORDED" {
 			retainedWorkspace = item.DirectoryWorkspaceID
 		}
@@ -496,8 +501,18 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 	if replay := complete(progress.Version); replay["completion_state"] != "COMPLETED" || replay["mission_version"] != closeout["mission_version"] {
 		t.Fatalf("closeout replay changed the completion version: %+v", replay)
 	}
-	if closed := readProgress(); closed.CompletionState != "COMPLETED" || closed.TaskStates[core.Accepted] != 4 {
+	closed := readProgress()
+	if closed.CompletionState != "COMPLETED" || closed.TaskStates[core.Accepted] != 4 || len(closed.AcceptedTasks.Items) != len(latencies) {
 		t.Fatalf("coordinator lost completed mission readback: %+v", closed)
+	}
+	for _, item := range closed.AcceptedTasks.Items {
+		elapsed, measured := latencies[item.ID]
+		if !measured || item.AdmissionToAcceptanceMs == nil || *item.AdmissionToAcceptanceMs != elapsed {
+			t.Fatalf("reconnecting changed the measured elapsed time for %s", item.ID)
+		}
+	}
+	for _, stage := range team.Stages {
+		t.Logf("writing stage %s admission to acceptance: %d ms", stage.StageID, latencies[stage.TaskID])
 	}
 	var retained struct{ Base64 string }
 	call("coordinator_read_directory_deliverable", map[string]string{"workspace_id": retainedWorkspace}, &retained)
