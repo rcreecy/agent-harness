@@ -27,6 +27,7 @@ func runCoordinator() error {
 	}
 	f := flag.NewFlagSet("coordinator "+operation, flag.ContinueOnError)
 	root := f.String("project-root", "", "already bootstrapped and enrolled project root")
+	stableWorkspace := f.Bool("stable-workspace", false, "prepare a Desktop workspace that follows approved grants for this enrollment")
 	expected := f.Int("expected-version", -1, "current grant version, zero for first setup")
 	mission := f.String("mission", "", "existing mission, omit to authorize one new objective")
 	ceiling := f.Int("max-concurrency", 0, "maximum assignments the coordinator can authorize, 1 through 4")
@@ -60,6 +61,9 @@ func runCoordinator() error {
 	confirm := f.Bool("confirm", false, "explicitly authorize this delegation change")
 	if err := f.Parse(os.Args[3:]); err != nil {
 		return err
+	}
+	if *stableWorkspace && operation != "enable" {
+		return errors.New("--stable-workspace requires coordinator enable")
 	}
 	if operation != "status" && (!*confirm || *expected < 0 || *expected == math.MaxInt) {
 		return errors.New("grant changes require --confirm and a current --expected-version")
@@ -224,7 +228,22 @@ func runCoordinator() error {
 				return err
 			}
 		}
-		workspace, err = binding.PrepareWorkspace(current.Version + 1)
+		if *stableWorkspace || binding.HasStableWorkspace() {
+			err = db.WithDispatchLock(func() error {
+				current, err := activation.BindCoordinator(*root)
+				if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != project {
+					return errors.New("coordinator workspace setup lost its project binding")
+				}
+				approved, err := current.ApprovedSession()
+				if err != nil || approved != session {
+					return errors.New("coordinator workspace setup lost its approved enrollment")
+				}
+				workspace, err = current.PrepareStableWorkspace()
+				return err
+			})
+		} else {
+			workspace, err = binding.PrepareWorkspace(current.Version + 1)
+		}
 		if err != nil {
 			return err
 		}
@@ -328,7 +347,7 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := binding.CheckWorkspace(version); err != nil {
+	if err := binding.CheckPinnedWorkspace(version); err != nil {
 		return nil, err
 	}
 	session, err := binding.ApprovedSession()
@@ -350,6 +369,10 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	return bindCoordinatorTools(root, binding, db, grant), nil
+}
+
+func bindCoordinatorTools(root string, binding activation.CoordinatorBinding, db *store.Store, grant store.CoordinatorGrant) *mcp.Server {
 	server := &mcp.Server{Store: db, Project: grant.ProjectID, Coordinator: &grant,
 		ProjectRuntime: func() (string, activation.SchedulerObservation) {
 			return activation.ObservedProjectRuntime(binding.Database, grant.ProjectID)
@@ -795,7 +818,7 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			return activation.ProvisionDelegatedReviewer(current, grant, requestID)
 		}
 	}
-	return server, nil
+	return server
 }
 
 func retireCoordinatorManagedWriter(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant, reservationID string, cleanup bool) (any, error) {
@@ -936,4 +959,84 @@ func cleanupCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 		return err
 	})
 	return result, err
+}
+
+// openFollowingCoordinatorMCP keeps the transport at one approved workspace.
+// Every request uses one immutable grant and its original store fences.
+func openFollowingCoordinatorMCP(root string) (*mcp.Server, error) {
+	binding, err := activation.BindCoordinator(root)
+	if err != nil {
+		return nil, err
+	}
+	if err := binding.CheckStableWorkspace(); err != nil {
+		return nil, err
+	}
+	session, err := binding.ApprovedSession()
+	if err != nil {
+		return nil, err
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		return nil, err
+	}
+	read := func() (activation.CoordinatorBinding, store.CoordinatorGrant, error) {
+		current, err := activation.BindCoordinator(root)
+		if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != binding.Manifest.ProjectID {
+			return current, store.CoordinatorGrant{}, errors.New("stable coordinator project binding changed")
+		}
+		approved, err := current.ApprovedSession()
+		if err != nil || approved != session {
+			return current, store.CoordinatorGrant{}, errors.New("stable coordinator enrollment changed")
+		}
+		if err := current.CheckStableWorkspace(); err != nil {
+			return current, store.CoordinatorGrant{}, err
+		}
+		grant, err := db.CoordinatorGrant(current.Manifest.ProjectID)
+		if err != nil {
+			return current, grant, err
+		}
+		if grant.SessionID != session {
+			return current, grant, errors.New("stable coordinator grant is outside its enrollment")
+		}
+		return current, grant, db.ValidateCoordinatorGrant(grant)
+	}
+	current, grant, err := read()
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	bind := func(current activation.CoordinatorBinding, grant store.CoordinatorGrant) *mcp.Server {
+		server := bindCoordinatorTools(root, current, db, grant)
+		server.RequireGrantVersion = true
+		return server
+	}
+	active := bind(current, grant)
+	server := &mcp.Server{Store: db, ConfirmPendingWorkspaceCleanup: active.ConfirmPendingWorkspaceCleanup}
+	server.RefreshCoordinator = func(method, tool string) (*mcp.Server, func() error, error) {
+		current, next, err := read()
+		if err != nil {
+			return nil, nil, err
+		}
+		if next == grant {
+			return active, nil, nil
+		}
+		if next.Version <= grant.Version {
+			return nil, nil, errors.New("stable coordinator grant version did not advance")
+		}
+		if method == "tools/list" {
+			return bind(current, next), nil, nil
+		}
+		if tool != "coordinator_context" {
+			return nil, nil, errors.New("coordinator grant changed; read coordinator_context before continuing")
+		}
+		replacement := bind(current, next)
+		return replacement, func() error {
+			if err := db.ValidateCoordinatorGrant(next); err != nil {
+				return err
+			}
+			active, grant = replacement, next
+			return nil
+		}, nil
+	}
+	return server, nil
 }

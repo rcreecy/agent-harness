@@ -19,6 +19,9 @@ import (
 const MaxMessageBytes = 256 * 1024
 
 type Server struct {
+	RefreshCoordinator  func(method, tool string) (*Server, func() error, error)
+	RequireGrantVersion bool
+
 	ConfirmPendingWorkspaceCleanup func() (string, error)
 
 	Store                         *store.Store
@@ -131,7 +134,14 @@ func (s *Server) Serve(in io.Reader, out io.Writer) error {
 		if strings.HasPrefix(req.Method, "notifications/") || len(req.ID) == 0 {
 			continue
 		}
-		result, err := s.dispatch(req.Method, req.Params)
+		server, adopt, err := s.requestServer(req.Method, req.Params)
+		var result interface{}
+		if err == nil {
+			result, err = server.dispatch(req.Method, req.Params)
+			if err == nil && adopt != nil {
+				err = adopt()
+			}
+		}
 		resp := response{JSONRPC: "2.0", ID: rawID(req.ID)}
 		if err != nil {
 			resp.Error = rpcError(-32602, err.Error())
@@ -141,16 +151,41 @@ func (s *Server) Serve(in io.Reader, out io.Writer) error {
 		if err := enc.Encode(resp); err != nil {
 			return err
 		}
+		if err == nil && adopt != nil {
+			if err := enc.Encode(map[string]string{"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}); err != nil {
+				return err
+			}
+		}
 	}
 	return scanner.Err()
+}
+
+func (s *Server) requestServer(method string, raw json.RawMessage) (*Server, func() error, error) {
+	if s.RefreshCoordinator == nil || method != "tools/list" && method != "tools/call" {
+		return s, nil, nil
+	}
+	var envelope map[string]json.RawMessage
+	if method == "tools/call" {
+		_ = json.Unmarshal(raw, &envelope)
+	}
+	return s.RefreshCoordinator(method, coordinatorCallName(envelope))
+}
+
+func coordinatorCallName(envelope map[string]json.RawMessage) string {
+	name := firstString(envelope, "name", "tool", "tool_name", "toolName")
+	return name[strings.LastIndexByte(name, '/')+1:]
 }
 
 func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, error) {
 	switch method {
 	case "initialize":
+		tools := map[string]interface{}{}
+		if s.RefreshCoordinator != nil {
+			tools["listChanged"] = true
+		}
 		return map[string]interface{}{
 			"protocolVersion": "2024-11-05",
-			"capabilities":    map[string]interface{}{"tools": map[string]interface{}{}},
+			"capabilities":    map[string]interface{}{"tools": tools},
 			"serverInfo":      map[string]string{"name": "agent-harness", "version": "0.1.0"},
 		}, nil
 	case "tools/list":
@@ -181,7 +216,18 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			}
 			available = readTools
 			if s.Coordinator.ProjectID == s.Project {
-				available = append(available, s.coordinatorTools()...)
+				for _, tool := range s.coordinatorTools() {
+					if s.RequireGrantVersion {
+						fields := tool.(map[string]any)
+						if fields["name"] != "coordinator_context" {
+							schema := fields["inputSchema"].(map[string]any)
+							schema["properties"].(map[string]any)["grant_version"] = map[string]any{"type": "integer", "minimum": 1, "description": "Grant version returned by coordinator_context."}
+							required, _ := schema["required"].([]string)
+							schema["required"] = append(required, "grant_version")
+						}
+					}
+					available = append(available, tool)
+				}
 			}
 		}
 		return map[string]interface{}{"tools": available}, nil
@@ -190,10 +236,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		if err := json.Unmarshal(raw, &envelope); err != nil {
 			return nil, errors.New("tool call parameters must be an object")
 		}
-		name := firstString(envelope, "name", "tool", "tool_name", "toolName")
-		if slash := strings.LastIndexByte(name, '/'); slash >= 0 {
-			name = name[slash+1:]
-		}
+		name := coordinatorCallName(envelope)
 		if name == "" {
 			return nil, errors.New("tool name is required")
 		}
@@ -201,6 +244,15 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		argsRaw := envelope["arguments"]
 		if len(argsRaw) == 0 {
 			argsRaw = envelope["input"]
+		}
+		if s.RequireGrantVersion && strings.HasPrefix(name, "coordinator_") && name != "coordinator_context" {
+			var fields map[string]json.RawMessage
+			var version int
+			if json.Unmarshal(argsRaw, &fields) != nil || json.Unmarshal(fields["grant_version"], &version) != nil || version != s.Coordinator.Version {
+				return nil, errors.New("coordinator grant version is required and must match coordinator_context")
+			}
+			delete(fields, "grant_version")
+			argsRaw, _ = json.Marshal(fields)
 		}
 		if len(argsRaw) > 0 && string(argsRaw) != "null" {
 			if err := json.Unmarshal(argsRaw, &arguments); err != nil {

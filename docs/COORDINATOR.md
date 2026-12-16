@@ -67,6 +67,8 @@ For a private runtime grant, one reconciliation can proceed with the highest-pri
 
 After an interruption, read `unfinished_dispatch_requests` in `coordinator_context`. Replay a listed ID with `coordinator_reconcile` to recover its original assignment, outbox and queue receipt when recorded. `delivery_unconfirmed` means the worker's receipt remains unproven. Preserve the owner while reconciling that directive. A replaced native coordinator can inspect project status and request operator recovery for unfinished requests owned by the prior binding.
 
+For replacement grants issued to the same approved Desktop coordinator, prepare the workspace once with `coordinator enable --stable-workspace` and link the returned folder once. Later approved grants reuse that folder. If a call reports that its grant changed, call `coordinator_context` in the same chat, then reconstruct the remaining work and recover original request IDs before dispatching. The coordinator refreshes the MCP tool catalog when it adopts the new grant. Supply the current `grant_version` on each subsequent coordinator call. Stale calls MUST be reconciled against durable state before any repeat. Stop an outstanding mission wake before opting into the stable workspace and revalidate the wake route before scheduling again. Grant issuance, added budget and protected effects still require their existing authorities. Changing the enrolled coordinator requires a separate workspace. [MCP tool catalog notifications](https://modelcontextprotocol.io/specification/2024-11-05/server/tools#list-changed-notification)
+
 After coordinator replacement, use `coordinator_context.managed_assignments` to reconstruct each owned worktree task and its recorded delivery state. The record includes its original grant version. Treat it as durable ownership history and report current runtime state only when independently observed. The replacement needs separately delegated authority for new dispatch and recovery.
 
 A recurring wake requires a current dispatch grant for the selected mission and the approved scheduler target. Harness checks the exact loaded coordinator and current delegated workspace through the default local Codex route before registering a wake. A new wake uses the scheduler namespace of the verified activation canary. Observe the chat receive the wake and call `coordinator_context` before relying on continued execution. Use manual coordinator reconciliation when the route is unavailable. [Wake and recovery procedures](OPERATIONS.md)
@@ -139,6 +141,9 @@ After a managed worktree writer is interrupted, ask “What does Harness need to
 Act as the coordinator for the project bound to the Agent Harness MCP instance.
 Discover the MCP tools and call project_status with no arguments. If
 coordinator_context is available, read the delegated mission and policy ceiling.
+If the stable workspace reports a grant change, read coordinator_context in
+this chat. Use its grant_version and reconcile the original recorded requests
+before making new ones.
 If initialization is pending, ask for the operator's objective or use the
 objective already given in this chat. Establish it through coordinator_initialize
 with a stable request ID before admitting tasks.

@@ -766,8 +766,9 @@ func runMCP(dbPath string) {
 	db := f.String("db", dbPath, "local database path")
 	coordinatorRoot := f.String("coordinator-root", "", "approved project root for delegated coordinator MCP")
 	grantVersion := f.Int("grant-version", 0, "delegated coordinator grant version")
+	followGrant := f.Bool("follow-grant", false, "follow approved grant renewals in the stable coordinator workspace")
 	_ = f.Parse(os.Args[2:])
-	if *coordinatorRoot != "" || *grantVersion != 0 {
+	if *coordinatorRoot != "" || *grantVersion != 0 || *followGrant {
 		explicitScope := false
 		f.Visit(func(arg *flag.Flag) {
 			explicitScope = explicitScope || arg.Name == "db" || arg.Name == "project"
@@ -776,7 +777,17 @@ func runMCP(dbPath string) {
 			fmt.Fprintln(os.Stderr, "coordinator MCP derives its project and database from the approved manifest")
 			os.Exit(2)
 		}
-		server, err := openCoordinatorMCP(*coordinatorRoot, *grantVersion)
+		var server *mcp.Server
+		var err error
+		if *followGrant {
+			if *coordinatorRoot == "" || *grantVersion != 0 {
+				fmt.Fprintln(os.Stderr, "--follow-grant requires --coordinator-root without --grant-version")
+				os.Exit(2)
+			}
+			server, err = openFollowingCoordinatorMCP(*coordinatorRoot)
+		} else {
+			server, err = openCoordinatorMCP(*coordinatorRoot, *grantVersion)
+		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)

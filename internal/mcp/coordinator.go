@@ -1004,6 +1004,9 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		}
 		mission, err := s.Store.CoordinatorMissionAvailability(grant)
 		available := err == nil
+		if s.RequireGrantVersion && !available {
+			return nil, err
+		}
 		artifactVerificationDelegated := available && mission.MutationsAvailable && grant.ArtifactGitExecutable != "" && s.VerifyArtifact != nil
 		dispatchDelegated := available && mission.MutationsAvailable && grant.CodexExecutable != "" && s.DispatchMission != nil
 		context := map[string]any{

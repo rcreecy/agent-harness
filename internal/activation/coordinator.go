@@ -1,6 +1,7 @@
 package activation
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"io"
@@ -180,12 +181,61 @@ func (b CoordinatorBinding) ReviewArtifactRoot() (string, error) {
 	return expected, nil
 }
 
-func (b CoordinatorBinding) Workspace(version int) string {
+func (b CoordinatorBinding) pinnedWorkspace(version int) string {
 	return filepath.Join(filepath.Dir(b.Database), fmt.Sprintf("coordinator-%d", version))
 }
 
+func (b CoordinatorBinding) stableWorkspace() (string, error) {
+	session, err := b.ApprovedSession()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(b.Database), fmt.Sprintf("coordinator-stable-%x", sha256.Sum256([]byte(session)))), nil
+}
+
+// HasStableWorkspace selects an explicitly prepared workspace for the current enrollment.
+func (b CoordinatorBinding) HasStableWorkspace() bool {
+	path, err := b.stableWorkspace()
+	if err != nil {
+		return false
+	}
+	config := filepath.Join(path, ".codex", "config.toml")
+	info, err := os.Lstat(config)
+	return err == nil && info.Mode().IsRegular() && requireDirectCoordinatorPath(config) == nil
+}
+
+func (b CoordinatorBinding) Workspace(version int) string {
+	if b.HasStableWorkspace() {
+		path, _ := b.stableWorkspace()
+		return path
+	}
+	return b.pinnedWorkspace(version)
+}
+
+// CheckWorkspace accepts the current enrollment's stable workspace or the exact legacy path.
 func (b CoordinatorBinding) CheckWorkspace(version int) error {
-	expected := b.Workspace(version)
+	if b.CheckStableWorkspace() == nil {
+		return nil
+	}
+	return b.CheckPinnedWorkspace(version)
+}
+
+func (b CoordinatorBinding) CheckStableWorkspace() error {
+	path, err := b.stableWorkspace()
+	if err != nil {
+		return err
+	}
+	if !b.HasStableWorkspace() {
+		return errors.New("stable coordinator workspace has not been prepared")
+	}
+	return checkCoordinatorWorkspace(path)
+}
+
+func (b CoordinatorBinding) CheckPinnedWorkspace(version int) error {
+	return checkCoordinatorWorkspace(b.pinnedWorkspace(version))
+}
+
+func checkCoordinatorWorkspace(expected string) error {
 	if err := requireDirectCoordinatorPath(expected); err != nil {
 		return err
 	}
@@ -203,7 +253,21 @@ func (b CoordinatorBinding) PrepareWorkspace(version int) (string, error) {
 	if version < 1 {
 		return "", errors.New("invalid coordinator grant version")
 	}
-	workspace := b.Workspace(version)
+	return b.prepareWorkspace(b.pinnedWorkspace(version), fmt.Sprintf("\"--grant-version\", \"%d\"", version))
+}
+
+func (b CoordinatorBinding) PrepareStableWorkspace() (string, error) {
+	workspace, err := b.stableWorkspace()
+	if err != nil {
+		return "", err
+	}
+	if !b.HasStableWorkspace() && b.Manifest.hasOutstandingMissionWake() {
+		return "", errors.New("stop the recorded mission wake before switching to the stable coordinator workspace")
+	}
+	return b.prepareWorkspace(workspace, `"--follow-grant"`)
+}
+
+func (b CoordinatorBinding) prepareWorkspace(workspace, args string) (string, error) {
 	configDir := filepath.Join(workspace, ".codex")
 	for _, dir := range []string{workspace, configDir} {
 		if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -219,8 +283,8 @@ func (b CoordinatorBinding) PrepareWorkspace(version int) (string, error) {
 	}
 	state := filepath.Dir(b.Database)
 	stateBase := filepath.Dir(filepath.Dir(filepath.Dir(state)))
-	config := fmt.Sprintf("[mcp_servers.agent_harness_control]\ncommand = %q\nargs = [\"mcp\", \"--coordinator-root\", %q, \"--grant-version\", \"%d\"]\ncwd = %q\nenv = { LOCALAPPDATA = %q }\n",
-		executable, b.Manifest.ProjectRoot, version, workspace, stateBase)
+	config := fmt.Sprintf("[mcp_servers.agent_harness_control]\ncommand = %q\nargs = [\"mcp\", \"--coordinator-root\", %q, %s]\ncwd = %q\nenv = { LOCALAPPDATA = %q }\n",
+		executable, b.Manifest.ProjectRoot, args, workspace, stateBase)
 	path := filepath.Join(configDir, "config.toml")
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if errors.Is(err, os.ErrExist) {
