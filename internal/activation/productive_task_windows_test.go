@@ -356,6 +356,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	artifactGit := os.Getenv(productiveTaskArtifactGit)
 	var artifactRevision, artifactDigest string
 	trustedProjects := fmt.Sprintf(`%q={trust_level="trusted"}`, workspace)
+	stableWriting := os.Getenv(freshWriterProbe) == "writing"
+	if stableWriting {
+		trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, filepath.Join(manifest.StateRoot, "coordinator-stable-"+stableWritingAnchor))
+	}
 	if artifactGit != "" {
 		artifactRevision, artifactDigest = prepareProductiveArtifact(t, ctx, artifactGit, workspace)
 		coordinatorWorkspace := filepath.Join(manifest.StateRoot, "coordinator-2")
@@ -506,8 +510,25 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if artifactGit == "" {
 		grant, err = db.IssueCoordinatorRuntimeGrant(plan.ProjectID, plan.MissionID, plan.SessionID, plan.Version, 1, codex, socket)
 	} else {
+		var stableConfig []byte
+		if stableWriting {
+			fixture.StableWorkspaceAnchor = stableWritingAnchor
+			plan, binding, control = openStableWritingFixture(t, ctx, harness, socket, profile, fixture, db, plan)
+			stableConfig, err = os.ReadFile(filepath.Join(binding.Workspace(plan.Version), ".codex", "config.toml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 		grant = prepareProductiveArtifactGrant(t, ctx, harness, codex, socket, artifactGit, fixture, plan, artifactRevision)
-		control = connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), productiveTaskAnonymous(preflight))
+		if stableWriting {
+			after, err := os.ReadFile(filepath.Join(binding.Workspace(grant.Version), ".codex", "config.toml"))
+			if err != nil || !bytes.Equal(stableConfig, after) {
+				t.Fatalf("grant rotation changed the linked MCP configuration: %v", err)
+			}
+			adoptStableWritingGrant(t, ctx, control, grant)
+		} else {
+			control = connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), productiveTaskAnonymous(preflight))
+		}
 		t.Logf("native MCP caller %s accessed the workspace delegated to coordinator %s", control.threadID, grant.SessionID)
 		if approvalTrial && !productiveDirectFreshWriter(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial)) {
 			statusControl = connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), false)
@@ -1316,6 +1337,7 @@ type productiveTaskObserver struct {
 	conn                     *websocket.Conn
 	request, frames          int
 	threadID, turnID         string
+	grantVersion             int
 	started, completed       productiveTaskTurn
 	toolCompletions          map[string]int
 	usage                    *productiveTaskUsage

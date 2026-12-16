@@ -1206,6 +1206,18 @@ func connectProductiveArtifactCoordinator(t *testing.T, ctx context.Context, soc
 }
 
 func callProductiveCoordinator(ctx context.Context, control *productiveTaskObserver, tool string, args any, target any) error {
+	if control.grantVersion > 0 && tool != "coordinator_context" {
+		body, err := json.Marshal(args)
+		if err != nil {
+			return err
+		}
+		var stamped map[string]json.RawMessage
+		if err := json.Unmarshal(body, &stamped); err != nil || stamped == nil {
+			return errors.New("stable fixture requires object arguments")
+		}
+		stamped["grant_version"] = json.RawMessage(fmt.Sprint(control.grantVersion))
+		args = stamped
+	}
 	return callProductiveMCP(ctx, control, "agent_harness_control", tool, args, target)
 }
 

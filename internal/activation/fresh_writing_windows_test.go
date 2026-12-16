@@ -17,6 +17,76 @@ import (
 	"agent-harness/internal/store"
 )
 
+const stableWritingAnchor = "1212121212121212121212121212121212121212121212121212121212121212"
+
+func openStableWritingFixture(t *testing.T, ctx context.Context, harness, socket, profile string, fixture Manifest,
+	db *store.Store, plan store.CoordinatorGrant,
+) (store.CoordinatorGrant, CoordinatorBinding, *productiveTaskObserver) {
+	t.Helper()
+	if err := writeManifest(filepath.Join(fixture.StateRoot, "manifest.json"), fixture); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, harness, "coordinator", "enable", "--project-root", fixture.ProjectRoot,
+		"--mission", plan.MissionID, "--expected-version", fmt.Sprint(plan.Version), "--max-concurrency", "1", "--stable-workspace", "--confirm")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("stable planning grant: %v: %.500s", err, out)
+	}
+	initial, err := db.CoordinatorGrant(plan.ProjectID)
+	if err != nil || initial.Version != plan.Version+1 || initial.AllowArtifactWorkspace {
+		t.Fatalf("expected one limited stable planning grant: %v", err)
+	}
+	binding, err := BindCoordinator(fixture.ProjectRoot)
+	if err != nil || !binding.HasStableWorkspace() {
+		t.Fatalf("stable writing workspace unavailable: %v", err)
+	}
+	control := connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(initial.Version), true)
+	control.grantVersion = initial.Version
+	var catalog productiveTaskCatalog
+	if err := control.call(ctx, "mcpServerStatus/list", map[string]any{
+		"threadId": control.threadID, "serverName": "agent_harness_control", "detail": "toolsAndAuthOnly", "limit": 10,
+	}, &catalog); err != nil || len(catalog.Data) != 1 {
+		t.Fatalf("native cached writing catalog unavailable: %v", err)
+	}
+	for _, name := range []string{"coordinator_workspace_prepare", "coordinator_launch_fresh_writer", "coordinator_launch_fresh_reviewer",
+		"coordinator_capture_directory_deliverable", "coordinator_read_directory_deliverable", "coordinator_mission_complete"} {
+		if catalog.Data[0].Tools[name] == nil {
+			t.Fatalf("limited startup catalog omitted %s", name)
+		}
+	}
+	var unused map[string]any
+	if err := callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", map[string]string{
+		"request_id": "undelegated-draft", "strategy": "ARTIFACT_DIRECTORY",
+	}, &unused); err == nil || !strings.Contains(err.Error(), "worktree preparation is unavailable") {
+		t.Fatalf("startup catalog presence bypassed the planning grant: %v", err)
+	}
+	return initial, binding, control
+}
+
+func adoptStableWritingGrant(t *testing.T, ctx context.Context, control *productiveTaskObserver, grant store.CoordinatorGrant) {
+	t.Helper()
+	request := map[string]string{"request_id": "stale-draft", "strategy": "ARTIFACT_DIRECTORY"}
+	var result map[string]any
+	prepare := func() error {
+		return callProductiveCoordinator(ctx, control, "coordinator_workspace_prepare", request, &result)
+	}
+	if err := prepare(); err == nil || !strings.Contains(err.Error(), "read coordinator_context before continuing") {
+		t.Fatalf("submitting through the cached catalog bypassed grant adoption: %v", err)
+	}
+	var context struct {
+		Version   int  `json:"grant_version"`
+		Delegated bool `json:"artifact_workspace_delegated"`
+	}
+	if err := callProductiveCoordinator(ctx, control, "coordinator_context", map[string]string{}, &context); err != nil ||
+		context.Version != grant.Version || !context.Delegated {
+		t.Fatalf("same native thread did not adopt the writing grant: %+v, %v", context, err)
+	}
+	if err := prepare(); err == nil || !strings.Contains(err.Error(), "grant version is required") {
+		t.Fatalf("adopted grant accepted a stale workspace request: %v", err)
+	}
+	control.grantVersion = context.Version
+	t.Logf("same anonymous native thread adopted writing grant %d without requesting a new catalog", context.Version)
+}
+
 func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, db *store.Store,
 	grant store.CoordinatorGrant, control *productiveTaskObserver, base string,
 ) {
@@ -339,6 +409,7 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 		t.Fatalf("coordinator did not close the ready fresh mission: %+v", closeout)
 	}
 	control = connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.WritableCodexProfile, binding.Workspace(grant.Version), true)
+	control.grantVersion = grant.Version
 	var catalog productiveTaskCatalog
 	if err := control.call(ctx, "mcpServerStatus/list", map[string]any{
 		"threadId": control.threadID, "serverName": "agent_harness_control", "detail": "toolsAndAuthOnly", "limit": 10,
