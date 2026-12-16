@@ -927,7 +927,13 @@ func checkDefaultSchedulerRoute(ctx context.Context, binding CoordinatorBinding,
 
 func checkSchedulerCoordinator(ctx context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant, socket string) error {
 	view, err := nativecontrol.Inspect(ctx, socket, binding.Workspace(grant.Version), grant.SessionID)
-	if err != nil || view.State != nativecontrol.Observed || view.Thread == nil || view.Thread.Ephemeral ||
+	if err != nil {
+		return fmt.Errorf("scheduler default Codex route could not verify the delegated workspace: %w", err)
+	}
+	if view.State != nativecontrol.Observed && view.Reason != "" {
+		return fmt.Errorf("scheduler default Codex route could not verify the delegated workspace (%s); use manual reconciliation", view.Reason)
+	}
+	if view.State != nativecontrol.Observed || view.Thread == nil || view.Thread.Ephemeral ||
 		(view.Thread.Status != "idle" && view.Thread.Status != "active") {
 		return errors.New("scheduler default Codex route could not verify the loaded coordinator in its delegated workspace; use manual reconciliation")
 	}

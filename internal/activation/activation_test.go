@@ -18,6 +18,22 @@ import (
 	"agent-harness/internal/store"
 )
 
+func TestSchedulerRouteReportsUnavailableSocket(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := CoordinatorBinding{Database: filepath.Join(root, "agent-harness.db")}
+	grant := store.CoordinatorGrant{Version: 1, SessionID: "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"}
+	if err := os.Mkdir(binding.Workspace(grant.Version), 0700); err != nil {
+		t.Fatal(err)
+	}
+	err = checkSchedulerCoordinator(t.Context(), binding, grant, filepath.Join(root, "missing.sock"))
+	if err == nil || !strings.Contains(err.Error(), "control_socket_unavailable") {
+		t.Fatalf("route must surface the scoped observation without assuming readiness: %v", err)
+	}
+}
+
 func TestProjectWakeVerificationRequiresExactQueueReceipt(t *testing.T) {
 	m := Manifest{CanaryScheduleID: "sch_trial", CoordinatorSession: "coordinator"}
 	result := scheduler.Result{ID: m.CanaryScheduleID, Thread: m.CoordinatorSession, QueuedMessageID: "01a2606f-26e2-7ab2-bf5b-58787d36fc41",

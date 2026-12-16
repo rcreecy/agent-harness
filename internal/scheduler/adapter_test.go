@@ -2,6 +2,7 @@ package scheduler
 
 import (
 	"context"
+	"encoding/json"
 	"math"
 	"os"
 	"path/filepath"
@@ -28,7 +29,7 @@ func TestProjectAdapterUsesExactNamespaceAcrossWakeLifecycle(t *testing.T) {
 			t.Fatalf("wrong scheduler namespace: %v", args)
 		}
 		operations = append(operations, args[5])
-		return []byte(`{"ok":true,"schedule":{"id":"sch_1","status":"registered","revision":1}}`), nil
+		return []byte(`{"ok":true,"schedule":{"id":"sch_1","status":"registered","revision":1,"thread":"thread-1","dedupeKey":"agent-harness/i/loop/1"}}`), nil
 	}
 	now := time.Now().UTC()
 	spec := TriggerSpec{Instance: "i", Project: "project-1", Mission: "mission", TriggerID: "loop", Thread: "thread-1", Generation: 1,
@@ -73,12 +74,18 @@ func TestActivationWakeRequestsFreshReadbackAndMarker(t *testing.T) {
 
 func TestAdapterEmitsBoundedRecurringInterval(t *testing.T) {
 	var got []string
+	maxID := strings.Repeat("a", 128)
 	a := Adapter{run: func(_ context.Context, args []string) ([]byte, error) {
 		got = args
-		return []byte(`{"ok":true,"schedule":{"id":"sch_loop","status":"registered","revision":1,"deliveryState":"not_due"}}`), nil
+		idx := slices.Index(args, "-DedupeKey")
+		if idx < 0 || idx+1 >= len(args) || len(args[idx+1]) > maxDedupeKey {
+			t.Fatalf("recurring wake exceeded the installed scheduler key limit: %v", args)
+		}
+		return json.Marshal(map[string]any{"ok": true, "schedule": map[string]any{
+			"id": "sch_loop", "status": "registered", "revision": 1, "thread": maxID, "dedupeKey": args[idx+1],
+		}})
 	}, coordinator: "thread-1", verified: true}
 	now := time.Now().UTC()
-	maxID := strings.Repeat("a", 128)
 	spec := TriggerSpec{Instance: maxID, Project: maxID, Mission: maxID, TriggerID: maxID, Generation: math.MaxInt, Thread: maxID,
 		Earliest: now.Add(time.Minute), Expires: now.Add(2 * time.Hour), EveryMinutes: 5}
 	if _, err := a.EnsureWake(context.Background(), spec); err == nil || len(got) != 0 {
@@ -97,24 +104,56 @@ func TestAdapterEmitsBoundedRecurringInterval(t *testing.T) {
 		t.Fatalf("unexpected recurring interval: %v", got)
 	}
 	for _, want := range []string{
-		"Read coordinator_context and confirm this project and mission match the current grant",
-		"Stop if available=false, mutations_available=false, or the mission is paused",
+		"Read coordinator_context. Require matching project and mission, available=true, mutations_available=true and an unpaused mission",
+		"If a tool requires grant_version, use the current value from coordinator_context",
 		"Take at most one delegated mutation",
 		"Recover start_receipt_unconfirmed by reservation_id with coordinator_recover_fresh_execution",
-		"resume_unclaimed only with the exact launch and a true hint in recent_worker_requests[].unclaimed_fresh",
-		"fresh_work to preserve output, settle review, prepare a workspace or launch one pinned READY task",
-		"archive one archive_required reservation via coordinator_retire_completed_managed_writer with cleanup_workspace:false or coordinator_retire_reviewer if delegated",
-		"coordinator_workspace_cleanup_preview before one delegated removal at its exact version",
-		"mission_completion_delegated and mission_progress.completion_state is READY, use coordinator_mission_complete with mission_version after checking remaining cleanup",
-		"Use coordinator_reconcile for legacy work only if delegated and fresh_work is absent or NONE",
-		"Reuse original IDs for replay and distinct IDs for new requests",
-		"Leave native approvals and protected decisions to the operator and report them",
+		"resume_unclaimed only for the exact launch with a true hint in recent_worker_requests[].unclaimed_fresh",
+		"fresh_work to preserve, settle, prepare or launch one pinned READY task",
+		"archive one archive_required reservation with coordinator_retire_completed_managed_writer (cleanup_workspace:false) or coordinator_retire_reviewer",
+		"coordinator_workspace_cleanup_preview before one delegated versioned removal",
+		"If delegated and mission_progress.completion_state is READY with cleanup settled, call coordinator_mission_complete with mission_version",
+		"Use coordinator_reconcile for delegated legacy work only if fresh_work is absent or NONE",
+		"Reuse IDs for replay",
+		"Report native approvals and protected decisions to the operator",
 		"Never resend an uncertain effect",
 		"do not dispatch from this message",
 	} {
 		if !strings.Contains(wake, want) {
 			t.Fatalf("recurring directive omitted %q: %s", want, wake)
 		}
+	}
+	changed := spec
+	changed.Generation--
+	if dedupe(spec) == dedupe(changed) || !strings.HasPrefix(dedupe(spec), "agent-harness/sha256/") {
+		t.Fatal("a long deduplication key must retain the trigger generation")
+	}
+}
+
+func TestAdapterRejectsUnconfirmedRegistration(t *testing.T) {
+	now := time.Now().UTC()
+	spec := TriggerSpec{Instance: "lab", Project: "p", Mission: "m", TriggerID: "loop", Thread: "thread-1",
+		Generation: 2, Earliest: now.Add(time.Minute), Expires: now.Add(time.Hour), EveryMinutes: 1}
+	for _, tc := range []struct{ name, id, state, thread, key string }{
+		{"wrong thread", "sch_1", "registered", "thread-2", dedupe(spec)},
+		{"wrong key", "sch_1", "registered", spec.Thread, "unrelated"},
+		{"missing key", "sch_1", "registered", spec.Thread, ""},
+		{"unconfirmed state", "sch_1", "registration_unknown", spec.Thread, dedupe(spec)},
+		{"invalid id", "\\other", "registered", spec.Thread, dedupe(spec)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			a := Adapter{verified: true, coordinator: spec.Thread, run: func(_ context.Context, _ []string) ([]byte, error) {
+				calls++
+				return json.Marshal(map[string]any{"ok": true, "schedule": map[string]any{
+					"id": tc.id, "status": tc.state, "revision": 1, "thread": tc.thread, "dedupeKey": tc.key,
+				}})
+			}}
+			result, err := a.EnsureWake(t.Context(), spec)
+			if err == nil || calls != 1 || result.ID != tc.id {
+				t.Fatalf("registration should remain unconfirmed after one attempt: %+v, %v, calls %d", result, err, calls)
+			}
+		})
 	}
 }
 

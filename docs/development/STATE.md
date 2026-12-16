@@ -10,6 +10,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-16. A read-only default daemon version check on Codex `0.178.0-alpha.5` still returned Windows socket error `10050`. DR-03 remains open. The recurring adapter now fits long trigger keys within the installed scheduler limit, verifies the returned target and registration identity, and tells stable coordinators to stamp actions with the current grant version. No daemon was started and no recurring schedule was registered. [Recurring wake evidence](CONTROL-PLANE-ACCEPTANCE.md#recurring-wake-input-for-fresh-work)
+
 2026-12-16. The stable startup catalog includes directory capture and retained deliverable readback for technical-writing v3. The cached-client fixture confirmed scoped writing workspace preparation and denied access on insufficient grants. An installed anonymous probe on Codex `0.178.0-alpha.5` completed all four fixture stages and read the final guide after cleanup. The connected writing project remains in MANUAL mode. [Writing workflow evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-technical-writing-workflow)
 
 2026-12-16. The stable coordinator startup catalog now includes the fresh Git delivery tools even when those operations await a grant. The cached-client regression exercises successful initialization and later Windows worktree preparation on the original connection, then verifies denial after narrowing the grant. The prior calculator's connected closeout remains valid. A connected test of the updated catalog without a Desktop restart remains open. [Cached catalog evidence](CONTROL-PLANE-ACCEPTANCE.md#headless-coordinator-delivery)
