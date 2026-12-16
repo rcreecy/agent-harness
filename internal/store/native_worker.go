@@ -8,6 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+
 	"agent-harness/internal/core"
 	"agent-harness/internal/nativequeue"
 )
@@ -483,7 +486,15 @@ func (s *Store) FinishFreshNativeWorker(grant CoordinatorGrant, reservationID, s
 	if runtime != nil && (!runtime.Valid() || *runtime == (core.ProfileRuntime{}) || nativeSessionID == "") {
 		return NativeWorkerReservation{}, errors.New("fresh native runtime observation requires an exact allocated thread and valid readback")
 	}
-	return s.finishNativeWorker(grant, reservationID, state, nativeSessionID, runtime)
+	// Retry the receipt transaction with the already observed result. Native provisioning is outside this retry.
+	for attempt := 0; ; attempt++ {
+		reservation, err := s.finishNativeWorker(grant, reservationID, state, nativeSessionID, runtime)
+		var locked *sqlite.Error
+		if attempt == 2 || !errors.As(err, &locked) || locked.Code()&0xff != sqlite3.SQLITE_BUSY {
+			return reservation, err
+		}
+		time.Sleep(time.Duration(attempt+1) * 50 * time.Millisecond)
+	}
 }
 
 func (s *Store) finishNativeWorker(grant CoordinatorGrant, reservationID, state, nativeSessionID string,

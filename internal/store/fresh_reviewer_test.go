@@ -2,9 +2,11 @@ package store
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"agent-harness/internal/core"
 )
@@ -109,7 +111,30 @@ func TestFreshSnapshotReviewerPinAndCapacity(t *testing.T) {
 	if err != nil || required != profile.Runtime {
 		t.Fatalf("fresh reservation lost its runtime pin: %+v, %v", required, err)
 	}
+	// Hold a second SQLite connection's write reservation during the first receipt attempt.
+	ctx := context.Background()
+	contender, err := sql.Open("sqlite", f.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer contender.Close()
+	writer, err := contender.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	if _, err := writer.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	released := make(chan error, 1)
+	time.AfterFunc(70*time.Millisecond, func() {
+		_, err := writer.ExecContext(ctx, "ROLLBACK")
+		released <- err
+	})
 	observed, err := f.db.FinishFreshNativeWorker(grant, reservation.ID, NativeWorkerObserved, workerFixtureUUID, &required)
+	if rollbackErr := <-released; rollbackErr != nil {
+		t.Fatal(rollbackErr)
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
