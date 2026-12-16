@@ -1022,6 +1022,16 @@ func prepareProductiveArtifact(t *testing.T, ctx context.Context, git, workspace
 		t.Fatal(err)
 	}
 	gitRun("add", "--", productiveArtifactPath)
+	if os.Getenv(freshWriterProbe) == "writing" {
+		path := filepath.Join(workspace, writingFixtureSourcePath)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(writingFixtureSource), 0600); err != nil {
+			t.Fatal(err)
+		}
+		gitRun("add", "--", writingFixtureSourcePath)
+	}
 	if os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE") == "1" {
 		const auxiliary = "preserved-base-fixture.txt"
 		if err := os.WriteFile(filepath.Join(workspace, auxiliary), []byte("Fixture base blob outside the accepted artifact.\n"), 0600); err != nil {
@@ -1147,7 +1157,7 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 			args = append(args, "--allow-workspace-capture")
 		}
 		if freshWriting {
-			args = append(args, "--max-provision-attempts", "5")
+			args = append(args, "--max-provision-attempts", "4")
 		}
 		if freshSteering {
 			args = append(args, "--max-provision-attempts", "2")

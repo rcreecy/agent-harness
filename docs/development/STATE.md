@@ -10,6 +10,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-16. The anonymous installed writing rehearsal completed at one live slot and exactly four fresh provisions, including replacement after the draft. It verified source brief delivery to all four stages, exact source bytes in both editorial snapshots, and retention of the cited final guide after cleanup. The test used a separate fixture-enrolled attester. [Writing workflow evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-technical-writing-workflow)
+
 2026-12-16. Scoped integration inventory now returns exact historical verifier evidence after grant replacement, including for a reader without recipe execution authority. A read-only SQLite fixture covered a rejected check, and the installed Windows MXC test recovered a real passing receipt without rerunning the recipe or advancing the target. Connected Desktop replacement remains open. [Integration recovery evidence](CONTROL-PLANE-ACCEPTANCE.md#workflow-validator-after-rejected-integration)
 
 2026-12-16. The installed anonymous writing fixture replaced the enrolled coordinator while the draft was pending capture. The new coordinator discovered the exact claim and original turn, used the remaining three provisions, and completed all four stages with accepted evidence readable after cleanup. Signed-in writing and recurring continuation remain open. [Writing workflow evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-technical-writing-workflow)

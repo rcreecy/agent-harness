@@ -19,6 +19,10 @@ import (
 
 const stableWritingAnchor = "1212121212121212121212121212121212121212121212121212121212121212"
 
+const writingFixtureSourcePath = "sources/independent-verification.txt"
+const writingFixtureSource = "Disposable source record: signed Add(13, -6) returns 7. The fixture verifies the pinned delivery path and does not run a model.\n"
+const writingFixtureBrief = "Write a quick-start for Go developers using this disposable calculator. State that Add(13,-6) returns 7 and show the executable example. Cite sources/independent-verification.txt. Report the documented result and avoid broader claims about overflow or untested inputs. The editorial stages must check the example against the cited verification record"
+
 func openStableWritingFixture(t *testing.T, ctx context.Context, harness, socket, profile string, fixture Manifest,
 	db *store.Store, plan store.CoordinatorGrant,
 ) (store.CoordinatorGrant, CoordinatorBinding, *productiveTaskObserver) {
@@ -142,20 +146,20 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 		"expected_version": 0, "reference_version": 3, "agents_by_stage": pins}, &definition)
 	var team store.TeamInstance
 	call("coordinator_team_instantiate", map[string]any{"request_id": "operator-guide-fixture", "name": "operator-guide", "definition_name": definition.Name,
-		"definition_version": definition.Version, "objective": "Document the disposable calculator and verify its example."}, &team)
+		"definition_version": definition.Version, "objective": writingFixtureBrief}, &team)
 	if limit["limit"] != 1 || len(team.Stages) != 4 {
 		t.Fatalf("writing fixture did not establish four stages at capacity one: %+v, %+v", limit, team)
 	}
 	if result := complete(readProgress().Version); result["completion_state"] != "WORK_REMAINS" || result["dispatch"] != nil {
 		t.Fatalf("closeout acted on an unfinished writing mission: %+v", result)
 	}
-	var attester store.NativeWorkerReservation
-	call("coordinator_provision_reviewer", map[string]string{"request_id": "writing-fixture-attester"}, &attester)
-	if attester.State != store.NativeWorkerObserved {
-		t.Fatalf("fixture attester was unavailable: %+v", attester)
+	// The prepared run uses a separately enrolled attester without provisioning a worker.
+	attester := core.NewID()
+	if err := db.EnrollSessionForProjectRole(attester, grant.ProjectID, core.RoleReviewer); err != nil {
+		t.Fatal(err)
 	}
-	const draft = "# Calculator\n\nRun the example and observe the sum.\n"
-	const revision = "# Calculator\n\nAdd 1 and 2. The expected sum is 3.\n"
+	const draft = "# Calculator\n\nRun the example and observe the sum.\n\nSource: " + writingFixtureSourcePath + "\n"
+	const revision = "# Calculator\n\nCall Add(13, -6). The expected sum is 7.\n\nSource: " + writingFixtureSourcePath + "\n"
 	const finding = "The example needs explicit inputs and an expected result."
 	type document struct{ id, body string }
 	var drafted, revised document
@@ -178,6 +182,10 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 			call("coordinator_workspace_prepare", map[string]string{"request_id": stage.StageID, "strategy": "ARTIFACT_DIRECTORY"}, &workspace)
 		} else {
 			workspace = prepareWritingReviewSnapshot(t, ctx, binding.Database, control, stage.StageID, base)
+			source, err := os.ReadFile(filepath.Join(workspace.Directory, writingFixtureSourcePath))
+			if err != nil || string(source) != writingFixtureSource {
+				t.Fatalf("stage %s lost the source dossier at its pinned base: %v", stage.StageID, err)
+			}
 		}
 		workspaceID := workspace.ID
 		if !isWriter {
@@ -224,7 +232,9 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 		if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", receipt, &delivery); err != nil ||
 			delivery.Turn != launch.Turn || delivery.Context.AgentDefinition == nil ||
 			delivery.Context.AgentDefinition.AgentDefinitionRef != pins[stage.StageID] ||
-			(isWriter && delivery.Context.DeliverablePath != store.DirectoryDeliverableName) {
+			!strings.HasPrefix(delivery.Context.Objective, writingFixtureBrief+". ") ||
+			(isWriter && delivery.Context.DeliverablePath != store.DirectoryDeliverableName) ||
+			(!isWriter && delivery.Context.SnapshotRevision != base) {
 			t.Fatalf("stage %s lost its launch context: %+v, %v", stage.StageID, delivery, err)
 		}
 		readDocument := func(expected document) {
@@ -388,7 +398,7 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 			t.Fatal(err)
 		}
 		approval := []string{"task", "approve-review", "--project-root", root, "--git", git, "--task", stage.TaskID, "--expected-version",
-			fmt.Sprint(report.Version), "--evidence", evidence, "--reviewer", attester.NativeSessionID, "--revision", base,
+			fmt.Sprint(report.Version), "--evidence", evidence, "--reviewer", attester, "--revision", base,
 			"--review-sha256", report.SHA256, "--submitted-artifact", "--explanation", "Independent fixture attestation", "--confirm"}
 		if isWriter || stage.StageID == "edit" {
 			if out, err := exec.CommandContext(ctx, harness, approval...).CombinedOutput(); err == nil ||
@@ -454,6 +464,9 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 			}
 		}
 		t.Logf("writing stage %s used thread %s turn %s handoff %s", stage.StageID, session, launch.Turn, evidence)
+	}
+	if budget, err := db.CoordinatorNativeWorkerProvisionBudget(grant); err != nil || budget.Used != len(team.Stages)-1 || budget.Remaining != 0 {
+		t.Fatalf("replacement did not finish within the exact remaining allowance: %+v, %v", budget, err)
 	}
 	progress := readProgress()
 	var retainedWorkspace string
