@@ -39,7 +39,13 @@ const freshWriterNeedsArchive = `a.state='RELEASED' AND (t.state='ACCEPTED' OR `
 	AND ww.reservation_id IS NOT NULL AND w.state='READY' AND s.status='ENROLLED'
 	AND f.started_turn_id<>'' AND f.started_turn_id=f.settled_turn_id`
 
-const freshAssignmentNeedsArchive = `(` + freshAcceptedReviewerNeedsArchive + ` OR (` + freshWriterNeedsArchive + `))`
+const freshAccessRetryNeedsArchive = `a.state='QUARANTINED' AND sr.archived=0 AND s.status='RETIRED'
+ AND w.state='READY' AND sr.socket_path=?7 AND ?10<>'' AND sr.profile_path=?10
+ AND f.started_turn_id<>'' AND f.started_turn_id=f.settled_turn_id
+ AND EXISTS(SELECT 1 FROM native_task_repairs r WHERE r.assignment_id=a.id AND r.task_id=t.id AND r.generation=a.generation
+  AND json_extract(r.response,'$.snapshot_id')=w.id AND ` + isReviewRepair + `)`
+
+const freshAssignmentNeedsArchive = `(` + freshAcceptedReviewerNeedsArchive + ` OR (` + freshWriterNeedsArchive + `) OR (` + freshAccessRetryNeedsArchive + `))`
 
 // CoordinatorNativeAssignmentInventory returns recorded, generation-bound
 // ownership independently of any runtime observation.

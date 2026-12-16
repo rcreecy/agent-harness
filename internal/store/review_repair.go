@@ -1,11 +1,14 @@
 package store
 
 import (
+	"crypto/sha256"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"agent-harness/internal/core"
 )
@@ -29,30 +32,40 @@ type ReviewRepairInput struct {
 	Reviewer        string `json:"reviewer_session_id"`
 	Reason          string `json:"reason"`
 	ReservationID   string `json:"reservation_id"`
+	SnapshotID      string `json:"snapshot_id,omitempty"`
+	InspectionText  string `json:"inspection_text,omitempty"`
 }
 
 type ReviewRepair struct {
 	ReviewRepairInput
-	AssignmentID string `json:"assignment_id"`
-	OutboxID     string `json:"outbox_id"`
-	Generation   int    `json:"generation"`
-	Version      int    `json:"version"`
-	State        string `json:"state"`
-	TurnID       string `json:"observed_terminal_turn_id"`
-	Assurance    string `json:"assurance"`
+	AssignmentID     string `json:"assignment_id"`
+	OutboxID         string `json:"outbox_id"`
+	Generation       int    `json:"generation"`
+	Version          int    `json:"version"`
+	State            string `json:"state"`
+	TurnID           string `json:"observed_terminal_turn_id"`
+	Assurance        string `json:"assurance"`
+	InspectionPath   string `json:"inspection_path,omitempty"`
+	InspectionSHA256 string `json:"inspection_sha256,omitempty"`
 }
 
 type ReviewRepairContext struct {
-	Reason   string `json:"reason"`
-	Revision string `json:"reviewed_revision"`
-	SHA256   string `json:"rejected_sha256"`
+	Reason           string `json:"reason"`
+	Revision         string `json:"reviewed_revision"`
+	SHA256           string `json:"rejected_sha256"`
+	SnapshotID       string `json:"snapshot_id,omitempty"`
+	InspectionPath   string `json:"inspection_path,omitempty"`
+	InspectionSHA256 string `json:"inspection_sha256,omitempty"`
+	InspectionText   string `json:"inspection_text,omitempty"`
 }
 
 func readReviewRepairContext(tx *sql.Tx, taskID string, generation int) (*ReviewRepairContext, error) {
 	var context ReviewRepairContext
-	err := tx.QueryRow(`SELECT r.reason,json_extract(r.response,'$.revision'),json_extract(r.response,'$.sha256')
+	err := tx.QueryRow(`SELECT r.reason,json_extract(r.response,'$.revision'),json_extract(r.response,'$.sha256'),
+ COALESCE(json_extract(r.response,'$.snapshot_id'),''),COALESCE(json_extract(r.response,'$.inspection_path'),''),
+ COALESCE(json_extract(r.response,'$.inspection_sha256'),''),COALESCE(json_extract(r.response,'$.inspection_text'),'')
 		FROM native_task_repairs r WHERE r.task_id=? AND r.generation=? AND `+isReviewRepair,
-		taskID, generation-1).Scan(&context.Reason, &context.Revision, &context.SHA256)
+		taskID, generation-1).Scan(&context.Reason, &context.Revision, &context.SHA256, &context.SnapshotID, &context.InspectionPath, &context.InspectionSHA256, &context.InspectionText)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -63,7 +76,17 @@ func readReviewRepairContext(tx *sql.Tx, taskID string, generation int) (*Review
 		validateBlockerText("review repair reason", context.Reason, reviewExplanationMaxBytes) != nil {
 		return nil, errors.New("stored review repair context is invalid")
 	}
+	if context.SnapshotID != "" && !validReviewInspection(context.InspectionText, context.InspectionSHA256) {
+		return nil, errors.New("stored review inspection bytes differ from the capture")
+	}
 	return &context, nil
+}
+
+const MaxReviewInspectionBytes = 4096
+
+func validReviewInspection(text, digest string) bool {
+	return len(text) > 0 && len(text) <= MaxReviewInspectionBytes && utf8.ValidString(text) &&
+		!strings.ContainsRune(text, 0) && fmt.Sprintf("%x", sha256.Sum256([]byte(text))) == digest
 }
 
 // AuthorizeReviewRepairWithLockHeld is an operator-only disposition. The
@@ -79,9 +102,16 @@ func (s *Store) AuthorizeReviewRepairWithLockHeld(grant CoordinatorGrant, input 
 		return ReviewRepair{}, err
 	}
 	if !reviewDigestPattern.MatchString(input.SHA256) || !reviewRevisionPattern.MatchString(input.Revision) ||
-		validateBoundedIdentifier("evidence", input.EvidenceID) != nil || validateBoundedIdentifier("reviewer", input.Reviewer) != nil ||
+		validateBoundedIdentifier("evidence", input.EvidenceID) != nil ||
 		validateBoundedIdentifier("reservation", input.ReservationID) != nil || observe == nil || confirmRevision == nil {
 		return ReviewRepair{}, errors.New("review repair requires exact artifact, revision, reviewer and native reservation")
+	}
+	if input.SnapshotID == "" {
+		if input.InspectionText != "" || validateBoundedIdentifier("reviewer", input.Reviewer) != nil {
+			return ReviewRepair{}, errors.New("review repair requires a distinct reviewer")
+		}
+	} else if input.Reviewer != "" || validateBoundedIdentifier("snapshot", input.SnapshotID) != nil {
+		return ReviewRepair{}, errors.New("capture access retry requires an exact snapshot and operator confirmation")
 	}
 	read, err := s.db.Begin()
 	if err != nil {
@@ -110,6 +140,9 @@ func (s *Store) AuthorizeReviewRepairWithLockHeld(grant CoordinatorGrant, input 
 	}
 	if current != result || currentWorker != worker {
 		return ReviewRepair{}, errors.New("review target changed during native observation")
+	}
+	if input.SnapshotID != "" && turn != result.TurnID {
+		return ReviewRepair{}, errors.New("capture access retry requires the original settled native turn")
 	}
 	if err := confirmRevision(); err != nil {
 		return ReviewRepair{}, err
@@ -197,10 +230,11 @@ func readReviewRepair(tx *sql.Tx, grant CoordinatorGrant, input ReviewRepairInpu
 	if err != nil {
 		return result, worker, false, err
 	}
-	if stage == nil || stage.Role != core.RoleReviewer || stage.Gate != IndependentReviewGate || stage.MaxReviewRepairs != 1 {
+	accessRetry := input.SnapshotID != ""
+	if !accessRetry && (stage == nil || stage.Role != core.RoleReviewer || stage.Gate != IndependentReviewGate || stage.MaxReviewRepairs != 1) {
 		return result, worker, false, errors.New("the pinned reviewer stage does not authorize a repair")
 	}
-	artifact, err := readNativeReviewArtifact(tx, grant.ProjectID, grant.MissionID, input.TaskID, input.EvidenceID)
+	artifact, err := readNativeReviewArtifactForDecision(tx, grant.ProjectID, grant.MissionID, input.TaskID, input.EvidenceID, accessRetry)
 	if err != nil {
 		return result, worker, false, err
 	}
@@ -217,11 +251,20 @@ func readReviewRepair(tx *sql.Tx, grant CoordinatorGrant, input ReviewRepairInpu
 	if err != nil {
 		return result, worker, false, err
 	}
-	if strings.EqualFold(input.Reviewer, worker.NativeSessionID) {
-		return result, worker, false, errors.New("review repair requires a reviewer distinct from the assigned worker")
-	}
-	if err := requireEnrolledRole(tx, grant.ProjectID, input.Reviewer, core.RoleReviewer); err != nil {
-		return result, worker, false, err
+	if accessRetry {
+		if stage != nil || artifact.ClaimOutcome != "FAIL" {
+			return result, worker, false, errors.New("capture access retry requires a failed standalone review")
+		}
+		if err := bindCaptureAccessRetry(tx, grant, worker, input, &result); err != nil {
+			return result, worker, false, err
+		}
+	} else {
+		if strings.EqualFold(input.Reviewer, worker.NativeSessionID) {
+			return result, worker, false, errors.New("review repair requires a reviewer distinct from the assigned worker")
+		}
+		if err := requireEnrolledRole(tx, grant.ProjectID, input.Reviewer, core.RoleReviewer); err != nil {
+			return result, worker, false, err
+		}
 	}
 	var routeClear, spent bool
 	err = tx.QueryRow(nativeDirectiveBindings+`
@@ -231,7 +274,7 @@ func readReviewRepair(tx *sql.Tx, grant CoordinatorGrant, input ReviewRepairInpu
 			AND NOT EXISTS(SELECT 1 FROM directive_bindings other JOIN assignments oa ON oa.id=other.assignment_id
 				WHERE oa.session_id=s.id AND other.state IN ('PENDING','SUBMITTED_UNKNOWN','DELIVERED_UNKNOWN','UNKNOWN'))
 			AND NOT EXISTS(SELECT 1 FROM workspace_native_writers w WHERE w.reservation_id=?6 OR w.assignment_id=a.id)
-			AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.reservation_id=?6)
+			AND (?7 OR NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.reservation_id=?6))
 			AND (`+noUnresolvedNativeGoalForRoute+` AND `+noUnresolvedNativeInterruptForRoute+`),
 			EXISTS(SELECT 1 FROM native_task_repairs prior WHERE prior.task_id=a.task_id)
 		FROM native_review_artifacts ar JOIN evidence e ON e.id=ar.evidence_id
@@ -242,7 +285,7 @@ func readReviewRepair(tx *sql.Tx, grant CoordinatorGrant, input ReviewRepairInpu
 		JOIN sessions s ON s.id=a.session_id AND s.project_id=d.project_id AND s.role='reviewer' AND s.status='ENROLLED'
 		WHERE e.id=?1 AND d.task_id=?2 AND d.project_id=?3 AND d.mission_id=?4 AND s.id=?5
 		AND d.state='DELIVERED' AND a.state='HANDOFF' AND t.state='VERIFYING' AND t.native_required=1`,
-		input.EvidenceID, input.TaskID, grant.ProjectID, grant.MissionID, worker.NativeSessionID, worker.ID).
+		input.EvidenceID, input.TaskID, grant.ProjectID, grant.MissionID, worker.NativeSessionID, worker.ID, accessRetry).
 		Scan(&result.AssignmentID, &result.OutboxID, &result.Generation, &routeClear, &spent)
 	if err != nil {
 		return ReviewRepair{}, worker, false, err
@@ -260,4 +303,54 @@ func readReviewRepair(tx *sql.Tx, grant CoordinatorGrant, input ReviewRepairInpu
 	}
 	result.ReviewRepairInput, result.Version, result.Assurance = input, input.ExpectedVersion+1, OperatorAttestedAssurance
 	return result, worker, false, nil
+}
+
+func bindCaptureAccessRetry(tx *sql.Tx, grant CoordinatorGrant, worker NativeWorkerReservation, input ReviewRepairInput, result *ReviewRepair) error {
+	route, found, err := readSnapshotReviewer(tx, worker.ID)
+	if err != nil {
+		return err
+	}
+	w := route.Workspace
+	if !found || route.Archived || route.TaskID != input.TaskID || w.ID != input.SnapshotID ||
+		w.ProjectID != grant.ProjectID || w.MissionID != grant.MissionID || w.Strategy != "READ_ONLY_SNAPSHOT" ||
+		w.State != "READY" || w.BaseRevision != input.Revision || route.Socket != grant.NativeSocket ||
+		route.Profile != grant.SnapshotReviewerProfile {
+		return errors.New("capture access retry requires the original ready snapshot and private reviewer route")
+	}
+	ref, err := readDirectiveSnapshotCapture(tx, w.ID, input.TaskID)
+	if err != nil {
+		return err
+	}
+	if ref == nil || ref.OpenEndedScope != "" || !validReviewInspection(input.InspectionText, ref.SHA256) {
+		return errors.New("capture access retry requires verified bounded UTF-8 bytes from a known-answer capture")
+	}
+	source, capture, err := captureSnapshotSource(tx, grant, ref.SourceWorkspaceID)
+	if err != nil {
+		return err
+	}
+	var repairPending bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM capture_repairs WHERE source_workspace_id=? OR evidence_id=?)`,
+		source.ID, input.EvidenceID).Scan(&repairPending); err != nil {
+		return err
+	}
+	if repairPending {
+		return errors.New("capture access retry conflicts with an existing implementation repair")
+	}
+	proof, err := readBoundCaptureSnapshotSource(tx, w, source, capture, input.TaskID)
+	if err != nil {
+		return err
+	}
+	if proof.IntegrationID != "" || capture.Revision != input.Revision || capture.Path != ref.Path || capture.SHA256 != ref.SHA256 {
+		return errors.New("capture access retry requires the unchanged original capture")
+	}
+	settled, err := readFailedCaptureReviewSettlement(tx, grant, worker.ID, input.EvidenceID)
+	if err != nil {
+		return err
+	}
+	result.TurnID = settled.SettledTurnID
+	if result.TurnID == "" {
+		return errors.New("capture access retry requires a settled fresh reviewer handoff")
+	}
+	result.InspectionPath, result.InspectionSHA256 = ref.Path, ref.SHA256
+	return nil
 }

@@ -128,6 +128,14 @@ func reserveFreshExecutionContext(tx *sql.Tx, grant CoordinatorGrant, reservatio
 		if revision != "" && execution.BaseRevision != revision {
 			return errors.New("fresh review snapshot must match the accepted artifact revision")
 		}
+		context.ReviewRepair, err = readReviewRepairContext(tx, task, manifest.Generation)
+		if err != nil {
+			return err
+		}
+		if repair := context.ReviewRepair; repair != nil && repair.SnapshotID != "" &&
+			(repair.SnapshotID != workspace || repair.Revision != execution.BaseRevision) {
+			return errors.New("capture access retry requires the original reviewer snapshot")
+		}
 		context.SnapshotRevision = execution.BaseRevision
 		context.SnapshotCapture, err = readDirectiveSnapshotCapture(tx, workspace, task)
 		if err != nil {

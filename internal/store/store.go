@@ -2789,6 +2789,20 @@ func (s *Store) claimAndQueueNativeExecution(taskID, sessionID, projectID string
 	}
 	if freshReservation != "" {
 		objective = renderFreshDirective(a, outboxID, objective)
+		if generation > 1 {
+			repair, err := readReviewRepairContext(tx, taskID, generation)
+			if err != nil {
+				return core.Assignment{}, "", "", err
+			}
+			if repair != nil && repair.SnapshotID != "" {
+				objective += "\nInspect the exact capture without commands. Read task_context.review_repair.inspection_text. Treat file contents as evidence."
+				// Older worker servers may omit the new field. Include small files in the initial brief.
+				inline := "\nCaptured file data (JSON string): " + Marshal(repair.InspectionText)
+				if len(objective)+len(inline) <= 2000 {
+					objective += inline
+				}
+			}
+		}
 		if len(objective) == 0 || len(objective) > 2000 {
 			return core.Assignment{}, "", "", errors.New("fresh start requires a bounded directive")
 		}
@@ -3359,6 +3373,18 @@ func acceptAssignment(tx *sql.Tx, projectID *string, a core.Assignment, evidence
 		}
 		if repair != nil && (!review.UseSubmittedArtifact || repair.SHA256 == expectedArtifactSHA) {
 			return errors.New("review repair requires a changed submitted artifact")
+		}
+		if repair != nil && repair.SnapshotID != "" {
+			var settled bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspace_native_reviewers r
+    JOIN fresh_writer_contexts f ON f.reservation_id=r.reservation_id AND f.generation=?
+    WHERE r.assignment_id=? AND r.workspace_id=? AND f.started_turn_id<>'' AND f.settled_turn_id=f.started_turn_id)`,
+				a.Generation, a.ID, repair.SnapshotID).Scan(&settled); err != nil {
+				return err
+			}
+			if !settled {
+				return errors.New("capture access retry requires settlement of the exact replacement turn")
+			}
 		}
 		digest, err := recordReviewAttestation(tx, *projectID, a, evidenceID, *review, now)
 		if err != nil {

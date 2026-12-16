@@ -335,8 +335,13 @@ func reserveSnapshotReviewer(tx *sql.Tx, grant CoordinatorGrant, reservation, wo
 			WHERE r.workspace_id=? AND r.review_task_id=?)`, workspace, task).Scan(&repair); err != nil {
 			return err
 		}
-		if repair {
-			return errors.New("a repaired capture requires a fresh snapshot reviewer")
+		var accessRetry bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM native_task_repairs r WHERE r.task_id=?
+ AND json_extract(r.response,'$.snapshot_id')=? AND `+isReviewRepair+`)`, task, workspace).Scan(&accessRetry); err != nil {
+			return err
+		}
+		if repair || accessRetry {
+			return errors.New("a repaired capture or access retry requires a fresh snapshot reviewer")
 		}
 	}
 	result, err := tx.Exec(`INSERT INTO workspace_native_reviewers(reservation_id,workspace_id,task_id,requested_version,task_version,socket_path,profile_path)
@@ -349,7 +354,10 @@ func reserveSnapshotReviewer(tx *sql.Tx, grant CoordinatorGrant, reservation, wo
 	AND (NOT EXISTS(SELECT 1 FROM coordinator_capture_snapshot_requests r WHERE r.review_task_id=t.id)
 		OR EXISTS(SELECT 1 FROM coordinator_capture_snapshot_requests r WHERE r.review_task_id=t.id AND r.workspace_id=w.id))
 		AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers other JOIN native_worker_provisions p ON p.id=other.reservation_id
-			WHERE (other.workspace_id=w.id OR other.task_id=t.id) AND p.state<>'FAILED_DEFINITE' AND other.archived=0)`,
+			WHERE (other.workspace_id=w.id OR other.task_id=t.id) AND p.state<>'FAILED_DEFINITE' AND other.archived=0)
+ AND NOT EXISTS(SELECT 1 FROM native_task_repairs r JOIN workspace_native_reviewers attempt ON attempt.task_id=r.task_id
+ WHERE r.task_id=t.id AND json_extract(r.response,'$.snapshot_id')=w.id AND `+isReviewRepair+`
+ AND attempt.requested_version>r.expected_version)`,
 		reservation, grant.NativeSocket, grant.SnapshotReviewerProfile, task, workspace, grant.ProjectID, grant.MissionID, version)
 	if err != nil {
 		return err

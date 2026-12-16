@@ -10,6 +10,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-15. The capture access retry preserves the settled failed review and gives one fresh reviewer the exact known-answer Git file as bounded read-only evidence. The SQLite fixture confirms restart recovery, archive custody, exact-turn settlement and protected acceptance. Connected replacement delivery and mission closeout remain open.
+
 2026-12-15. The Director-authorized disposable signed-in check at `667845a` passed. One fresh writer and one fresh reviewer used one live slot, opened zero worker terminals and needed zero routine approvals. Harness captured the known-answer artifact, recovered the exact reviewer PASS claim and observed both original turns settle. Protected acceptance remained pending at disposal. Connected Desktop headless delivery remains open. [Signed-in headless handoff evidence](CONTROL-PLANE-ACCEPTANCE.md#headless-coordinator-delivery)
 
 2026-12-15. Coordinator planning identifies the accepted repair and pinned target when a downstream validator needs recorded integration. The installed anonymous Windows probe checked the blocker through the coordinator API and started a fresh validator on the exact combined revision after recording integration. [Rebound validator evidence](CONTROL-PLANE-ACCEPTANCE.md#workflow-validator-after-rejected-integration)
