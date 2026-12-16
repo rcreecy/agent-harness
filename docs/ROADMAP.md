@@ -32,6 +32,10 @@ The next connected delivery gate is DR-05. The disposable signed-in check proved
 
 The [extension evidence](development/CONTROL-PLANE-ACCEPTANCE.md#team-and-graph-extension) preserves the existing R0–R6 gates. [ADR-020](decisions/020-open-ended-git-artifacts.md) authorizes disposable open-ended delivery alongside the existing known-answer policy. The [connected calculator trial](development/CONTROL-PLANE-ACCEPTANCE.md#connected-desktop-open-ended-calculator) verified tested output, protected local promotion, successor validation and cleanup at one slot. A scoped local connection handled final validation and closeout after grant rotation. For the next connected software trial, pin the integration recipe before dispatch, then exercise three workstreams, a seeded defect and Desktop coordinator replacement. Productive writing and sustained continuation remain open. Run attended native diagnostics only when separately authorized for a specific native boundary.
 
+## Governance framework
+
+AH-032 is a framework-only increment with a separate disposition from R0–R6. Its exit gate is the same lifecycle in two synthetic effect models and with zero bindings, including restart, replacement, restore and read scope. Connecting a use case requires a separate Director decision and a proven protected interface. [ADR-021](decisions/021-intent-derived-adaptive-governance.md)
+
 ## Historical milestones
 
 | Milestone | Objective and scope | Exit gate |

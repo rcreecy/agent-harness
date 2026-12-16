@@ -4,6 +4,10 @@
 
 The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tracks the current completion goal and scenarios A–M. Earlier milestone entries below apply only to their recorded scope.
 
+## Governance framework checkpoint
+
+2026-12-15. AH-032 adds scoped simulated governance and a read-only coordinator projection. Both synthetic effect models and the zero-binding lifecycle run in disposable SQLite fixtures. Model interpretation, a live protected decision interface and operational enforcement remain unobserved. The Director retains use-case selection. [IDAG evidence](CONTROL-PLANE-ACCEPTANCE.md#idag-framework-readiness)
+
 ## Profile-driven checkpoint
 
 2026-12-15. The Director-authorized disposable signed-in check at `667845a` passed. One fresh writer and one fresh reviewer used one live slot, opened zero worker terminals and needed zero routine approvals. Harness captured the known-answer artifact, recovered the exact reviewer PASS claim and observed both original turns settle. Protected acceptance remained pending at disposal. Connected Desktop headless delivery remains open. [Signed-in headless handoff evidence](CONTROL-PLANE-ACCEPTANCE.md#headless-coordinator-delivery)

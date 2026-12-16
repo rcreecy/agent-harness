@@ -235,3 +235,75 @@ func TestCoordinatorTaskNeighborhoodIsReadOnlyAndScoped(t *testing.T) {
 		t.Fatal("revoked coordinator read graph")
 	}
 }
+
+func TestCoordinatorGovernanceIsReadOnlyAndScoped(t *testing.T) {
+	db := newTestStore(t)
+	defer db.Close()
+	mission, _, err := db.AdmitProjectTask("lab", "inert governance readback", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnrollSessionForProject("lab-coordinator", "lab"); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorGrant("lab", mission.MissionID, "lab-coordinator", 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "coordinator_governance"
+	const mutation = "coordinator_governance_decide"
+	coordinator := &Server{Store: db, Project: "lab", Coordinator: &grant}
+	worker := &Server{Store: db, Project: "lab"}
+	foreign := &Server{Store: db, Project: "foreign", Coordinator: &grant}
+	body, err := callCoordinatorTaskFixture(t, coordinator, name, map[string]any{})
+	if err != nil || body["state"] != "UNENROLLED" || body["operational_impact"] != "UNAVAILABLE" || body["mission_id"] != mission.MissionID {
+		t.Fatalf("unexpected governance MCP projection %+v %v", body, err)
+	}
+	catalog, err := coordinator.dispatch("tools/list", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shapes struct {
+		Tools []struct {
+			Name        string
+			Annotations map[string]bool
+		}
+	}
+	if err := json.Unmarshal([]byte(store.Marshal(catalog)), &shapes); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, tool := range shapes.Tools {
+		if tool.Name == name {
+			found = tool.Annotations["readOnlyHint"]
+		}
+	}
+	if !found || strings.Contains(store.Marshal(catalog), mutation) {
+		t.Fatal("governance tool is not exclusively read-only")
+	}
+	for _, server := range []*Server{worker, foreign} {
+		if _, err := callCoordinatorTaskFixture(t, server, name, map[string]any{}); err == nil {
+			t.Fatal("unscoped connection read governance")
+		}
+	}
+	if _, err := callCoordinatorTaskFixture(t, coordinator, mutation, map[string]any{}); err == nil {
+		t.Fatal("production governance mutation is callable")
+	}
+	for _, args := range []map[string]any{{"mission_id": "foreign"}, {"receipt": "forged"}, {"limit": 17}, {"request_id": "absent"}} {
+		if _, err := callCoordinatorTaskFixture(t, coordinator, name, args); err == nil {
+			t.Fatal("invalid or unavailable governance request accepted", args)
+		}
+	}
+	maintenance := grant
+	maintenance.AllowWorkspaceCleanup = true
+	server := &Server{Store: db, Project: "lab", Coordinator: &maintenance}
+	if _, err := callCoordinatorTaskFixture(t, server, name, map[string]any{}); err == nil {
+		t.Fatal("maintenance grant read governance")
+	}
+	if _, err := db.RevokeCoordinatorGrant(grant.ProjectID, grant.Version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callCoordinatorTaskFixture(t, coordinator, name, map[string]any{}); err == nil {
+		t.Fatal("displaced grant read governance")
+	}
+}

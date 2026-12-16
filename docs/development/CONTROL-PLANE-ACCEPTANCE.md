@@ -1,5 +1,23 @@
 # Autonomous control plane acceptance ledger
 
+## IDAG framework readiness
+
+AH-032 uses zero application bindings. Its scoped read is separate from AH-031. No delivery milestone changes status.
+
+| Check | Evidence |
+|---|---|
+| F01 and F07 | `TestCoordinatorGovernanceIsReadOnlyAndScoped` checked the catalog and empty production projection, denied worker, foreign, maintenance and displaced access, and found no mutation operation. The store fixture distinguishes unenrolled, initialized empty and broken scopes. Removing task-neighborhood storage in a disposable fixture left governance decisions independent of graph availability. |
+| F02 | `TestGovernanceConstitutionalChangesUseOneProcedure` exercised genesis, strengthening, relaxation, suspension, repeal and explicit restoration with common authority checks. It rejected unratified versions and an import shortcut. The lifecycle fixture also exercised a narrower constitutional exception and equally refused unratified adoption and repeal. |
+| F03 and F04 | The delegated-adaptation fixture proved a surviving reason, cancelled and interrupted notice, notice revalidation, scoped constraint and count bounds, revoked authority and successful direct and delegated simulation. The comparison reports structural additions, removals and retained constraints and exact supporting revisions. An unknown simulated effect and unbound operational impact stay visible. |
+| F05, F06 and F08 | The same SQLite lifecycle runs with finite membership, independent supporting reasons and no evaluator. Tests cover restart, replacement, request and notice replay fences, expired and restored pending decisions, competing commits and atomic rollback on receipt or event failure. Explicit history retains the receipt and hides retired rules from current context. Missing committed and declined receipts fail closed. |
+| F09 | Intent interpretation, authority and notice are scripted fixtures. Production application, real protected interaction, human comprehension, and model interpretation remain unobserved. The fixture recorded zero native provisions. |
+
+The clean local Windows checkout `0fed5be` passed `go test -mod=readonly -count=1 ./...` on Go 1.27.4 before implementation. The reviewed `728be5d` is an ancestor. Its historical hosted Windows Test job failed in cmd, activation, nativecontrol and store with direct-path validation among its diagnostics. Hosted vet and build did not run in that job. This increment preserves path validation and makes no hosted status claim. [Reviewed Windows run](https://github.com/rcreecy/agent-harness/actions/runs/49600160654)
+
+Reproduce the typed lifecycle with `go test -mod=readonly -count=1 ./internal/store ./internal/mcp -run Governance -v`. The [coordinator contract and compact trace](../GOVERNANCE.md#framework-only-idag) show a revision-bound exception, protected receipt and post-restart context.
+
+The focused regressions, full `go test -mod=readonly -count=1 ./...`, `go vet -mod=readonly ./...` and `go build -mod=readonly ./...` passed independently on Windows amd64 with Go 1.27.4. Independent source review and focused retesting cleared the blocking findings on cross-request authority, delegated range and notice, and consistency of heads and historical receipts. Opt-in native probes and other platforms were not run for IDAG.
+
 ## Headless coordinator delivery
 
 DR-05 is open. The signed-in headless handoff prerequisite passed on Windows at Harness `667845a` with Codex 0.177.4 and Go 1.27.4. The Director authorized one disposable run with one fresh writer and one fresh reviewer at capacity one. Both original turns settled through native MCP with zero worker terminals and zero routine approvals. Harness independently captured `f1ce073b1ccfa8fcd2a78b0468ccd28728bd16f7` and matched the exact revision and file digest to the fresh reviewer’s PASS claim. The review report SHA-256 was `67e8b66f949ada18bdb3922caee19382590ce04e2c1f2de4ed6d870d7ae23197`. The protected decision remained `AWAITING_OPERATOR_ATTESTATION` and the probe disposed of the lab. The run completed in 57.28 seconds. Connected Desktop continuation through protected acceptance and mission closeout remains open.

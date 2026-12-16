@@ -39,6 +39,7 @@ The [control plane acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md) m
 | AH-029 | EX-08, EX-12, TM-05–06 | Capacity-one progress through preserved handoff to a fresh reviewer, exact integration safeguards, budget and cleanup evidence |
 | AH-030 | TM-01–06, PR-02–04 | Exact workflow and profile versions, software review and repair, writing and editorial verification |
 | AH-031 | G01–G06, G10 | Scoped committed task projection, evidence provenance, deterministic caps, rollback isolation and unchanged admission and recovery |
+| AH-032 | F01–F09 | Framework-only governance, symmetric authority, independent reasons, notice and replay fences, scoped recovery, two synthetic effect models and zero live bindings |
 
 Record respecification gate outcomes in the [task-first acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md#task-first-execution). Native launch, productive handoff, independent acceptance and connected supervision require distinct observations.
 

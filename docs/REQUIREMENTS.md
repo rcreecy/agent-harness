@@ -46,6 +46,8 @@ AH-027 through AH-030 govern new execution. AH-011 remains applicable to legacy 
 
 AH-031 extends AH-025 and AH-027. The coordinator MUST be able to read a bounded current task neighborhood from committed records in the granted mission. Task dependencies, exact profile pins, assignment generations, current blocker release conditions and evidence references MUST retain their source and scope. The read MUST NOT change execution or acceptance or expose raw payloads.
 
+AH-032 requires a domain-neutral Intent-Derived Adaptive Governance framework. It MUST separate interpreted intent, protected authority, comparison, revision and durable receipt. Constitutional changes MUST use symmetric protected review. Delegated adaptation MUST stay within a verified scope, lifetime, constraint and cumulative budget with cancellable notice. The coordinator MUST be able to recover bounded current references and explicit history from the granted mission. The framework MUST ship with zero operational bindings and no production decision provider. It MUST NOT change existing operating commands, worker context, protected acceptance or the AH-031 graph contract.
+
 ## Explicitly out of scope
 
 - Third-party orchestrator runtime, adapter, migration, fork or scheduling integration. No external orchestrator dependency.

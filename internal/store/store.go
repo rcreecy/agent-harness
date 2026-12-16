@@ -694,6 +694,10 @@ func markRestoredPaused(db *sql.DB) error {
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value`); err != nil {
 		return err
 	}
+	if _, err := tx.Exec(`INSERT INTO runtime_state(key,value) VALUES('governance_epoch',lower(hex(randomblob(16))))
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`); err != nil {
+		return err
+	}
 	var mode string
 	var pending bool
 	if err := tx.QueryRow(`SELECT (SELECT value FROM runtime_state WHERE key='dispatch_mode'),
@@ -1117,6 +1121,9 @@ CREATE TABLE IF NOT EXISTS mission_dispatch_links (
 			_, _ = s.db.Exec(`ROLLBACK`)
 		}
 	}()
+	if _, err := s.db.Exec(governanceSchema); err != nil {
+		return err
+	}
 	if _, err := s.db.Exec(`DROP INDEX IF EXISTS one_live_assignment; CREATE UNIQUE INDEX one_live_assignment ON assignments(task_id) WHERE state IN ('CLAIMED','ACTIVE','HANDOFF');`); err != nil {
 		return err
 	}
