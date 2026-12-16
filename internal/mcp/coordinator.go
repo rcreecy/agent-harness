@@ -542,7 +542,7 @@ func (s *Server) coordinatorTools() []interface{} {
 				"request_id", "source_workspace_id", "review_task_id"),
 		})
 	}
-	if s.Coordinator.AllowArtifactWorkspace && s.CaptureDirectoryDeliverable != nil {
+	if stableDelivery || s.Coordinator.AllowArtifactWorkspace && s.CaptureDirectoryDeliverable != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_capture_directory_deliverable",
 			"description": "Preserve the artifact directory's fixed deliverable file from a quiescent writer before independent acceptance. Requires its exact workspace version and submitted SHA-256.",

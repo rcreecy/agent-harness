@@ -516,6 +516,7 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 		"coordinator_prepare_capture_snapshot", "coordinator_launch_fresh_reviewer", "coordinator_native_assignments",
 		"coordinator_recover_fresh_execution", "coordinator_settle_capture_review", "coordinator_review_artifact",
 		"coordinator_integration_prepare", "coordinator_integration_check", "coordinator_integration_accept",
+		"coordinator_capture_directory_deliverable", "coordinator_read_directory_deliverable",
 		"coordinator_retire_completed_managed_writer", "coordinator_retire_reviewer",
 		"coordinator_workspace_cleanup", "coordinator_mission_complete",
 	} {
@@ -533,6 +534,20 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 	}
 	if out := prepare(initial.Version); !strings.Contains(out, "worktree preparation is unavailable") {
 		t.Fatalf("cached worktree tool gained authority: %s", out)
+	}
+	readDocument := func(version int, workspace string) string {
+		return callStamped("coordinator_read_directory_deliverable", version, map[string]any{"workspace_id": workspace})
+	}
+	captureDocument := func(version int, workspace string, workspaceVersion int) string {
+		return callStamped("coordinator_capture_directory_deliverable", version, map[string]any{
+			"workspace_id": workspace, "expected_version": workspaceVersion, "sha256": strings.Repeat("a", 64),
+		})
+	}
+	if out := readDocument(initial.Version, "no-document"); !strings.Contains(out, "deliverable read requires an artifact workspace grant") {
+		t.Fatalf("cached document tool gained authority: %s", out)
+	}
+	if out := captureDocument(initial.Version, "no-document", 1); !strings.Contains(out, "directory capture requires a delegated workspace") {
+		t.Fatalf("cached capture tool gained authority: %s", out)
 	}
 	call := func(name string) string {
 		out := coordinatorArtifactMCP(t, first, "tools/call", map[string]any{"name": name, "arguments": map[string]any{}})
@@ -651,11 +666,12 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 			CodexExecutable: git, NativeSocket: socket,
 			WritableCodexProfile: t.TempDir(), ArtifactGitExecutable: git, WorkspaceWriters: true,
 			WorkspacePrepareRoot: pool, WorkspacePrepareBase: revision,
+			AllowArtifactWorkspace: true,
 		}, activeGrant.Version)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if out := call("coordinator_context"); !strings.Contains(out, `"workspace_preparation_delegated":true`) {
+		if out := call("coordinator_context"); !strings.Contains(out, `"workspace_preparation_delegated":true`) || !strings.Contains(out, `"artifact_workspace_delegated":true`) {
 			t.Fatalf("delivery grant unavailable: %s", out)
 		}
 		if out := callStamped("coordinator_workspace_prepare", delivery.Version, map[string]any{"request_id": "cached-worktree"}); strings.Contains(out, `"error":`) || !strings.Contains(out, `\"state\":\"READY\"`) {
@@ -663,6 +679,27 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 		}
 		if out := fixtureGitRun(t, git, repo, "worktree", "list", "--porcelain"); strings.Count(out, "worktree ") != 2 {
 			t.Fatalf("expected exactly one prepared worktree: %s", out)
+		}
+		const prepareDocument = "cached-artifact-directory"
+		if out := callStamped("coordinator_workspace_prepare", delivery.Version, map[string]any{
+			"request_id": prepareDocument, "strategy": "ARTIFACT_DIRECTORY",
+		}); strings.Contains(out, `"error":`) || !strings.Contains(out, `\"state\":\"READY\"`) {
+			t.Fatalf("cached preparation tool could not prepare the document workspace: %s", out)
+		}
+		entries, err := os.ReadDir(pool)
+		if err != nil || len(entries) != 2 {
+			t.Fatalf("expected a worktree and one artifact directory: %v, %v", entries, err)
+		}
+		for _, entry := range entries {
+			workspace, err := db.Workspace(manifest.ProjectID, entry.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if workspace.Strategy == "ARTIFACT_DIRECTORY" {
+				if out := readDocument(delivery.Version, workspace.ID); !strings.Contains(out, `"error":`) || strings.Contains(out, "requires an artifact workspace grant") {
+					t.Fatalf("granted document read must reach custody checks and reject unpreserved bytes: %s", out)
+				}
+			}
 		}
 		activeGrant, err = db.IssueCoordinatorWorkspaceCleanupGrant(manifest.ProjectID, delivery.MissionID, session, delivery.Version, git)
 		if err != nil {
@@ -673,6 +710,12 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 		}
 		if out := prepare(activeGrant.Version); !strings.Contains(out, "worktree preparation is unavailable") {
 			t.Fatalf("cached worktree tool retained authority under cleanup-only grant: %s", out)
+		}
+		if out := readDocument(activeGrant.Version, "no-document"); !strings.Contains(out, "deliverable read requires an artifact workspace grant") {
+			t.Fatalf("cached document tool retained authority under cleanup-only grant: %s", out)
+		}
+		if out := captureDocument(activeGrant.Version, "no-document", 1); !strings.Contains(out, "directory capture requires a delegated workspace") {
+			t.Fatalf("cached capture tool retained authority under cleanup-only grant: %s", out)
 		}
 	}
 	retained, err := activation.SelfEnroll(manifest, "12345678-abcd-7abc-8abc-123456789abc", core.RoleCoordinator)

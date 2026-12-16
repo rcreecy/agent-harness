@@ -320,6 +320,13 @@ approval alone leaves the slot occupied. Use `coordinator_native_assignments`
 to recover the reservation with `archive_required`. The revised guide remains accessible
 through its recorded artifact directory ID after cleanup.
 
+On a stable connection, `coordinator_context` must report
+`artifact_workspace_delegated` before preparing a writing workspace, capturing
+its deliverable, or reading back the retained file. Check
+`base_snapshot_preparation_delegated` for the editorial workspace and the
+fresh writer and reviewer flags before launch. The startup tool list may
+show these operations before an operator grants them.
+
 Agent guidance runs within the worker's existing role, scope and permissions.
 Use `capabilities` to describe when to select the profile and `outputs` to
 describe its deliverables and reporting expectations. For example, an

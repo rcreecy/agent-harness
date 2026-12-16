@@ -382,6 +382,8 @@ Independent review found a regression risk if an older continuation lookup lost 
 
 ### Fresh technical-writing workflow
 
+The stable catalog now includes directory capture and readback for the writing v3 route. The Windows cached-client test prepared an artifact directory after adopting the delivery grant, refused readback from that unpreserved directory, and denied capture and readback under limited and cleanup-only grants. Independent review found no blocking authority or custody issue. The current build also passed the installed anonymous `TestProductiveHarnessTask` writing probe on Codex `0.178.0-alpha.5` in 12.208 seconds. It accepted all four fixture stages, removed the writer directories and editorial snapshots, completed the mission, and recovered the retained guide. Document contents, reports and protected approvals were fixtures. The installed probe used a scoped coordinator. The cached-client test separately exercised stable grant adoption. Signed-in Desktop writing remains open.
+
 The anonymous Windows Codex 0.177.4 lab ran `TestProductiveHarnessTask` with `AGENT_HARNESS_MXC_FRESH_WRITER_PROBE=writing`, Go 1.27.4 and Git 2.52.0.windows.1. Team `be12694d-6c6d-4db2-ac4d-de88117f5951` used technical-writing reference version 3, runtime-constrained profile pins and an artifact-directory grant without Git capture authority. It acknowledged four distinct native turns at capacity one.
 
 | Stage | First native turn | Submitted evidence |
