@@ -1,6 +1,7 @@
 package store
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -103,8 +104,13 @@ func TestOpenEndedGitAdmissionAndWorkflowRemainOptIn(t *testing.T) {
 		t.Fatal(err)
 	}
 	granted, err := db.CoordinatorFreshWork(grant, true, false)
-	if err != nil || len(granted.Tasks) != 3 || granted.Tasks[0].TaskID != original.ID {
+	if err != nil || len(granted.Tasks) != 3 {
 		t.Fatalf("explicit open-ended launch scope or known-answer compatibility was lost: %+v, %v", granted, err)
+	}
+	for _, id := range []string{original.ID, task.ID, team.Stages[0].TaskID} {
+		if !slices.ContainsFunc(granted.Tasks, func(item FreshWorkItem) bool { return item.TaskID == id }) {
+			t.Fatalf("eligible pinned task %s was omitted: %+v", id, granted)
+		}
 	}
 	grant.AllowOpenEndedGit = false
 	grant = issueNativeWorkerFixture(t, db, grant)
