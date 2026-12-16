@@ -29,6 +29,8 @@ When values unknown, report `unknown`; no invented percentages, token cost or up
 
 ## Recurring wake prerequisite
 
+Run `activate mission-loop-check --project-root <root> --mission <id>` to check the current activation, canary, grant and delegated Desktop route before requesting wake registration. It reads the Harness database and native thread metadata. A successful result reports `route: OBSERVED` and `registration: NOT_ATTEMPTED`. A route error leaves manual reconciliation available.
+
 Start a bounded recurring wake only after both activation canaries pass and the current native dispatch grant names the same mission and approved coordinator. Use `activate mission-loop-start --project-root <root> --mission <id> --every-minutes <interval> --duration-hours <lease> --confirm`. New registrations ask the coordinator to read current mission context and take at most one delegated state-changing action. It can recover an exact fresh receipt or resume an eligible unclaimed allocation with its original request. It can also preserve a handoff, settle a review, prepare a workspace or snapshot, or launch a pinned READY task. It uses legacy reconciliation only for delegated legacy work when fresh work is absent or reports `NONE`. The coordinator reports native approvals and protected decisions for the operator.
 
 A new recurring wake uses the verified activation canary's scheduler namespace. If the canary used `--project-scheduler-namespace`, start, status and cancellation use that project's isolated scheduler records. Existing recurring wake records retain the namespace used to register them. Use the same or a newer Harness build to stop a project-scoped wake or reconcile its registration intent before rolling back the binary.

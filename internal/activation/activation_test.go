@@ -1189,6 +1189,17 @@ func TestMissionLoopRegistersOnlyForCurrentNativeDispatchGrant(t *testing.T) {
 		}
 		return nil
 	}
+	if err := checkCurrentMissionLoop(m.ProjectRoot, mission.MissionID, noRoute); err == nil ||
+		!strings.Contains(err.Error(), "fixture default route unavailable") {
+		t.Fatalf("read-only check hid the unavailable route: %v", err)
+	}
+	if err := checkCurrentMissionLoop(m.ProjectRoot, mission.MissionID, confirmed); err != nil {
+		t.Fatalf("read-only check could not verify the eligible route: %v", err)
+	}
+	afterCheck, err := readManifest(filepath.Join(m.StateRoot, "manifest.json"))
+	if err != nil || afterCheck.Revision != m.Revision || afterCheck.hasOutstandingMissionWake() {
+		t.Fatalf("route check wrote a wake binding: %+v, %v", afterCheck, err)
+	}
 	result, _, err := startMissionLoop(db, m, mission.MissionID, 5, 1, confirmed, func(_ context.Context, spec scheduler.TriggerSpec) (scheduler.Result, error) {
 		if spec.Thread != grant.SessionID || spec.Mission != grant.MissionID || spec.EveryMinutes != 5 {
 			t.Fatalf("unexpected wake scope: %+v", spec)
@@ -1263,8 +1274,14 @@ func TestMissionLoopRegistersOnlyForCurrentNativeDispatchGrant(t *testing.T) {
 	if err != nil || stopped.Status != "registration_lease_expired" || cleared.hasOutstandingMissionWake() || cleared.LoopProjectNamespace {
 		t.Fatalf("expired unconfirmed registration was not reconciled: %+v, %+v, %v", cleared, stopped, err)
 	}
-	if _, err := db.RevokeCoordinatorGrant(m.ProjectID, grant.Version); err != nil {
-		t.Fatal(err)
+	if err := checkCurrentMissionLoop(m.ProjectRoot, mission.MissionID, func(_ context.Context, _ CoordinatorBinding, checked store.CoordinatorGrant) error {
+		if checked != grant {
+			t.Fatalf("route check selected the wrong authority: %+v", checked)
+		}
+		_, err := db.RevokeCoordinatorGrant(m.ProjectID, grant.Version)
+		return err
+	}); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("route check returned success after grant revocation: %v", err)
 	}
 	if _, _, err := startMissionLoop(db, m, mission.MissionID, 5, 1, noRoute, ensure, cancel); err == nil {
 		t.Fatal("revoked grant reached the scheduler")

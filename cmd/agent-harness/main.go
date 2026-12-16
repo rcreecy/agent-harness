@@ -457,7 +457,7 @@ func runEnroll() {
 
 func runActivate() {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-reconcile-canceled|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|mission-loop-start|mission-loop-stop|canary|dispatch|pause|resume ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-reconcile-canceled|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|mission-loop-check|mission-loop-start|mission-loop-stop|canary|dispatch|pause|resume ...")
 		os.Exit(2)
 	}
 	subcommand := os.Args[2]
@@ -485,6 +485,18 @@ func runActivate() {
 	if *projectScheduler && subcommand != "canary-start" {
 		fmt.Fprintln(os.Stderr, "--project-scheduler-namespace requires canary-start")
 		os.Exit(2)
+	}
+	if subcommand == "mission-loop-check" {
+		if *missionID == "" {
+			fmt.Fprintln(os.Stderr, "--mission is required")
+			os.Exit(2)
+		}
+		if err := activation.CheckMissionLoop(*root, *missionID); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "mission_loop_check", "route": "OBSERVED", "registration": "NOT_ATTEMPTED"}))
+		return
 	}
 	m, err := activation.Load(*root)
 	if err != nil {
@@ -616,7 +628,7 @@ func runActivate() {
 		}
 		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "resume", "manifest": updated}))
 	default:
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-reconcile-canceled|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|mission-loop-start|mission-loop-stop|canary|dispatch|pause ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-reconcile-canceled|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|mission-loop-check|mission-loop-start|mission-loop-stop|canary|dispatch|pause ...")
 		os.Exit(2)
 	}
 }
