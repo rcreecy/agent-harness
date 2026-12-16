@@ -3,11 +3,48 @@ package store
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
 	"agent-harness/internal/core"
 )
+
+func TestFreshWorkRanksCreationTimeAcrossFractionalSecond(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	f.grant.SnapshotReviewerProfile = t.TempDir()
+	f.grant.ArtifactGitExecutable = coordinatorExecutableFixture(t)
+	grant := issueNativeWorkerFixture(t, f.db, f.grant)
+	reviewer, err := f.db.CoordinatorPublishAgentDefinition(grant, "clock-reviewer", 0, AgentDefinitionInput{
+		Role: core.RoleReviewer, Description: "Fixture reviewer", Instructions: "Review the exact snapshot.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	timestamps := []string{"2026-12-16T12:00:00Z", "2026-12-16T12:00:00.1Z", "2026-12-16T12:00:00.1Z", "2026-12-16T12:00:00.100000001Z"}
+	var want []string
+	for i, stamp := range timestamps {
+		task, err := f.db.CoordinatorAdmitTaskWithProfile(grant, fmt.Sprintf("timestamp-%d", i), "Fixture review",
+			IndependentReviewGate, core.RoleReviewer, nil, "", &reviewer.AgentDefinitionRef)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.db.Exec(`UPDATE tasks SET created_at=? WHERE id=?`, stamp, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, task.ID)
+	}
+	slices.Sort(want[1:3]) // Equal timestamps use task ID.
+	report, err := f.db.CoordinatorFreshWork(grant, false, true)
+	if err != nil || report.State != "READY" || report.Truncated || len(report.Tasks) != len(want) {
+		t.Fatalf("fresh chronological work: %+v, %v", report, err)
+	}
+	for i, item := range report.Tasks {
+		if item.TaskID != want[i] {
+			t.Fatalf("rank %d selected %s, expected %s", i, item.TaskID, want[i])
+		}
+	}
+}
 
 func TestFreshWorkRanksOnlyScopedReadyTasksAndCapsReadback(t *testing.T) {
 	f := newWorkerHoldFixture(t)

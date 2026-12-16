@@ -10,6 +10,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-16. Fresh planning corrects chronological ordering for equal-priority tasks with variable-length UTC fractional seconds. A deterministic regression failed before the fix and passed afterward alongside the existing priority and opt-in admission tests across 20 repetitions. [AH-ESC-013](ESCAPES.md)
+
 2026-12-16. The staged disposable Desktop writing project now has the validated `6991fae` binary with recorded SHA-256 and a current run card. The exact binary passed the installed anonymous four-stage rehearsal. Read-only project inspection confirmed MANUAL activation and zero tasks, provisions or wake registration. The connected run remains pending authorization. [Writing readiness evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-technical-writing-workflow)
 
 2026-12-16. Recurring wake readiness has a read-only CLI preflight using the registration path's authority and native route checks. The staged writing project's MANUAL state blocked the check, and the default Codex control socket was absent. The local fixture passed exact-route readback and rejected grant revocation during inspection. [Wake readiness evidence](CONTROL-PLANE-ACCEPTANCE.md#recurring-wake-input-for-fresh-work)

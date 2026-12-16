@@ -131,7 +131,7 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 			AND COALESCE(json_extract(stage.value,'$.max_review_repairs'),0)=0
 			AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r JOIN native_worker_provisions p ON p.id=r.reservation_id
 				WHERE r.task_id=t.id AND r.archived=0 AND p.state<>'FAILED_DEFINITE')))
-		ORDER BY t.priority DESC,t.created_at,t.id LIMIT ?7`,
+		ORDER BY t.priority DESC,rtrim(t.created_at,'Z'),t.id LIMIT ?7`,
 		grant.ProjectID, grant.MissionID, writers && !unresolved, grant.AllowWorkspaceCapture,
 		grant.AllowArtifactWorkspace && grant.WorkspacePrepareRoot != "", reviewers, scanLimit+1,
 		mission.status == core.MissionActive && grant.SnapshotReviewerProfile != "" && grant.WorkspacePrepareRoot != "" &&
