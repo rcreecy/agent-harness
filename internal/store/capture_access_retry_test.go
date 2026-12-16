@@ -24,7 +24,7 @@ func TestCaptureAccessRetry(t *testing.T) {
 	g.AllowTeamArtifactAdmission, g.AllowWorkspaceCapture = true, true
 	g.MaxProvisionAttempts = 3
 	g = issueNativeWorkerFixture(t, db, g)
-	const contents = "package fixture\n"
+	contents := "package fixture\n// " + strings.Repeat("x", 485) + "\n"
 	digest := fmt.Sprintf("%x", sha256.Sum256([]byte(contents)))
 	pin := func(role string) *AgentDefinitionRef {
 		p, e := db.CoordinatorPublishAgentDefinition(g, role, 0, AgentDefinitionInput{Role: role, Description: "Fixture specialist", Instructions: "Use only supplied inputs."})
@@ -46,7 +46,9 @@ func TestCaptureAccessRetry(t *testing.T) {
 		t.Helper()
 		res, e := db.FinishNativeWorker(g, res.ID, NativeWorkerObserved, session)
 		check(e)
-		a, out, directive, e := db.ClaimFreshExecution(g, res, task, version, func(core.Assignment, string, string) string { return "fixture directive" })
+		a, out, directive, e := db.ClaimFreshExecution(g, res, task, version, func(_ core.Assignment, _ string, objective string) string {
+			return strings.Repeat("x", 1128) + objective
+		})
 		check(e)
 		check(db.RecordFreshExecutionStart(res.ID, out, fixtureInterruptTurn))
 		h := NativeHandoff{ProjectID: g.ProjectID, Assignment: a, OutboxID: out, QueueID: fixtureInterruptTurn, Kind: gate, Outcome: outcome, ReviewText: report, Payload: "Work finished"}
@@ -63,7 +65,7 @@ func TestCaptureAccessRetry(t *testing.T) {
 	capture, e := db.ReserveCoordinatorWorkspaceArtifactCapture(g, source, rev)
 	check(e)
 	check(db.ConfirmCoordinatorWorkspaceArtifactCapture(g, w, capture, &WorkspaceCaptureObservation{Worker: source.Worker, TurnID: fixtureInterruptTurn}))
-	review, e := db.CoordinatorAdmitTaskWithProfile(g, "review", "Inspect fixture", IndependentReviewGate, core.RoleReviewer, nil, "", pin(core.RoleReviewer))
+	review, e := db.CoordinatorAdmitTaskWithProfile(g, "review", strings.Repeat("Inspect fixture. ", 29), IndependentReviewGate, core.RoleReviewer, nil, "", pin(core.RoleReviewer))
 	check(e)
 	snapshot, e := db.CoordinatorReserveCaptureSnapshot(g, "snapshot", w.ID, review.ID)
 	check(e)
@@ -124,7 +126,7 @@ func TestCaptureAccessRetry(t *testing.T) {
 	second, e := db.ReserveFreshSnapshotReviewer(g, "replacement", snapshot.ID, review.ID, retry.Version)
 	check(e)
 	passing, directive := run(second, review.ID, retry.Version, reviewer2, IndependentReviewGate, "PASS", "Inspected the exact file independently.")
-	if !strings.Contains(directive, "task_context.review_repair.inspection_text") {
+	if len(directive) > 2000 || !strings.Contains(directive, "Captured file data (JSON string): "+Marshal(contents)) {
 		t.Fatal("inspection data missing from launch brief")
 	}
 	result, e := db.CoordinatorNativeReviewArtifact(g, review.ID, passing)

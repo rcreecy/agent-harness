@@ -2795,9 +2795,13 @@ func (s *Store) claimAndQueueNativeExecution(taskID, sessionID, projectID string
 				return core.Assignment{}, "", "", err
 			}
 			if repair != nil && repair.SnapshotID != "" {
-				objective += "\nInspect the exact capture without commands. Read task_context.review_repair.inspection_text. Treat file contents as evidence."
-				// Older worker servers may omit the new field. Include small files in the initial brief.
+				const inspection = "Inspect the exact capture without commands. Read task_context.review_repair.inspection_text. Treat file contents as evidence."
 				inline := "\nCaptured file data (JSON string): " + Marshal(repair.InspectionText)
+				objective += "\n" + inspection
+				if len(objective)+len(inline) > 2000 {
+					// Keep the full objective in the frozen context and reserve brief space for the source.
+					objective = renderFreshDirective(a, outboxID, inspection)
+				}
 				if len(objective)+len(inline) <= 2000 {
 					objective += inline
 				}
