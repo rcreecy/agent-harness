@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -453,7 +454,7 @@ func fixtureGitRun(t *testing.T, git, repo string, args ...string) string {
 }
 
 func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
-	git, repo, _ := committedArtifactTestRepository(t)
+	git, repo, revision := committedArtifactTestRepository(t)
 	t.Setenv("LOCALAPPDATA", t.TempDir())
 	bootstrap, err := activation.Bootstrap(repo, "disposable")
 	if err != nil {
@@ -508,6 +509,31 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer first.Store.Close()
+	startupCatalog := coordinatorArtifactMCP(t, first, "tools/list", nil)
+	for _, name := range []string{
+		"coordinator_initialize", "coordinator_task_admit", "coordinator_agent_publish",
+		"coordinator_workspace_prepare", "coordinator_launch_fresh_writer", "coordinator_workspace_capture_artifact",
+		"coordinator_prepare_capture_snapshot", "coordinator_launch_fresh_reviewer", "coordinator_native_assignments",
+		"coordinator_recover_fresh_execution", "coordinator_settle_capture_review", "coordinator_review_artifact",
+		"coordinator_integration_prepare", "coordinator_integration_check", "coordinator_integration_accept",
+		"coordinator_retire_completed_managed_writer", "coordinator_retire_reviewer",
+		"coordinator_workspace_cleanup", "coordinator_mission_complete",
+	} {
+		if !strings.Contains(startupCatalog, `"name":"`+name+`"`) {
+			t.Errorf("startup catalog missing %s", name)
+		}
+	}
+	callStamped := func(name string, version int, args map[string]any) string {
+		t.Helper()
+		args["grant_version"] = version
+		return coordinatorArtifactMCP(t, first, "tools/call", map[string]any{"name": name, "arguments": args})
+	}
+	prepare := func(version int) string {
+		return callStamped("coordinator_workspace_prepare", version, map[string]any{"request_id": "not-delegated"})
+	}
+	if out := prepare(initial.Version); !strings.Contains(out, "worktree preparation is unavailable") {
+		t.Fatalf("cached worktree tool gained authority: %s", out)
+	}
 	call := func(name string) string {
 		out := coordinatorArtifactMCP(t, first, "tools/call", map[string]any{"name": name, "arguments": map[string]any{}})
 		var reply struct {
@@ -582,6 +608,73 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 	if out := call("coordinator_context"); !strings.Contains(out, fmt.Sprintf(`"grant_version":%d`, reopened.Version)) {
 		t.Fatalf("stable coordinator did not recover an approved grant: %s", out)
 	}
+	initialization := enable(reopened.Version, "--mission", "")
+	initialize := func(version int) string {
+		return callStamped("coordinator_initialize", version, map[string]any{
+			"request_id": "cached-initialize", "objective": "Initialize from the cached Desktop catalog",
+		})
+	}
+	if out := initialize(initialization.Version); !strings.Contains(out, "read coordinator_context before continuing") {
+		t.Fatalf("cached initialization bypassed grant adoption: %s", out)
+	}
+	if out := call("coordinator_context"); !strings.Contains(out, `"initialization_pending":true`) {
+		t.Fatalf("initialization grant unavailable: %s", out)
+	}
+	if out := initialize(reopened.Version); !strings.Contains(out, "grant version is required") {
+		t.Fatalf("cached initialization accepted stale authority: %s", out)
+	}
+	if out := initialize(initialization.Version); strings.Contains(out, `"error":`) || !strings.Contains(out, "Initialize from the cached Desktop catalog") {
+		t.Fatalf("cached initialization could not use the current grant without listing tools again: %s", out)
+	}
+	if out := prepare(initialization.Version); !strings.Contains(out, "worktree preparation is unavailable") {
+		t.Fatalf("initialization grant gained workspace authority: %s", out)
+	}
+	activeGrant := initialization
+	if runtime.GOOS == "windows" {
+		pool, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		socketDir, err := os.MkdirTemp("", "ahc-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(socketDir)
+		socket := filepath.Join(socketDir, "a.sock")
+		listener, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		delivery, err := db.IssueCoordinatorWritableWorkerGrant(store.CoordinatorGrant{
+			ProjectID: manifest.ProjectID, MissionID: initialization.MissionID, SessionID: session, MaxConcurrency: 1,
+			CodexExecutable: git, NativeSocket: socket,
+			WritableCodexProfile: t.TempDir(), ArtifactGitExecutable: git, WorkspaceWriters: true,
+			WorkspacePrepareRoot: pool, WorkspacePrepareBase: revision,
+		}, activeGrant.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out := call("coordinator_context"); !strings.Contains(out, `"workspace_preparation_delegated":true`) {
+			t.Fatalf("delivery grant unavailable: %s", out)
+		}
+		if out := callStamped("coordinator_workspace_prepare", delivery.Version, map[string]any{"request_id": "cached-worktree"}); strings.Contains(out, `"error":`) || !strings.Contains(out, `\"state\":\"READY\"`) {
+			t.Fatalf("cached worktree tool could not prepare a workspace under the delivery grant: %s", out)
+		}
+		if out := fixtureGitRun(t, git, repo, "worktree", "list", "--porcelain"); strings.Count(out, "worktree ") != 2 {
+			t.Fatalf("expected exactly one prepared worktree: %s", out)
+		}
+		activeGrant, err = db.IssueCoordinatorWorkspaceCleanupGrant(manifest.ProjectID, delivery.MissionID, session, delivery.Version, git)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out := call("coordinator_context"); !strings.Contains(out, `"workspace_preparation_delegated":false`) {
+			t.Fatalf("narrowed grant still delegates workspace preparation: %s", out)
+		}
+		if out := prepare(activeGrant.Version); !strings.Contains(out, "worktree preparation is unavailable") {
+			t.Fatalf("cached worktree tool retained authority under cleanup-only grant: %s", out)
+		}
+	}
 	retained, err := activation.SelfEnroll(manifest, "12345678-abcd-7abc-8abc-123456789abc", core.RoleCoordinator)
 	if err != nil {
 		t.Fatal(err)
@@ -594,7 +687,7 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 	if err != nil || freshBinding.Workspace(reopened.Version) != workspace {
 		t.Fatalf("transfer changed workspace: %v", err)
 	}
-	if err := db.ValidateCoordinatorGrant(reopened); err == nil {
+	if err := db.ValidateCoordinatorGrant(activeGrant); err == nil {
 		t.Fatal("previous enrollment still has a live grant")
 	}
 	rotated, err := db.CoordinatorGrant(manifest.ProjectID)
