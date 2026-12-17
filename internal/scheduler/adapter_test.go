@@ -168,11 +168,14 @@ func TestAdapterEmitsBoundedRecurringInterval(t *testing.T) {
 		"Reuse IDs for replay",
 		"Report native approvals and protected decisions to the operator",
 		"Never resend an uncertain effect",
-		"do not dispatch from this message",
+		"use only current-grant coordinator tools for the delegated action; never send direct worker messages",
 	} {
 		if !strings.Contains(wake, want) {
 			t.Fatalf("recurring directive omitted %q: %s", want, wake)
 		}
+	}
+	if strings.Contains(wake, "do not dispatch from this message") {
+		t.Fatal("recurring wake contradicted the delegated task launch instruction")
 	}
 	changed := spec
 	changed.Generation--

@@ -241,9 +241,11 @@ func dedupe(s TriggerSpec) string {
 }
 func directive(s TriggerSpec) string {
 	next := "reconcile current authoritative state once"
+	boundary := ";do not dispatch from this message"
 	if s.Mission == "activation-canary" && s.EveryMinutes == 0 {
 		next = "call Agent Harness project_status once; if the returned project_id matches this wake and activation_mode is CANARY, reply AGENT_HARNESS_CANARY_OK and report the mode; otherwise report the observed result"
 	} else if s.EveryMinutes > 0 {
+		boundary = ";use only current-grant coordinator tools for the delegated action; never send direct worker messages"
 		next = "Read coordinator_context. Require matching project and mission, available=true, mutations_available=true and an unpaused mission. " +
 			"If a tool requires grant_version, use the current value from coordinator_context. " +
 			"Read coordinator_native_assignments if available. Take at most one delegated mutation. Recover start_receipt_unconfirmed by reservation_id with coordinator_recover_fresh_execution. " +
@@ -253,5 +255,5 @@ func directive(s TriggerSpec) string {
 			"If delegated and mission_progress.completion_state is READY with cleanup settled, call coordinator_mission_complete with mission_version. " +
 			"Use coordinator_reconcile for delegated legacy work only if fresh_work is absent or NONE. Reuse IDs for replay. Report native approvals and protected decisions to the operator. Never resend an uncertain effect"
 	}
-	return "AGENT-HARNESS v1;kind=RECONCILE_WAKE;instance=" + s.Instance + ";project=" + s.Project + ";mission=" + s.Mission + ";trigger=" + s.TriggerID + ";generation=" + fmt.Sprint(s.Generation) + ";next=" + next + ";do not dispatch from this message"
+	return "AGENT-HARNESS v1;kind=RECONCILE_WAKE;instance=" + s.Instance + ";project=" + s.Project + ";mission=" + s.Mission + ";trigger=" + s.TriggerID + ";generation=" + fmt.Sprint(s.Generation) + ";next=" + next + boundary
 }
