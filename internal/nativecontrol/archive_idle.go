@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // ArchiveUnusedWritableWorker archives one persistent writer that has never
@@ -147,7 +148,12 @@ func archiveWorkerAtSocket(ctx context.Context, socket, workspace, profile, thre
 	if err := ValidateControlSocket(socket); err != nil {
 		return Inspection{}, err
 	}
-	ctx, cancel := context.WithTimeout(ctx, inspectLimit)
+	limit := inspectLimit
+	if turn.authorizeReload != nil {
+		// Loading a cold terminal thread and rechecking quiescence can exceed a metadata read deadline.
+		limit = 20 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, limit)
 	defer cancel()
 	conn, err := dialControlSocket(ctx, socket)
 	if err != nil {
