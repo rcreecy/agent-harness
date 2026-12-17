@@ -18,7 +18,7 @@ The [task-first acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md#task-
 
 R5 also exposes the exact request, workspace, task and version for an unclaimed fresh allocation. Same-grant recovery MUST recheck dispatch eligibility and the original native thread before submitting the first turn.
 
-DR-05 is partial. One stable Desktop chat completed the headless calculator through protected acceptance and cleanup. The trial required a Desktop restart to expose new delivery operations after grant rotation. Verify the cached startup catalog in Desktop through planning and delivery grant adoption without a restart. Include two dependent stages from one outcome and count worker windows, routine Director actions and material decisions. Keep native permission checks and protected acceptance in force. [Signed-in handoff evidence](development/CONTROL-PLANE-ACCEPTANCE.md#headless-coordinator-delivery)
+Connected DR-05 delivery now has a four-stage signed-in writing demonstration. The same stable Desktop chat adopted the planning and delivery grants and the repair replacement grant without relinking or restarting Desktop, and closed the mission after four protected approvals and one additional repair-budget decision. No worker windows or routine Director actions were required during delivery. Initial Desktop setup and hook trust, supervisor-assisted recovery and recurring scheduler continuation remain separate acceptance obligations. Keep native permission checks and protected acceptance in force. [Writing evidence](development/CONTROL-PLANE-ACCEPTANCE.md#fresh-technical-writing-workflow)
 
 ## Team and graph extension
 
