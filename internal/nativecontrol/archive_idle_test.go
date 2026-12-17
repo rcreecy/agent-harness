@@ -108,6 +108,7 @@ func TestArchiveReloadsOnlyExactColdTerminalWorker(t *testing.T) {
 		want                                                  string
 	}{
 		{"settled writer", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, authorizeReload: permitReload}, false, true, true, true, ""},
+		{"completed unhanded writer", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, completedOnly: true, authorizeReload: permitReload}, false, true, true, true, ""},
 		{"reconciled snapshot reviewer", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{authorizeReload: permitReload}, true, true, true, true, ""},
 		{"readback authority only", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn}, false, false, false, false, "native_archive_background_terminals_unconfirmed"},
 		{"prior archive uncertainty", "notLoaded", noGoal(6), coldTerminals, testThread, testTurn, archiveTurnConstraint{id: testTurn, authorizeReload: permitReload}, false, false, true, false, "prior_archive_attempt_unconfirmed"},
@@ -153,6 +154,40 @@ func TestArchiveReloadsOnlyExactColdTerminalWorker(t *testing.T) {
 			}
 			if tc.resume && !strings.Contains(calls, fmt.Sprintf(`"params":{"excludeTurns":true,"threadId":%q}`, testThread)) {
 				t.Fatalf("resume did not use the exact thread and exclude turns: %s", calls)
+			}
+		})
+	}
+}
+
+func TestUnhandedArchiveRequiresCompletedTurn(t *testing.T) {
+	workspace, profile := t.TempDir(), t.TempDir()
+	thread := func(id int, status string) string {
+		return strings.Replace(threadReply(testThread, workspace, fmt.Sprintf("%q", status), "[]"), `"id":2`, fmt.Sprintf(`"id":%d`, id), 1)
+	}
+	turn := func(id int, status string) string {
+		return fmt.Sprintf(`{"id":%d,"result":{"data":[{"id":%q,"status":%q,"items":[]}]}}`, id, testTurn, status)
+	}
+	for _, tc := range []struct {
+		before, after, want string
+		submitted           bool
+	}{
+		{"interrupted", "interrupted", "archive_requires_exact_completed_turn", false},
+		{"completed", "interrupted", "archived_completed_turn_mismatch", true},
+	} {
+		t.Run(tc.want, func(t *testing.T) {
+			replies := append(workspaceProbeReplies(profile, "mxc", "ready"), `{"id":4,"result":{"data":[]}}`,
+				thread(5, "idle"), `{"id":6,"result":{"goal":null}}`, turn(7, tc.before))
+			for id := 8; id <= 11; id++ {
+				replies = append(replies, fmt.Sprintf(`{"id":%d,"result":{"data":[]}}`, id))
+			}
+			replies = append(replies, thread(12, "idle"), `{"id":13,"result":{"goal":null}}`, turn(14, tc.before),
+				`{"id":15,"result":{}}`, thread(16, "notLoaded"), fmt.Sprintf(`{"id":17,"result":{"data":[{"id":%q,"cwd":%q,"ephemeral":false}]}}`, testThread, workspace), turn(18, tc.after))
+			var sent bytes.Buffer
+			reserved := false
+			result, err := archiveWorker(newRPCClient(strings.NewReader(strings.Join(replies, "\n")), &sent), workspace, profile, testThread,
+				func(bool) (bool, error) { reserved = true; return true, nil }, true, archiveTurnConstraint{id: testTurn, completedOnly: true}, nil)
+			if err != nil || result.Reason != tc.want || result.State == Observed || reserved != tc.submitted || strings.Contains(sent.String(), `"method":"thread/archive"`) != tc.submitted {
+				t.Fatalf("unexpected archive: %+v %v; calls: %s", result, err, &sent)
 			}
 		})
 	}

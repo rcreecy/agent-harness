@@ -135,7 +135,7 @@ func checkFreshInterruptedWriterRetry(t *testing.T, ctx context.Context, binding
 	if err != nil || prior["state"] != "RECONCILED_UNKNOWN" {
 		t.Fatalf("replacement changed the earlier delivery disposition: %+v, %v", prior, err)
 	}
-	archived, err := db.ManagedWriterRepairForArchive(grant.ProjectID, outbox, turn)
+	archived, err := db.ManagedWriterRepairForArchive(grant.ProjectID, outbox, turn, false)
 	if err != nil || !archived.Archived || archived.TurnID != turn || archived.Worker.ID != writer.ID || archived.Workspace.ID != old.ID {
 		t.Fatalf("replacement lost the exact archived turn and worktree: %+v, %v", archived, err)
 	}

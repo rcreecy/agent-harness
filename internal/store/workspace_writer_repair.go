@@ -109,21 +109,22 @@ func (s *Store) CoordinatorManagedWriterRepairs(grant CoordinatorGrant) ([]Manag
 // ManagedWriterRepair identifies the exact stopped execution whose workspace
 // and history will be retained after its native session is archived.
 type ManagedWriterRepair struct {
-	Worker    NativeWorkerReservation
-	Workspace Workspace
-	TurnID    string
-	OutboxID  string
-	Socket    string
-	Profile   string
-	Attempt   string
-	Archived  bool
+	Worker           NativeWorkerReservation
+	Workspace        Workspace
+	TurnID           string
+	OutboxID         string
+	Socket           string
+	Profile          string
+	Attempt          string
+	Archived         bool
+	TerminalUnhanded bool
 }
 
-func (s *Store) ManagedWriterRepairForArchive(project, outbox, turn string) (ManagedWriterRepair, error) {
+func (s *Store) ManagedWriterRepairForArchive(project, outbox, turn string, terminalUnhanded bool) (ManagedWriterRepair, error) {
 	if err := validateBoundedIdentifier("repair directive", outbox); err != nil {
 		return ManagedWriterRepair{}, err
 	}
-	if err := validateBoundedIdentifier("interrupted turn", turn); err != nil {
+	if err := validateBoundedIdentifier("repair turn", turn); err != nil {
 		return ManagedWriterRepair{}, err
 	}
 	tx, err := s.db.Begin()
@@ -131,11 +132,11 @@ func (s *Store) ManagedWriterRepairForArchive(project, outbox, turn string) (Man
 		return ManagedWriterRepair{}, err
 	}
 	defer tx.Rollback()
-	return readManagedWriterRepair(tx, project, outbox, turn)
+	return readManagedWriterRepair(tx, project, outbox, turn, terminalUnhanded)
 }
 
-func readManagedWriterRepair(tx *sql.Tx, project, outbox, turn string) (ManagedWriterRepair, error) {
-	target := ManagedWriterRepair{OutboxID: outbox, TurnID: turn}
+func readManagedWriterRepair(tx *sql.Tx, project, outbox, turn string, terminalUnhanded bool) (ManagedWriterRepair, error) {
+	target := ManagedWriterRepair{OutboxID: outbox, TurnID: turn, TerminalUnhanded: terminalUnhanded}
 	var reservation, session string
 	var currentSocket, currentProfile, priorTurn, priorOutbox sql.NullString
 	var requested, retirement, interruptResponse, attemptID sql.NullString
@@ -150,12 +151,20 @@ func readManagedWriterRepair(tx *sql.Tx, project, outbox, turn string) (ManagedW
 		JOIN workspaces w ON w.id=ww.workspace_id AND w.project_id=d.project_id AND w.mission_id=d.mission_id
 		JOIN native_worker_provisions p ON p.id=ww.reservation_id AND p.project_id=d.project_id AND p.mission_id=d.mission_id
 		JOIN sessions s ON s.id=p.native_session_id AND s.id=a.session_id AND s.project_id=p.project_id AND s.role='implementation'
-		JOIN native_turn_interrupts i ON i.session_id=s.id AND i.project_id=p.project_id AND i.mission_id=p.mission_id
+		LEFT JOIN native_turn_interrupts i ON i.session_id=s.id AND i.project_id=p.project_id AND i.mission_id=p.mission_id
+			AND i.turn_id=?3 AND i.state='OBSERVED'
 		JOIN directives receipt ON receipt.id=d.id
 		LEFT JOIN fresh_writer_contexts f ON f.reservation_id=p.id
 		LEFT JOIN writable_worker_retirements r ON r.reservation_id=p.id
-		WHERE d.id=?1 AND d.project_id=?2 AND i.turn_id=?3 AND i.state='OBSERVED' AND p.state='OBSERVED' AND p.role='implementation'
-		AND `+managedRepairTurnBinding+`
+		WHERE d.id=?1 AND d.project_id=?2 AND p.state='OBSERVED' AND p.role='implementation'
+		AND ((NOT ?4 AND i.turn_id=?3 AND `+managedRepairTurnBinding+`) OR (?4
+			AND i.turn_id IS NULL AND w.strategy='ARTIFACT_DIRECTORY'
+			AND f.generation=a.generation AND f.outbox_id=d.id AND f.started_turn_id=?3 AND f.settled_turn_id IS NULL
+			AND json_extract(receipt.payload,'$.receipt_kind')='native_turn' AND json_extract(receipt.payload,'$.queued_message_id')=?3
+			AND d.state IN ('RECONCILED_UNKNOWN','DELIVERED')
+			AND NOT EXISTS(SELECT 1 FROM native_handoffs h WHERE h.outbox_id=d.id)
+			AND NOT EXISTS(SELECT 1 FROM checkpoints c WHERE c.assignment_id=a.id)
+			AND NOT EXISTS(SELECT 1 FROM evidence e WHERE e.assignment_id=a.id)))
 		AND d.assignment_state='QUARANTINED' AND d.state IN ('RECONCILED_UNKNOWN','DELIVERED','FAILED_DEFINITE')
 		AND ((r.finished_at IS NOT NULL AND s.status='RETIRED') OR
 			(s.status='ENROLLED' AND t.generation=d.generation AND w.state='READY'
@@ -168,14 +177,14 @@ func readManagedWriterRepair(tx *sql.Tx, project, outbox, turn string) (ManagedW
 			AND NOT EXISTS(SELECT 1 FROM assignments other WHERE other.task_id=t.id AND other.generation>d.generation)
 			AND (SELECT value FROM runtime_state WHERE key='dispatch_mode')='PAUSED'
 			AND `+noUnresolvedNativeGoalForRoute+` AND `+noUnresolvedNativeInterruptForRoute+`))`,
-		outbox, project, turn).Scan(&reservation, &session, &currentSocket, &currentProfile, &priorTurn, &priorOutbox, &requested, &retirement, &interruptResponse, &attemptID, &mission)
+		outbox, project, turn, terminalUnhanded).Scan(&reservation, &session, &currentSocket, &currentProfile, &priorTurn, &priorOutbox, &requested, &retirement, &interruptResponse, &attemptID, &mission)
 	if errors.Is(err, sql.ErrNoRows) {
-		return target, errors.New("repair archive requires paused dispatch and the exact quarantined writer, settled directive and observed interrupted turn")
+		return target, errors.New("repair archive requires paused dispatch and the exact quarantined writer, settled directive and selected turn binding")
 	}
 	if err != nil {
 		return target, err
 	}
-	if !observedManagedRepairInterrupt(interruptResponse, project, mission, reservation, session, turn) {
+	if !terminalUnhanded && !observedManagedRepairInterrupt(interruptResponse, project, mission, reservation, session, turn) {
 		return target, errors.New("repair archive requires observed native interruption evidence for the exact writer and turn")
 	}
 	target.Worker, err = readNativeWorker(tx.QueryRow(`SELECT `+nativeWorkerColumns+` FROM native_worker_provisions WHERE id=?`, reservation))
@@ -221,7 +230,7 @@ func (s *Store) ReserveManagedWriterRepairArchiveWithLockHeld(target ManagedWrit
 		return "", err
 	}
 	defer tx.Rollback()
-	current, err := readManagedWriterRepair(tx, target.Worker.ProjectID, target.OutboxID, target.TurnID)
+	current, err := readManagedWriterRepair(tx, target.Worker.ProjectID, target.OutboxID, target.TurnID, target.TerminalUnhanded)
 	if err != nil || current != target || current.Archived {
 		return "", errors.New("managed repair archive binding changed before reservation")
 	}
@@ -251,7 +260,7 @@ func (s *Store) FinishManagedWriterRepairArchiveWithLockHeld(target ManagedWrite
 		return err
 	}
 	defer tx.Rollback()
-	current, err := readManagedWriterRepair(tx, target.Worker.ProjectID, target.OutboxID, target.TurnID)
+	current, err := readManagedWriterRepair(tx, target.Worker.ProjectID, target.OutboxID, target.TurnID, target.TerminalUnhanded)
 	if err != nil || current != target || current.Archived {
 		return errors.New("managed repair archive binding changed before finalization")
 	}
@@ -273,7 +282,7 @@ func (s *Store) AbandonManagedWriterRepairArchiveWithLockHeld(target ManagedWrit
 		return err
 	}
 	defer tx.Rollback()
-	current, err := readManagedWriterRepair(tx, target.Worker.ProjectID, target.OutboxID, target.TurnID)
+	current, err := readManagedWriterRepair(tx, target.Worker.ProjectID, target.OutboxID, target.TurnID, target.TerminalUnhanded)
 	if err != nil || current != target || current.Archived {
 		return errors.New("managed repair archive binding changed before abandonment")
 	}
@@ -311,5 +320,6 @@ func recordManagedRepairArchive(tx *sql.Tx, target ManagedWriterRepair, event st
 	return insertMissionEvent(tx, target.Worker.MissionID, event, map[string]any{
 		"project_id": target.Worker.ProjectID, "reservation_id": target.Worker.ID, "workspace_id": target.Workspace.ID,
 		"session_id": target.Worker.NativeSessionID, "turn_id": target.TurnID, "outbox_id": target.OutboxID, "attempt": target.Attempt, "actor": "operator",
+		"terminal_unhanded": target.TerminalUnhanded,
 	})
 }

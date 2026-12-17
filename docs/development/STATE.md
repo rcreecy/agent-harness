@@ -10,6 +10,8 @@ The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tr
 
 ## Profile-driven checkpoint
 
+2026-12-17. Local fixtures now cover explicit recovery of a completed fresh artifact-directory writer without a recorded handoff. The exact terminal archive, quarantined directive, protected repair and fresh replacement route retain the old workspace and reject uncertain or ineligible effects. Independent review, `go test -mod=readonly -count=1 ./...`, `go vet -mod=readonly ./...` and `go build -mod=readonly ./...` passed on Windows with Go 1.27.4. This is operator-assisted fixture evidence. Live recovery and the additional provision remain pending. [Writing workflow evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-technical-writing-workflow)
+
 2026-12-17. The connected writing mission is ACTIVE. Both one-time canaries passed and the stable coordinator initialized the four-stage team. The initial launch was rejected before provisioning and its unused artifact directory removed. One replacement-pool writer completed a native turn and produced a guide, but project-binding failure prevented digest measurement and handoff. Its assignment and output remain under custody. The existing interrupted-worktree repair route cannot dispose of this completed artifact-directory execution. [Writing workflow evidence](CONTROL-PLANE-ACCEPTANCE.md#fresh-technical-writing-workflow)
 
 2026-12-16. Fresh planning corrects chronological ordering for equal-priority tasks with variable-length UTC fractional seconds. A deterministic regression failed before the fix and passed afterward alongside the existing priority and opt-in admission tests across 20 repetitions. [AH-ESC-013](ESCAPES.md)

@@ -39,6 +39,16 @@ func ArchiveInterruptedManagedWriter(ctx context.Context, socket, workspace, pro
 	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, true, archiveTurnConstraint{id: turnID, interrupted: true, authorizeReload: authorizeReload}, nil)
 }
 
+// ArchiveUnhandedArtifactWriter requires the exact completed turn before archive and at readback.
+func ArchiveUnhandedArtifactWriter(ctx context.Context, socket, workspace, profile, threadID, turnID string, authorizeReload func() error,
+	reserve func(alreadyArchived bool) (bool, error),
+) (Inspection, error) {
+	if !validTurnIdentifier(turnID) {
+		return Inspection{}, errors.New("archive requires the exact completed turn UUID")
+	}
+	return archiveWorkerAtSocket(ctx, socket, workspace, profile, threadID, reserve, true, archiveTurnConstraint{id: turnID, completedOnly: true, authorizeReload: authorizeReload}, nil)
+}
+
 // ArchiveSnapshotReviewer retires a quiescent snapshot reviewer. Empty and
 // terminal turn histories are supported. The durable callback fences resend.
 func ArchiveSnapshotReviewer(ctx context.Context, socket, workspace, profile, threadID, settledTurn string, authorizeReload func() error,
@@ -118,6 +128,7 @@ func inspectManagedWorkerWithTerminalReload(client *rpcClient, workspace, thread
 type archiveTurnConstraint struct {
 	id              string
 	interrupted     bool
+	completedOnly   bool
 	authorizeReload func() error
 }
 
@@ -205,6 +216,9 @@ func archiveWorker(client *rpcClient, workspace, profile, threadID string, reser
 		if turn.interrupted && (before.Turn == nil || *before.Turn != (TurnState{ID: turn.id, Status: "interrupted"})) {
 			return Inspection{State: Mismatch, Reason: "archive_requires_exact_interrupted_turn", Turn: before.Turn}, nil
 		}
+		if turn.completedOnly && (before.Turn == nil || *before.Turn != (TurnState{ID: turn.id, Status: "completed"})) {
+			return Inspection{State: Mismatch, Reason: "archive_requires_exact_completed_turn", Turn: before.Turn}, nil
+		}
 		if turn.id != "" && !turn.interrupted && (before.Goal != nil || before.Turn == nil || before.Turn.ID != turn.id) {
 			return Inspection{State: Mismatch, Reason: "archive_requires_exact_goal_free_settled_turn", Turn: before.Turn}, nil
 		}
@@ -245,6 +259,9 @@ func archiveWorker(client *rpcClient, workspace, profile, threadID string, reser
 	if after.State == Observed && turn.interrupted && (after.Turn == nil || *after.Turn != (TurnState{ID: turn.id, Status: "interrupted"})) {
 		after.State, after.Reason = Mismatch, "archived_interrupted_turn_mismatch"
 	}
+	if after.State == Observed && turn.completedOnly && (after.Turn == nil || *after.Turn != (TurnState{ID: turn.id, Status: "completed"})) {
+		after.State, after.Reason = Mismatch, "archived_completed_turn_mismatch"
+	}
 	if after.State == Observed && turn.id != "" && !turn.interrupted && (after.Turn == nil || after.Turn.ID != turn.id) {
 		after.State, after.Reason = Mismatch, "archived_settled_turn_mismatch"
 	}
@@ -260,7 +277,8 @@ func (before Inspection) canReloadTerminalWorker(expected archiveTurnConstraint)
 		!before.Thread.Ephemeral && len(before.Thread.ActiveFlags) == 0 && before.Goal == nil &&
 		before.Turn != nil && (before.Turn.Status == "completed" || before.Turn.Status == "interrupted") &&
 		(expected.id == "" || before.Turn.ID == expected.id) &&
-		(!expected.interrupted || before.Turn.Status == "interrupted")
+		(!expected.interrupted || before.Turn.Status == "interrupted") &&
+		(!expected.completedOnly || before.Turn.Status == "completed")
 }
 
 // App Server can report a terminal turn while its background terminal view
