@@ -464,7 +464,7 @@ func runActivate() {
 	f := flag.NewFlagSet("activate "+subcommand, flag.ExitOnError)
 	root := f.String("project-root", "", "registered project root")
 	code := f.String("code", "", "pending enrollment approval code")
-	keepStable := f.Bool("keep-stable-workspace", false, "transfer the linked disposable fixture workspace to its native coordinator")
+	keepStable := f.Bool("keep-stable-workspace", false, "retain the linked disposable workspace during an approved coordinator transfer")
 	owner := f.String("owner", "", "rollback owner")
 	procedure := f.String("procedure", "", "rollback procedure")
 	evidence := f.String("evidence", "", "operator-observed native canary evidence reference")

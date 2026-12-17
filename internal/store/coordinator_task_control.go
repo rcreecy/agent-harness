@@ -1,6 +1,11 @@
 package store
 
-import "database/sql"
+import (
+	"database/sql"
+	"errors"
+
+	"agent-harness/internal/core"
+)
 
 // CoordinatorMissionAvailability describes the capabilities of a current grant
 // separately from the ability to read its binding after mission completion.
@@ -31,6 +36,44 @@ func (s *Store) CoordinatorMissionAvailability(grant CoordinatorGrant) (Coordina
 		InitializationPending: grant.InitializeMission && mission.status == missionPendingInitialization,
 		MutationsAvailable:    !grant.WriterArchiveRecoveryOnly() && !grant.WorkspaceCleanupOnly() && mission.isOpen(false),
 	}, nil
+}
+
+// RequireCompletedCoordinatorTransfer checks the previous grant and enrollment before
+// retaining its workspace, including replay after an interrupted manifest update.
+func (s *Store) RequireCompletedCoordinatorTransfer(projectID, previous, replacement string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	grant, err := readCoordinatorGrant(tx, projectID)
+	if err != nil {
+		return err
+	}
+	if grant.Version < 1 || grant.SessionID != previous || previous == replacement {
+		return errors.New("stable transfer requires the previous coordinator grant")
+	}
+	var completed bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM missions WHERE project_id=? AND id=? AND status=?)`,
+		projectID, grant.MissionID, core.MissionCompleted).Scan(&completed); err != nil {
+		return err
+	}
+	if !completed {
+		return errors.New("native stable transfer requires a completed prior mission")
+	}
+	if grant.Active {
+		return requireEnrolledRole(tx, projectID, previous, core.RoleCoordinator)
+	}
+	// The previous grant was revoked before the manifest could be updated.
+	var retired bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM sessions WHERE project_id=? AND id=? AND role=? AND status=?)`,
+		projectID, previous, core.RoleCoordinator, core.SessionRetired).Scan(&retired); err != nil {
+		return err
+	}
+	if !retired {
+		return errors.New("revoked stable transfer requires a retired previous coordinator")
+	}
+	return requireEnrolledRole(tx, projectID, replacement, core.RoleCoordinator)
 }
 
 func (s *Store) CoordinatorSetTaskPriority(grant CoordinatorGrant, taskID string, expectedVersion, priority int) (map[string]any, error) {

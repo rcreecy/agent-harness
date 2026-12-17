@@ -304,10 +304,10 @@ func ApproveWithStableWorkspace(m Manifest, code string, preserve bool) (Manifes
 			return scheduler.Result{}, err
 		}
 		return adapter.InspectWake(ctx, id)
-	})
+	}, nativecontrol.Inspect)
 }
 
-func approveEnrollment(m Manifest, code string, preserve bool, inspectWake func(context.Context, Manifest, string, string) (scheduler.Result, error)) (Manifest, Enrollment, error) {
+func approveEnrollment(m Manifest, code string, preserve bool, inspectWake func(context.Context, Manifest, string, string) (scheduler.Result, error), inspectNative func(context.Context, string, string, string) (nativecontrol.Inspection, error)) (Manifest, Enrollment, error) {
 	db, err := store.Open(filepath.Join(m.StateRoot, "agent-harness.db"))
 	if err != nil {
 		return m, Enrollment{}, err
@@ -340,16 +340,39 @@ func approveEnrollment(m Manifest, code string, preserve bool, inspectWake func(
 			m = current
 			return db.RequireEnrolledRole(current.ProjectID, e.SessionID, e.Role)
 		}
+		if preserve && current.Profile == "disposable" && e.Role == core.RoleCoordinator && current.StableWorkspaceAnchor != "" && current.CoordinatorSession == e.SessionID {
+			binding := CoordinatorBinding{Manifest: current, Database: filepath.Join(current.StateRoot, "agent-harness.db")}
+			if !binding.HasStableWorkspace() {
+				return errors.New("stable transfer projection has no retained workspace")
+			}
+			if err := db.RequireEnrolledRole(current.ProjectID, e.SessionID, e.Role); err != nil {
+				return err
+			}
+			m, e.Status = current, "APPROVED"
+			return writeEnrollment(m, e)
+		}
 		if time.Now().UTC().After(parseTime(e.ExpiresAt)) {
 			return errors.New("enrollment code has expired")
 		}
 		if preserve {
 			prev := current.CoordinatorSession
 			binding := CoordinatorBinding{Manifest: current, Database: filepath.Join(current.StateRoot, "agent-harness.db")}
-			if current.Profile != "disposable" || current.DispatchMode != "MANUAL" || e.Role != core.RoleCoordinator || prev == "" || nativequeue.ValidThreadID(prev) || !nativequeue.ValidThreadID(e.SessionID) || current.StableWorkspaceAnchor != "" || !binding.HasStableWorkspace() {
-				return errors.New("stable workspace transfer requires a disposable manual fixture and a newly approved native coordinator")
+			if current.Profile != "disposable" || e.Role != core.RoleCoordinator || prev == "" || prev == e.SessionID || !nativequeue.ValidThreadID(e.SessionID) || !binding.HasStableWorkspace() {
+				return errors.New("stable workspace transfer requires a disposable stable workspace and a newly approved native coordinator")
 			}
-			current.StableWorkspaceAnchor = stableCoordinatorAnchor(prev)
+			if nativequeue.ValidThreadID(prev) {
+				if err := db.RequireCompletedCoordinatorTransfer(current.ProjectID, prev, e.SessionID); err != nil {
+					return err
+				}
+				if err := checkNativeStableTransfer(binding, e.SessionID, inspectNative); err != nil {
+					return err
+				}
+			} else if current.DispatchMode != "MANUAL" || current.StableWorkspaceAnchor != "" {
+				return errors.New("initial stable workspace transfer requires a disposable manual fixture")
+			}
+			if current.StableWorkspaceAnchor == "" {
+				current.StableWorkspaceAnchor = stableCoordinatorAnchor(prev)
+			}
 		}
 		var replacedCoordinator string
 		if e.Role == core.RoleCoordinator {
@@ -952,17 +975,47 @@ func startMissionLoop(db *store.Store, m Manifest, missionID string, everyMinute
 // The reviewed scheduler invokes bare codex queue. Its coordinator route must
 // be observed on the default profile independently of any private worker socket.
 func checkDefaultSchedulerRoute(ctx context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant) error {
+	socket, err := defaultCodexControlSocket()
+	if err != nil {
+		return err
+	}
+	return checkSchedulerCoordinator(ctx, binding, grant, socket)
+}
+
+func defaultCodexControlSocket() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil || !filepath.IsAbs(home) {
-		return errors.New("scheduler default Codex profile could not be established; use manual reconciliation")
+		return "", errors.New("scheduler default Codex profile could not be established; use manual reconciliation")
 	}
 	defaultProfile := filepath.Join(home, ".codex")
 	if configured := os.Getenv("CODEX_HOME"); configured != "" &&
 		(!filepath.IsAbs(configured) || !samePath(configured, defaultProfile)) {
-		return errors.New("the scheduler route is unverified for this Codex profile override; use manual reconciliation")
+		return "", errors.New("the scheduler route is unverified for this Codex profile override; use manual reconciliation")
 	}
-	socket := filepath.Join(defaultProfile, "app-server-control", "app-server-control.sock")
-	return checkSchedulerCoordinator(ctx, binding, grant, socket)
+	return filepath.Join(defaultProfile, "app-server-control", "app-server-control.sock"), nil
+}
+
+func checkNativeStableTransfer(binding CoordinatorBinding, replacement string, inspect func(context.Context, string, string, string) (nativecontrol.Inspection, error)) error {
+	socket, err := defaultCodexControlSocket()
+	if err != nil {
+		return err
+	}
+	workspace, err := binding.stableWorkspace()
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	previous, err := inspect(ctx, socket, workspace, binding.Manifest.CoordinatorSession)
+	if err != nil || previous.State != nativecontrol.Mismatch || previous.Reason != "thread_workspace_mismatch" {
+		return errors.New("stable transfer requires native observation that the previous coordinator is outside the retained workspace")
+	}
+	next, err := inspect(ctx, socket, workspace, replacement)
+	if err != nil || next.State != nativecontrol.Observed || next.Thread == nil || next.Thread.Ephemeral ||
+		(next.Thread.Status != "idle" && next.Thread.Status != "notLoaded") || next.Goal != nil {
+		return errors.New("stable transfer requires an observed idle or persisted replacement in the retained workspace")
+	}
+	return nil
 }
 
 func checkSchedulerCoordinator(ctx context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant, socket string) error {

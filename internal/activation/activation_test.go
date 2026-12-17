@@ -1457,11 +1457,11 @@ func TestCoordinatorReplacementRevokesOldAuthority(t *testing.T) {
 		}
 		return scheduler.Result{ID: id, Status: wakeState}, nil
 	}
-	if _, _, err := approveEnrollment(m, replacement.Code, false, inspectWake); err == nil {
+	if _, _, err := approveEnrollment(m, replacement.Code, false, inspectWake, nativecontrol.Inspect); err == nil {
 		t.Fatal("an unconfirmed wake did not fence replacement")
 	}
 	wakeState = "completed_unknown"
-	updated, _, err := approveEnrollment(m, replacement.Code, false, inspectWake)
+	updated, _, err := approveEnrollment(m, replacement.Code, false, inspectWake, nativecontrol.Inspect)
 	if err != nil || updated.CoordinatorSession != replacement.SessionID || len(updated.ApprovedSessions) != 1 ||
 		updated.ApprovedSessions[0] != replacement.SessionID || updated.DispatchMode != "PAUSED" || updated.CanaryVerified ||
 		updated.TaskCanaryVerified || updated.CanaryScheduleID != "" || updated.CanaryEvidence != "" {
@@ -1496,6 +1496,159 @@ func TestCoordinatorReplacementRevokesOldAuthority(t *testing.T) {
 		return Manifest{}, scheduler.Result{}, nil
 	}); err == nil {
 		t.Fatal("stale coordinator wake registration was not rejected")
+	}
+}
+
+func TestNativeStableTransferRequiresCompletedMissionAndRecoversProjection(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("CODEX_HOME", "")
+	m, err := Setup(t.TempDir(), "disposable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := SelfEnroll(m, "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa", core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _, err = Approve(m, old.Code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := BindCoordinator(m.ProjectRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := binding.PrepareStableWorkspace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(workspace, ".codex", "config.toml")
+	before, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mission, task, err := db.AdmitProjectTask(m.ProjectID, "Completed disposable mission", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorGrant(m.ProjectID, mission.MissionID, old.SessionID, 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := SelfEnroll(m, "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb", core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousView := nativecontrol.Inspection{State: nativecontrol.Mismatch, Reason: "thread_workspace_mismatch"}
+	replacementView := nativecontrol.Inspection{State: nativecontrol.Observed, Thread: &nativecontrol.ThreadState{Status: "notLoaded"}}
+	inspect := func(_ context.Context, _, expected, session string) (nativecontrol.Inspection, error) {
+		if expected != workspace {
+			t.Fatalf("native transfer inspected the wrong workspace: %s", expected)
+		}
+		switch session {
+		case old.SessionID:
+			return previousView, nil
+		case replacement.SessionID:
+			return replacementView, nil
+		default:
+			t.Fatalf("native transfer inspected unrelated session %s", session)
+			return nativecontrol.Inspection{}, nil
+		}
+	}
+	approveTransfer := func() (Manifest, Enrollment, error) {
+		return approveEnrollment(m, replacement.Code, true, nil, inspect)
+	}
+	if _, _, err := approveTransfer(); err == nil {
+		t.Fatal("open native mission allowed stable transfer")
+	}
+	a, err := db.Claim(task.ID, old.SessionID, task.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Checkpoint(a, "fixture checkpoint"); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := db.SubmitEvidence(a, "TEST", "OBSERVED", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Accept(a, evidence); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := db.ContinueMission(m.ProjectID, mission.MissionID, "fixture-complete"); err != nil || result["mission_state"] != core.MissionCompleted {
+		t.Fatalf("mission did not complete: %+v %v", result, err)
+	}
+	m.DispatchMode, m.CanaryVerified, m.TaskCanaryVerified = "ACTIVE", true, true
+	m.CanaryScheduleID, m.CanaryEvidence = "verified-old-wake", "old coordinator evidence"
+	m.LoopScheduleID = "recorded-loop"
+	manifestPath := filepath.Join(m.StateRoot, "manifest.json")
+	if err := writeManifest(manifestPath, m); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := approveTransfer(); err == nil {
+		t.Fatal("stable transfer bypassed outstanding wake")
+	}
+	m = clearMissionLoop(m)
+	if err := writeManifest(manifestPath, m); err != nil {
+		t.Fatal(err)
+	}
+	previousView = nativecontrol.Inspection{State: nativecontrol.Observed, Thread: &nativecontrol.ThreadState{Status: "idle"}}
+	if _, _, err := approveTransfer(); err == nil {
+		t.Fatal("previous coordinator still in workspace allowed stable transfer")
+	}
+	previousView = nativecontrol.Inspection{State: nativecontrol.Mismatch, Reason: "thread_workspace_mismatch"}
+	replacementView = nativecontrol.Inspection{State: nativecontrol.Mismatch, Reason: "thread_workspace_mismatch"}
+	if _, _, err := approveTransfer(); err == nil {
+		t.Fatal("replacement outside workspace allowed stable transfer")
+	}
+	replacementView = nativecontrol.Inspection{State: nativecontrol.Observed, Thread: &nativecontrol.ThreadState{Status: "notLoaded"}}
+	temp := manifestPath + ".tmp"
+	if err := os.Mkdir(temp, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := approveTransfer(); err == nil {
+		t.Fatal("injected projection failure did not surface")
+	}
+	if err := os.Remove(temp); err != nil {
+		t.Fatal(err)
+	}
+	enrollmentTemp := filepath.Join(m.StateRoot, "enrollment.json.tmp")
+	if err := os.Mkdir(enrollmentTemp, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := approveTransfer(); err == nil {
+		t.Fatal("injected enrollment projection failure did not surface")
+	}
+	if err := os.Remove(enrollmentTemp); err != nil {
+		t.Fatal(err)
+	}
+	// The persisted manifest and enrolled role prove the already authorized transfer.
+	replacementView = nativecontrol.Inspection{State: nativecontrol.Unknown}
+	updated, enrolled, err := approveTransfer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enrolled.Status != "APPROVED" || updated.Revision != m.Revision+1 {
+		t.Fatalf("enrollment projection replay repeated transfer: %+v %+v", enrolled, updated)
+	}
+	fresh, err := BindCoordinator(m.ProjectRoot)
+	if err != nil || fresh.Workspace(grant.Version) != workspace || updated.CoordinatorSession != replacement.SessionID || updated.DispatchMode != "PAUSED" || updated.CanaryVerified || updated.TaskCanaryVerified {
+		t.Fatalf("stable transfer did not preserve workspace and reset canaries: %+v %v", updated, err)
+	}
+	after, err := os.ReadFile(config)
+	if err != nil || string(after) != string(before) {
+		t.Fatal("stable transfer changed the existing MCP configuration")
+	}
+	if db.ValidateCoordinatorGrant(grant) == nil || db.RequireEnrolledRole(m.ProjectID, old.SessionID, core.RoleCoordinator) == nil {
+		t.Fatal("stable transfer retained old coordinator authority")
+	}
+	if err := db.RequireEnrolledRole(m.ProjectID, replacement.SessionID, core.RoleCoordinator); err != nil {
+		t.Fatal(err)
 	}
 }
 
