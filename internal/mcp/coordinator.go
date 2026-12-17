@@ -178,7 +178,7 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(map[string]string{"workspace_id": "string", "task_id": "string", "expected_version": "integer"}, "workspace_id", "task_id", "expected_version"),
 		})
 	}
-	if s.Coordinator.NativeSocket != "" && s.InspectWorker != nil {
+	if stableDelivery || s.Coordinator.NativeSocket != "" && s.InspectWorker != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_worker_status",
 			"description": "Inspect current enrollment, thread activity, approval flags, Goal budget, and latest turn metadata when available for one worker allocated by this grant.",
@@ -230,7 +230,7 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": objectSchemaRequired(fields, "reservation_id"),
 		})
 	}
-	if mission.MutationsAvailable && s.Coordinator.AllowReviewerInterrupt && s.InterruptReviewer != nil {
+	if stableDelivery || mission.MutationsAvailable && s.Coordinator.AllowReviewerInterrupt && s.InterruptReviewer != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_interrupt_reviewer",
 			"description": "Interrupt one reviewer's exact in-progress native turn from coordinator_worker_status. Requires a paused or absent native Goal and explicit grant. Existing assignment ownership remains. Reuse the same request ID after a lost result. UNKNOWN requires operator disposition.",
@@ -238,7 +238,7 @@ func (s *Server) coordinatorTools() []interface{} {
 				"reservation_id", "turn_id", "request_id"),
 		})
 	}
-	if mission.MutationsAvailable && s.Coordinator.AllowWriterInterrupt && s.InterruptWriter != nil {
+	if stableDelivery || mission.MutationsAvailable && s.Coordinator.AllowWriterInterrupt && s.InterruptWriter != nil {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_interrupt_writer",
 			"description": "Interrupt the exact in-progress turn for the grant's assigned isolated writer. Requires a paused or absent Goal. Retains assignment and checkout ownership. Reuse the request ID after a lost result.",

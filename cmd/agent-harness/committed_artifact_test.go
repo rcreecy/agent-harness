@@ -515,6 +515,7 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 		"coordinator_workspace_prepare", "coordinator_launch_fresh_writer", "coordinator_workspace_capture_artifact",
 		"coordinator_prepare_capture_snapshot", "coordinator_launch_fresh_reviewer", "coordinator_native_assignments",
 		"coordinator_recover_fresh_execution", "coordinator_settle_capture_review", "coordinator_review_artifact",
+		"coordinator_worker_status", "coordinator_interrupt_writer", "coordinator_interrupt_reviewer",
 		"coordinator_integration_prepare", "coordinator_integration_check", "coordinator_integration_accept",
 		"coordinator_capture_directory_deliverable", "coordinator_read_directory_deliverable",
 		"coordinator_retire_completed_managed_writer", "coordinator_retire_reviewer",
@@ -534,6 +535,15 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 	}
 	if out := prepare(initial.Version); !strings.Contains(out, "worktree preparation is unavailable") {
 		t.Fatalf("cached worktree tool gained authority: %s", out)
+	}
+	for _, tool := range []string{"coordinator_interrupt_writer", "coordinator_interrupt_reviewer"} {
+		out := callStamped(tool, initial.Version, map[string]any{"reservation_id": "unbound", "turn_id": "unbound", "request_id": "not-delegated"})
+		if !strings.Contains(out, "worker interruption is unavailable") {
+			t.Fatalf("cached interruption tool gained authority: %s", out)
+		}
+	}
+	if out := callStamped("coordinator_worker_status", initial.Version, map[string]any{"reservation_id": "unbound"}); !strings.Contains(out, "native worker operation is unavailable") {
+		t.Fatalf("cached worker status tool gained authority: %s", out)
 	}
 	readDocument := func(version int, workspace string) string {
 		return callStamped("coordinator_read_directory_deliverable", version, map[string]any{"workspace_id": workspace})
