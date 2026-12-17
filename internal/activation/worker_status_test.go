@@ -91,6 +91,44 @@ func TestFreshAssignmentUsesExactTurnWhenThreadStatusLags(t *testing.T) {
 	}
 }
 
+func TestCompletedArtifactWriterRequiresExactObservedUnhandedTurn(t *testing.T) {
+	const turn = "1a111111-1111-4111-8111-111111111111"
+	const workerID = "2b222222-2222-4222-8222-222222222222"
+	for _, tc := range []struct {
+		name, recorded, turnStatus           string
+		missing, current, prior, unavailable bool
+		goal                                 *nativecontrol.GoalState
+		want                                 bool
+	}{
+		{name: "completed without handoff", recorded: turn, turnStatus: "completed", missing: true, current: true, want: true},
+		{name: "matching prior route", recorded: turn, turnStatus: "completed", missing: true, prior: true, want: true},
+		{name: "handoff recorded", recorded: turn, turnStatus: "completed", current: true},
+		{name: "active", recorded: turn, turnStatus: "inProgress", missing: true, current: true},
+		{name: "different turn", recorded: workerID, turnStatus: "completed", missing: true, current: true},
+		{name: "unavailable", recorded: turn, turnStatus: "completed", missing: true, current: true, unavailable: true},
+		{name: "unconfirmed route", recorded: turn, turnStatus: "completed", missing: true},
+		{name: "goal present", recorded: turn, turnStatus: "completed", missing: true, current: true, goal: &nativecontrol.GoalState{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := NativeAssignmentStatus{NativeAssignmentInventoryItem: store.NativeAssignmentInventoryItem{
+				ReservationID: "fixture", FreshExecution: true, StartedTurnID: tc.recorded, ExecutionSlot: "HELD",
+				ArtifactHandoffMissing: tc.missing, CurrentGrant: tc.current,
+			}}
+			if tc.prior {
+				status.PriorNativeSession = workerID
+			}
+			status.applyObservation(WorkerStatus{Provision: store.NativeWorkerReservation{ID: "fixture", NativeSessionID: workerID},
+				Enrollment: core.SessionEnrolled, Execution: "OBSERVED_IDLE", Observation: &nativecontrol.Inspection{
+					State: nativecontrol.Observed, TurnUnavailable: tc.unavailable, Goal: tc.goal,
+					Turn: &nativecontrol.TurnState{ID: turn, Status: tc.turnStatus},
+				}})
+			if (status.Execution == "COMPLETED_WITHOUT_HANDOFF") != tc.want || (status.OperatorAction != "") != tc.want {
+				t.Fatalf("completed handoff recovery status: %+v", status)
+			}
+		})
+	}
+}
+
 func TestNativeAssignmentGoalResourcesPreserveUnobservedAndAbsentStates(t *testing.T) {
 	budget := int64(100)
 	goal := &nativecontrol.GoalState{Status: "paused", TokenBudget: &budget}

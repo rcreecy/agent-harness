@@ -137,6 +137,8 @@ An unfinished unused-writer archive can be recovered before enabling dispatch. W
 
 After a managed worktree writer is interrupted, ask “What does Harness need to replace the stopped writer, and what work can continue?” The coordinator reads `managed_writer_repairs` and reports the current disposition, exact workstream obligations and the required operator action. An archive in flight has an attempt ID for exact reconciliation. For a fresh writer the recorded interruption must match its original native turn receipt. The original worktree remains tracked. After authorized repair and dispatch resume, prepare a separate worktree in the same workstream. Launch a fresh replacement with `coordinator_launch_fresh_writer` when the task requires fresh execution. [Repair procedure](OPERATIONS.md#reconcile-and-resume-an-activated-instance)
 
+If `coordinator_native_assignments` reports `COMPLETED_WITHOUT_HANDOFF`, the exact fresh artifact-directory turn has completed without a recorded handoff. Keep the draft in custody and request protected disposition before replacement. After quarantine, `managed_writer_repairs` identifies the same directive and turn with `unhanded_artifact` and reports the next recorded recovery requirement. This flag identifies a candidate for the archive procedure. `WRITER_ARCHIVE_REQUIRED` still requires independent observation of the exact completed turn and native quiescence. The coordinator can continue once the protected repair releases the task and a fresh allocation is available.
+
 ## Initialization prompt
 
 ```text

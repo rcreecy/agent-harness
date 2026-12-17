@@ -33,6 +33,7 @@ type NativeAssignmentInventoryItem struct {
 
 	StartReceiptUnconfirmed bool `json:"start_receipt_unconfirmed,omitempty"`
 	ArchiveRequired         bool `json:"archive_required,omitempty"`
+	ArtifactHandoffMissing  bool `json:"artifact_handoff_missing,omitempty"`
 }
 
 const freshWriterNeedsArchive = `a.state='RELEASED' AND (t.state='ACCEPTED' OR ` + supersededCaptureWriterProof + `)
@@ -82,6 +83,8 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		f.start_directive_digest IS NOT NULL AND f.started_turn_id IS NULL AND count(d.id)=1
 			AND min(d.state) IN ('PENDING','UNKNOWN'),
 		COALESCE(`+freshAssignmentNeedsArchive+`,0),
+		count(d.id)=1 AND COALESCE(max(CASE WHEN `+unhandedArtifactTurnBinding+`
+			AND a.state IN ('CLAIMED','ACTIVE') AND d.state IN ('SUBMITTED_UNKNOWN','DELIVERED') THEN 1 ELSE 0 END),0),
 		CASE WHEN length(CAST(f.manifest AS BLOB)) BETWEEN 1 AND ?11 THEN f.manifest ELSE '' END,
 		CASE WHEN length(f.digest)=71 THEN f.digest ELSE '' END
 		FROM tasks t JOIN missions m ON m.id=t.mission_id
@@ -94,6 +97,7 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		LEFT JOIN workspace_native_reviewers sr ON sr.reservation_id=p.id
 		LEFT JOIN workspaces w ON w.id=COALESCE(ww.workspace_id,sr.workspace_id) AND w.project_id=p.project_id AND w.mission_id=p.mission_id
 		LEFT JOIN directive_bindings d ON d.assignment_id=a.id AND d.project_id=m.project_id AND d.mission_id=m.id
+		LEFT JOIN directives receipt ON receipt.id=d.id
 		LEFT JOIN fresh_writer_contexts f ON f.reservation_id=p.id AND f.generation=a.generation
 		WHERE m.project_id=?1 AND m.id=?2 AND p.state='OBSERVED'
 		AND (a.state IN ('CLAIMED','ACTIVE','HANDOFF') OR `+freshAssignmentNeedsArchive+`)
@@ -117,7 +121,7 @@ func (s *Store) CoordinatorNativeAssignmentInventory(ctx context.Context, grant 
 		if err := rows.Scan(&item.TaskID, &item.WorkstreamID, &item.AssignmentID, &item.Generation, &item.TaskState,
 			&item.AssignmentState, &item.AssignedAt, &item.DeliveryState, &item.ReservationID, &item.Role, &item.WorkspaceID, &item.CurrentGrant, &item.Enrollment,
 			&item.PriorNativeSession, &item.PriorWorkspaceVersion, &item.FreshExecution, &item.StartedTurnID, &item.SettledTurnID,
-			&item.StartReceiptUnconfirmed, &item.ArchiveRequired, &manifestBody, &manifestDigest); err != nil {
+			&item.StartReceiptUnconfirmed, &item.ArchiveRequired, &item.ArtifactHandoffMissing, &manifestBody, &manifestDigest); err != nil {
 			return nil, false, err
 		}
 		if _, err := time.Parse(time.RFC3339Nano, item.AssignedAt); err != nil {

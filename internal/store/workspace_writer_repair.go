@@ -11,17 +11,18 @@ import (
 )
 
 type ManagedWriterRepairStatus struct {
-	TaskID       string `json:"task_id"`
-	TaskVersion  int    `json:"task_version"`
-	AssignmentID string `json:"assignment_id"`
-	Generation   int    `json:"generation"`
-	WorkspaceID  string `json:"workspace_id"`
-	SessionID    string `json:"session_id"`
-	TurnID       string `json:"turn_id"`
-	OutboxID     string `json:"outbox_id"`
-	Delivery     string `json:"delivery_state"`
-	AttemptID    string `json:"archive_attempt_id,omitempty"`
-	State        string `json:"state"`
+	TaskID           string `json:"task_id"`
+	TaskVersion      int    `json:"task_version"`
+	AssignmentID     string `json:"assignment_id"`
+	Generation       int    `json:"generation"`
+	WorkspaceID      string `json:"workspace_id"`
+	SessionID        string `json:"session_id"`
+	TurnID           string `json:"turn_id"`
+	OutboxID         string `json:"outbox_id"`
+	Delivery         string `json:"delivery_state"`
+	AttemptID        string `json:"archive_attempt_id,omitempty"`
+	State            string `json:"state"`
+	UnhandedArtifact bool   `json:"unhanded_artifact,omitempty"`
 }
 
 // Legacy writers use observed interruption history. A fresh writer MUST
@@ -29,6 +30,16 @@ type ManagedWriterRepairStatus struct {
 const managedRepairTurnBinding = `(f.reservation_id IS NULL OR (f.generation=a.generation AND f.outbox_id=d.id
 	AND f.started_turn_id=i.turn_id AND json_extract(receipt.payload,'$.receipt_kind')='native_turn'
 	AND json_extract(receipt.payload,'$.queued_message_id')=i.turn_id))`
+
+// The receipt establishes the original turn identity. Native completion is observed separately.
+const unhandedArtifactTurnBinding = `(w.strategy='ARTIFACT_DIRECTORY'
+	AND f.generation=a.generation AND f.outbox_id=d.id AND f.started_turn_id<>'' AND f.settled_turn_id IS NULL
+	AND json_extract(receipt.payload,'$.receipt_kind')='native_turn' AND json_extract(receipt.payload,'$.queued_message_id')=f.started_turn_id
+	AND NOT EXISTS(SELECT 1 FROM native_turn_interrupts observed WHERE observed.project_id=d.project_id AND observed.mission_id=d.mission_id
+		AND observed.session_id=a.session_id AND observed.turn_id=f.started_turn_id AND observed.state='OBSERVED')
+	AND NOT EXISTS(SELECT 1 FROM native_handoffs h WHERE h.outbox_id=d.id)
+	AND NOT EXISTS(SELECT 1 FROM checkpoints c WHERE c.assignment_id=a.id)
+	AND NOT EXISTS(SELECT 1 FROM evidence e WHERE e.assignment_id=a.id))`
 
 // CoordinatorManagedWriterRepairs reports actionable history for the current
 // mission. States describe recorded obligations. Native custody and eligibility
@@ -45,7 +56,7 @@ func (s *Store) CoordinatorManagedWriterRepairs(grant CoordinatorGrant) ([]Manag
 	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
 		return nil, false, err
 	}
-	rows, err := tx.QueryContext(ctx, nativeDirectiveBindings+` SELECT t.id,t.version,a.id,a.generation,w.id,p.native_session_id,i.turn_id,
+	rows, err := tx.QueryContext(ctx, nativeDirectiveBindings+` SELECT t.id,t.version,a.id,a.generation,w.id,p.native_session_id,COALESCE(i.turn_id,f.started_turn_id),
 		d.id,d.state,COALESCE(r.repair_attempt_id,''),CASE
 		WHEN a.state IN ('CLAIMED','ACTIVE') THEN 'INTERRUPTED_ASSIGNMENT_RETAINED'
 		WHEN d.state NOT IN ('RECONCILED_UNKNOWN','DELIVERED','FAILED_DEFINITE') THEN 'DIRECTIVE_DISPOSITION_REQUIRED'
@@ -56,7 +67,7 @@ func (s *Store) CoordinatorManagedWriterRepairs(grant CoordinatorGrant) ([]Manag
 		WHEN r.repair_attempt_id IS NOT NULL THEN 'ARCHIVE_READBACK_REQUIRED'
 		WHEN p.grant_version<>?3 OR p.coordinator_session_id<>?4 THEN 'ORIGINAL_RUNTIME_GRANT_REQUIRED'
 		ELSE 'WRITER_ARCHIVE_REQUIRED' END,
-		CASE WHEN length(CAST(i.response AS BLOB))<=8192 THEN i.response END,p.id
+		CASE WHEN length(CAST(i.response AS BLOB))<=8192 THEN i.response END,p.id,i.turn_id IS NULL
 		FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
 		JOIN workspaces w ON w.id=ww.workspace_id AND w.project_id=p.project_id AND w.mission_id=p.mission_id
 		JOIN assignments a ON a.id=ww.assignment_id AND a.task_id=ww.task_id AND a.session_id=p.native_session_id
@@ -67,7 +78,7 @@ func (s *Store) CoordinatorManagedWriterRepairs(grant CoordinatorGrant) ([]Manag
 			AND item.project_id=p.project_id AND item.mission_id=p.mission_id ORDER BY item.created_at DESC,item.id DESC LIMIT 1))
 			AND d.assignment_id=a.id AND d.mission_id=p.mission_id AND d.project_id=p.project_id
 		JOIN directives receipt ON receipt.id=d.id
-		JOIN native_turn_interrupts i ON i.request_id=(SELECT observed.request_id FROM native_turn_interrupts observed
+		LEFT JOIN native_turn_interrupts i ON i.request_id=(SELECT observed.request_id FROM native_turn_interrupts observed
 			WHERE observed.project_id=p.project_id AND observed.mission_id=p.mission_id AND observed.session_id=p.native_session_id
 			AND observed.state='OBSERVED' AND rtrim(observed.created_at,'Z')>=rtrim(a.created_at,'Z')
 			AND (r.repair_turn_id IS NULL OR observed.turn_id=r.repair_turn_id)
@@ -75,13 +86,15 @@ func (s *Store) CoordinatorManagedWriterRepairs(grant CoordinatorGrant) ([]Manag
 			ORDER BY observed.created_at DESC,observed.request_id DESC LIMIT 1)
 			AND i.project_id=p.project_id AND i.mission_id=p.mission_id
 		WHERE p.project_id=?1 AND p.mission_id=?2 AND p.state='OBSERVED' AND p.role='implementation'
-		AND `+managedRepairTurnBinding+`
+		AND ((i.turn_id IS NOT NULL AND `+managedRepairTurnBinding+`) OR (i.turn_id IS NULL AND a.state='QUARANTINED'
+			AND d.state IN ('SUBMITTED_UNKNOWN','UNKNOWN','RECONCILED_UNKNOWN','DELIVERED')
+			AND (r.repair_turn_id IS NULL OR r.repair_turn_id=f.started_turn_id) AND `+unhandedArtifactTurnBinding+`))
 		AND ((a.state IN ('CLAIMED','ACTIVE') AND t.state='ASSIGNED') OR (a.state='QUARANTINED' AND (
 			EXISTS(SELECT 1 FROM task_blockers b WHERE b.task_id=t.id AND b.blocked_version=t.version
 				AND b.cause='`+nativeRecoveryCause+`' AND b.resolved_at IS NULL)
 			OR (r.finished_at IS NULL AND EXISTS(SELECT 1 FROM native_task_repairs repair
 				WHERE repair.outbox_id=d.id AND repair.assignment_id=a.id AND repair.generation=a.generation)))))
-		ORDER BY i.created_at DESC,a.id LIMIT ?5`, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, limit+1)
+		ORDER BY COALESCE(i.created_at,a.created_at) DESC,a.id LIMIT ?5`, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID, limit+1)
 	if err != nil {
 		return nil, false, err
 	}
@@ -95,10 +108,10 @@ func (s *Store) CoordinatorManagedWriterRepairs(grant CoordinatorGrant) ([]Manag
 		var response sql.NullString
 		var provision string
 		if err := rows.Scan(&item.TaskID, &item.TaskVersion, &item.AssignmentID, &item.Generation, &item.WorkspaceID,
-			&item.SessionID, &item.TurnID, &item.OutboxID, &item.Delivery, &item.AttemptID, &item.State, &response, &provision); err != nil {
+			&item.SessionID, &item.TurnID, &item.OutboxID, &item.Delivery, &item.AttemptID, &item.State, &response, &provision, &item.UnhandedArtifact); err != nil {
 			return nil, false, err
 		}
-		if !observedManagedRepairInterrupt(response, grant.ProjectID, grant.MissionID, provision, item.SessionID, item.TurnID) {
+		if !item.UnhandedArtifact && !observedManagedRepairInterrupt(response, grant.ProjectID, grant.MissionID, provision, item.SessionID, item.TurnID) {
 			return nil, false, errors.New("managed writer repair history has an unconfirmed interruption binding")
 		}
 		items = append(items, item)
@@ -158,13 +171,8 @@ func readManagedWriterRepair(tx *sql.Tx, project, outbox, turn string, terminalU
 		LEFT JOIN writable_worker_retirements r ON r.reservation_id=p.id
 		WHERE d.id=?1 AND d.project_id=?2 AND p.state='OBSERVED' AND p.role='implementation'
 		AND ((NOT ?4 AND i.turn_id=?3 AND `+managedRepairTurnBinding+`) OR (?4
-			AND i.turn_id IS NULL AND w.strategy='ARTIFACT_DIRECTORY'
-			AND f.generation=a.generation AND f.outbox_id=d.id AND f.started_turn_id=?3 AND f.settled_turn_id IS NULL
-			AND json_extract(receipt.payload,'$.receipt_kind')='native_turn' AND json_extract(receipt.payload,'$.queued_message_id')=?3
-			AND d.state IN ('RECONCILED_UNKNOWN','DELIVERED')
-			AND NOT EXISTS(SELECT 1 FROM native_handoffs h WHERE h.outbox_id=d.id)
-			AND NOT EXISTS(SELECT 1 FROM checkpoints c WHERE c.assignment_id=a.id)
-			AND NOT EXISTS(SELECT 1 FROM evidence e WHERE e.assignment_id=a.id)))
+			AND i.turn_id IS NULL AND f.started_turn_id=?3 AND d.state IN ('RECONCILED_UNKNOWN','DELIVERED')
+			AND `+unhandedArtifactTurnBinding+`))
 		AND d.assignment_state='QUARANTINED' AND d.state IN ('RECONCILED_UNKNOWN','DELIVERED','FAILED_DEFINITE')
 		AND ((r.finished_at IS NOT NULL AND s.status='RETIRED') OR
 			(s.status='ENROLLED' AND t.generation=d.generation AND w.state='READY'

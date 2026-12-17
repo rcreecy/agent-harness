@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -69,6 +70,21 @@ func TestCompletedUnhandedArtifactWriterRepair(t *testing.T) {
 	if err := f.db.RecordFreshExecutionStart(worker.ID, outbox, fixtureInterruptTurn); err != nil {
 		t.Fatal(err)
 	}
+	items, more, err := f.db.CoordinatorNativeAssignmentInventory(context.Background(), grant)
+	if err != nil || more || len(items) != 1 || !items[0].ArtifactHandoffMissing || items[0].StartedTurnID != fixtureInterruptTurn {
+		t.Fatalf("missing exact draft handoff readback: %+v %v", items, err)
+	}
+	if items, _, err := f.db.CoordinatorManagedWriterRepairs(grant); err != nil || len(items) != 0 {
+		t.Fatalf("unobserved active writer advertised as quarantined repair: %+v %v", items, err)
+	}
+	checkRepairView := func(state, attempt string) {
+		t.Helper()
+		items, more, err := f.db.CoordinatorManagedWriterRepairs(grant)
+		if err != nil || more || len(items) != 1 || !items[0].UnhandedArtifact || items[0].State != state ||
+			items[0].OutboxID != outbox || items[0].TurnID != fixtureInterruptTurn || items[0].AttemptID != attempt || items[0].AssignmentID != a.ID {
+			t.Fatalf("expected %s exact terminal repair readback: %+v %v", state, items, err)
+		}
+	}
 	recovery, err := f.db.RecoverStaleAssignment(grant.ProjectID, task.TaskID, a.Generation, "fixture terminal observation")
 	if err != nil {
 		t.Fatal(err)
@@ -77,12 +93,14 @@ func TestCompletedUnhandedArtifactWriterRepair(t *testing.T) {
 	if err := f.db.PauseDispatch(); err != nil {
 		t.Fatal(err)
 	}
+	checkRepairView("DIRECTIVE_DISPOSITION_REQUIRED", "")
 	if _, err := f.db.ManagedWriterRepairForArchive(grant.ProjectID, outbox, fixtureInterruptTurn, true); err == nil {
 		t.Fatal("unsettled directive allowed archival")
 	}
 	if _, err := f.db.ReconcileUnknownOutbox(grant.ProjectID, outbox, "disposed", "fixture inspected completed turn without handoff"); err != nil {
 		t.Fatal(err)
 	}
+	checkRepairView("WRITER_ARCHIVE_REQUIRED", "")
 	repair := func() (map[string]any, error) {
 		return f.db.AuthorizeNativeTaskRepair(grant.ProjectID, task.TaskID, outbox, "repair", "fixture disposition", version, a.Generation)
 	}
@@ -110,6 +128,9 @@ func TestCompletedUnhandedArtifactWriterRepair(t *testing.T) {
 	if _, err := read(); err == nil {
 		t.Fatal("checkpoint was ignored")
 	}
+	if items, _, err := f.db.CoordinatorManagedWriterRepairs(grant); err != nil || len(items) != 0 {
+		t.Fatalf("checkpoint-bearing writer advertised as unhanded repair: %+v %v", items, err)
+	}
 	if _, err := f.db.db.Exec(`DELETE FROM checkpoints WHERE id='fixture'`); err != nil {
 		t.Fatal(err)
 	}
@@ -121,6 +142,7 @@ func TestCompletedUnhandedArtifactWriterRepair(t *testing.T) {
 		t.Fatalf("reserve: %+v %v", target, err)
 	}
 	f.reopen(t)
+	checkRepairView("ARCHIVE_READBACK_REQUIRED", target.Attempt)
 	if replay, err := f.db.ReserveManagedWriterRepairArchiveWithLockHeld(target, false); err != nil || replay != "" {
 		t.Fatalf("archive resent: %q %v", replay, err)
 	}
@@ -129,6 +151,13 @@ func TestCompletedUnhandedArtifactWriterRepair(t *testing.T) {
 	}
 	if current, err := read(); err != nil || !current.Archived {
 		t.Fatalf("archive not retained: %+v %v", current, err)
+	}
+	checkRepairView("REPAIR_AUTHORIZATION_REQUIRED", target.Attempt)
+	previous := grant
+	grant = issueNativeWorkerFixture(t, f.db, grant)
+	checkRepairView("REPAIR_AUTHORIZATION_REQUIRED", target.Attempt)
+	if _, _, err := f.db.CoordinatorManagedWriterRepairs(previous); err == nil {
+		t.Fatal("displaced coordinator retained artifact repair readback")
 	}
 	if obligation, err := f.db.WorkspaceWriterObligation(w); err != nil || !obligation {
 		t.Fatalf("draft custody lost: %v %v", obligation, err)
@@ -165,6 +194,9 @@ func TestCompletedUnhandedArtifactWriterRepair(t *testing.T) {
 	}
 	if historical, err := read(); err != nil || !historical.Archived {
 		t.Fatalf("archive replay after repair: %+v %v", historical, err)
+	}
+	if items, _, err := f.db.CoordinatorManagedWriterRepairs(grant); err != nil || len(items) != 0 {
+		t.Fatalf("old repair advertised after replacement: %+v %v", items, err)
 	}
 }
 

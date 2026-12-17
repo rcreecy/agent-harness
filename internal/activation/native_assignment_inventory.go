@@ -179,6 +179,14 @@ func (status *NativeAssignmentStatus) applyObservation(worker WorkerStatus) {
 			status.ReservationID == worker.Provision.ID && worker.Enrollment == core.SessionEnrolled {
 			status.Execution = "OBSERVED_ACTIVE"
 		}
+		if status.Execution == "OBSERVED_IDLE" && status.FreshExecution && status.ArtifactHandoffMissing && status.ExecutionSlot == "HELD" &&
+			status.TurnStatus == "completed" && nativequeue.ValidThreadID(status.TurnID) && worker.Observation.State == nativecontrol.Observed &&
+			!worker.Observation.TurnUnavailable && worker.Observation.Goal == nil && status.ReservationID == worker.Provision.ID &&
+			worker.Enrollment == core.SessionEnrolled && nativequeue.ValidThreadID(worker.Provision.NativeSessionID) &&
+			(status.CurrentGrant || status.PriorNativeSession == worker.Provision.NativeSessionID) {
+			status.Execution = "COMPLETED_WITHOUT_HANDOFF"
+			status.OperatorAction = "Retain the draft and request the protected disposition of this completed artifact writer before replacement."
+		}
 	}
 	if status.Execution != "WAITING_ON_APPROVAL" && status.Execution != "WAITING_ON_USER_INPUT" {
 		return
