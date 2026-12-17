@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"agent-harness/internal/core"
+	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/nativequeue"
 	"agent-harness/internal/observe"
 	"agent-harness/internal/scheduler"
@@ -31,6 +32,46 @@ func TestSchedulerRouteReportsUnavailableSocket(t *testing.T) {
 	err = checkSchedulerCoordinator(t.Context(), binding, grant, filepath.Join(root, "missing.sock"))
 	if err == nil || !strings.Contains(err.Error(), "control_socket_unavailable") {
 		t.Fatalf("route must surface the scoped observation without assuming readiness: %v", err)
+	}
+}
+
+func TestSchedulerRouteAllowsCanaryVerifiedPersistedCoordinator(t *testing.T) {
+	m := Manifest{
+		CoordinatorSession: "coordinator", CanaryScheduleID: "schedule", CanaryVerified: true, TaskCanaryVerified: true,
+		CanaryEvidence: "native-session:coordinator;marker=AGENT_HARNESS_CANARY_OK;schedule:schedule",
+	}
+	grant := store.CoordinatorGrant{SessionID: m.CoordinatorSession}
+	view := nativecontrol.Inspection{State: nativecontrol.Observed, Thread: &nativecontrol.ThreadState{Status: "notLoaded"}}
+	if !schedulerCoordinatorRouteReady(view, m, grant) {
+		t.Fatal("verified persisted coordinator should be eligible for the scheduler route")
+	}
+	for name, mutate := range map[string]func(*Manifest, *store.CoordinatorGrant, *nativecontrol.Inspection){
+		"missing wake canary": func(m *Manifest, _ *store.CoordinatorGrant, _ *nativecontrol.Inspection) { m.CanaryVerified = false },
+		"missing task canary": func(m *Manifest, _ *store.CoordinatorGrant, _ *nativecontrol.Inspection) {
+			m.TaskCanaryVerified = false
+		},
+		"wrong canary evidence": func(m *Manifest, _ *store.CoordinatorGrant, _ *nativecontrol.Inspection) { m.CanaryEvidence = "other" },
+		"different coordinator": func(_ *Manifest, g *store.CoordinatorGrant, _ *nativecontrol.Inspection) { g.SessionID = "other" },
+		"workspace mismatch": func(_ *Manifest, _ *store.CoordinatorGrant, v *nativecontrol.Inspection) {
+			v.State = nativecontrol.Mismatch
+		},
+		"unknown route": func(_ *Manifest, _ *store.CoordinatorGrant, v *nativecontrol.Inspection) {
+			v.State = nativecontrol.Unknown
+		},
+		"ephemeral thread": func(_ *Manifest, _ *store.CoordinatorGrant, v *nativecontrol.Inspection) { v.Thread.Ephemeral = true },
+		"system error": func(_ *Manifest, _ *store.CoordinatorGrant, v *nativecontrol.Inspection) {
+			v.Thread.Status = "systemError"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			otherManifest, otherGrant, otherView := m, grant, view
+			thread := *view.Thread
+			otherView.Thread = &thread
+			mutate(&otherManifest, &otherGrant, &otherView)
+			if schedulerCoordinatorRouteReady(otherView, otherManifest, otherGrant) {
+				t.Fatal("unverified route was accepted")
+			}
+		})
 	}
 }
 

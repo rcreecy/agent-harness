@@ -973,11 +973,25 @@ func checkSchedulerCoordinator(ctx context.Context, binding CoordinatorBinding, 
 	if view.State != nativecontrol.Observed && view.Reason != "" {
 		return fmt.Errorf("scheduler default Codex route could not verify the delegated workspace (%s); use manual reconciliation", view.Reason)
 	}
-	if view.State != nativecontrol.Observed || view.Thread == nil || view.Thread.Ephemeral ||
-		(view.Thread.Status != "idle" && view.Thread.Status != "active") {
-		return errors.New("scheduler default Codex route could not verify the loaded coordinator in its delegated workspace; use manual reconciliation")
+	if !schedulerCoordinatorRouteReady(view, binding.Manifest, grant) {
+		return errors.New("scheduler default Codex route could not verify the coordinator in its delegated workspace; use manual reconciliation")
 	}
 	return nil
+}
+
+func schedulerCoordinatorRouteReady(view nativecontrol.Inspection, m Manifest, grant store.CoordinatorGrant) bool {
+	if view.State != nativecontrol.Observed || view.Thread == nil || view.Thread.Ephemeral {
+		return false
+	}
+	switch view.Thread.Status {
+	case "idle", "active":
+		return true
+	case "notLoaded":
+		// Desktop can own the active writer while the default daemon observes the persisted thread.
+		return m.CoordinatorSession == grant.SessionID && m.CanaryVerified && m.TaskCanaryVerified && validCanaryEvidence(m, m.CanaryEvidence)
+	default:
+		return false
+	}
 }
 
 func StopMissionLoop(m Manifest, confirm bool) (Manifest, scheduler.Result, error) {
