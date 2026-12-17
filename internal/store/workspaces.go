@@ -129,7 +129,10 @@ func (s *Store) CoordinatorReserveWorkspace(grant CoordinatorGrant, workstream, 
 	}
 	var outstanding int
 	if err := tx.QueryRow(`SELECT count(*) FROM coordinator_worktree_requests r JOIN workspaces w ON w.id=r.workspace_id
-		WHERE r.project_id=? AND w.state<>'REMOVED'`, mission.ProjectID).Scan(&outstanding); err != nil {
+		WHERE r.project_id=? AND w.state<>'REMOVED'
+		AND NOT (w.state='READY' AND EXISTS (SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=w.id)
+			AND EXISTS (SELECT 1 FROM missions m WHERE m.id=w.mission_id AND m.id=r.mission_id
+				AND m.project_id=w.project_id AND m.project_id=r.project_id AND m.status='COMPLETED'))`, mission.ProjectID).Scan(&outstanding); err != nil {
 		return Workspace{}, err
 	}
 	if outstanding >= instanceConcurrencyLimit {

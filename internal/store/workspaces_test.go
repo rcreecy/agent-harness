@@ -10,6 +10,97 @@ import (
 	"agent-harness/internal/core"
 )
 
+func TestCompletedPinnedWorkspaceDoesNotConsumeNewMissionReservation(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		pinned, completed, mismatched bool
+	}{
+		{name: "completed pinned", pinned: true, completed: true},
+		{name: "completed unpinned", completed: true},
+		{name: "active pinned", pinned: true},
+		{name: "completed pinned mismatched request", pinned: true, completed: true, mismatched: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWorkerHoldFixture(t)
+			grant := f.grant
+			grant.WorkspaceWriters, grant.AllowWorkspaceCleanup, grant.AllowArtifactWorkspace = true, true, true
+			grant.WritableCodexProfile, grant.WorkspacePrepareRoot = t.TempDir(), t.TempDir()
+			grant.WorkspacePrepareBase, grant.ArtifactGitExecutable = strings.Repeat("a", 40), grant.CodexExecutable
+			grant = issueNativeWorkerFixture(t, f.db, grant)
+			old, err := f.db.CoordinatorReserveWorkspace(grant, "", "repo", "old-artifact", "ARTIFACT_DIRECTORY")
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err = f.db.TransitionWorkspace(old, "PROVISIONING", "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err = f.db.RecordWorkspaceDirectory(old, "fixture-identity")
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err = f.db.TransitionWorkspace(old, "READY", old.AdminID, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.pinned {
+				old, err = f.db.CoordinatorSetWorkspaceRetention(grant, old.ID, old.Version, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.completed {
+				// The fixture's initial task is accepted; use the real completion transition.
+				if _, err := f.db.db.Exec(`UPDATE tasks SET state='ACCEPTED' WHERE mission_id=?`, grant.MissionID); err != nil {
+					t.Fatal(err)
+				}
+				mission, err := f.db.CoordinatorMissionAvailability(grant)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if completed, err := f.db.CoordinatorCompleteMission(grant, mission.Version); err != nil || completed["completion_state"] != "COMPLETED" {
+					t.Fatalf("completion: %+v %v", completed, err)
+				}
+				init, err := f.db.IssueCoordinatorInitializationGrant(grant.ProjectID, grant.SessionID, grant.Version, 3)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.db.CoordinatorInitializeMission(init, "next-mission", "Prepare a new bounded mission"); err != nil {
+					t.Fatal(err)
+				}
+				grant.Version, grant.MissionID = init.Version, init.MissionID
+				grant = issueNativeWorkerFixture(t, f.db, grant)
+				if tc.mismatched {
+					if _, err := f.db.db.Exec(`UPDATE coordinator_worktree_requests SET mission_id=? WHERE workspace_id=?`, grant.MissionID, old.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			limit := instanceConcurrencyLimit
+			if !tc.pinned || !tc.completed || tc.mismatched {
+				limit--
+			}
+			for i := 0; i < limit; i++ {
+				if _, err := f.db.CoordinatorReserveWorkspace(grant, "", "repo", fmt.Sprintf("worktree-%d", i), "GIT_WORKTREE"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := f.db.CoordinatorReserveWorkspace(grant, "", "repo", "over-limit", "GIT_WORKTREE"); err == nil {
+				t.Fatal("outstanding reservation bound bypassed")
+			}
+			stored, err := f.db.Workspace(grant.ProjectID, old.ID)
+			if err != nil || stored != old {
+				t.Fatalf("retained workspace changed: %+v %v", stored, err)
+			}
+			if tc.pinned {
+				if _, err := f.db.TransitionWorkspace(old, "CLEANUP_PENDING", old.AdminID, ""); err == nil {
+					t.Fatal("reservation exemption released pinned custody")
+				}
+			}
+		})
+	}
+}
+
 func TestCoordinatorWorktreeReservationIsScopedReplayableAndBounded(t *testing.T) {
 	f := newWorkerHoldFixture(t)
 	s, previous := f.db, f.grant

@@ -263,7 +263,9 @@ when applicable. It uses the operator-approved pool and pinned revision. Read
 back a `READY` workspace and use its ID for `coordinator_provision_workspace_writer`.
 After an interrupted preparation, repeat the original request. Inspect a
 `QUARANTINED` result before allocating a replacement. The project may have up
-to four outstanding coordinator-prepared worktrees.
+to four outstanding coordinator-prepared workspaces. A READY workspace with
+an explicit retention pin in a completed mission stays under custody and
+consumes physical storage, but does not count against new-mission reservations.
 
 Use `coordinator_teams` to recover team instances and current stage tasks.
 `coordinator_team_publish` publishes a workflow revision. Use expected version
