@@ -363,7 +363,8 @@ func (s *Server) coordinatorTools() []interface{} {
 		"name", "expected_version", "reference", "reference_version")
 	referenceTeamSchema["properties"].(map[string]interface{})["artifact"] = teamStageSchema["properties"].(map[string]interface{})["artifact"]
 	referenceTeamSchema["properties"].(map[string]interface{})["agents_by_stage"] = map[string]interface{}{
-		"type": "object", "maxProperties": 3, "additionalProperties": agentReferenceSchema,
+		"type": "object", "maxProperties": 4, "additionalProperties": agentReferenceSchema,
+		"description": "Software-development v1/v2: implement, validate. Technical-writing v1/v2: draft, edit, revise. Technical-writing v3: draft, edit, revise, validate.",
 	}
 	instantiateTeamSchema := objectSchemaRequired(map[string]string{"request_id": "string", "name": "string", "definition_name": "string",
 		"definition_version": "integer", "objective": "string", "workstream_id": "string"}, "request_id", "name", "definition_name", "definition_version", "objective")
@@ -381,7 +382,7 @@ func (s *Server) coordinatorTools() []interface{} {
 			"inputSchema": agentPublishSchema,
 		},
 		map[string]interface{}{
-			"name": "coordinator_team_publish_reference", "description": "Publish a project-local reference workflow. Software-development version 1 requires an approved artifact path and SHA-256. Technical-writing version 3 requires profile pins for draft, edit, revise and validate, and requires shared file and report approvals.",
+			"name": "coordinator_team_publish_reference", "description": "Publish a project-local reference workflow. Software-development version 1 requires an approved artifact path and SHA-256. Version 2 requires an approved artifact policy and profile pins for implement and validate. When using capture, admit the separate pre-acceptance reviewer outside the reference. Technical-writing version 3 requires profile pins for draft, edit, revise and validate, and shared file and report approvals.",
 			"inputSchema": referenceTeamSchema,
 		},
 		map[string]interface{}{

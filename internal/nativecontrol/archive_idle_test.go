@@ -193,15 +193,15 @@ func TestUnhandedArchiveRequiresCompletedTurn(t *testing.T) {
 	}
 }
 
-func TestRepairCloseoutReloadsOnlyItsBoundTerminalTurn(t *testing.T) {
+func TestTerminalWorkerReloadsOnlyItsBoundTurn(t *testing.T) {
 	workspace := t.TempDir()
 	thread := func(id int, status string) string {
 		return strings.Replace(threadReply(testThread, workspace, fmt.Sprintf("%q", status), "[]"), `"id":2`, fmt.Sprintf(`"id":%d`, id), 1)
 	}
 	list := func(id int) string { return fmt.Sprintf(`{"id":%d,"result":{"data":[]}}`, id) }
 	noGoal := func(id int) string { return fmt.Sprintf(`{"id":%d,"result":{"goal":null}}`, id) }
-	latest := func(id int) string {
-		return fmt.Sprintf(`{"id":%d,"result":{"data":[{"id":%q,"status":"interrupted","items":[]}]}}`, id, testTurn)
+	latest := func(id int, status string) string {
+		return fmt.Sprintf(`{"id":%d,"result":{"data":[{"id":%q,"status":%q,"items":[]}]}}`, id, testTurn, status)
 	}
 	const unknownInventory = "native_archive_background_terminals_unconfirmed"
 	const coldInventory = `{"id":5,"error":{"code":-32600,"message":"thread not found"}}`
@@ -212,20 +212,22 @@ func TestRepairCloseoutReloadsOnlyItsBoundTerminalTurn(t *testing.T) {
 		authorize                                             func() error
 		wantError                                             error
 		reload                                                bool
+		turnStatus                                            string
 	}{
-		{"protected closeout", testTurn, coldInventory, list(6), "", func() error { return nil }, nil, true},
-		{"read-only inspection", "", coldInventory, list(6), unknownInventory, nil, nil, false},
-		{"wrong turn", anotherThread, coldInventory, list(6), unknownInventory, func() error { return nil }, nil, false},
-		{"matching thread in the error", testTurn, `{"id":5,"error":{"code":-32600,"message":"thread not found: ` + testThread + `"}}`, list(6), "", func() error { return nil }, nil, true},
-		{"different thread in the error", testTurn, `{"id":5,"error":{"code":-32600,"message":"thread not found: ` + anotherThread + `"}}`, list(6), unknownInventory, func() error { return nil }, nil, false},
-		{"already archived", testTurn, coldInventory, archived, "repair_closeout_requires_reconciling_observed_archive", func() error { return nil }, nil, false},
-		{"invalid writer configuration", testTurn, coldInventory, list(6), "", func() error { return denied }, denied, false},
-		{"generic RPC failure", testTurn, `{"id":5,"error":{"code":-32603,"message":"unavailable"}}`, list(6), unknownInventory, func() error { return nil }, nil, false},
+		{"protected closeout", testTurn, coldInventory, list(6), "", func() error { return nil }, nil, true, "interrupted"},
+		{"completed review settlement", testTurn, coldInventory, list(6), "", func() error { return nil }, nil, true, "completed"},
+		{"read-only inspection", "", coldInventory, list(6), unknownInventory, nil, nil, false, "completed"},
+		{"wrong turn", anotherThread, coldInventory, list(6), unknownInventory, func() error { return nil }, nil, false, "completed"},
+		{"matching thread in the error", testTurn, `{"id":5,"error":{"code":-32600,"message":"thread not found: ` + testThread + `"}}`, list(6), "", func() error { return nil }, nil, true, "interrupted"},
+		{"different thread in the error", testTurn, `{"id":5,"error":{"code":-32600,"message":"thread not found: ` + anotherThread + `"}}`, list(6), unknownInventory, func() error { return nil }, nil, false, "completed"},
+		{"already archived", testTurn, coldInventory, archived, "repair_closeout_requires_reconciling_observed_archive", func() error { return nil }, nil, false, "completed"},
+		{"invalid writer configuration", testTurn, coldInventory, list(6), "", func() error { return denied }, denied, false, "completed"},
+		{"generic RPC failure", testTurn, `{"id":5,"error":{"code":-32603,"message":"unavailable"}}`, list(6), unknownInventory, func() error { return nil }, nil, false, "completed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			replies := []string{thread(1, "notLoaded"), noGoal(2), latest(3), list(4), tc.inventory, tc.archiveListing,
-				thread(7, "idle"), thread(8, "idle"), noGoal(9), latest(10), list(11), list(12), list(13), list(14),
-				thread(15, "idle"), noGoal(16), latest(17)}
+			replies := []string{thread(1, "notLoaded"), noGoal(2), latest(3, tc.turnStatus), list(4), tc.inventory, tc.archiveListing,
+				thread(7, "idle"), thread(8, "idle"), noGoal(9), latest(10, tc.turnStatus), list(11), list(12), list(13), list(14),
+				thread(15, "idle"), noGoal(16), latest(17, tc.turnStatus)}
 			var sent bytes.Buffer
 			client := newRPCClient(strings.NewReader(strings.Join(replies, "\n")+"\n"), &sent)
 			result, err := inspectManagedWorkerWithTerminalReload(client, workspace, testThread, tc.expectedTurn, tc.authorize)

@@ -150,7 +150,7 @@ func runCloseCaptureRepair(args []string) error {
 				var observed nativecontrol.Inspection
 				recheck := func() error {
 					var err error
-					observed, err = nativecontrol.RecheckRepairCloseoutWorker(context.Background(), grant.NativeSocket,
+					observed, err = nativecontrol.RecheckTerminalManagedWorker(context.Background(), grant.NativeSocket,
 						old.Workspace.Directory, old.Profile, old.Assignment.SessionID, old.StartedTurnID, validateReload)
 					return err
 				}

@@ -69,12 +69,12 @@ func InspectQuiescentManagedWorker(ctx context.Context, socket, workspace, profi
 	return inspectQuiescentManagedWorkerAtSocket(ctx, socket, workspace, profile, threadID, "", nil)
 }
 
-// RecheckRepairCloseoutWorker may load one exact Goal-free terminal worker
-// to restore its native activity view. Call only under confirmed closeout
+// RecheckTerminalManagedWorker may load one exact Goal-free terminal worker
+// to restore its native activity view. Call only during confirmed settlement or closeout
 // with the original runtime, workspace and turn bound and dispatch fenced.
-func RecheckRepairCloseoutWorker(ctx context.Context, socket, workspace, profile, threadID, turnID string, authorizeReload func() error) (Inspection, error) {
+func RecheckTerminalManagedWorker(ctx context.Context, socket, workspace, profile, threadID, turnID string, authorizeReload func() error) (Inspection, error) {
 	if !validTurnIdentifier(turnID) {
-		return Inspection{}, errors.New("repair closeout requires an exact native turn UUID")
+		return Inspection{}, errors.New("terminal worker recheck requires an exact native turn UUID")
 	}
 	return inspectQuiescentManagedWorkerAtSocket(ctx, socket, workspace, profile, threadID, turnID, authorizeReload)
 }

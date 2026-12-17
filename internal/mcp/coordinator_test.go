@@ -111,6 +111,17 @@ func TestCoordinatorToolsRequireLiveGrantOnDedicatedConnection(t *testing.T) {
 		strings.Contains(store.Marshal(coordinatorTools), `"name":"mission_continue"`) {
 		t.Fatal("authorized connection did not discover delegated tools")
 	}
+	var referenceSchema string
+	for _, tool := range coordinatorTools.(map[string]interface{})["tools"].([]interface{}) {
+		if tool.(map[string]interface{})["name"] == "coordinator_team_publish_reference" {
+			referenceSchema = store.Marshal(tool)
+		}
+	}
+	if !strings.Contains(referenceSchema, "Software-development v1/v2: implement, validate.") ||
+		!strings.Contains(referenceSchema, "Technical-writing v3: draft, edit, revise, validate.") || !strings.Contains(referenceSchema, `"maxProperties":4`) ||
+		!strings.Contains(referenceSchema, "profile pins for implement and validate") || !strings.Contains(referenceSchema, "profile pins for draft, edit, revise and validate") {
+		t.Fatal("reference workflow catalog did not describe its exact stage mappings")
+	}
 	legacy := json.RawMessage(`{"name":"mission_continue","arguments":{"project_id":"lab","mission_id":"` + mission.MissionID + `","session_id":"coordinator-native-binding","request_id":"outside-grant"}}`)
 	if _, err := coordinator.dispatch("tools/call", legacy); err == nil {
 		t.Fatal("delegated connection fell through to a cooperative mutation")

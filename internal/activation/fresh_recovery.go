@@ -116,8 +116,19 @@ func SettleCaptureReview(binding CoordinatorBinding, grant store.CoordinatorGran
 			return err
 		}
 		return nativecontrol.WithDirectoryIdentity(target.Workspace.Directory, target.Workspace.AdminID, func() error {
-			observed, err := nativecontrol.InspectQuiescentManagedWorker(context.Background(), grant.NativeSocket,
-				target.Workspace.Directory, target.Profile, target.Assignment.SessionID)
+			authorizeReload := func() error {
+				installed, err := checkFreshCoordinatorBinding(binding, grant)
+				if err != nil {
+					return err
+				}
+				recheck, err := db.CaptureReviewSettlementTarget(grant, reservation, evidence, failedOnly)
+				if err != nil || recheck != target {
+					return errors.New("capture review settlement binding changed before terminal reload")
+				}
+				return ValidateSnapshotReviewerRoute(installed.Manifest, target.Workspace, target.Profile)
+			}
+			observed, err := nativecontrol.RecheckTerminalManagedWorker(context.Background(), grant.NativeSocket,
+				target.Workspace.Directory, target.Profile, target.Assignment.SessionID, target.StartedTurnID, authorizeReload)
 			if err != nil {
 				return err
 			}
