@@ -151,6 +151,7 @@ func TestSignedInApprovalObservation(t *testing.T) {
 			turn = id
 			if frame.Method == "turn/completed" {
 				terminalStatus = status
+				fmt.Printf("HARNESS_SIGNED_APPROVAL_TURN_EVENT thread=%s turn=%s status=%s\n", thread, turn, terminalStatus)
 			}
 		}
 		if meta.Event == "REQUEST_OBSERVED" {
@@ -201,8 +202,8 @@ func TestSignedInApprovalObservation(t *testing.T) {
 		_, closeTerminal := openDirectWorkerTerminal(t, decisionCtx, codex, socket, workspace, profile, appData, t.TempDir(), thread, strconv.FormatInt(remaining.Milliseconds(), 10), title, "Review the exact native approval request. Use its native controls only. Leave chat input empty.", filepath.Dir(lab))
 		defer closeTerminal()
 		fmt.Printf("HARNESS_SIGNED_APPROVAL_NATIVE_PROMPT title=%q thread=%s turn=%s deadline_ms=%d\n", title, thread, turn, decisionDeadline.UnixMilli())
-		var cleared bool
-		observedRequests := map[string]string{first.RequestID: first.PayloadSHA256}
+		clearedRequests := map[string]bool{}
+		observedRequests := map[string]nativecontrol.ApprovalFrame{first.RequestID: first}
 		for count := 0; count < 256 && terminalStatus == ""; count++ {
 			frame, meta, err := readSignedApprovalFrame(decisionCtx, primary)
 			if err != nil {
@@ -213,32 +214,34 @@ func TestSignedInApprovalObservation(t *testing.T) {
 				}
 				t.Fatalf("native decision observation unavailable: %v; exact terminal disposition unconfirmed", err)
 			}
-			if meta.Event == "RESOLVED_OBSERVED" && meta.ThreadID == thread && meta.RequestID == first.RequestID {
-				cleared = true
-				fmt.Printf("HARNESS_SIGNED_APPROVAL_CLEARED thread=%s turn=%s native_responses=0\n", thread, turn)
+			if meta.Event == "RESOLVED_OBSERVED" && meta.ThreadID == thread {
+				if _, ok := observedRequests[meta.RequestID]; ok && !clearedRequests[meta.RequestID] {
+					clearedRequests[meta.RequestID] = true
+					fmt.Printf("HARNESS_SIGNED_APPROVAL_CLEARED thread=%s turn=%s request_id=%q native_responses=0\n", thread, turn, meta.RequestID)
+				}
 			}
 			if meta.Event == "REQUEST_OBSERVED" {
 				if meta.ThreadID != thread || meta.TurnID != turn {
 					t.Fatal("additional request belongs to a foreign native turn")
 				}
 				if prior, ok := observedRequests[meta.RequestID]; ok {
-					if prior != meta.PayloadSHA256 {
+					if prior.PayloadSHA256 != meta.PayloadSHA256 || prior.ItemID != meta.ItemID || prior.ApprovalID != meta.ApprovalID {
 						t.Fatal("request identity changed while pending")
 					}
 				} else {
 					if len(observedRequests) >= 6 {
 						t.Fatal("bounded native request budget exhausted")
 					}
-					observedRequests[meta.RequestID] = meta.PayloadSHA256
-					fmt.Printf("HARNESS_SIGNED_APPROVAL_ADDITIONAL_WAIT category=%s thread=%s turn=%s\n", meta.Category, meta.ThreadID, meta.TurnID)
+					observedRequests[meta.RequestID] = meta
+					fmt.Printf("HARNESS_SIGNED_APPROVAL_ADDITIONAL_WAIT category=%s thread=%s turn=%s request_id=%q item_id=%q approval_id=%q payload_sha256=%s\n", meta.Category, meta.ThreadID, meta.TurnID, meta.RequestID, meta.ItemID, meta.ApprovalID, meta.PayloadSHA256)
 				}
 			}
-			if frame.Method == "item/completed" && meta.ItemID == first.ItemID && meta.ThreadID == thread && meta.TurnID == turn {
+			if frame.Method == "item/completed" && meta.ThreadID == thread && meta.TurnID == turn && observedApprovalItem(observedRequests, meta.ItemID) {
 				var outcome struct{ Item struct{ Status string } }
 				if json.Unmarshal(frame.Params, &outcome) == nil {
 					switch outcome.Item.Status {
 					case "completed", "failed", "declined":
-						fmt.Printf("HARNESS_SIGNED_APPROVAL_ITEM_OUTCOME status=%s thread=%s turn=%s\n", outcome.Item.Status, thread, turn)
+						fmt.Printf("HARNESS_SIGNED_APPROVAL_ITEM_OUTCOME status=%s thread=%s turn=%s item_id=%q\n", outcome.Item.Status, thread, turn, meta.ItemID)
 					}
 				}
 			}
@@ -248,13 +251,19 @@ func TestSignedInApprovalObservation(t *testing.T) {
 					t.Fatal("terminal notification did not match original turn")
 				}
 				terminalStatus = status
+				fmt.Printf("HARNESS_SIGNED_APPROVAL_TURN_EVENT thread=%s turn=%s status=%s\n", thread, turn, terminalStatus)
 			}
 		}
-		after, err := nativecontrol.InspectProfileTurn(ctx, socket, workspace, profile, thread)
-		if err != nil || after.State != nativecontrol.Observed || after.Turn == nil || after.Turn.ID != turn || after.Turn.Status != terminalStatus || after.Goal != nil {
-			t.Fatalf("original terminal turn not independently confirmed: %+v %v", after, err)
+		if terminalStatus == "" {
+			t.Fatal("native observation frame bound ended without a terminal event; no terminal result inferred")
 		}
-		t.Logf("signed-in exact original native turn=%s terminal=%s request_cleared=%t replay=%t; no Harness approval response or human decision inferred from clearance", turn, terminalStatus, cleared, replayed)
+		after, err := confirmSignedApprovalTerminal(ctx, turn, terminalStatus, func(readCtx context.Context) (nativecontrol.Inspection, error) {
+			return nativecontrol.InspectProfileTurn(readCtx, socket, workspace, profile, thread)
+		})
+		if err != nil {
+			t.Fatalf("original terminal turn not independently confirmed: %v", err)
+		}
+		t.Logf("signed-in exact original native turn=%s terminal=%s thread_status=%s requests=%d cleared=%d replay=%t; no Harness approval response or human decision inferred from clearance", turn, after.Turn.Status, after.Thread.Status, len(observedRequests), len(clearedRequests), replayed)
 	}
 	for name, body := range files {
 		data, err := os.ReadFile(filepath.Join(workspace, name))
@@ -367,4 +376,111 @@ func TestSignedInApprovalReadback(t *testing.T) {
 		t.Fatalf("exact disposable turn readback unavailable: %+v %v", seen, err)
 	}
 	t.Logf("signed-in trial same turn=%s thread_status=%s turn_status=%s wait_confirmed=%t flags=%v goal_absent=%t; read-only", seen.Turn.ID, seen.Thread.Status, seen.Turn.Status, seen.WaitConfirmed, seen.Thread.ActiveFlags, seen.Goal == nil)
+}
+
+// observedApprovalItem correlates item outcome independently of request clear.
+func observedApprovalItem(requests map[string]nativecontrol.ApprovalFrame, itemID string) bool {
+	if itemID == "" {
+		return false
+	}
+	for _, request := range requests {
+		if request.ItemID == itemID {
+			return true
+		}
+	}
+	return false
+}
+
+// confirmSignedApprovalTerminal tolerates bounded native readback delay after
+// a terminal event without resuming, mutating, or accepting a different turn.
+func confirmSignedApprovalTerminal(ctx context.Context, turn, status string, inspect func(context.Context) (nativecontrol.Inspection, error)) (nativecontrol.Inspection, error) {
+	if !nativequeue.ValidThreadID(turn) || (status != "completed" && status != "failed" && status != "interrupted") {
+		return nativecontrol.Inspection{}, errors.New("exact terminal event is unavailable")
+	}
+	readCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	var last nativecontrol.Inspection
+	for {
+		seen, err := inspect(readCtx)
+		last = seen
+		if err == nil && seen.State == nativecontrol.Observed && seen.Turn != nil && seen.Thread != nil {
+			if seen.Turn.ID != turn || seen.Goal != nil {
+				return seen, errors.New("native terminal readback changed the exact turn or Goal")
+			}
+			if seen.Turn.Status != status && seen.Turn.Status != "inProgress" {
+				return seen, fmt.Errorf("terminal event %s conflicts with observed turn %s", status, seen.Turn.Status)
+			}
+			if seen.Turn.Status == status && seen.Thread.Status != "active" && !seen.WaitConfirmed && len(seen.Thread.ActiveFlags) == 0 {
+				return seen, nil
+			}
+		}
+		select {
+		case <-readCtx.Done():
+			lastTurn, lastThread := "UNAVAILABLE", "UNAVAILABLE"
+			if last.Turn != nil {
+				lastTurn = last.Turn.Status
+			}
+			if last.Thread != nil {
+				lastThread = last.Thread.Status
+			}
+			return last, fmt.Errorf("terminal event=%s, last native turn=%s, thread=%s, wait_confirmed=%t", status, lastTurn, lastThread, last.WaitConfirmed)
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+}
+
+func TestSignedApprovalTerminalReadbackFences(t *testing.T) {
+	const turn = "1a111111-1111-4111-8111-111111111111"
+	state := func(id, turnStatus, threadStatus string) nativecontrol.Inspection {
+		return nativecontrol.Inspection{State: nativecontrol.Observed, Thread: &nativecontrol.ThreadState{Status: threadStatus}, Turn: &nativecontrol.TurnState{ID: id, Status: turnStatus}}
+	}
+	t.Run("bounded observation lag", func(t *testing.T) {
+		calls := 0
+		result, err := confirmSignedApprovalTerminal(context.Background(), turn, "completed", func(context.Context) (nativecontrol.Inspection, error) {
+			calls++
+			if calls == 1 {
+				return state(turn, "inProgress", "active"), nil
+			}
+			return state(turn, "completed", "idle"), nil
+		})
+		if err != nil || result.Turn.Status != "completed" || calls != 2 {
+			t.Fatalf("lagging exact turn not recovered: calls=%d err=%v", calls, err)
+		}
+	})
+	for _, tc := range []struct {
+		name, event string
+		seen        nativecontrol.Inspection
+		wantCalls   int
+	}{
+		{"missing event", "", state(turn, "completed", "idle"), 0},
+		{"foreign turn", "completed", state("2b222222-2222-4222-8222-222222222222", "completed", "idle"), 1},
+		{"different terminal outcome", "completed", state(turn, "interrupted", "idle"), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			_, err := confirmSignedApprovalTerminal(context.Background(), turn, tc.event, func(context.Context) (nativecontrol.Inspection, error) { calls++; return tc.seen, nil })
+			if err == nil || calls != tc.wantCalls {
+				t.Fatalf("invalid outcome accepted: calls=%d err=%v", calls, err)
+			}
+		})
+	}
+	t.Run("unsettled terminal remains unconfirmed", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+		defer cancel()
+		_, err := confirmSignedApprovalTerminal(ctx, turn, "completed", func(context.Context) (nativecontrol.Inspection, error) {
+			seen := state(turn, "completed", "active")
+			seen.WaitConfirmed = true
+			return seen, nil
+		})
+		if err == nil {
+			t.Fatal("terminal readback accepted an active approval wait")
+		}
+	})
+}
+
+func TestSignedApprovalItemRequiresExactNonemptyIdentity(t *testing.T) {
+	requests := map[string]nativecontrol.ApprovalFrame{"1": {}, "2": {ItemID: "original-item"}}
+	if observedApprovalItem(requests, "") || observedApprovalItem(requests, "other-item") || !observedApprovalItem(requests, "original-item") {
+		t.Fatal("item outcome accepted without exact observed identity")
+	}
 }
