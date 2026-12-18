@@ -61,6 +61,10 @@ func TestFailedNativeReviewReportSurvivesReplacementWithoutAcceptance(t *testing
 	}); err == nil || err.Error() != "required evidence not found" {
 		t.Fatalf("failed worker report became acceptance evidence: %v", err)
 	}
+	other, _, err := f.db.AdmitProjectTaskForRole(next.ProjectID, "Other mission review", IndependentReviewGate, core.RoleReviewer)
+	if err != nil {
+		t.Fatal(err)
+	}
 	tx, err := f.db.db.Begin()
 	if err != nil {
 		t.Fatal(err)
@@ -68,6 +72,9 @@ func TestFailedNativeReviewReportSurvivesReplacementWithoutAcceptance(t *testing
 	defer tx.Rollback()
 	if _, err := readNativeReviewArtifact(tx, next.ProjectID, next.MissionID, task.ID, evidence); err == nil {
 		t.Fatal("failed report was accessible through the pass-only artifact reader")
+	}
+	if artifact, err := readNativeReviewArtifactForDecision(tx, next.ProjectID, other.MissionID, task.ID, evidence, true); err == nil || artifact.Text != "" {
+		t.Fatalf("another mission disclosed the failed review: %v", err)
 	}
 }
 
