@@ -48,6 +48,8 @@ AH-031 extends AH-025 and AH-027. The coordinator MUST be able to read a bounded
 
 AH-032 requires a domain-neutral Intent-Derived Adaptive Governance framework. It MUST separate interpreted intent, protected authority, comparison, revision and durable receipt. Constitutional changes MUST use symmetric protected review. Delegated adaptation MUST stay within a verified scope, lifetime, constraint and cumulative budget with cancellable notice. The coordinator MUST be able to recover bounded current references and explicit history from the granted mission. The framework MUST ship with zero operational bindings and no production decision provider. It MUST NOT change existing operating commands, worker context, protected acceptance or the AH-031 graph contract.
 
+AH-033 requires a bounded mission-scoped native approval observation inbox and isolated version-matched protocol fixtures. Status-only waits MUST preserve original assignment custody and MUST NOT establish an actionable request. The coordinator and passive operator view MUST expose no native response authority or raw native content. Durable qualification observations MUST distinguish fixture evidence and enforce current grant and restore bounds. Live attachment, exact protected human authorization and native responses remain separately qualified.
+
 ## Explicitly out of scope
 
 - Third-party orchestrator runtime, adapter, migration, fork or scheduling integration. No external orchestrator dependency.

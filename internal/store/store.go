@@ -1075,6 +1075,17 @@ CREATE TABLE IF NOT EXISTS runtime_state (key TEXT PRIMARY KEY, value TEXT NOT N
 INSERT OR IGNORE INTO runtime_state(key,value) VALUES('dispatch_mode','ENABLED');
 INSERT OR IGNORE INTO runtime_state(key,value) VALUES('generation','1');
 CREATE TABLE IF NOT EXISTS artifact_manifest (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT, relative_path TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL, UNIQUE(project_id,relative_path));
+CREATE TABLE IF NOT EXISTS native_approval_audit (
+ request_key TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>0), project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id),
+ task_id TEXT NOT NULL REFERENCES tasks(id), task_version INTEGER NOT NULL, assignment_id TEXT NOT NULL REFERENCES assignments(id), assignment_generation INTEGER NOT NULL,
+ reservation_id TEXT NOT NULL REFERENCES native_worker_provisions(id), workspace_id TEXT NOT NULL REFERENCES workspaces(id), workspace_version INTEGER NOT NULL,
+ grant_version INTEGER NOT NULL, dispatch_generation INTEGER NOT NULL, outbox_id TEXT NOT NULL REFERENCES outbox(id), thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+ request_id TEXT NOT NULL, item_id TEXT NOT NULL, approval_id TEXT NOT NULL, category TEXT NOT NULL, state TEXT NOT NULL,
+ profile_name TEXT NOT NULL, profile_version INTEGER NOT NULL, manifest_digest TEXT NOT NULL, evidence_class TEXT NOT NULL CHECK(evidence_class='FIXTURE'),
+ route_sha256 TEXT NOT NULL, payload_sha256 TEXT NOT NULL, envelope_sha256 TEXT NOT NULL, native_started_at_ms INTEGER NOT NULL, observed_at TEXT NOT NULL,
+ PRIMARY KEY(request_key,revision)
+);
+CREATE INDEX IF NOT EXISTS native_approval_audit_mission ON native_approval_audit(project_id,mission_id,observed_at DESC,request_key,revision DESC);
 CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, kind TEXT NOT NULL, task_id TEXT, assignment_id TEXT, generation INTEGER, payload TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS workspace_history_events ON events(
   CASE WHEN json_valid(payload) THEN coalesce(json_extract(payload,'$.workspace_id'),json_extract(payload,'$.result.workspace_id')) END,

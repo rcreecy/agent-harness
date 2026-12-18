@@ -515,7 +515,7 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 		"coordinator_workspace_prepare", "coordinator_launch_fresh_writer", "coordinator_workspace_capture_artifact",
 		"coordinator_prepare_capture_snapshot", "coordinator_launch_fresh_reviewer", "coordinator_native_assignments",
 		"coordinator_recover_fresh_execution", "coordinator_settle_capture_review", "coordinator_review_artifact",
-		"coordinator_worker_status", "coordinator_interrupt_writer", "coordinator_interrupt_reviewer",
+		"coordinator_worker_status", "coordinator_interrupt_writer", "coordinator_interrupt_reviewer", "coordinator_approval_inbox",
 		"coordinator_integration_prepare", "coordinator_integration_check", "coordinator_integration_accept",
 		"coordinator_capture_directory_deliverable", "coordinator_read_directory_deliverable",
 		"coordinator_retire_completed_managed_writer", "coordinator_retire_reviewer",
@@ -535,6 +535,9 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 	}
 	if out := prepare(initial.Version); !strings.Contains(out, "worktree preparation is unavailable") {
 		t.Fatalf("cached worktree tool gained authority: %s", out)
+	}
+	if out := callStamped("coordinator_approval_inbox", initial.Version, map[string]any{}); !strings.Contains(out, "approval inbox requires") {
+		t.Fatalf("cached approval inbox gained runtime authority: %s", out)
 	}
 	for _, tool := range []string{"coordinator_interrupt_writer", "coordinator_interrupt_reviewer"} {
 		out := callStamped(tool, initial.Version, map[string]any{"reservation_id": "unbound", "turn_id": "unbound", "request_id": "not-delegated"})

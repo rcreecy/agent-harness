@@ -171,6 +171,7 @@ func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
 	if err := f.db.RecordFreshExecutionStart(observed.ID, outbox, fixtureInterruptTurn); err != nil {
 		t.Fatal(err)
 	}
+	checkApprovalFixtureAudit(t, f, grant, observed.ID, workerFixtureUUID, fixtureInterruptTurn)
 	if _, err := f.db.CompleteNativeHandoff(NativeHandoff{
 		ProjectID: grant.ProjectID, Assignment: assignment, OutboxID: outbox, QueueID: fixtureInterruptTurn,
 		Payload: "Fixture handoff", Kind: CommittedArtifactGate, Outcome: "PASS", Digest: "sha256:" + strings.Repeat("a", 64),
@@ -233,6 +234,9 @@ func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
 	}
 	if _, err := f.db.CoordinatorAcceptCommittedArtifact(grant, target, observation, func() error { return nil }); err != nil {
 		t.Fatal(err)
+	}
+	if audit, err := f.db.CoordinatorApprovalAudit(grant); err != nil || len(audit.Entries) != 6 {
+		t.Fatalf("accepted task lost approval fixture history: %+v %v", audit, err)
 	}
 	// Simulate an accepted capture preserved by the historical replay path.
 	if _, err := f.db.db.Exec(`UPDATE fresh_writer_contexts SET settled_turn_id=NULL WHERE reservation_id=?`, pending.ID); err != nil {

@@ -34,6 +34,8 @@ The [extension evidence](development/CONTROL-PLANE-ACCEPTANCE.md#team-and-graph-
 
 ## Governance framework
 
+AH-033 adds read-only native approval observation and isolated protocol audit fixtures. Phases 1–2 do not enable native responses or authorize live trials. Installed cross-client replay and protected human interaction remain open. [ADR-022](decisions/022-native-approval-observation.md)
+
 AH-032 is a framework-only increment with a separate disposition from R0–R6. Its exit gate is the same lifecycle in two synthetic effect models and with zero bindings, including restart, replacement, restore and read scope. Connecting a use case requires a separate Director decision and a proven protected interface. [ADR-021](decisions/021-intent-derived-adaptive-governance.md)
 
 ## Historical milestones

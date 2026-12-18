@@ -19,10 +19,10 @@ import (
 
 func runCoordinator() error {
 	if len(os.Args) < 3 {
-		return errors.New("usage: agent-harness coordinator status|enable|revoke --project-root <path>")
+		return errors.New("usage: agent-harness coordinator status|enable|revoke|approval-panel --project-root <path>")
 	}
 	operation := os.Args[2]
-	if operation != "status" && operation != "enable" && operation != "revoke" {
+	if operation != "status" && operation != "enable" && operation != "revoke" && operation != "approval-panel" {
 		return errors.New("unsupported coordinator operation")
 	}
 	f := flag.NewFlagSet("coordinator "+operation, flag.ContinueOnError)
@@ -112,7 +112,7 @@ func runCoordinator() error {
 		return err
 	}
 	open := store.Open
-	if operation == "status" {
+	if operation == "status" || operation == "approval-panel" {
 		open = store.OpenReadOnly
 	}
 	db, err := open(binding.Database)
@@ -327,6 +327,14 @@ func runCoordinator() error {
 		current = grant
 	case "revoke":
 		current, err = db.RevokeCoordinatorGrant(project, *expected)
+	case "approval-panel":
+		view, err := activation.ReadApprovalInbox(db, current, func() (activation.NativeAssignmentInventory, error) {
+			return activation.InspectNativeAssignmentInventory(binding, current)
+		})
+		if err != nil {
+			return err
+		}
+		return activation.RenderApprovalPanel(os.Stdout, view)
 	case "status":
 		if current.Active {
 			workspace = binding.Workspace(current.Version)

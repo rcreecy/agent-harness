@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 
+	"agent-harness/internal/activation"
 	"agent-harness/internal/core"
 	"agent-harness/internal/store"
 )
@@ -183,6 +184,13 @@ func (s *Server) coordinatorTools() []interface{} {
 			"name":        "coordinator_worker_status",
 			"description": "Inspect current enrollment, thread activity, approval flags, Goal budget, and latest turn metadata when available for one worker allocated by this grant.",
 			"inputSchema": objectSchemaRequired(map[string]string{"reservation_id": "string"}, "reservation_id"),
+		})
+	}
+	if stableDelivery || s.InspectNativeAssignments != nil {
+		available = append(available, map[string]interface{}{
+			"name": "coordinator_approval_inbox", "description": "Read current mission native wait observations and isolated protocol audit history. No native approval payload or response authority is exposed. Use the official Codex client for a human decision.",
+			"inputSchema": objectSchemaRequired(map[string]string{}),
+			"annotations": map[string]bool{"readOnlyHint": true, "openWorldHint": false},
 		})
 	}
 	if stableDelivery || s.InspectNativeAssignments != nil {
@@ -599,6 +607,16 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = inventory
+	case "coordinator_approval_inbox":
+		var args struct{}
+		if s.InspectNativeAssignments == nil || decoder.Decode(&args) != nil {
+			return nil, errors.New("approval inbox requires a current mission runtime grant and no arguments")
+		}
+		view, err := activation.ReadApprovalInbox(s.Store, grant, s.InspectNativeAssignments)
+		if err != nil {
+			return nil, err
+		}
+		result = view
 	case "coordinator_native_assignments":
 		var args struct{}
 		if s.InspectNativeAssignments == nil || decoder.Decode(&args) != nil {
@@ -1034,6 +1052,8 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"base_snapshot_preparation_delegated":  available && mission.State == core.MissionActive && grant.AllowsBaseSnapshot() && s.PrepareWorkspace != nil,
 			"worker_status_available":              available && grant.NativeSocket != "" && s.InspectWorker != nil,
 			"native_assignments_available":         available && s.InspectNativeAssignments != nil,
+			"approval_inbox_available":             available && s.InspectNativeAssignments != nil,
+			"native_approval_response_enabled":     false,
 			"reviewer_retirement_delegated":        available && grant.NativeSocket != "" && s.RetireReviewer != nil,
 			"managed_writer_retirement_delegated":  available && grant.AllowManagedRetirement && grant.NativeSocket != "" && s.RetireCompletedManagedWriter != nil,
 			"unused_writer_retirement_delegated":   available && grant.WritableCodexProfile != "" && grant.CodexExecutable != "" && s.RetireUnusedWriter != nil,
