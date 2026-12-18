@@ -20,7 +20,16 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
       - name: Test
-        run: go test -mod=readonly -count=1 ./...
+        run: |
+          # Go's hosted default TEMP can use an 8.3 alias. The identity tests
+          # need an explicitly direct fixture directory.
+          $testTemp = Join-Path $env:RUNNER_TEMP "agent-harness-go-$env:GITHUB_RUN_ID-$env:GITHUB_RUN_ATTEMPT"
+          New-Item -ItemType Directory -Path $testTemp -ErrorAction Stop | Out-Null
+          Write-Host "Original TEMP: $env:TEMP"
+          $env:TEMP = $testTemp
+          $env:TMP = $testTemp
+          Write-Host "Test TEMP: $env:TEMP"
+          go test -mod=readonly -count=1 ./...
       - name: Vet
         run: go vet -mod=readonly ./...
       - name: Build

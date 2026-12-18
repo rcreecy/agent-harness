@@ -2211,6 +2211,10 @@ func (s *Store) SetOutboxSubmittedUnknown(id, queuedMessageID string) error {
 		return err
 	}
 	defer tx.Rollback()
+	// Take the write lock before reading so another SQLite writer cannot invalidate a deferred snapshot.
+	if _, err := tx.Exec(`UPDATE runtime_state SET value=value WHERE key='dispatch_mode'`); err != nil {
+		return err
+	}
 	if err := recordOutboxSubmission(tx, id, queuedMessageID, false, "PENDING"); err != nil {
 		return err
 	}

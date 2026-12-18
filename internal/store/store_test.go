@@ -666,6 +666,64 @@ func TestOutboxSubmissionCanBeReconciledAsDeliveredUnknown(t *testing.T) {
 	}
 }
 
+func TestOutboxSubmissionWaitsForConcurrentWriter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.EnrollSessionForProject("session", "project"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, assignment, err := s.CreateCanary("project", "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outbox, err := s.QueueTaskDirective(assignment, "project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	writer, err := other.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	if _, err := writer.Exec(`UPDATE runtime_state SET value=value WHERE key='dispatch_mode'`); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		close(started)
+		result <- s.SetOutboxSubmittedUnknown(outbox, "queued-once")
+	}()
+	<-started
+	select {
+	case err := <-result:
+		t.Fatalf("receipt persistence returned while another writer held the database: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := writer.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	status, err := s.DirectiveStatus("project", assignment, outbox)
+	if err != nil || status["state"] != "SUBMITTED_UNKNOWN" || status["queued_message_id"] != "queued-once" {
+		t.Fatalf("exact receipt not retained: %+v, %v", status, err)
+	}
+	if err := s.SetOutboxSubmittedUnknown(outbox, "different-receipt"); err == nil {
+		t.Fatal("an already submitted directive accepted a replacement receipt")
+	}
+}
+
 func TestReconcileReportIsReadOnlyAndBounded(t *testing.T) {
 	s, err := Open(filepath.Join(t.TempDir(), "db"))
 	if err != nil {
