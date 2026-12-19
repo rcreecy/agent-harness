@@ -47,6 +47,20 @@ func checkFreshParallelGit(t *testing.T, ctx context.Context, harness, git strin
 	if policy.Limit != 3 {
 		t.Fatalf("could not establish three delegated slots: %+v", policy)
 	}
+	demand := store.CapacityDemand{OrdinaryWorkspaces: 3, RepairWorkspaces: 1, CaptureSnapshots: 3, ExecutionSlots: 3, Provisions: 7}
+	var forecast store.CapacityPlan
+	call("coordinator_capacity_plan", demand, &forecast)
+	if forecast.Demand != demand || forecast.Ordinary.Remaining != 4 || forecast.CaptureSnapshots.Remaining != 4 ||
+		forecast.ExecutionSlots.Remaining != 3 || forecast.Provisions.Remaining != 4 || len(forecast.Shortfalls) != 1 || forecast.Shortfalls[0] != "PROVISIONS" {
+		t.Fatalf("pre-admission capacity forecast did not identify the required extra provision budget: %+v", forecast)
+	}
+	demand.OrdinaryWorkspaces = 4
+	call("coordinator_capacity_plan", demand, &forecast)
+	if len(forecast.Shortfalls) != 2 || forecast.Shortfalls[0] != "ORDINARY_WORKSPACES" || forecast.Shortfalls[1] != "PROVISIONS" {
+		t.Fatalf("pre-admission forecast missed repair workspace contention: %+v", forecast)
+	}
+	checkBudget(0)
+	t.Log("native MCP capacity forecast identified provision and repair-workspace shortfalls before any native allocation")
 	var implementer, reviewer store.AgentDefinition
 	call("coordinator_agent_publish", map[string]any{"name": "parallel-engineer", "expected_version": 0, "role": core.RoleImplementation,
 		"description": "Fixture implementation specialist", "instructions": "Use only your assigned disposable worktree."}, &implementer)
