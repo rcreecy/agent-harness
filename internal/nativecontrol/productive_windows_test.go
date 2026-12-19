@@ -22,6 +22,28 @@ const productivePrompt = "Reply exactly " + productiveSentinel + ". Do not call 
 const productiveArtifact = "native-worker-fixture.txt"
 const productiveArtifactText = "Agent Harness native worker fixture\n"
 
+func TestSignedInFullFreshAckLoss(t *testing.T) {
+	if os.Getenv("AGENT_HARNESS_SIGNED_IN_TRANSPORT_LOSS") != "1" || os.Getenv("AGENT_HARNESS_NATIVE_TRANSPORT_LOSS") != "1" {
+		t.Skip("explicit signed-in and transport-loss qualification opt-ins required")
+	}
+	profile := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE")
+	if err := validateProductiveProfile(profile); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(profile, "config.toml")
+	before, err := os.ReadFile(configPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		after, readErr := os.ReadFile(configPath)
+		if (err == nil) != (readErr == nil) || (readErr != nil && !errors.Is(readErr, os.ErrNotExist)) || string(before) != string(after) {
+			t.Error("retained profile configuration changed during the isolated signed-in probe")
+		}
+	})
+	testInstalledFreshTransportAcknowledgementLoss(t, true, false, profile)
+}
+
 // TestSignedInReviewer requires a separately authorized disposable Codex home
 // already signed in through native ChatGPT login. It can submit one model turn.
 func TestSignedInReviewer(t *testing.T) {

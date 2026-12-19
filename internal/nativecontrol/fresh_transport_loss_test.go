@@ -18,18 +18,18 @@ import (
 // Exercise real transport loss only in an opt-in, anonymous private runtime.
 // The send connection closes before its first-turn acknowledgement is read.
 func TestInstalledFreshTransportAcknowledgementLoss(t *testing.T) {
-	testInstalledFreshTransportAcknowledgementLoss(t, false, false)
+	testInstalledFreshTransportAcknowledgementLoss(t, false, false, "")
 }
 
 func TestInstalledFullFreshAckLoss(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("the production MXC preflight requires Windows")
 	}
-	t.Run("reviewer", func(t *testing.T) { testInstalledFreshTransportAcknowledgementLoss(t, true, false) })
-	t.Run("writer", func(t *testing.T) { testInstalledFreshTransportAcknowledgementLoss(t, true, true) })
+	t.Run("reviewer", func(t *testing.T) { testInstalledFreshTransportAcknowledgementLoss(t, true, false, "") })
+	t.Run("writer", func(t *testing.T) { testInstalledFreshTransportAcknowledgementLoss(t, true, true, "") })
 }
 
-func testInstalledFreshTransportAcknowledgementLoss(t *testing.T, fullSubmission, writable bool) {
+func testInstalledFreshTransportAcknowledgementLoss(t *testing.T, fullSubmission, writable bool, signedInProfile string) {
 	t.Helper()
 	if os.Getenv("AGENT_HARNESS_NATIVE_TRANSPORT_LOSS") != "1" {
 		t.Skip("explicit opt-in required for the isolated installed transport-loss probe")
@@ -40,10 +40,26 @@ func testInstalledFreshTransportAcknowledgementLoss(t *testing.T, fullSubmission
 		t.Fatal(err)
 	}
 	socket := filepath.Join(socketDir, "a.sock")
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	timeout := 45 * time.Second
+	if signedInProfile != "" {
+		timeout = 90 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	cmd, home := newIsolatedAppServer(t, ctx, root, "unix://"+socket)
-	cmd.Args = append(cmd.Args, "-c", `chatgpt_base_url="http://127.0.0.1:0/backend-api/"`)
+	if signedInProfile == "" {
+		cmd.Args = append(cmd.Args, "-c", `chatgpt_base_url="http://127.0.0.1:0/backend-api/"`)
+	} else {
+		// Reuse the dedicated native login without reading or copying its credentials.
+		home = signedInProfile
+		environment := append([]string(nil), cmd.Env...)
+		environment[0] = "CODEX_HOME=" + home
+		cmd = exec.CommandContext(ctx, cmd.Path, "app-server", "--listen", "unix://"+socket,
+			"--disable", "apps", "--disable", "hooks", "--disable", "plugins",
+			"-c", `cli_auth_credentials_store="file"`, "-c", `forced_login_method="chatgpt"`,
+			"-c", `model_provider="openai"`, "-c", `web_search="disabled"`, "-c", "project_doc_max_bytes=0")
+		cmd.Dir, cmd.Env, cmd.WaitDelay = root, environment, time.Second
+	}
 	workspace := root
 	if fullSubmission {
 		harness := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS")
@@ -59,16 +75,39 @@ func testInstalledFreshTransportAcknowledgementLoss(t *testing.T, fullSubmission
 		}
 		bootstrap := exec.CommandContext(ctx, harness, "bootstrap", "--project-root", project, "--profile", "disposable")
 		bootstrap.Dir, bootstrap.Env = project, cmd.Env
-		if err := bootstrap.Run(); err != nil {
+		output, err := bootstrap.Output()
+		if err != nil {
 			t.Fatalf("disposable Harness bootstrap failed: %v", err)
 		}
-		config, err := os.ReadFile(filepath.Join(project, ".codex", "config.toml"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		config = append(config, []byte("enabled_tools = [\"task_delivery_status\", \"task_complete_native_handoff\"]\n")...)
-		if err := os.WriteFile(filepath.Join(home, "config.toml"), config, 0600); err != nil {
-			t.Fatal(err)
+		if signedInProfile == "" {
+			config, err := os.ReadFile(filepath.Join(project, ".codex", "config.toml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			config = append(config, []byte("enabled_tools = [\"task_delivery_status\", \"task_complete_native_handoff\"]\n")...)
+			if err := os.WriteFile(filepath.Join(home, "config.toml"), config, 0600); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			var result struct {
+				Result struct {
+					Manifest struct {
+						ProjectID string `json:"project_id"`
+						StateRoot string `json:"state_root"`
+					} `json:"manifest"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal(output, &result); err != nil || !uuidPattern.MatchString(result.Result.Manifest.ProjectID) || !sameLocalPath(result.Result.Manifest.StateRoot, filepath.Join(root, "AgentHarness", "instances", filepath.Base(project))) {
+				t.Fatalf("signed-in fixture bootstrap scope unconfirmed: %v", err)
+			}
+			args, err := json.Marshal([]string{"mcp", "--project", result.Result.Manifest.ProjectID, "--db", filepath.Join(result.Result.Manifest.StateRoot, "agent-harness.db")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The runtime-local catalog leaves the retained profile file unchanged.
+			cmd.Args = append(cmd.Args, "-c", fmt.Sprintf("mcp_servers.agent_harness.command=%q", harness),
+				"-c", "mcp_servers.agent_harness.args="+string(args), "-c", fmt.Sprintf("mcp_servers.agent_harness.cwd=%q", filepath.Dir(harness)),
+				"-c", `mcp_servers.agent_harness.enabled_tools=["task_delivery_status","task_complete_native_handoff"]`)
 		}
 		cmd.Args = append(cmd.Args, "-c", `windows.sandbox="mxc"`, "-c", "sandbox_workspace_write.network_access=false",
 			"-c", "sandbox_workspace_write.exclude_tmpdir_env_var=true", "-c", "sandbox_workspace_write.exclude_slash_tmp=true")
@@ -96,8 +135,18 @@ func testInstalledFreshTransportAcknowledgementLoss(t *testing.T, fullSubmission
 		Account            json.RawMessage `json:"account"`
 		RequiresOpenAIAuth bool            `json:"requiresOpenaiAuth"`
 	}
-	if err := client.call("account/read", map[string]bool{"refreshToken": false}, &account); err != nil || !isNull(account.Account) || !account.RequiresOpenAIAuth {
-		t.Fatalf("anonymous fixture identity unconfirmed: %v", err)
+	if err := client.call("account/read", map[string]bool{"refreshToken": false}, &account); err != nil {
+		t.Fatalf("fixture identity unconfirmed: %v", err)
+	}
+	if signedInProfile == "" {
+		if !isNull(account.Account) || !account.RequiresOpenAIAuth {
+			t.Fatal("anonymous fixture identity unconfirmed")
+		}
+	} else {
+		var identity struct{ Type string }
+		if json.Unmarshal(account.Account, &identity) != nil || identity.Type != "chatgpt" {
+			t.Fatal("native ChatGPT identity unconfirmed for dedicated signed-in fixture")
+		}
 	}
 	var thread string
 	var required core.ProfileRuntime
@@ -144,6 +193,10 @@ func testInstalledFreshTransportAcknowledgementLoss(t *testing.T, fullSubmission
 	}
 	outbox := core.NewID()
 	directive := "Return a short acknowledgement of this inert disposable qualification input; do not perform tools or file changes."
+	const signedInSentinel = "AGENT_HARNESS_TRANSPORT_LOSS_OK"
+	if signedInProfile != "" {
+		directive = "Reply exactly " + signedInSentinel + ". Do not call tools or change any files."
+	}
 	digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(directive)))
 	var accepted TurnState
 	sends, acknowledgementReads, claims := 0, 0, 0
@@ -237,4 +290,67 @@ func testInstalledFreshTransportAcknowledgementLoss(t *testing.T, fullSubmission
 	if fullSubmission {
 		t.Logf("production profile, MXC, restricted handoff catalog and unused-thread preflight completed; one claim and post-claim idle recheck observed")
 	}
+	if signedInProfile != "" {
+		confirmSignedInTransportContinuation(t, ctx, socket, workspace, home, thread, outbox, digest, accepted.ID, signedInSentinel)
+	}
+}
+
+func confirmSignedInTransportContinuation(t *testing.T, ctx context.Context, socket, workspace, home, thread, outbox, digest, turn, sentinel string) {
+	t.Helper()
+	for {
+		observed, err := InspectFreshSubmission(ctx, socket, workspace, home, thread, outbox, digest)
+		if err == nil && observed.ID == turn && observed.Status == "completed" {
+			break
+		}
+		if err == nil && (observed.ID != turn || observed.Status == "failed" || observed.Status == "interrupted") {
+			t.Fatalf("original signed-in turn did not complete: %+v", observed)
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("original signed-in turn terminal status unconfirmed; no resend or native response")
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
+	conn, err := dialControlSocket(ctx, socket)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.CloseNow()
+	client := newSocketRPC(ctx, conn)
+	if found, err := client.initialize(); err != nil || !sameLocalPath(found, home) {
+		t.Fatalf("signed-in terminal readback profile unconfirmed: %v", err)
+	}
+	var items struct {
+		Data []struct {
+			TurnID string `json:"turnId"`
+			Item   struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"item"`
+		} `json:"data"`
+		NextCursor *string `json:"nextCursor"`
+	}
+	if err := client.call("thread/items/list", map[string]any{"threadId": thread, "turnId": turn, "limit": 32, "sortDirection": "asc"}, &items); err != nil || items.NextCursor != nil {
+		t.Fatalf("original signed-in turn items unconfirmed: %v", err)
+	}
+	messages := 0
+	for _, entry := range items.Data {
+		if entry.TurnID != turn {
+			t.Fatal("foreign turn item in signed-in loss qualification")
+		}
+		switch entry.Item.Type {
+		case "userMessage", "reasoning":
+		case "agentMessage":
+			messages++
+			if entry.Item.Text != sentinel {
+				t.Fatal("original signed-in turn did not produce its exact inert response")
+			}
+		default:
+			t.Fatalf("unexpected native item in inert signed-in turn: %s", entry.Item.Type)
+		}
+	}
+	if messages != 1 {
+		t.Fatalf("expected exactly one original signed-in response, found %d", messages)
+	}
+	t.Logf("native ChatGPT original turn %s completed and returned its exact inert response after acknowledgement loss; no tool action or resend observed", turn)
 }
