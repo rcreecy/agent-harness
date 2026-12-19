@@ -139,10 +139,8 @@ func preservedWorkspaceCleanup(tx *sql.Tx, w Workspace) (WorkspaceArtifactCaptur
 			return WorkspaceArtifactCapture{}, err
 		}
 		if len(scope.IntegrationChecks) != 0 || requiredTarget != "" {
-			var integrated bool
-			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM integration_candidates i JOIN integration_acceptances a ON a.candidate_id=i.id AND a.verification_evidence=i.evidence
-				WHERE i.project_id=?1 AND i.mission_id=?2 AND i.state='PROMOTED' AND (?5='' OR i.target_ref=?5)
-				AND ((i.left_workspace=?3 AND i.left_revision=?4) OR (i.right_workspace=?3 AND i.right_revision=?4)))`, w.ProjectID, w.MissionID, c.WorkspaceID, c.Revision, requiredTarget).Scan(&integrated); err != nil {
+			integrated, err := acceptedRequiredOpenEndedIntegration(tx, w.ProjectID, w.MissionID, c, requiredTarget)
+			if err != nil {
 				return WorkspaceArtifactCapture{}, err
 			}
 			if !integrated {

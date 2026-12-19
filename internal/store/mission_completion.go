@@ -122,16 +122,48 @@ func missionCompletionBlockers(tx *sql.Tx, projectID, missionID string) (map[str
 	if integrations != 0 {
 		blockers["unresolved_integration_effects"] = integrations
 	}
-	var deferredChecks int
-	if err := tx.QueryRow(`SELECT count(*) FROM tasks t JOIN missions m ON m.id=t.mission_id
+	rows, err := tx.Query(`SELECT COALESCE(c.workspace_id,''),COALESCE(json_extract(r.response,'$.review_integration_target'),'') FROM tasks t JOIN missions m ON m.id=t.mission_id
 		JOIN committed_artifact_policies p ON p.task_id=t.id
-		WHERE m.project_id=? AND m.id=? AND t.state='ACCEPTED' AND json_array_length(p.open_ended_scope,'$.integration_checks')>0
-		AND NOT EXISTS(SELECT 1 FROM workspace_artifact_captures c JOIN workspace_candidates w ON w.workspace_id=c.workspace_id AND w.state='PRESERVED'
-			JOIN integration_candidates i ON i.project_id=m.project_id AND i.mission_id=m.id AND i.state='PROMOTED'
-			AND ((i.left_workspace=c.workspace_id AND i.left_revision=w.revision) OR (i.right_workspace=c.workspace_id AND i.right_revision=w.revision))
-			JOIN integration_acceptances a ON a.candidate_id=i.id AND a.verification_evidence=i.evidence
-			WHERE c.task_id=t.id AND c.generation=t.generation)`, projectID, missionID).Scan(&deferredChecks); err != nil {
+		LEFT JOIN workspace_artifact_captures c ON c.task_id=t.id AND c.generation=t.generation
+		LEFT JOIN capture_repair_closeouts r ON r.task_id=t.id
+		WHERE m.project_id=? AND m.id=? AND t.state='ACCEPTED' AND p.open_ended_scope IS NOT NULL
+		AND (json_array_length(p.open_ended_scope,'$.integration_checks')>0 OR COALESCE(json_extract(r.response,'$.review_integration_target'),'')<>'')`, projectID, missionID)
+	if err != nil {
 		return nil, err
+	}
+	defer rows.Close()
+	type deferredWorkspace struct{ id, target string }
+	var workspaces []deferredWorkspace
+	for rows.Next() {
+		var workspace deferredWorkspace
+		if err := rows.Scan(&workspace.id, &workspace.target); err != nil {
+			return nil, err
+		}
+		workspaces = append(workspaces, workspace)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	var deferredChecks int
+	for _, workspace := range workspaces {
+		capture, found, err := readWorkspaceArtifactCapture(tx, Workspace{ID: workspace.id, ProjectID: projectID})
+		if err != nil {
+			return nil, err
+		}
+		if !found || capture.State != "PRESERVED" {
+			deferredChecks++
+			continue
+		}
+		accepted, err := acceptedRequiredOpenEndedIntegration(tx, projectID, missionID, capture, workspace.target)
+		if err != nil {
+			return nil, err
+		}
+		if !accepted {
+			deferredChecks++
+		}
 	}
 	if deferredChecks != 0 {
 		blockers["unverified_integrated_checks"] = deferredChecks

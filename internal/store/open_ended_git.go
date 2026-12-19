@@ -137,6 +137,8 @@ type OpenEndedGitMeasuredFile struct {
 
 const openEndedReportDigestPrefix = "open-ended-report:"
 
+var errIntegratedPeerMissing = errors.New("integrated executable check lacks one exact peer capture in the candidate target chain")
+
 func ParseOpenEndedGitScope(raw string) (OpenEndedGitScope, error) {
 	var scope OpenEndedGitScope
 	if len(raw) > 4096 || json.Unmarshal([]byte(raw), &scope) != nil || Marshal(scope) != raw {
@@ -461,25 +463,31 @@ func readIntegratedPeerCaptures(tx *sql.Tx, c IntegrationCandidate, capture Work
 				SELECT ?1 UNION SELECT i.target_revision FROM integration_candidates i JOIN prior p ON p.revision=i.candidate_revision
 				JOIN integration_acceptances a ON a.candidate_id=i.id AND a.verification_evidence=i.evidence
 				WHERE i.project_id=?2 AND i.mission_id=?3 AND i.target_ref=?4 AND i.state='PROMOTED' LIMIT 64
-			), sources(workspace_id,revision,current_input) AS (
-				SELECT left_workspace,left_revision,1 FROM integration_candidates WHERE id=?5
-				UNION SELECT right_workspace,right_revision,1 FROM integration_candidates WHERE id=?5
-				UNION SELECT i.left_workspace,i.left_revision,0 FROM integration_candidates i JOIN prior p ON p.revision=i.candidate_revision
+			), sources(workspace_id,revision,current_input,accepted_evidence,integrated_revision) AS (
+				SELECT left_workspace,left_revision,1,'','' FROM integration_candidates WHERE id=?5
+				UNION SELECT right_workspace,right_revision,1,'','' FROM integration_candidates WHERE id=?5
+				UNION SELECT i.left_workspace,i.left_revision,0,a.left_evidence,i.candidate_revision FROM integration_candidates i JOIN prior p ON p.revision=i.candidate_revision
 				JOIN integration_acceptances a ON a.candidate_id=i.id AND a.verification_evidence=i.evidence
 				WHERE i.project_id=?2 AND i.mission_id=?3 AND i.target_ref=?4 AND i.state='PROMOTED'
-				UNION SELECT i.right_workspace,i.right_revision,0 FROM integration_candidates i JOIN prior p ON p.revision=i.candidate_revision
+				UNION SELECT i.right_workspace,i.right_revision,0,COALESCE(a.right_repair_evidence,a.right_evidence),i.candidate_revision FROM integration_candidates i JOIN prior p ON p.revision=i.candidate_revision
 				JOIN integration_acceptances a ON a.candidate_id=i.id AND a.verification_evidence=i.evidence
 				WHERE i.project_id=?2 AND i.mission_id=?3 AND i.target_ref=?4 AND i.state='PROMOTED'
 			) SELECT count(DISTINCT a.workspace_id),COALESCE(min(a.workspace_id),'') FROM sources s JOIN workspace_artifact_captures a ON a.workspace_id=s.workspace_id
 				JOIN workspace_candidates w ON w.workspace_id=a.workspace_id AND w.revision=s.revision AND w.state='PRESERVED'
 				JOIN tasks t ON t.id=a.task_id AND t.mission_id=?3 AND t.generation=a.generation
-				WHERE (s.current_input=1 OR t.state='ACCEPTED') AND ((t.id=?6 AND t.state<>'SUPERSEDED') OR EXISTS(SELECT 1 FROM capture_repair_closeouts r JOIN tasks original ON original.id=r.source_task_id
+				WHERE (s.current_input=1 OR (t.state='ACCEPTED' AND EXISTS(SELECT 1 FROM committed_artifact_verifications v
+					JOIN evidence e ON e.id=v.evidence_id AND e.task_id=a.task_id AND e.assignment_id=a.assignment_id AND e.generation=a.generation
+					WHERE v.task_id=a.task_id AND v.evidence_id=s.accepted_evidence AND v.blob_sha256=a.sha256
+					AND (v.revision=s.integrated_revision OR (v.revision=s.revision AND EXISTS(SELECT 1 FROM capture_repair_closeouts r
+						WHERE r.task_id=v.task_id AND json_extract(r.response,'$.workspace_id')=a.workspace_id
+						AND json_extract(r.response,'$.revision')=v.revision AND json_extract(r.response,'$.acceptance_evidence_id')=v.evidence_id))))))
+				AND ((t.id=?6 AND t.state<>'SUPERSEDED') OR EXISTS(SELECT 1 FROM capture_repair_closeouts r JOIN tasks original ON original.id=r.source_task_id
 					WHERE r.task_id=t.id AND original.id=?6 AND original.state='SUPERSEDED' AND t.state='ACCEPTED'))`, c.TargetRevision, c.ProjectID, c.MissionID, c.TargetRef, c.ID, peer).Scan(&count, &workspaceID)
 			if err != nil {
 				return nil, err
 			}
 			if count != 1 {
-				return nil, errors.New("integrated executable check lacks one exact peer capture in the candidate target chain")
+				return nil, errIntegratedPeerMissing
 			}
 			if seen[workspaceID] {
 				continue
@@ -574,21 +582,44 @@ func requireOpenEndedIntegrationAttestation(tx *sql.Tx, grant CoordinatorGrant, 
 	if err := requireOpenEndedCombinedCheck(tx, grant, c); err != nil {
 		return err
 	}
-	peerCaptures, err := readIntegratedPeerCaptures(tx, c, capture)
+	attested, err := recordedOpenEndedIntegrationAttestation(tx, c, capture, false)
 	if err != nil {
 		return err
 	}
+	if !attested {
+		return errors.New("open-ended integration requires protected attestation of this exact combined revision")
+	}
+	return matchOpenEndedIntegrationObservation(c, capture, observation)
+}
+
+func recordedOpenEndedIntegrationAttestation(tx *sql.Tx, c IntegrationCandidate, capture WorkspaceArtifactCapture, historical bool) (bool, error) {
+	peerCaptures, err := readIntegratedPeerCaptures(tx, c, capture)
+	if err != nil {
+		if errors.Is(err, errIntegratedPeerMissing) {
+			return false, nil
+		}
+		return false, err
+	}
 	peerObservations := make(map[string]CommittedArtifactObservation)
 	for _, peer := range peerCaptures {
+		if historical && (peer.WorkspaceID == c.LeftWorkspace || peer.WorkspaceID == c.RightWorkspace) {
+			id, err := readCaptureIntegrationID(tx, Workspace{ID: peer.WorkspaceID, ProjectID: c.ProjectID, MissionID: c.MissionID}, peer, c.Revision)
+			if errors.Is(err, sql.ErrNoRows) {
+				return false, nil
+			}
+			if err != nil || id != c.ID {
+				return false, err
+			}
+		}
 		want, err := expectedIntegratedPeerObservation(tx, c, peer)
 		if err != nil {
-			return err
+			return false, err
 		}
 		peerObservations[peer.WorkspaceID] = want
 	}
 	want, err := openEndedCheckIDs(capture)
 	if err != nil {
-		return err
+		return false, err
 	}
 	var attested bool
 	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM events
@@ -599,12 +630,41 @@ func requireOpenEndedIntegrationAttestation(tx *sql.Tx, grant CoordinatorGrant, 
 		AND json_extract(payload,'$.result.authority_source')='operator_cli' AND json_extract(payload,'$.result.passed_checks')=?
 		AND COALESCE(json_extract(payload,'$.result.peer_observations'),'{}')=?)`,
 		c.MissionID, c.ProjectID, c.ID, c.TargetRevision, c.Revision, capture.Revision, capture.SHA256, c.Evidence, Marshal(want), Marshal(peerObservations)).Scan(&attested); err != nil {
-		return err
+		return false, err
 	}
-	if !attested {
-		return errors.New("open-ended integration requires protected attestation of this exact combined revision")
+	return attested, nil
+}
+
+// Deferred integration checks retain custody until the accepted candidate,
+// its pinned executable check and exact protected peer observations agree.
+// Historic readback uses the recorded recipe rather than the current grant.
+func acceptedRequiredOpenEndedIntegration(tx *sql.Tx, project, mission string, capture WorkspaceArtifactCapture, requiredTarget string) (bool, error) {
+	if _, err := capture.OpenEndedMeasurement(); err != nil {
+		return false, err
 	}
-	return matchOpenEndedIntegrationObservation(c, capture, observation)
+	candidate, found, err := scanIntegration(tx.QueryRow(`SELECT `+integrationColumns+` FROM integration_candidates i
+		WHERE i.project_id=?1 AND i.mission_id=?2 AND i.state='PROMOTED' AND (?5='' OR i.target_ref=?5)
+		AND ((i.left_workspace=?3 AND i.left_revision=?4) OR (i.right_workspace=?3 AND i.right_revision=?4))
+		AND EXISTS(SELECT 1 FROM integration_acceptances a WHERE a.candidate_id=i.id AND a.verification_evidence=i.evidence)
+		AND EXISTS(SELECT 1 FROM integration_check_evidence e WHERE e.candidate_id=i.id AND e.id=i.evidence
+			AND e.candidate_revision=i.candidate_revision AND e.recipe_sha256<>'' AND e.exit_code=0)`,
+		project, mission, capture.WorkspaceID, capture.Revision, requiredTarget))
+	if err != nil || !found {
+		return false, err
+	}
+	check, found, err := readIntegrationCheckEvidence(tx, candidate)
+	if err != nil || !found || check.ID != candidate.Evidence || check.ExitCode != 0 || !validObservationDigest(check.RecipeSHA256) ||
+		!validObservationDigest(check.ExecutableSHA256) || check.DurationMs < 0 || check.DurationMs > 75000 {
+		return false, err
+	}
+	id, err := readCaptureIntegrationID(tx, Workspace{ID: capture.WorkspaceID, ProjectID: project, MissionID: mission}, capture, candidate.Revision)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil || id != candidate.ID {
+		return false, err
+	}
+	return recordedOpenEndedIntegrationAttestation(tx, candidate, capture, true)
 }
 
 func matchOpenEndedIntegrationObservation(c IntegrationCandidate, capture WorkspaceArtifactCapture, observation CommittedArtifactObservation) error {
