@@ -28,7 +28,12 @@ func StartFreshSubmission(ctx context.Context, socket, workspace, profile, threa
 		return TurnState{}, errors.New("fresh submission control socket unavailable")
 	}
 	defer conn.CloseNow()
-	client := newSocketRPC(ctx, conn)
+	return startFreshSubmission(newSocketRPC(ctx, conn), workspace, profile, thread, writable, required, claim)
+}
+
+func startFreshSubmission(client *rpcClient, workspace, profile, thread string, writable bool, required core.ProfileRuntime,
+	claim func() (outbox, directive string, err error),
+) (TurnState, error) {
 	home, err := client.initializeWithExperimental(true)
 	if err != nil || !cleanLocalPath(home) || !sameLocalPath(home, profile) {
 		return TurnState{}, errors.New("fresh submission runtime profile unconfirmed")
