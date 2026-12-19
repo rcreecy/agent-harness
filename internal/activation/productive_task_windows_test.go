@@ -129,6 +129,9 @@ func TestProductiveHarnessTask(t *testing.T) {
 	if os.Getenv(freshWriterProbe) != "" && (preflight != "anonymous" || os.Getenv(productiveTaskRecovery) != "workspace-writers") {
 		t.Fatal("fresh writer probe requires the isolated anonymous managed workspace fixture")
 	}
+	if loss := os.Getenv("AGENT_HARNESS_NATIVE_TRANSPORT_LOSS"); loss != "" && (loss != "1" || (os.Getenv(freshWriterProbe) != "recovery" && os.Getenv(freshWriterProbe) != "writing")) {
+		t.Fatal("transport loss requires an isolated anonymous recovery or writing fixture")
+	}
 	freshWriterApproval := productiveDirectFreshWriter(os.Getenv(productiveTaskWriter), trialSetting)
 	if productiveFreshDeliveryMode(os.Getenv(productiveTaskWriter)) && !freshWriterApproval {
 		t.Fatal("fresh delivery requires an explicitly selected direct attended trial")
@@ -202,6 +205,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			productiveTaskRecovery+"="+os.Getenv(productiveTaskRecovery),
 			snapshotReviewerPolicyProbe+"="+os.Getenv(snapshotReviewerPolicyProbe),
 			freshWriterProbe+"="+os.Getenv(freshWriterProbe),
+			"AGENT_HARNESS_NATIVE_TRANSPORT_LOSS="+os.Getenv("AGENT_HARNESS_NATIVE_TRANSPORT_LOSS"),
 			freshPolicyMismatchProbe+"="+os.Getenv(freshPolicyMismatchProbe),
 			"AGENT_HARNESS_MXC_RETIREMENT_PROBE="+os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE"),
 			"AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE="+os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE"),

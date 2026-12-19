@@ -23,6 +23,7 @@ import (
 	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/store"
 
+	"github.com/coder/websocket"
 	"golang.org/x/sys/windows"
 )
 
@@ -1986,6 +1987,25 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 		return task, snapshot, map[string]any{"request_id": request, "workspace_id": snapshot.ID, "task_id": task.ID, "expected_version": task.Version}
 	}
 	task, snapshot, args := prepare("fresh-native-review", profile.AgentDefinitionRef)
+	if os.Getenv(freshWriterProbe) == "recovery" && os.Getenv("AGENT_HARNESS_NATIVE_TRANSPORT_LOSS") == "1" {
+		reservation, outbox, turn := loseNativeFreshAcknowledgement(t, ctx, db, grant, snapshot, "fresh-native-review", task.ID, task.Version)
+		var replay struct {
+			Reservation store.NativeWorkerReservation
+			Delivery    map[string]string
+			StartedTurn string `json:"started_turn_id"`
+		}
+		if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", args, &replay); err != nil ||
+			replay.Reservation.ID != reservation || replay.Delivery["outbox_id"] != outbox || replay.Delivery["state"] != "UNKNOWN" || replay.StartedTurn != "" {
+			t.Fatalf("launch replay did not preserve unresolved original delivery: %+v, %v", replay, err)
+		}
+		args["resume_unclaimed"] = true
+		if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", args, &replay); err == nil {
+			t.Fatal("claimed uncertain execution accepted an unclaimed resume")
+		}
+		checkNativeLostFreshReceipt(t, ctx, harness, git, binding, db, grant, control, snapshot, reservation, outbox, turn, false)
+		t.Log("ordinary launch replay preserved UNKNOWN; attempted unclaimed resume was refused")
+		return
+	}
 	type launchResult struct {
 		Reservation store.NativeWorkerReservation
 		Delivery    map[string]string
@@ -2039,7 +2059,7 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 	t.Logf("fresh reviewer profile %s v%d observed provider %s, model %s, reasoning effort %s; exact launch replay preserved all three",
 		profile.Name, profile.Version, outcome.Runtime.Provider, outcome.Runtime.Model, outcome.Runtime.ReasoningEffort)
 	if os.Getenv(freshWriterProbe) == "recovery" {
-		checkNativeLostFreshReceipt(t, ctx, harness, git, binding, db, grant, control, snapshot, outcome.Reservation.ID, outcome.Delivery["outbox_id"], outcome.StartedTurn)
+		checkNativeLostFreshReceipt(t, ctx, harness, git, binding, db, grant, control, snapshot, outcome.Reservation.ID, outcome.Delivery["outbox_id"], outcome.StartedTurn, true)
 		return
 	}
 	incompatible := required
@@ -2241,11 +2261,84 @@ func readNativeFreshTaskProfile(t *testing.T, ctx context.Context, socket, home,
 	t.Logf("native task delivery returned %s v%d with outputs %q", profile.Name, profile.Version, profile.Outputs)
 }
 
+// Only the anonymous fixture uses this sender. It never reads the turn/start reply.
+func loseNativeFreshAcknowledgement(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
+	snapshot store.Workspace, request, task string, version int,
+) (string, string, string) {
+	t.Helper()
+	reservation, err := db.ReserveFreshSnapshotReviewer(grant, request, snapshot.ID, task, version)
+	if err != nil || !reservation.Fresh {
+		t.Fatalf("fresh test reservation: %+v, %v", reservation, err)
+	}
+	required, err := db.FreshExecutionRuntime(grant, reservation.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	observed, err := nativecontrol.PrepareFreshSnapshotReviewer(ctx, grant.NativeSocket, snapshot.Directory, grant.SnapshotReviewerProfile, required)
+	if err != nil || observed.State != nativecontrol.Observed || observed.Runtime == nil {
+		t.Fatalf("anonymous reviewer preparation: %+v, %v", observed, err)
+	}
+	reservation, err = db.FinishFreshNativeWorker(grant, reservation.ID, store.NativeWorkerObserved, observed.ThreadID, observed.Runtime)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := connectProductiveTaskObserverWithCapabilities(ctx, grant.NativeSocket, grant.SnapshotReviewerProfile, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.conn.CloseNow()
+	_, outbox, directive, err := db.ClaimFreshExecution(grant, reservation, task, version, func(assignment core.Assignment, outbox, objective string, _ bool) string {
+		return taskDirective(grant.ProjectID, assignment, outbox, objective)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	digest := fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(directive)))
+	client.request++
+	payload, err := json.Marshal(map[string]any{"id": client.request, "method": "turn/start", "params": map[string]any{
+		"threadId": reservation.NativeSessionID, "clientUserMessageId": outbox, "cwd": snapshot.Directory,
+		"approvalPolicy": "on-request", "approvalsReviewer": "user", "sandboxPolicy": map[string]any{"type": "readOnly", "networkAccess": false},
+		"model": observed.Runtime.Model, "effort": observed.Runtime.ReasoningEffort,
+		"input": []map[string]any{{"type": "text", "text": directive, "text_elements": []any{}}},
+	}})
+	if err != nil || client.conn.Write(ctx, websocket.MessageText, payload) != nil {
+		t.Fatal("fixture native send unconfirmed")
+	}
+	var accepted nativecontrol.TurnState
+	for deadline := time.Now().Add(8 * time.Second); ; {
+		accepted, err = nativecontrol.InspectFreshSubmission(ctx, grant.NativeSocket, snapshot.Directory, grant.SnapshotReviewerProfile, reservation.NativeSessionID, outbox, digest)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) || ctx.Err() != nil {
+			t.Fatalf("independent accepted input not found: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if err := client.conn.CloseNow(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.receive(ctx); err == nil {
+		t.Fatal("closed original transport still returned a frame")
+	}
+	if err := db.SetOutboxState(outbox, "UNKNOWN"); err != nil {
+		t.Fatal(err)
+	}
+	target, err := db.FreshRecoveryTarget(grant, reservation.ID)
+	if err != nil || target.DeliveryState != "UNKNOWN" || target.StartedTurnID != "" || target.Digest != digest {
+		t.Fatalf("original lost acknowledgement was not fenced: %+v, %v", target, err)
+	}
+	t.Logf("one native send for outbox %s, accepted turn %s before actual acknowledgement connection loss; persisted UNKNOWN with no receipt", outbox, accepted.ID)
+	return reservation.ID, outbox, accepted.ID
+}
+
 func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, db *store.Store, grant store.CoordinatorGrant,
-	control *productiveTaskObserver, snapshot store.Workspace, reservation, outbox, turn string,
+	control *productiveTaskObserver, snapshot store.Workspace, reservation, outbox, turn string, rewind bool,
 ) {
 	t.Helper()
-	rewindFreshReceiptFixture(t, binding.Database, reservation, outbox, turn)
+	if rewind {
+		rewindFreshReceiptFixture(t, binding.Database, reservation, outbox, turn)
+	}
 	checkMixedNativeRestore(t, ctx, db, grant, control, snapshot.ID, reservation, outbox)
 	replacement := replaceManagedCoordinatorFixture(t, ctx, harness, git, binding, grant, "", "",
 		"--snapshot-reviewer-profile", grant.SnapshotReviewerProfile)

@@ -210,8 +210,21 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 			Delivery    map[string]string
 			Generation  int
 		}
+		var recoveredReservation, recoveredOutbox, recoveredTurn string
+		if stage.StageID == "edit" && os.Getenv("AGENT_HARNESS_NATIVE_TRANSPORT_LOSS") == "1" {
+			recoveredReservation, recoveredOutbox, recoveredTurn = loseNativeFreshAcknowledgement(t, ctx, db, grant, workspace, "write-guide-edit", stage.TaskID, version)
+			var recovered map[string]any
+			call("coordinator_recover_fresh_execution", map[string]string{"reservation_id": recoveredReservation}, &recovered)
+			if recovered["recovery"] != "OBSERVED" || recovered["outbox_id"] != recoveredOutbox || recovered["started_turn_id"] != recoveredTurn {
+				t.Fatalf("editor recovery did not restore its original native turn: %+v", recovered)
+			}
+			t.Logf("recovered editorial turn %s for outbox %s before normal fixture handoff and mission closeout", recoveredTurn, recoveredOutbox)
+		}
 		call(tool, args, &launch)
 		session, outbox := launch.Reservation.NativeSessionID, launch.Delivery["outbox_id"]
+		if recoveredTurn != "" && (launch.Reservation.ID != recoveredReservation || outbox != recoveredOutbox || launch.Turn != recoveredTurn) {
+			t.Fatalf("editor launch replay changed the recovered execution: %+v", launch)
+		}
 		if launch.Turn == "" || launch.Reservation.State != store.NativeWorkerObserved || sessions[session] {
 			t.Fatalf("stage %s did not acknowledge its own fresh turn: %+v", stage.StageID, launch)
 		}
