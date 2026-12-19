@@ -18,6 +18,8 @@ The [task-first acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md#task-
 
 R5 also exposes the exact request, workspace, task and version for an unclaimed fresh allocation. Same-grant recovery MUST recheck dispatch eligibility and the original native thread before submitting the first turn.
 
+The installed anonymous transport-loss qualification now demonstrates an accepted first turn with a lost client acknowledgement, persisted uncertainty, duplicate launch refusal, replacement recovery and mixed-state restore fencing. A separate four-stage fixture completes after recovery with real native connections and scripted handoffs and attestations. R5 still requires signed-in Desktop recovery from the lost acknowledgement and the combined scheduled multi-workstream mission through protected closeout. R6 retains legacy delivery until these connected gates and compatibility prerequisites are satisfied.
+
 Connected DR-05 delivery now has a four-stage signed-in writing demonstration. The same stable Desktop chat adopted the planning and delivery grants and the repair replacement grant without relinking or restarting Desktop, and closed the mission after four protected approvals and one additional repair-budget decision. No worker windows or routine Director actions were required during delivery. Initial Desktop setup and hook trust, supervisor-assisted recovery and recurring scheduler continuation remain separate acceptance obligations. Keep native permission checks and protected acceptance in force. [Writing evidence](development/CONTROL-PLANE-ACCEPTANCE.md#fresh-technical-writing-workflow)
 
 ## Team and graph extension
