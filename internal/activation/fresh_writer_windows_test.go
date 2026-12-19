@@ -2377,7 +2377,7 @@ func checkSignedInReceiptRecovery(t *testing.T, ctx context.Context, harness, gi
 				t.Fatal("signed-in recovery observed a different native turn")
 			}
 			if view.WaitConfirmed {
-				stopOnHeadlessApproval(t, ctx, replacement, snapshot, target.Assignment.SessionID, turn, core.RoleReviewer)
+				stopOnRecoveredSignedInApproval(t, ctx, replacement, snapshot, target.Assignment.SessionID, turn)
 			}
 			if view.Turn.Status == "failed" || view.Turn.Status == "interrupted" {
 				t.Fatalf("recovered turn ended as %s", view.Turn.Status)

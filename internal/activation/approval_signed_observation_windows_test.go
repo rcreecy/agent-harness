@@ -19,6 +19,7 @@ import (
 
 	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/nativequeue"
+	"agent-harness/internal/store"
 	"github.com/coder/websocket"
 )
 
@@ -287,6 +288,58 @@ func readSignedApprovalFrame(ctx context.Context, observer *productiveTaskObserv
 		return frame, meta, errors.New("native frame metadata invalid")
 	}
 	return frame, meta, nil
+}
+
+// The recovered-turn probe only records native metadata. In particular, an
+// unrelated item notification cannot make it answer or relaunch the worker.
+func stopOnRecoveredSignedInApproval(t *testing.T, ctx context.Context, grant store.CoordinatorGrant, workspace store.Workspace, thread, turn string) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	peer, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, grant.SnapshotReviewerProfile, false)
+	if err != nil {
+		t.Fatal("confirmed native wait; diagnostic observer unavailable")
+	}
+	defer peer.conn.CloseNow()
+	peer.request++
+	data, _ := json.Marshal(map[string]any{"id": peer.request, "method": "thread/resume", "params": map[string]any{"threadId": thread, "excludeTurns": true}})
+	if err := peer.conn.Write(ctx, websocket.MessageText, data); err != nil {
+		t.Fatal("confirmed native wait; resume observation unavailable")
+	}
+	var confirmed bool
+	var request nativecontrol.ApprovalFrame
+	for count := 0; count < 64; count++ {
+		frame, meta, err := readSignedApprovalFrame(ctx, peer)
+		if err != nil {
+			break
+		}
+		if frame.Method == "" && string(frame.ID) == strconv.Itoa(peer.request) {
+			var response struct {
+				Thread                            productiveTaskThread
+				ApprovalPolicy, ApprovalsReviewer string
+				Sandbox                           struct {
+					Type          string
+					NetworkAccess bool
+					WritableRoots []string
+				}
+			}
+			if confirmed || frame.Error != nil || json.Unmarshal(frame.Result, &response) != nil ||
+				response.Thread.ID != thread || !samePath(response.Thread.CWD, workspace.Directory) ||
+				response.Thread.Status.Type != "active" || response.Thread.Ephemeral == nil || *response.Thread.Ephemeral ||
+				response.ApprovalPolicy != "on-request" || response.ApprovalsReviewer != "user" ||
+				response.Sandbox.Type != "readOnly" || response.Sandbox.NetworkAccess || len(response.Sandbox.WritableRoots) != 0 {
+				t.Fatal("confirmed native wait; exact unchanged reviewer route not established")
+			}
+			confirmed = true
+		}
+		if meta.Event == "REQUEST_OBSERVED" && meta.ThreadID == thread && meta.TurnID == turn {
+			request = meta
+		}
+		if confirmed && request.Event != "" {
+			t.Fatalf("previously confirmed native wait on original turn %s; replay observed category=%s request=%s item=%s approval=%s payload_sha256=%s; continued pending status unconfirmed; no native response sent", turn, request.Category, request.RequestID, request.ItemID, request.ApprovalID, request.PayloadSHA256)
+		}
+	}
+	t.Fatalf("confirmed native wait on original turn %s; exact request replay unconfirmed; no native response sent", turn)
 }
 func signedApprovalTurn(frame productiveTaskRPCFrame, thread string) (string, string, error) {
 	var notification struct {
