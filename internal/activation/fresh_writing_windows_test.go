@@ -212,7 +212,7 @@ func checkFreshTechnicalWriting(t *testing.T, ctx context.Context, harness, git 
 		}
 		var recoveredReservation, recoveredOutbox, recoveredTurn string
 		if stage.StageID == "edit" && os.Getenv("AGENT_HARNESS_NATIVE_TRANSPORT_LOSS") == "1" {
-			recoveredReservation, recoveredOutbox, recoveredTurn = loseNativeFreshAcknowledgement(t, ctx, db, grant, workspace, "write-guide-edit", stage.TaskID, version)
+			recoveredReservation, recoveredOutbox, recoveredTurn = loseNativeFreshAcknowledgement(t, ctx, db, grant, workspace, "write-guide-edit", stage.TaskID, version, true)
 			var recovered map[string]any
 			call("coordinator_recover_fresh_execution", map[string]string{"reservation_id": recoveredReservation}, &recovered)
 			if recovered["recovery"] != "OBSERVED" || recovered["outbox_id"] != recoveredOutbox || recovered["started_turn_id"] != recoveredTurn {

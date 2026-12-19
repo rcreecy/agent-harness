@@ -59,6 +59,7 @@ const productiveFreshApprovalTimeout = 6 * time.Minute
 const productiveHeadlessHandoffTimeout = 3 * time.Minute
 const productiveHeadlessClaimPolicy = "AGENT_HARNESS_PRODUCTIVE_HEADLESS_CLAIM_POLICY"
 const anonymousHeadlessPolicy = "anonymous-headless-policy"
+const signedInTransportRecovery = "signed-in-transport-recovery"
 
 // TestProductiveHarnessTask requires separate authorization for one reviewer
 // turn and trust for its one disposable generated project MCP registration.
@@ -99,8 +100,14 @@ func TestProductiveHarnessTask(t *testing.T) {
 		t.Skip("signed-in Harness Queue/MCP test requires explicit opt-in and a disposable authenticated profile")
 	}
 	preflight := os.Getenv(productiveTaskPreflight)
-	if preflight != "" && !productiveTaskAnonymous(preflight) && preflight != "signed-in" && preflight != "signed-in-terminal" && preflight != "native-budget" {
+	signedInLoss := preflight == signedInTransportRecovery
+	if preflight != "" && !productiveTaskAnonymous(preflight) && preflight != "signed-in" && preflight != "signed-in-terminal" && preflight != "native-budget" && !signedInLoss {
 		t.Fatal("unsupported disposable MCP preflight")
+	}
+	if signedInLoss && (os.Getenv("AGENT_HARNESS_SIGNED_IN_TRANSPORT_LOSS") != "1" || os.Getenv("AGENT_HARNESS_NATIVE_TRANSPORT_LOSS") != "1" ||
+		os.Getenv(productiveTaskRecovery) != "workspace-writers" || os.Getenv(freshWriterProbe) != "recovery" || os.Getenv(productiveTaskArtifactGit) == "" ||
+		os.Getenv(productiveTaskWriter) != "" || os.Getenv(productiveHeadlessClaimPolicy) != "" || os.Getenv(snapshotReviewerPolicyProbe) != "" || conflictingProductiveHeadlessFixture() != "") {
+		t.Fatal("signed-in loss requires the exact one-reviewer recovery selector without permission overrides")
 	}
 	trialSetting := os.Getenv(productiveTaskApprovalTrial)
 	if trialSetting != "" && ((trialSetting != "1" && trialSetting != "direct") || preflight != "") {
@@ -126,7 +133,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 	if os.Getenv(snapshotReviewerPolicyProbe) != "" && (preflight != "anonymous" || os.Getenv(productiveTaskRecovery) != "workspace-writers") {
 		t.Fatal("snapshot reviewer policy probe requires the isolated anonymous managed workspace fixture")
 	}
-	if os.Getenv(freshWriterProbe) != "" && (preflight != "anonymous" || os.Getenv(productiveTaskRecovery) != "workspace-writers") {
+	if os.Getenv(freshWriterProbe) != "" && ((preflight != "anonymous" && !signedInLoss) || os.Getenv(productiveTaskRecovery) != "workspace-writers") {
 		t.Fatal("fresh writer probe requires the isolated anonymous managed workspace fixture")
 	}
 	if loss := os.Getenv("AGENT_HARNESS_NATIVE_TRANSPORT_LOSS"); loss != "" && (loss != "1" || (os.Getenv(freshWriterProbe) != "recovery" && os.Getenv(freshWriterProbe) != "writing")) {
@@ -139,13 +146,13 @@ func TestProductiveHarnessTask(t *testing.T) {
 	if writerTrial && ((approvalTrial && !freshWriterApproval) || preflight != "" || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("productive writer test requires a signed-in isolated profile and artifact Git")
 	}
-	if os.Getenv(productiveTaskArtifactGit) != "" && !directTrial && preflight != "anonymous" && preflight != "native-budget" && !writerTrial {
+	if os.Getenv(productiveTaskArtifactGit) != "" && !directTrial && preflight != "anonymous" && preflight != "native-budget" && !writerTrial && !signedInLoss {
 		t.Fatal("artifact continuation requires anonymous preflight or the direct native approval trial")
 	}
 	if preflight == "native-budget" && os.Getenv(productiveTaskArtifactGit) == "" {
 		t.Fatal("native budget observation requires the isolated coordinator MCP fixture")
 	}
-	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt" && mode != "coordinator-replacement" && mode != "writable-worker" && mode != "writer-archive-recovery" && mode != "artifact-continuation" && mode != "runtime-outage" && mode != "workspace-writers") || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
+	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt" && mode != "coordinator-replacement" && mode != "writable-worker" && mode != "writer-archive-recovery" && mode != "artifact-continuation" && mode != "runtime-outage" && mode != "workspace-writers") || (preflight != "anonymous" && !signedInLoss) || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("recovery probes require the anonymous artifact preflight")
 	}
 	if os.Getenv(productiveTaskProcess) != "1" {
@@ -187,6 +194,9 @@ func TestProductiveHarnessTask(t *testing.T) {
 		if productiveHeadlessHandoff(os.Getenv(productiveTaskWriter), trialSetting) {
 			timeout = productiveHeadlessHandoffTimeout + 10*time.Second
 		}
+		if signedInLoss {
+			timeout = 100 * time.Second
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		examples, err := filepath.Abs(filepath.Join("..", "..", "examples", "specialist-profiles.json"))
@@ -206,6 +216,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			snapshotReviewerPolicyProbe+"="+os.Getenv(snapshotReviewerPolicyProbe),
 			freshWriterProbe+"="+os.Getenv(freshWriterProbe),
 			"AGENT_HARNESS_NATIVE_TRANSPORT_LOSS="+os.Getenv("AGENT_HARNESS_NATIVE_TRANSPORT_LOSS"),
+			"AGENT_HARNESS_SIGNED_IN_TRANSPORT_LOSS="+os.Getenv("AGENT_HARNESS_SIGNED_IN_TRANSPORT_LOSS"),
 			freshPolicyMismatchProbe+"="+os.Getenv(freshPolicyMismatchProbe),
 			"AGENT_HARNESS_MXC_RETIREMENT_PROBE="+os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE"),
 			"AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE="+os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE"),
@@ -262,6 +273,7 @@ func productiveTaskOSEnv() []string {
 
 func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	t.Helper()
+	signedInLoss := preflight == signedInTransportRecovery
 	profile := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE")
 	codex := os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX")
 	harness := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS")
@@ -299,6 +311,34 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		if err := os.Mkdir(profile, 0700); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if signedInLoss {
+		for _, name := range []string{"AGENTS.md", "AGENTS.override.md"} {
+			if _, err := os.Lstat(filepath.Join(profile, name)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("signed-in loss requires a profile without global instructions")
+			}
+		}
+		configPath := filepath.Join(profile, "config.toml")
+		if info, err := os.Lstat(configPath); err == nil {
+			if !info.Mode().IsRegular() || info.Size() > 1024 || requireDirectCoordinatorPath(configPath) != nil {
+				t.Fatal("signed-in loss requires an isolated direct, bounded profile configuration")
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(configPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if config := strings.TrimSpace(strings.ReplaceAll(string(before), "\r\n", "\n")); config != "" && config != "[tui]\nscreen_reader_detection_done = true" {
+			t.Fatal("signed-in loss requires the preverified minimal observation profile configuration")
+		}
+		t.Cleanup(func() {
+			after, readErr := os.ReadFile(configPath)
+			if (err == nil) != (readErr == nil) || (readErr != nil && !errors.Is(readErr, os.ErrNotExist)) || !bytes.Equal(before, after) {
+				t.Error("retained signed-in profile config changed during loss qualification")
+			}
+		})
 	}
 	t.Chdir(workspace)
 	for key, value := range map[string]string{"LOCALAPPDATA": appData, "APPDATA": appData, "CODEX_HOME": profile, "TEMP": lab, "TMP": lab} {
@@ -350,7 +390,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if errors.Join(err, config.Close()) != nil {
 		t.Fatal("could not restrict the disposable MCP catalog to the authorized tools")
 	}
-	if os.Getenv(productiveTaskRecovery) == "workspace-writers" {
+	if os.Getenv(productiveTaskRecovery) == "workspace-writers" && !signedInLoss {
 		workerConfig := fmt.Sprintf("[mcp_servers.agent_harness]\ncommand = %q\nargs = [\"mcp\", \"--project\", %q, \"--db\", %q]\ncwd = %q\nenabled_tools = [\"task_delivery_status\", \"task_complete_native_handoff\"]\n",
 			harness, manifest.ProjectID, filepath.Join(manifest.StateRoot, "agent-harness.db"), filepath.Dir(harness))
 		if err := os.WriteFile(filepath.Join(profile, "config.toml"), []byte(workerConfig), 0600); err != nil {
@@ -418,7 +458,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	anonymousClaim := os.Getenv(productiveHeadlessClaimPolicy) == "claim" &&
 		productiveAnonymousClaimHandoff(preflight, os.Getenv(productiveTaskRecovery), os.Getenv(freshWriterProbe))
 	mcpArgs := productiveClaimMCPArgs(manifest.ProjectID, filepath.Join(manifest.StateRoot, "agent-harness.db"))
-	if productiveWorktreeWriters() || headlessPolicyOnly || anonymousClaim {
+	if productiveWorktreeWriters() || headlessPolicyOnly || anonymousClaim || signedInLoss {
 		policy := ""
 		if os.Getenv(productiveHeadlessClaimPolicy) == "claim" {
 			policy = `,default_tools_approval_mode="writes",tools={task_complete_native_handoff={approval_mode="approve"}}`

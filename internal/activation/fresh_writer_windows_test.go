@@ -1947,7 +1947,11 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 	db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver, revision string,
 ) {
 	t.Helper()
-	const capacity = 2
+	capacity := 2
+	signedInLoss := os.Getenv(productiveTaskPreflight) == signedInTransportRecovery
+	if signedInLoss {
+		capacity = 1
+	}
 	var limit map[string]int
 	if err := callProductiveCoordinator(ctx, control, "coordinator_set_concurrency",
 		map[string]int{"expected_version": 1, "limit": capacity}, &limit); err != nil || limit["limit"] != capacity {
@@ -1970,8 +1974,12 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 	prepare := func(request string, pin store.AgentDefinitionRef) (reviewTask, store.Workspace, map[string]any) {
 		t.Helper()
 		var task reviewTask
+		objective := "Review the exact disposable Git revision snapshot"
+		if signedInLoss {
+			objective = "Review review-fixture.txt in the pinned snapshot. Check that its text is Agent Harness independent committed evidence fixture. Report exact text and revision from direct inspection as an INDEPENDENT_REVIEW claim. Do not write files, run builds or change permission settings. Identify any unverified limitation."
+		}
 		if err := callProductiveCoordinator(ctx, control, "coordinator_task_admit", map[string]any{
-			"request_id": request, "objective": "Review the exact disposable Git revision snapshot",
+			"request_id": request, "objective": objective,
 			"required_gate": store.IndependentReviewGate, "role": core.RoleReviewer, "agent_definition": pin,
 		}, &task); err != nil || task.ID == "" {
 			t.Fatalf("could not admit the pinned ad hoc review: %+v, %v", task, err)
@@ -1988,7 +1996,7 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 	}
 	task, snapshot, args := prepare("fresh-native-review", profile.AgentDefinitionRef)
 	if os.Getenv(freshWriterProbe) == "recovery" && os.Getenv("AGENT_HARNESS_NATIVE_TRANSPORT_LOSS") == "1" {
-		reservation, outbox, turn := loseNativeFreshAcknowledgement(t, ctx, db, grant, snapshot, "fresh-native-review", task.ID, task.Version)
+		reservation, outbox, turn := loseNativeFreshAcknowledgement(t, ctx, db, grant, snapshot, "fresh-native-review", task.ID, task.Version, !signedInLoss)
 		var replay struct {
 			Reservation store.NativeWorkerReservation
 			Delivery    map[string]string
@@ -2002,8 +2010,12 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 		if err := callProductiveCoordinator(ctx, control, "coordinator_launch_fresh_reviewer", args, &replay); err == nil {
 			t.Fatal("claimed uncertain execution accepted an unclaimed resume")
 		}
-		checkNativeLostFreshReceipt(t, ctx, harness, git, binding, db, grant, control, snapshot, reservation, outbox, turn, false)
 		t.Log("ordinary launch replay preserved UNKNOWN; attempted unclaimed resume was refused")
+		if signedInLoss {
+			checkSignedInReceiptRecovery(t, ctx, harness, git, binding, db, grant, control, snapshot, task.ID, reservation, outbox, turn)
+		} else {
+			checkNativeLostFreshReceipt(t, ctx, harness, git, binding, db, grant, control, snapshot, reservation, outbox, turn, false)
+		}
 		return
 	}
 	type launchResult struct {
@@ -2261,9 +2273,9 @@ func readNativeFreshTaskProfile(t *testing.T, ctx context.Context, socket, home,
 	t.Logf("native task delivery returned %s v%d with outputs %q", profile.Name, profile.Version, profile.Outputs)
 }
 
-// Only the anonymous fixture uses this sender. It never reads the turn/start reply.
+// Only the disposable fixtures use this sender. It never reads the turn/start reply.
 func loseNativeFreshAcknowledgement(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant,
-	snapshot store.Workspace, request, task string, version int,
+	snapshot store.Workspace, request, task string, version int, anonymous bool,
 ) (string, string, string) {
 	t.Helper()
 	reservation, err := db.ReserveFreshSnapshotReviewer(grant, request, snapshot.ID, task, version)
@@ -2276,19 +2288,23 @@ func loseNativeFreshAcknowledgement(t *testing.T, ctx context.Context, db *store
 	}
 	observed, err := nativecontrol.PrepareFreshSnapshotReviewer(ctx, grant.NativeSocket, snapshot.Directory, grant.SnapshotReviewerProfile, required)
 	if err != nil || observed.State != nativecontrol.Observed || observed.Runtime == nil {
-		t.Fatalf("anonymous reviewer preparation: %+v, %v", observed, err)
+		t.Fatalf("isolated reviewer preparation: %+v, %v", observed, err)
 	}
 	reservation, err = db.FinishFreshNativeWorker(grant, reservation.ID, store.NativeWorkerObserved, observed.ThreadID, observed.Runtime)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := connectProductiveTaskObserverWithCapabilities(ctx, grant.NativeSocket, grant.SnapshotReviewerProfile, true, true)
+	client, err := connectProductiveTaskObserverWithCapabilities(ctx, grant.NativeSocket, grant.SnapshotReviewerProfile, anonymous, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer client.conn.CloseNow()
 	_, outbox, directive, err := db.ClaimFreshExecution(grant, reservation, task, version, func(assignment core.Assignment, outbox, objective string, _ bool) string {
-		return taskDirective(grant.ProjectID, assignment, outbox, objective)
+		directive := taskDirective(grant.ProjectID, assignment, outbox, objective)
+		if !anonymous {
+			directive += ". If the first delivery read is pending without a receipt, repeat that exact read once. If still pending, report the missing receipt. Do not invent one."
+		}
+		return directive
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -2330,6 +2346,108 @@ func loseNativeFreshAcknowledgement(t *testing.T, ctx context.Context, db *store
 	}
 	t.Logf("one native send for outbox %s, accepted turn %s before actual acknowledgement connection loss; persisted UNKNOWN with no receipt", outbox, accepted.ID)
 	return reservation.ID, outbox, accepted.ID
+}
+
+func checkSignedInReceiptRecovery(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, db *store.Store,
+	grant store.CoordinatorGrant, previous *productiveTaskObserver, snapshot store.Workspace, task, reservation, outbox, turn string,
+) {
+	t.Helper()
+	replacement := replaceManagedCoordinatorFixture(t, ctx, harness, git, binding, grant, grant.WorkspacePrepareRoot, grant.WorkspacePrepareBase,
+		"--snapshot-reviewer-profile", grant.SnapshotReviewerProfile, "--allow-workspace-cleanup", "--allow-snapshot-cleanup", "--max-provision-attempts", "1")
+	if replacement.MaxConcurrency != 1 || replacement.MaxProvisionAttempts != 1 {
+		t.Fatal("replacement expanded the signed-in fixture allowance")
+	}
+	current := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.SnapshotReviewerProfile, binding.Workspace(replacement.Version), false)
+	confirmNativeFreshReceiptRecovery(t, ctx, previous, current, replacement.Version, reservation, outbox, turn)
+	target, err := db.FreshRecoveryTarget(replacement, reservation)
+	if err != nil || target.StartedTurnID != turn || target.OutboxID != outbox || target.Assignment.TaskID != task {
+		t.Fatalf("recovered signed-in assignment differs: %+v, %v", target, err)
+	}
+	wantExecution := store.MissionNativeExecution{ProvisionAttempts: 1, FreshProvisionAttempts: 1, FreshStartIntents: 1, FreshStartReceipts: 1}
+	progress, err := db.CoordinatorMissionProgress(replacement)
+	if err != nil || progress.NativeExecution != wantExecution {
+		t.Fatalf("signed-in recovery changed the original provision, intent or receipt counts: %+v, %v", progress.NativeExecution, err)
+	}
+	t.Log("recovered signed-in mission retained one provision, one fresh intent and one receipt")
+	var artifact store.NativeReviewArtifact
+	for {
+		view, err := nativecontrol.InspectWithTurn(ctx, replacement.NativeSocket, snapshot.Directory, target.Assignment.SessionID)
+		if err == nil && view.State == nativecontrol.Observed && view.Turn != nil {
+			if view.Turn.ID != turn {
+				t.Fatal("signed-in recovery observed a different native turn")
+			}
+			if view.WaitConfirmed {
+				stopOnHeadlessApproval(t, ctx, replacement, snapshot, target.Assignment.SessionID, turn, core.RoleReviewer)
+			}
+			if view.Turn.Status == "failed" || view.Turn.Status == "interrupted" {
+				t.Fatalf("recovered turn ended as %s", view.Turn.Status)
+			}
+			if view.Turn.Status == "completed" {
+				pending, more, err := db.CoordinatorPendingNativeReviews(replacement)
+				if err != nil || more || len(pending) != 1 || pending[0].TaskID != task {
+					t.Fatalf("original signed-in turn completed without an exact native handoff: %+v, %v", pending, err)
+				}
+				if err := callProductiveCoordinator(ctx, current, "coordinator_review_artifact", map[string]string{"task_id": task, "evidence_id": pending[0].EvidenceID}, &artifact); err != nil {
+					t.Fatal(err)
+				}
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatal("signed-in original turn handoff remained unconfirmed; no resend or native response")
+		case <-time.After(250 * time.Millisecond):
+		}
+	}
+	const expected = "Agent Harness independent committed evidence fixture"
+	contents, err := os.ReadFile(filepath.Join(snapshot.Directory, productiveArtifactPath))
+	if err != nil || string(contents) != expected+"\n" || artifact.ClaimOutcome != "PASS" || artifact.AssignmentID != target.Assignment.ID ||
+		artifact.WorkerSessionID != target.Assignment.SessionID || artifact.SnapshotRevision != snapshot.BaseRevision ||
+		!strings.Contains(artifact.Text, expected) || !strings.Contains(artifact.Text, snapshot.BaseRevision) {
+		t.Fatalf("native review failed exact fixture verification: %+v, %v", artifact, err)
+	}
+	t.Logf("original signed-in turn %s submitted revision-bound review %s after replacement, SHA-256 %s", turn, artifact.EvidenceID, artifact.SHA256)
+	// The protected decision in this isolated fixture is scripted, after independently checking the real report and file.
+	attester := core.NewID()
+	if err := db.EnrollSessionForProjectRole(attester, replacement.ProjectID, core.RoleReviewer); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.CommandContext(ctx, harness, "task", "approve-review", "--project-root", binding.Manifest.ProjectRoot, "--git", git,
+		"--task", task, "--expected-version", fmt.Sprint(artifact.Version), "--evidence", artifact.EvidenceID, "--reviewer", attester,
+		"--revision", snapshot.BaseRevision, "--review-sha256", artifact.SHA256, "--submitted-artifact",
+		"--explanation", "Isolated fixture attestation after exact snapshot and review inspection", "--confirm")
+	if output, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("fixture protected review approval: %s, %v", output, err)
+	}
+	var retired WorkerStatus
+	if err := callProductiveCoordinator(ctx, current, "coordinator_retire_reviewer", map[string]string{"reservation_id": reservation}, &retired); err != nil || retired.Execution != "OBSERVED_ARCHIVED" {
+		t.Fatalf("recovered reviewer retirement: %+v, %v", retired, err)
+	}
+	var removed store.Workspace
+	if err := callProductiveCoordinator(ctx, current, "coordinator_workspace_cleanup", map[string]any{"workspace_id": snapshot.ID, "expected_version": snapshot.Version}, &removed); err != nil || removed.State != "REMOVED" {
+		t.Fatalf("recovered snapshot cleanup: %+v, %v", removed, err)
+	}
+	if _, err := os.Stat(snapshot.Directory); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("recovered snapshot directory remains: %v", err)
+	}
+	var view struct {
+		Version  int                   `json:"mission_version"`
+		Progress store.MissionProgress `json:"mission_progress"`
+	}
+	if err := callProductiveCoordinator(ctx, current, "coordinator_context", map[string]string{}, &view); err != nil ||
+		view.Progress.CompletionState != "READY" || view.Progress.TaskStates[core.Accepted] != 1 ||
+		view.Progress.NativeExecution != wantExecution {
+		t.Fatalf("recovered mission is not ready for closeout: %+v, %v", view, err)
+	}
+	var completed map[string]any
+	if err := callProductiveCoordinator(ctx, current, "coordinator_mission_complete", map[string]int{"expected_version": view.Version}, &completed); err != nil || completed["completion_state"] != "COMPLETED" {
+		t.Fatalf("signed-in recovery mission closeout: %+v, %v", completed, err)
+	}
+	var retained store.NativeReviewArtifact
+	if err := callProductiveCoordinator(ctx, current, "coordinator_review_artifact", map[string]string{"task_id": task, "evidence_id": artifact.EvidenceID}, &retained); err != nil || retained.SHA256 != artifact.SHA256 || retained.Text != artifact.Text || retained.AttestedRevision != snapshot.BaseRevision {
+		t.Fatalf("recovered review lost its retained acceptance: %+v, %v", retained, err)
+	}
+	t.Logf("signed-in recovery fixture mission %s completed after one actual handoff, scripted protected attestation, archive and cleanup; exact retained review %s", replacement.MissionID, artifact.EvidenceID)
 }
 
 func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, db *store.Store, grant store.CoordinatorGrant,

@@ -1062,11 +1062,18 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if headlessHandoff {
 		ceiling = "1"
 	}
+	signedInLoss := os.Getenv(productiveTaskPreflight) == signedInTransportRecovery
+	if signedInLoss {
+		ceiling = "1"
+	}
 	args := []string{"coordinator", "enable", "--project-root", manifest.ProjectRoot,
 		"--mission", plan.MissionID, "--expected-version", fmt.Sprint(plan.Version), "--max-concurrency", ceiling, "--dispatch-codex", codex,
 		"--worker-socket", socket, "--artifact-git", git, "--confirm"}
 	if headlessHandoff {
 		args = append(args, "--max-provision-attempts", "2")
+	}
+	if signedInLoss {
+		args = append(args, "--max-provision-attempts", "1")
 	}
 	freshWriting := os.Getenv(freshWriterProbe) == "writing"
 	writerMode := os.Getenv(productiveTaskWriter)
@@ -1185,6 +1192,9 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	}
 	if headlessHandoff && (response.Grant.MaxConcurrency != 1 || response.Grant.MaxProvisionAttempts != 2) {
 		t.Fatal("headless handoff requires one live slot and exactly two worker provisioning attempts")
+	}
+	if signedInLoss && (response.Grant.MaxConcurrency != 1 || response.Grant.MaxProvisionAttempts != 1) {
+		t.Fatal("signed-in loss requires one slot and one worker provisioning attempt")
 	}
 	return response.Grant
 }
