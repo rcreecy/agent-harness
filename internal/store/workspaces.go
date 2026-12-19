@@ -33,6 +33,33 @@ type Workspace struct {
 const legacyWorkspaceColumns = "id,project_id,mission_id,COALESCE(workstream_id,''),strategy,repository,directory,base_revision,admin_id,state,version,cleanup_attempts,retry_at,reason,created_at,updated_at"
 const workspaceColumns = legacyWorkspaceColumns + ",EXISTS(SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=workspaces.id)"
 
+// WorkspaceReservationCapacity reports the same project-wide count used by
+// delegated preparation, without disclosing workspace identities from other missions.
+type WorkspaceReservationCapacity struct {
+	Limit             int `json:"limit"`
+	Used              int `json:"used"`
+	Remaining         int `json:"remaining"`
+	CurrentMission    int `json:"current_mission"`
+	OtherReservations int `json:"other_reservations"`
+}
+
+func readWorkspaceReservationCapacity(tx *sql.Tx, project, mission string) (WorkspaceReservationCapacity, error) {
+	capacity := WorkspaceReservationCapacity{Limit: instanceConcurrencyLimit}
+	err := tx.QueryRow(`SELECT count(*),COALESCE(sum(CASE WHEN r.mission_id=? AND w.mission_id=r.mission_id AND w.project_id=r.project_id THEN 1 ELSE 0 END),0)
+		FROM coordinator_worktree_requests r JOIN workspaces w ON w.id=r.workspace_id
+		WHERE r.project_id=? AND w.state<>'REMOVED'
+		AND NOT (w.state='READY' AND EXISTS (SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=w.id)
+			AND EXISTS (SELECT 1 FROM missions m WHERE m.id=w.mission_id AND m.id=r.mission_id
+				AND m.project_id=w.project_id AND m.project_id=r.project_id AND m.status='COMPLETED'))`, mission, project).
+		Scan(&capacity.Used, &capacity.CurrentMission)
+	if err != nil {
+		return WorkspaceReservationCapacity{}, err
+	}
+	capacity.OtherReservations = capacity.Used - capacity.CurrentMission
+	capacity.Remaining = max(0, capacity.Limit-capacity.Used)
+	return capacity, nil
+}
+
 func (s *Store) workspaceReadColumns() string {
 	if s.readOnlyBeforeRetention {
 		return legacyWorkspaceColumns + ",0"
@@ -127,15 +154,11 @@ func (s *Store) CoordinatorReserveWorkspace(grant CoordinatorGrant, workstream, 
 	if !errors.Is(err, sql.ErrNoRows) {
 		return Workspace{}, err
 	}
-	var outstanding int
-	if err := tx.QueryRow(`SELECT count(*) FROM coordinator_worktree_requests r JOIN workspaces w ON w.id=r.workspace_id
-		WHERE r.project_id=? AND w.state<>'REMOVED'
-		AND NOT (w.state='READY' AND EXISTS (SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=w.id)
-			AND EXISTS (SELECT 1 FROM missions m WHERE m.id=w.mission_id AND m.id=r.mission_id
-				AND m.project_id=w.project_id AND m.project_id=r.project_id AND m.status='COMPLETED'))`, mission.ProjectID).Scan(&outstanding); err != nil {
+	capacity, err := readWorkspaceReservationCapacity(tx, mission.ProjectID, mission.MissionID)
+	if err != nil {
 		return Workspace{}, err
 	}
-	if outstanding >= instanceConcurrencyLimit {
+	if capacity.Remaining == 0 {
 		return Workspace{}, errors.New("delegated worktree reservation limit reached")
 	}
 	w, fresh, err := reserveWorkspace(tx, strategy, mission.ProjectID, mission.MissionID, workstream, repository, grant.WorkspacePrepareRoot, base, core.NewID())

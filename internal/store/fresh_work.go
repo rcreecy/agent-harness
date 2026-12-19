@@ -42,10 +42,11 @@ type FreshWorkBlock struct {
 }
 
 type FreshWork struct {
-	State     string           `json:"state"`
-	Tasks     []FreshWorkItem  `json:"tasks,omitempty"`
-	Blocked   []FreshWorkBlock `json:"blocked,omitempty"`
-	Truncated bool             `json:"truncated,omitempty"`
+	State                        string                        `json:"state"`
+	Tasks                        []FreshWorkItem               `json:"tasks,omitempty"`
+	Blocked                      []FreshWorkBlock              `json:"blocked,omitempty"`
+	Truncated                    bool                          `json:"truncated,omitempty"`
+	WorkspaceReservationCapacity *WorkspaceReservationCapacity `json:"workspace_reservation_capacity,omitempty"`
 }
 
 // CoordinatorFreshWork ranks durable task choices without requiring an idle
@@ -74,6 +75,14 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 	if mission.status != core.MissionActive && mission.status != core.MissionBlocked {
 		return FreshWork{State: "MISSION_UNAVAILABLE"}, nil
 	}
+	result := FreshWork{State: "NONE"}
+	if grant.WorkspacePrepareRoot != "" && validWorkspacePreparationGrant(grant) {
+		capacity, err := readWorkspaceReservationCapacity(tx, grant.ProjectID, grant.MissionID)
+		if err != nil {
+			return FreshWork{}, err
+		}
+		result.WorkspaceReservationCapacity = &capacity
+	}
 	var mode string
 	var used int
 	var unresolved bool
@@ -86,17 +95,20 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 		return FreshWork{}, err
 	}
 	if mode != "ENABLED" {
-		return FreshWork{State: "DISPATCH_DISABLED"}, nil
+		result.State = "DISPATCH_DISABLED"
+		return result, nil
 	}
 	if used >= nativeWorkerProvisionLimit(grant) {
-		return FreshWork{State: "PROVISION_BUDGET_EXHAUSTED"}, nil
+		result.State = "PROVISION_BUDGET_EXHAUSTED"
+		return result, nil
 	}
 	active, limit, err := assignmentCapacity(tx, grant.ProjectID)
 	if err != nil {
 		return FreshWork{}, err
 	}
 	if active >= limit {
-		return FreshWork{State: "CAPACITY_EXHAUSTED"}, nil
+		result.State = "CAPACITY_EXHAUSTED"
+		return result, nil
 	}
 	const pageSize = 8
 	const scanLimit = 32
@@ -148,7 +160,6 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 		WorkflowVersion int
 	}
 	candidates := make([]candidate, 0, scanLimit)
-	result := FreshWork{State: "NONE"}
 	block := func(entry FreshWorkBlock) {
 		if len(result.Blocked) < pageSize {
 			result.Blocked = append(result.Blocked, entry)
@@ -309,6 +320,10 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 		}
 		if snapshot := item.CaptureSnapshot; snapshot != nil {
 			context.Execution.Workspace, context.Execution.BaseRevision = snapshot.directory, snapshot.Revision
+		}
+		if capacity := result.WorkspaceReservationCapacity; canUsePreparedWorkspace && preparedIndex < 0 && capacity != nil && capacity.Remaining == 0 {
+			block(FreshWorkBlock{TaskID: item.TaskID, Cause: "WORKSPACE_RESERVATION_CAPACITY_EXHAUSTED"})
+			continue
 		}
 		if _, err := encodeFreshExecutionManifest(freshExecutionManifest{TaskID: item.TaskID, TaskVersion: item.ExpectedVersion,
 			Generation: item.Generation, Context: context}); err != nil {

@@ -63,6 +63,33 @@ func TestCoordinatorOrdinaryCommittedTaskPinsFreshRouteAndArtifact(t *testing.T)
 	if err := tx.Rollback(); err != nil {
 		t.Fatal(err)
 	}
+	grant.WorkspacePrepareRoot, grant.WorkspacePrepareBase = t.TempDir(), strings.Repeat("a", 40)
+	grant = issueNativeWorkerFixture(t, f.db, grant)
+	var reserved Workspace
+	for i := 0; i < instanceConcurrencyLimit; i++ {
+		reserved, err = f.db.CoordinatorReserveWorkspace(grant, "", "repo", fmt.Sprintf("reserved-%d", i), "GIT_WORKTREE")
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	blocked, err := f.db.CoordinatorFreshWork(grant, true, false)
+	if err != nil || blocked.State != "BLOCKED" || len(blocked.Tasks) != 0 || len(blocked.Blocked) != 1 ||
+		blocked.Blocked[0] != (FreshWorkBlock{TaskID: admitted.ID, Cause: "WORKSPACE_RESERVATION_CAPACITY_EXHAUSTED"}) {
+		t.Fatalf("full reservation capacity did not block new worktree preparation: %+v, %v", blocked, err)
+	}
+	reserved, err = f.db.TransitionWorkspace(reserved, "PROVISIONING", "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	reserved, err = f.db.TransitionWorkspace(reserved, "READY", reserved.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err = f.db.CoordinatorFreshWork(grant, true, false)
+	if err != nil || plan.State != "READY" || len(plan.Tasks) != 1 || plan.Tasks[0].PreparedWorkspaceID != reserved.ID ||
+		plan.WorkspaceReservationCapacity == nil || plan.WorkspaceReservationCapacity.Remaining != 0 {
+		t.Fatalf("full reservation capacity hid an already prepared writer: %+v, %v", plan, err)
+	}
 	grant.AllowTeamArtifactAdmission, grant.AllowWorkspaceCapture = false, false
 	replacement := issueNativeWorkerFixture(t, f.db, grant)
 	replay, err := admit(replacement, &artifact)

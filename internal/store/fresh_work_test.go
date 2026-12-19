@@ -166,6 +166,30 @@ func TestFreshWorkReusesPreparedEditorialSnapshot(t *testing.T) {
 		work.Tasks[1].PreparedWorkspaceID != snapshot.ID || work.Tasks[1].BaseRevision != snapshot.BaseRevision || work.Tasks[1].CaptureSnapshot != nil {
 		t.Fatalf("prepared snapshot must be suggested once to the highest matching reviewer: %+v, %v", work, err)
 	}
+	if capacity := work.WorkspaceReservationCapacity; capacity == nil || capacity.Used != 1 || capacity.CurrentMission != 1 || capacity.Remaining != instanceConcurrencyLimit-1 {
+		t.Fatalf("planning did not expose the exact reservation capacity: %+v", capacity)
+	}
+	var occupied []Workspace
+	for i := 1; i < instanceConcurrencyLimit; i++ {
+		w, err := f.db.CoordinatorReserveWorkspace(replacement, "", "repo", fmt.Sprintf("unprepared-%d", i), "READ_ONLY_SNAPSHOT")
+		if err != nil {
+			t.Fatal(err)
+		}
+		occupied = append(occupied, w)
+	}
+	full, err := f.db.CoordinatorFreshWork(replacement, false, true)
+	if err != nil || full.State != "READY" || full.WorkspaceReservationCapacity == nil || full.WorkspaceReservationCapacity.Remaining != 0 ||
+		full.WorkspaceReservationCapacity.Used != instanceConcurrencyLimit || len(full.Tasks) != 1 || full.Tasks[0].TaskID != editor.ID ||
+		full.Tasks[0].PreparedWorkspaceID != snapshot.ID || len(full.Blocked) != 2 ||
+		full.Blocked[0] != (FreshWorkBlock{TaskID: other.ID, Cause: "WORKSPACE_RESERVATION_CAPACITY_EXHAUSTED"}) ||
+		full.Blocked[1] != (FreshWorkBlock{TaskID: peer.ID, Cause: "WORKSPACE_RESERVATION_CAPACITY_EXHAUSTED"}) {
+		t.Fatalf("full reservation capacity did not preserve the prepared choice and block new preparations: %+v, %v", full, err)
+	}
+	for _, w := range occupied {
+		if _, err := f.db.TransitionWorkspace(w, "REMOVED", w.AdminID, "fixture confirmed unused reservation absent"); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if budget, err := f.db.CoordinatorNativeWorkerProvisionBudget(replacement); err != nil || budget.Used != 0 {
 		t.Fatalf("advisory planning allocated a worker: %+v, %v", budget, err)
 	}

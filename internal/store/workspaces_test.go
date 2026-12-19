@@ -88,6 +88,20 @@ func TestCompletedPinnedWorkspaceDoesNotConsumeNewMissionReservation(t *testing.
 			if _, err := f.db.CoordinatorReserveWorkspace(grant, "", "repo", "over-limit", "GIT_WORKTREE"); err == nil {
 				t.Fatal("outstanding reservation bound bypassed")
 			}
+			tx, err := f.db.db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			capacity, err := readWorkspaceReservationCapacity(tx, grant.ProjectID, grant.MissionID)
+			_ = tx.Rollback()
+			wantOther := 0
+			if tc.completed && (!tc.pinned || tc.mismatched) {
+				wantOther = 1
+			}
+			if err != nil || capacity != (WorkspaceReservationCapacity{Limit: instanceConcurrencyLimit, Used: instanceConcurrencyLimit,
+				CurrentMission: instanceConcurrencyLimit - wantOther, OtherReservations: wantOther}) {
+				t.Fatalf("project reservation readback disagrees with enforcement: %+v, %v", capacity, err)
+			}
 			stored, err := f.db.Workspace(grant.ProjectID, old.ID)
 			if err != nil || stored != old {
 				t.Fatalf("retained workspace changed: %+v %v", stored, err)
