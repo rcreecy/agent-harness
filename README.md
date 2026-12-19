@@ -1,8 +1,12 @@
 # Agent Harness
 
-Agent Harness is a local, Windows-first companion for native Codex. It provides durable mission, task, session, evidence, finding, hook-observation, recovery, and acceptance records without replacing Codex inference, permissions, approvals, compaction, Desktop, or iOS Remote.
+Coordinate Codex tasks on Windows and trace a change from assignment through review, recovery and acceptance.
 
-The current implementation is suitable for local and disposable lab use. Guarded setup, pending self-enrollment, explicit approval, preflight, and pause are available; production enrollment, automatic dispatch, autostart, and live-agent integration remain disabled by default.
+**[Documentation](https://creecy.me/projects/agent-harness/)** · [Quickstart](#quickstart) · [Architecture](https://creecy.me/projects/agent-harness/architecture/) · [Issues](https://github.com/rcreecy/agent-harness/issues)
+
+The coordinator loses its connection while a worker is editing a file. Did the task finish? Is it safe to retry? Agent Harness keeps local records of tasks, sessions and evidence so an operator can inspect what happened before deciding whether to resume.
+
+**Current scope** — Use Agent Harness locally in a disposable lab. Guarded setup, pending self-enrollment, explicit approval, preflight, and pause are available; production enrollment, automatic dispatch, autostart, and live-agent integration remain disabled by default.
 
 ## Safety boundary
 
@@ -10,14 +14,16 @@ Agent Harness is a cooperative governance layer, not a sandbox or authentication
 
 The harness does not replace the standalone scheduler and must not be connected to active `winbin-mcp` agents without separate authorization.
 
-## Requirements
+## Quickstart
+
+### Requirements
 
 - Windows 10/11 amd64.
 - Go 1.27 or compatible on `PATH`. The lab verified `go1.27.4 windows/amd64`.
 - Codex Desktop signed in through its native flow for the coordinator chat. The disposable App Server probes used `codex-cli 0.174.0-alpha.17`.
 - No SQLite CLI is required; the application uses the pinned pure-Go `modernc.org/sqlite` driver.
 
-## Build
+### Build
 
 From the Agent Harness checkout, build and check the local executable.
 
@@ -31,6 +37,23 @@ go build -trimpath -o .\bin\agent-harness.exe .\cmd\agent-harness
 ```
 
 `doctor` reports `mode` as `manual` and `network_listener` as `false`. Follow the coordinator quickstart to connect one disposable chat. [Setup, initialization prompt and operator examples](docs/COORDINATOR.md)
+
+## Documentation
+
+| I want to… | Start here |
+| --- | --- |
+| Set up a disposable coordinator chat | [Coordinator guide](docs/COORDINATOR.md) |
+| Follow the relationships between tasks, evidence and decisions | [Interactive graph model](https://creecy.me/projects/agent-harness/graph-model/) |
+| Understand how the coordinator works | [Architecture](https://creecy.me/projects/agent-harness/architecture/) |
+| Check which scenarios have passed | [Acceptance ledger](docs/development/CONTROL-PLANE-ACCEPTANCE.md) |
+| Recover an interrupted session | [Emergency recovery](docs/OPERATIONS.md#reconcile-and-resume-an-activated-instance) |
+
+## Operator reference
+
+Agent Harness records missions, tasks, sessions, evidence, findings, hook observations, recovery and acceptance decisions locally. Codex retains control of inference, permissions, approvals and compaction. Keep using the native Desktop and iOS Remote clients.
+
+<details>
+<summary>Reconciliation and bounded dispatch</summary>
 
 For a side-effect-free manual reconciliation view, run:
 
@@ -82,6 +105,11 @@ Record rollback authority before production-like activation:
 
 The executable is `.\bin\agent-harness.exe`. Keep runtime databases outside source control.
 
+</details>
+
+<details>
+<summary>Runtime state</summary>
+
 ## Runtime state
 
 Use a separate database and state root for each disposable project or test:
@@ -92,6 +120,11 @@ $env:AGENT_HARNESS_STATE_ROOT = 'C:\dev\agent-harness\lab\native-mcp'
 ```
 
 The hook command requires its database to resolve under `AGENT_HARNESS_STATE_ROOT`.
+
+</details>
+
+<details>
+<summary>Core commands</summary>
 
 ## Core commands
 
@@ -131,6 +164,11 @@ The coordinator may route bounded work to provisional workers, and a single coor
 
 `reconcile_get` returns all READY roles to the coordinator and only matching READY work to a worker session. `task_claim` derives the role from the durable registration record. A mismatched role is rejected at the storage boundary. This establishes distinct ownership and review lanes; native delivery to non-coordinator sessions remains a separate, explicitly observed capability gate.
 
+</details>
+
+<details>
+<summary>Guarded activation workflow</summary>
+
 ## Guarded activation workflow
 
 The activation workflow derives dedicated per-user roots and keeps the runtime in manual mode until explicit approval and capability evidence exist. See [Activation specification](docs/ACTIVATION.md) for the contract and gates.
@@ -161,6 +199,11 @@ Start a fresh native session in that project after bootstrap. The session should
 
 `task-canary-start` creates one synthetic task, claims it for the approved coordinator, persists a fixed task directive in the outbox, and queues it through the explicit Codex executable path. The native session must return `AGENT_HARNESS_TASK_CANARY_OK`; only then may `task-canary-verify` mark the delivery as observed. The task canary is dogfood-only and read-only.
 
+</details>
+
+<details>
+<summary>Hook observation</summary>
+
 ## Hook observation
 
 The hook bridge accepts bounded JSON on stdin and stores metadata only. It does not retain raw prompts, transcripts, credentials, or arbitrary command text.
@@ -177,6 +220,11 @@ The hook bridge accepts bounded JSON on stdin and stores metadata only. It does 
 ```
 
 Project-scoped observations require an enrolled session bound to the same project. Unknown or malformed events become explicit metadata-only rejection records.
+
+</details>
+
+<details>
+<summary>MCP</summary>
 
 ## MCP
 
@@ -198,6 +246,11 @@ The bounded assignment mutation surface also includes `task_checkpoint` and `evi
 `task_delivery_ack` records an observed native receipt only when the project, task, assignment, generation, target session, outbox ID, queued message ID, bounded `sha256:` receipt digest, and idempotency request ID all match. Identical retries replay the stored result; conflicting retries reject. It advances only `SUBMITTED_UNKNOWN` to `DELIVERED`; a definitive `UNKNOWN` delivery remains quarantined and cannot be retroactively acknowledged.
 
 MCP requests are bounded and strictly validated. Mutating finding and knowledge operations remain operator CLI paths until a stronger caller/session mutation contract is available.
+
+</details>
+
+<details>
+<summary>Findings and knowledge</summary>
 
 ## Findings and knowledge
 
@@ -221,6 +274,11 @@ MCP requests are bounded and strictly validated. Mutating finding and knowledge 
 .\bin\agent-harness.exe knowledge query --project lab --terms hook
 ```
 
+</details>
+
+<details>
+<summary>Backup and restore</summary>
+
 ## Backup and restore
 
 Backups and restores never overwrite an existing destination. Restored databases are paused, receive a new recovery generation, and convert pending outbox work to `UNKNOWN` until reconciled.
@@ -239,15 +297,27 @@ For artifact manifests and files, pass an artifact root to both operations:
 
 Artifact files are bounded per file and in total, and manifest hashes are verified after restore. Orphan artifacts and unknown outbox entries are reported; they are not silently deleted or replayed.
 
+</details>
+
+<details>
+<summary>Native Codex and iOS Remote testing</summary>
+
 ## Native Codex and iOS Remote testing
 
 Use only a disposable project and an explicitly enrolled session. A project-local MCP configuration must be trusted and reviewed by the operator. Native tests should report task state, generation, version, hook event, coverage, unsupported status, and session/project binding.
 
 The validated disposable path has demonstrated native Luna 5.6 CLI MCP calls, `UserPromptSubmit` hook capture, and iPhone Remote MCP readback. A stale native MCP process may require a new disposable session; the harness does not force-restart a connected native thread.
 
+</details>
+
+<details>
+<summary>Scheduler policy</summary>
+
 ## Scheduler policy
 
 The existing standalone scheduler at `C:\tools\agent-scheduler` is a temporal trigger only. Agent Harness owns admission, reconciliation, authority, and task state. Scheduler reuse is capability-gated, tested in disposable namespaces, and disabled by default until required evidence exists. Do not modify existing schedules or use the scheduler to dispatch arbitrary task directives.
+
+</details>
 
 ## Validation
 
@@ -269,6 +339,9 @@ go build -trimpath -o .\bin\agent-harness.exe .\cmd\agent-harness
 
 Current lab evidence also covers corruption rejection, foreign-database rejection, destination overwrite protection, artifact hash/copy bounds, paused restore fencing, unknown outbox inspection, orphan reporting, and a 1,000-event inert hook sample. The Go race detector is unavailable on the validated host because CGO is disabled.
 
+<details>
+<summary>Repository documentation and evidence</summary>
+
 ## Documentation map
 
 - [AGENTS.md](AGENTS.md) — execution and authority contract
@@ -286,3 +359,9 @@ Current lab evidence also covers corruption rejection, foreign-database rejectio
 - [Research ledger](docs/development/RESEARCH.md) — capability findings and unknowns
 
 Do not treat a successful command exit, fixture result, or model assertion as proof of production readiness. Consult the state and research ledgers for the current evidence disposition.
+
+</details>
+
+---
+
+[Ryan Creecy](https://creecy.me/) · [Agent Harness documentation](https://creecy.me/projects/agent-harness/)
