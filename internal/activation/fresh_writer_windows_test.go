@@ -131,6 +131,10 @@ func checkNativeFreshWriter(t *testing.T, ctx context.Context, binding Coordinat
 		} else {
 			objective = "Implement and test an exported Add function that sums two integers."
 		}
+		if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "rebound-explicit" {
+			artifact.OpenEnded.Checks[len(artifact.OpenEnded.Checks)-1].Basis = "DECLARED_TARGET_CONTRACT"
+			artifact.OpenEnded.IntegrationChecks = []store.OpenEndedGitCheck{{ID: "integrated-batch", Requirement: "The exact integrated calculator passes the signed addition and batch checks.", Basis: "INTEGRATED_EXECUTABLE"}}
+		}
 		objective += " Report the exact changes without asserting acceptance."
 		workspaceKind, claimDigest = "GIT_WORKTREE", ""
 	}
@@ -674,6 +678,22 @@ func TestFreshApprovalClassifiesExactRequest(t *testing.T) {
 				t.Fatalf("unexpected approval classification %q, %v", kind, err)
 			}
 		})
+	}
+}
+
+func TestSignedInTransportApprovalCatalog(t *testing.T) {
+	t.Setenv(productiveTaskPreflight, signedInTransportRecovery)
+	t.Setenv(productiveTaskRecovery, "workspace-writers")
+	t.Setenv(productiveTaskWriter, "")
+	const turn = "55555555-5555-4555-8555-555555555555"
+	observer := &productiveTaskObserver{threadID: "fixture-thread", turnID: turn}
+	for _, tool := range []string{"task_delivery_status", productiveFreshHandoffTool, "evidence_submit", "unrelated"} {
+		args := fmt.Sprintf(`{"threadId":"fixture-thread","turnId":%q,"serverName":"agent_harness","mode":"form","_meta":{"codex_approval_kind":"mcp_tool_call","tool_name":%q}}`, turn, tool)
+		got, err := classifyFreshApproval(observer, productiveTaskRPCFrame{Method: "mcpServer/elicitation/request", Params: json.RawMessage(args)})
+		want := tool == "task_delivery_status" || tool == productiveFreshHandoffTool
+		if (err == nil) != want || (want && got != tool) {
+			t.Fatalf("transport approval catalog %s: %q %v", tool, got, err)
+		}
 	}
 }
 
@@ -1358,6 +1378,14 @@ func checkCaptureRepairCloseout(t *testing.T, ctx context.Context, db *store.Sto
 		t.Fatalf("protected fixture re-review failed: %s, %v", output, err)
 	}
 	withRebind := append(append([]string{}, closeArgs...), "--rebind-dependents")
+	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "rebound-explicit" {
+		invalid := append(append([]string{}, withRebind...), "--require-integration-target", "refs/heads/agent-harness/foreign")
+		if output, err := exec.CommandContext(ctx, harness, invalid...).CombinedOutput(); err == nil ||
+			!strings.Contains(string(output), "required validator integration must match") {
+			t.Fatalf("repair closeout accepted a foreign target: %s, %v", output, err)
+		}
+		withRebind = append(withRebind, "--require-integration-target", grant.IntegrationTarget)
+	}
 	if revised.ScopeJSON == "" {
 		current, err := nativecontrol.InspectWithTurn(ctx, grant.NativeSocket, review.Workspace.Directory, review.Assignment.SessionID)
 		if err != nil || current.State != nativecontrol.Observed || current.Turn == nil || current.Turn.ID != review.TurnID || current.Turn.Status != "inProgress" {
@@ -1944,7 +1972,7 @@ func prepareFreshFixturePeer(t *testing.T, ctx context.Context, control *product
 }
 
 func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
-	db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver, revision string,
+	db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver, revision, lab, appData string,
 ) {
 	t.Helper()
 	capacity := 2
@@ -2012,7 +2040,7 @@ func checkNativeFreshReviewer(t *testing.T, ctx context.Context, harness, git st
 		}
 		t.Log("ordinary launch replay preserved UNKNOWN; attempted unclaimed resume was refused")
 		if signedInLoss {
-			checkSignedInReceiptRecovery(t, ctx, harness, git, binding, db, grant, control, snapshot, task.ID, reservation, outbox, turn)
+			checkSignedInReceiptRecovery(t, ctx, harness, git, binding, db, grant, control, snapshot, task.ID, reservation, outbox, turn, lab, appData)
 		} else {
 			checkNativeLostFreshReceipt(t, ctx, harness, git, binding, db, grant, control, snapshot, reservation, outbox, turn, false)
 		}
@@ -2349,7 +2377,7 @@ func loseNativeFreshAcknowledgement(t *testing.T, ctx context.Context, db *store
 }
 
 func checkSignedInReceiptRecovery(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, db *store.Store,
-	grant store.CoordinatorGrant, previous *productiveTaskObserver, snapshot store.Workspace, task, reservation, outbox, turn string,
+	grant store.CoordinatorGrant, previous *productiveTaskObserver, snapshot store.Workspace, task, reservation, outbox, turn, lab, appData string,
 ) {
 	t.Helper()
 	replacement := replaceManagedCoordinatorFixture(t, ctx, harness, git, binding, grant, grant.WorkspacePrepareRoot, grant.WorkspacePrepareBase,
@@ -2370,6 +2398,8 @@ func checkSignedInReceiptRecovery(t *testing.T, ctx context.Context, harness, gi
 	}
 	t.Log("recovered signed-in mission retained one provision, one fresh intent and one receipt")
 	var artifact store.NativeReviewArtifact
+	var terminal windows.Handle
+	var announced bool
 	for {
 		view, err := nativecontrol.InspectWithTurn(ctx, replacement.NativeSocket, snapshot.Directory, target.Assignment.SessionID)
 		if err == nil && view.State == nativecontrol.Observed && view.Turn != nil {
@@ -2377,7 +2407,36 @@ func checkSignedInReceiptRecovery(t *testing.T, ctx context.Context, harness, gi
 				t.Fatal("signed-in recovery observed a different native turn")
 			}
 			if view.WaitConfirmed {
-				stopOnRecoveredSignedInApproval(t, ctx, replacement, snapshot, target.Assignment.SessionID, turn)
+				if terminal == 0 {
+					kind, request := observeRecoveredSignedInApproval(t, ctx, replacement, snapshot, target.Assignment.SessionID, turn)
+					if os.Getenv(signedInTransportAttended) != "1" || (kind != "task_delivery_status" && kind != productiveFreshHandoffTool) {
+						t.Fatal("native approval requires official client; exact supported disposable tool wait not selected for attendance")
+					}
+					pending, err := nativecontrol.InspectWithTurn(ctx, replacement.NativeSocket, snapshot.Directory, target.Assignment.SessionID)
+					if err != nil || pending.State != nativecontrol.Observed || !pending.WaitConfirmed || pending.Turn == nil || pending.Turn.ID != turn {
+						t.Fatal("no current exact native wait after request replay; do not open a stale client")
+					}
+					deadline, ok := ctx.Deadline()
+					if !ok || time.Until(deadline) <= 0 || len(turn) < 8 {
+						t.Fatal("approval deadline or turn identity unavailable")
+					}
+					title := "Agent Harness transport recovery " + turn[len(turn)-8:]
+					var closeTerminal func()
+					terminal, closeTerminal = openDirectWorkerTerminal(t, ctx, replacement.CodexExecutable, replacement.NativeSocket, snapshot.Directory,
+						replacement.SnapshotReviewerProfile, appData, t.TempDir(), target.Assignment.SessionID,
+						strconv.FormatInt(time.Until(deadline).Milliseconds(), 10), title,
+						"This is the original recovered disposable reviewer. Decide the official native prompt only for task_delivery_status or task_complete_native_handoff. Stop on any other request. Leave chat input empty.", filepath.Dir(lab))
+					defer closeTerminal()
+					fmt.Printf("HARNESS_TRANSPORT_RECOVERY_APPROVAL_CLIENT title=%q turn=%s request=%s tool=%s deadline=%s\n", title, turn, request.RequestID, kind, deadline.UTC().Format(time.RFC3339))
+				} else {
+					if state, err := windows.WaitForSingleObject(terminal, 0); err != nil || state != uint32(windows.WAIT_TIMEOUT) {
+						t.Fatal("official native approval client exited while original turn still waits")
+					}
+					if !announced {
+						fmt.Printf("HARNESS_TRANSPORT_RECOVERY_APPROVAL_WAIT turn=%s\n", turn)
+						announced = true
+					}
+				}
 			}
 			if view.Turn.Status == "failed" || view.Turn.Status == "interrupted" {
 				t.Fatalf("recovered turn ended as %s", view.Turn.Status)

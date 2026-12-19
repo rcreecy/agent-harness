@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -402,6 +403,23 @@ func (p committedArtifactPolicy) validate() error {
 func insertCommittedArtifactPolicy(tx *sql.Tx, taskID string, policy committedArtifactPolicy) error {
 	var scope any
 	if policy.OpenEnded != nil {
+		for _, check := range append(slices.Clone(policy.OpenEnded.Checks), policy.OpenEnded.IntegrationChecks...) {
+			for _, peer := range check.PeerTasks {
+				var scoped bool
+				if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks t JOIN tasks p ON p.mission_id=t.mission_id
+					WHERE t.id=? AND p.id=? AND p.id<>t.id AND p.required_gate=?)`, taskID, peer, CommittedArtifactGate).Scan(&scoped); err != nil {
+					return err
+				}
+				if !scoped {
+					return errors.New("behavioral check peer must be another artifact task in this mission")
+				}
+				if check.Basis == "DEPENDENCY_AWARE" {
+					if _, err := readReviewPeerBinding(tx, taskID, peer, false); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		scope = Marshal(policy.OpenEnded)
 	}
 	_, err := tx.Exec(`INSERT INTO committed_artifact_policies(task_id,repo_path,expected_sha256,open_ended_scope) VALUES(?,?,?,?)`,

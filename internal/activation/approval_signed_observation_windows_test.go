@@ -292,7 +292,7 @@ func readSignedApprovalFrame(ctx context.Context, observer *productiveTaskObserv
 
 // The recovered-turn probe only records native metadata. In particular, an
 // unrelated item notification cannot make it answer or relaunch the worker.
-func stopOnRecoveredSignedInApproval(t *testing.T, ctx context.Context, grant store.CoordinatorGrant, workspace store.Workspace, thread, turn string) {
+func observeRecoveredSignedInApproval(t *testing.T, ctx context.Context, grant store.CoordinatorGrant, workspace store.Workspace, thread, turn string) (string, nativecontrol.ApprovalFrame) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(ctx, 8*time.Second)
 	defer cancel()
@@ -301,6 +301,7 @@ func stopOnRecoveredSignedInApproval(t *testing.T, ctx context.Context, grant st
 		t.Fatal("confirmed native wait; diagnostic observer unavailable")
 	}
 	defer peer.conn.CloseNow()
+	peer.threadID, peer.turnID = thread, turn
 	peer.request++
 	data, _ := json.Marshal(map[string]any{"id": peer.request, "method": "thread/resume", "params": map[string]any{"threadId": thread, "excludeTurns": true}})
 	if err := peer.conn.Write(ctx, websocket.MessageText, data); err != nil {
@@ -308,6 +309,7 @@ func stopOnRecoveredSignedInApproval(t *testing.T, ctx context.Context, grant st
 	}
 	var confirmed bool
 	var request nativecontrol.ApprovalFrame
+	var kind string
 	for count := 0; count < 64; count++ {
 		frame, meta, err := readSignedApprovalFrame(ctx, peer)
 		if err != nil {
@@ -334,12 +336,18 @@ func stopOnRecoveredSignedInApproval(t *testing.T, ctx context.Context, grant st
 		}
 		if meta.Event == "REQUEST_OBSERVED" && meta.ThreadID == thread && meta.TurnID == turn {
 			request = meta
+			kind, _ = classifyFreshApproval(peer, frame)
+		}
+		if meta.Event == "RESOLVED_OBSERVED" && meta.ThreadID == thread && request.Event != "" && meta.RequestID == request.RequestID {
+			t.Fatal("native request cleared during replay observation; no human decision inferred")
 		}
 		if confirmed && request.Event != "" {
-			t.Fatalf("previously confirmed native wait on original turn %s; replay observed category=%s request=%s item=%s approval=%s payload_sha256=%s; continued pending status unconfirmed; no native response sent", turn, request.Category, request.RequestID, request.ItemID, request.ApprovalID, request.PayloadSHA256)
+			t.Logf("previously confirmed native wait on original turn %s; replay observed category=%s kind=%q request=%s item=%s approval=%s payload_sha256=%s; continued pending status unconfirmed; no native response sent", turn, request.Category, kind, request.RequestID, request.ItemID, request.ApprovalID, request.PayloadSHA256)
+			return kind, request
 		}
 	}
 	t.Fatalf("confirmed native wait on original turn %s; exact request replay unconfirmed; no native response sent", turn)
+	return "", nativecontrol.ApprovalFrame{}
 }
 func signedApprovalTurn(frame productiveTaskRPCFrame, thread string) (string, string, error) {
 	var notification struct {

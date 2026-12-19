@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"path/filepath"
@@ -58,6 +59,101 @@ func readWorkspaceReservationCapacity(tx *sql.Tx, project, mission string) (Work
 	capacity.OtherReservations = capacity.Used - capacity.CurrentMission
 	capacity.Remaining = max(0, capacity.Limit-capacity.Used)
 	return capacity, nil
+}
+
+// CapacityDemand is the coordinator's proposed incremental peak demand before
+// releasing existing custody. Count fresh base snapshots among ordinary workspaces.
+type CapacityDemand struct {
+	OrdinaryWorkspaces int `json:"ordinary_workspaces"`
+	RepairWorkspaces   int `json:"repair_workspaces"`
+	CaptureSnapshots   int `json:"capture_snapshots"`
+	ExecutionSlots     int `json:"execution_slots"`
+	Provisions         int `json:"provisions"`
+}
+
+type CapacityPlan struct {
+	Demand                    CapacityDemand               `json:"demand"`
+	Ordinary                  WorkspaceReservationCapacity `json:"ordinary"`
+	CaptureSnapshots          NativeWorkerProvisionBudget  `json:"capture_snapshots"`
+	ExecutionSlots            NativeWorkerProvisionBudget  `json:"execution_slots"`
+	Provisions                NativeWorkerProvisionBudget  `json:"provisions"`
+	CompletedRetentionCharges int                          `json:"completed_retention_charges"`
+	Shortfalls                []string                     `json:"shortfalls,omitempty"`
+	Recommendation            string                       `json:"recommendation,omitempty"`
+}
+
+// CoordinatorCapacityPlan forecasts explicitly supplied demand in one read
+// transaction. It never reserves a slot or authorizes a historical workspace action.
+func (s *Store) CoordinatorCapacityPlan(grant CoordinatorGrant, demand CapacityDemand) (CapacityPlan, error) {
+	for _, n := range []int{demand.OrdinaryWorkspaces, demand.RepairWorkspaces, demand.CaptureSnapshots, demand.ExecutionSlots, demand.Provisions} {
+		if n < 0 || n > MaxNativeWorkerProvisionAttempts {
+			return CapacityPlan{}, errors.New("capacity demand exceeds planning bounds")
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return CapacityPlan{}, err
+	}
+	defer tx.Rollback()
+	mission, err := requireCoordinatorGrantBinding(tx, grant)
+	if err != nil {
+		return CapacityPlan{}, err
+	}
+	if !mission.isOpen(false) || grant.WorkspaceCleanupOnly() || grant.WriterArchiveRecoveryOnly() {
+		return CapacityPlan{}, errors.New("capacity planning requires an open mission grant")
+	}
+	plan := CapacityPlan{Demand: demand}
+	plan.Ordinary, err = readWorkspaceReservationCapacity(tx, grant.ProjectID, grant.MissionID)
+	if err != nil {
+		return CapacityPlan{}, err
+	}
+	plan.CaptureSnapshots.Limit = instanceConcurrencyLimit
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM coordinator_capture_snapshot_requests r JOIN workspaces w ON w.id=r.workspace_id
+		WHERE r.project_id=? AND w.state<>'REMOVED'`, grant.ProjectID).Scan(&plan.CaptureSnapshots.Used); err != nil {
+		return CapacityPlan{}, err
+	}
+	plan.ExecutionSlots.Used, plan.ExecutionSlots.Limit, err = assignmentCapacity(tx, grant.ProjectID)
+	if err != nil {
+		return CapacityPlan{}, err
+	}
+	plan.ExecutionSlots.Limit = min(plan.ExecutionSlots.Limit, grant.MaxConcurrency)
+	plan.Provisions.Limit = nativeWorkerProvisionLimit(grant)
+	if err := tx.QueryRowContext(ctx, countNativeWorkerAttempts, grant.ProjectID, grant.MissionID, grant.Version).Scan(&plan.Provisions.Used); err != nil {
+		return CapacityPlan{}, err
+	}
+	for _, capacity := range []*NativeWorkerProvisionBudget{&plan.CaptureSnapshots, &plan.ExecutionSlots, &plan.Provisions} {
+		capacity.Remaining = max(0, capacity.Limit-capacity.Used)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM coordinator_worktree_requests r JOIN workspaces w ON w.id=r.workspace_id
+		JOIN missions m ON m.id=w.mission_id AND m.id=r.mission_id AND m.project_id=w.project_id AND m.project_id=r.project_id
+		WHERE r.project_id=? AND w.state='READY' AND w.cleanup_attempts=0 AND m.status='COMPLETED'
+		AND NOT EXISTS(SELECT 1 FROM workspace_retention_pins pin WHERE pin.workspace_id=w.id)`, grant.ProjectID).Scan(&plan.CompletedRetentionCharges); err != nil {
+		return CapacityPlan{}, err
+	}
+	if demand.OrdinaryWorkspaces+demand.RepairWorkspaces > plan.Ordinary.Remaining {
+		plan.Shortfalls = append(plan.Shortfalls, "ORDINARY_WORKSPACES")
+		if plan.CompletedRetentionCharges > 0 {
+			plan.Recommendation = "Ask the operator to consider retention pins for eligible completed-mission workspaces under their scoped cleanup grants; otherwise sequence custody release before new preparation."
+		}
+	}
+	if demand.CaptureSnapshots > plan.CaptureSnapshots.Remaining {
+		plan.Shortfalls = append(plan.Shortfalls, "CAPTURE_SNAPSHOTS")
+	}
+	if demand.ExecutionSlots > plan.ExecutionSlots.Remaining {
+		plan.Shortfalls = append(plan.Shortfalls, "EXECUTION_SLOTS")
+	}
+	if demand.Provisions > plan.Provisions.Remaining {
+		plan.Shortfalls = append(plan.Shortfalls, "PROVISIONS")
+	}
+	if err := tx.Commit(); err != nil {
+		return CapacityPlan{}, err
+	}
+	if err := s.validateCoordinatorGrant(ctx, grant); err != nil {
+		return CapacityPlan{}, err
+	}
+	return plan, nil
 }
 
 func (s *Store) workspaceReadColumns() string {

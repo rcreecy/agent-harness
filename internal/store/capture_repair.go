@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"slices"
 	"time"
 
 	"agent-harness/internal/core"
@@ -150,6 +151,19 @@ func (s *Store) AuthorizeCaptureRepairWithLockHeld(grant CoordinatorGrant, input
 	task := core.Task{ID: core.NewID(), MissionID: mission.MissionID, Version: 1, NativeRequired: true,
 		RequiredRole: core.RoleImplementation, RequiredGate: CommittedArtifactGate,
 		Objective: objective + input.Reason}
+	if policy.OpenEnded != nil {
+		for _, check := range policy.OpenEnded.Checks {
+			for _, peer := range check.PeerTasks {
+				binding, err := readReviewPeerBinding(tx, capture.TaskID, peer, true)
+				if err != nil {
+					return result, err
+				}
+				task.Dependencies = append(task.Dependencies, binding.TaskID)
+			}
+		}
+		slices.Sort(task.Dependencies)
+		task.Dependencies = slices.Compact(task.Dependencies)
+	}
 	if err := admitCoordinatorTask(tx, mission, grant, &task, workspace.WorkstreamID); err != nil {
 		return CaptureRepair{}, err
 	}

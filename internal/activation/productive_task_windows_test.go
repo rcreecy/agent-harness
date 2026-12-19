@@ -60,6 +60,7 @@ const productiveHeadlessHandoffTimeout = 3 * time.Minute
 const productiveHeadlessClaimPolicy = "AGENT_HARNESS_PRODUCTIVE_HEADLESS_CLAIM_POLICY"
 const anonymousHeadlessPolicy = "anonymous-headless-policy"
 const signedInTransportRecovery = "signed-in-transport-recovery"
+const signedInTransportAttended = "AGENT_HARNESS_SIGNED_IN_TRANSPORT_ATTENDED"
 
 // TestProductiveHarnessTask requires separate authorization for one reviewer
 // turn and trust for its one disposable generated project MCP registration.
@@ -84,7 +85,8 @@ func mixedOpenEndedFixture() bool {
 }
 
 func reboundValidatorFixture() bool {
-	return os.Getenv(freshWriterProbe) == freshOpenEndedRepair && os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "rebound"
+	mode := os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE")
+	return os.Getenv(freshWriterProbe) == freshOpenEndedRepair && (mode == "rebound" || mode == "rebound-explicit")
 }
 
 func productiveFreshDeliveryMode(mode string) bool {
@@ -101,6 +103,10 @@ func TestProductiveHarnessTask(t *testing.T) {
 	}
 	preflight := os.Getenv(productiveTaskPreflight)
 	signedInLoss := preflight == signedInTransportRecovery
+	attendedLoss := os.Getenv(signedInTransportAttended)
+	if attendedLoss != "" && (!signedInLoss || attendedLoss != "1") {
+		t.Fatal("attended transport recovery requires the exact signed-in loss selector")
+	}
 	if preflight != "" && !productiveTaskAnonymous(preflight) && preflight != "signed-in" && preflight != "signed-in-terminal" && preflight != "native-budget" && !signedInLoss {
 		t.Fatal("unsupported disposable MCP preflight")
 	}
@@ -196,6 +202,9 @@ func TestProductiveHarnessTask(t *testing.T) {
 		}
 		if signedInLoss {
 			timeout = 100 * time.Second
+			if attendedLoss == "1" {
+				timeout = 250 * time.Second
+			}
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
@@ -217,6 +226,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			freshWriterProbe+"="+os.Getenv(freshWriterProbe),
 			"AGENT_HARNESS_NATIVE_TRANSPORT_LOSS="+os.Getenv("AGENT_HARNESS_NATIVE_TRANSPORT_LOSS"),
 			"AGENT_HARNESS_SIGNED_IN_TRANSPORT_LOSS="+os.Getenv("AGENT_HARNESS_SIGNED_IN_TRANSPORT_LOSS"),
+			signedInTransportAttended+"="+attendedLoss,
 			freshPolicyMismatchProbe+"="+os.Getenv(freshPolicyMismatchProbe),
 			"AGENT_HARNESS_MXC_RETIREMENT_PROBE="+os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE"),
 			"AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE="+os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE"),
@@ -239,7 +249,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			}
 			cmd.Env = append(cmd.Env, "USERPROFILE="+home)
 		}
-		if approvalTrial || preflight == "signed-in-terminal" {
+		if approvalTrial || preflight == "signed-in-terminal" || attendedLoss == "1" {
 			// The test's diagnostics are redirected by the launcher. The TUI
 			// uses explicit input and display handles on the attached terminal.
 			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
@@ -369,6 +379,9 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	}
 	if productiveHeadlessHandoff(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial)) {
 		timeout = productiveHeadlessHandoffTimeout
+	}
+	if signedInLoss && os.Getenv(signedInTransportAttended) == "1" {
+		timeout = 240 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -601,7 +614,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 			return
 		}
 		if mode := os.Getenv(freshWriterProbe); mode == "review" || mode == "recovery" {
-			checkNativeFreshReviewer(t, ctx, harness, artifactGit, binding, db, grant, control, artifactRevision)
+			checkNativeFreshReviewer(t, ctx, harness, artifactGit, binding, db, grant, control, artifactRevision, lab, appData)
 			return
 		}
 		if mode := os.Getenv(freshWriterProbe); mode == "1" || mode == "handoff" || isOpenEndedFixture(mode) || isCaptureRepairFixture(mode) || mode == "replacement-handoff" || mode == freshPreclaimProbe || mode == freshNativeRetryProbe {
@@ -1411,7 +1424,7 @@ type productiveTaskApproval struct {
 var productiveTaskAllowedTools = []string{"task_delivery_status", "task_delivery_ack", "task_checkpoint", "evidence_submit"}
 
 func productiveTaskCatalogTools() []string {
-	if os.Getenv(productiveTaskRecovery) == "artifact-continuation" || productiveWorktreeWriters() ||
+	if os.Getenv(productiveTaskPreflight) == signedInTransportRecovery || os.Getenv(productiveTaskRecovery) == "artifact-continuation" || productiveWorktreeWriters() ||
 		(os.Getenv(productiveTaskPreflight) == "" && !productiveTaskWriterEnabled()) {
 		return []string{"task_delivery_status", "task_complete_native_handoff"}
 	}

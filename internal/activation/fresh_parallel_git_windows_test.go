@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"agent-harness/internal/core"
 	"agent-harness/internal/store"
@@ -108,8 +109,16 @@ func checkFreshParallelGit(t *testing.T, ctx context.Context, harness, git strin
 		}
 		sessions[run.Reservation.NativeSessionID] = true
 	}
-	for _, pick := range choices[:3] {
-		launch(pick)
+	var latestAck time.Time
+	for i := 0; i < 3; i++ {
+		// Exercise one bounded dispatch cycle with a current plan before every
+		// native mutation instead of relying on the initial cached choices.
+		current := plan("READY", len(choices)-i)[0]
+		if current.TaskID != choices[i].TaskID {
+			t.Fatal("current dispatch plan changed independent lane order")
+		}
+		launch(current)
+		latestAck = time.Now().UTC()
 	}
 	var unavailable execution
 	if err := callProductiveCoordinator(ctx, control, launchTool, launchArgs(choices[3]), &unavailable); err == nil ||
@@ -141,12 +150,18 @@ func checkFreshParallelGit(t *testing.T, ctx context.Context, harness, git strin
 			t.Fatalf("did not observe the original active writer for %s: %+v", pick.TaskID, item)
 		}
 	}
+	observationStarted := time.Now().UTC()
 	active := inventory(3)
+	observationFinished := time.Now().UTC()
 	for _, pick := range choices[:3] {
 		checkActive(pick, active[pick.TaskID], true)
+		checked, err := time.Parse(time.RFC3339Nano, active[pick.TaskID].CheckedAt)
+		if err != nil || checked.Before(observationStarted) || checked.After(observationFinished) || observationStarted.Before(latestAck) {
+			t.Fatalf("native overlap readback outside the bounded observation interval: %s %v", active[pick.TaskID].CheckedAt, err)
+		}
 	}
-	t.Logf("coordinator grant %d observed three overlapping fresh Git turns %s, %s and %s in distinct workstreams",
-		grant.Version, lanes[choices[0].TaskID].Launch.Turn, lanes[choices[1].TaskID].Launch.Turn, lanes[choices[2].TaskID].Launch.Turn)
+	t.Logf("coordinator grant %d observed three overlapping fresh Git turns %s, %s and %s in distinct workstreams; latest launch acknowledgement %s, all original turns independently active during inventory started %s finished %s",
+		grant.Version, lanes[choices[0].TaskID].Launch.Turn, lanes[choices[1].TaskID].Launch.Turn, lanes[choices[2].TaskID].Launch.Turn, latestAck.Format(time.RFC3339Nano), observationStarted.Format(time.RFC3339Nano), observationFinished.Format(time.RFC3339Nano))
 
 	first := lanes[choices[0].TaskID]
 	run := first.Launch

@@ -156,19 +156,20 @@ func TestAdapterEmitsBoundedRecurringInterval(t *testing.T) {
 	}
 	for _, want := range []string{
 		"Read coordinator_context. Require matching project and mission, available=true, mutations_available=true and an unpaused mission",
-		"If a tool requires grant_version, use the current value from coordinator_context",
-		"Take at most one delegated mutation",
+		"Use current grant_version from context",
+		"One mutation, or at most six prepare/launch actions (one of each per independent READY task)",
+		"Recheck context, authority, slot/workspace/provision limits before each; stop on uncertainty or refusal",
 		"Recover start_receipt_unconfirmed by reservation_id with coordinator_recover_fresh_execution",
 		"resume_unclaimed only for the exact launch with a true hint in recent_worker_requests[].unclaimed_fresh",
-		"fresh_work to preserve, settle, prepare or launch one pinned READY task",
-		"archive one archive_required reservation with coordinator_retire_completed_managed_writer (cleanup_workspace:false) or coordinator_retire_reviewer",
-		"coordinator_workspace_cleanup_preview before one delegated versioned removal",
+		"fresh_work to preserve, settle, prepare or launch a pinned READY task",
+		"archive one archive_required reservation via coordinator_retire_completed_managed_writer (cleanup_workspace:false) or coordinator_retire_reviewer",
+		"coordinator_workspace_cleanup_preview before versioned removal",
 		"If delegated and mission_progress.completion_state is READY with cleanup settled, call coordinator_mission_complete with mission_version",
 		"Use coordinator_reconcile for delegated legacy work only if fresh_work is absent or NONE",
 		"Reuse IDs for replay",
-		"Report native approvals and protected decisions to the operator",
+		"Report native approvals and protected decisions",
 		"Never resend an uncertain effect",
-		"use only current-grant coordinator tools for the delegated action; never send direct worker messages",
+		"current-grant coordinator tools only; never send direct worker messages",
 	} {
 		if !strings.Contains(wake, want) {
 			t.Fatalf("recurring directive omitted %q: %s", want, wake)

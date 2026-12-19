@@ -2,6 +2,7 @@ package store
 
 import (
 	"database/sql"
+	"encoding/json"
 	"errors"
 
 	"agent-harness/internal/core"
@@ -10,6 +11,7 @@ import (
 type DirectiveTaskContext struct {
 	Execution         *DirectiveExecutionContext `json:"execution,omitempty"`
 	SnapshotCapture   *DirectiveSnapshotCapture  `json:"snapshot_capture,omitempty"`
+	ReviewBasis       *SnapshotReviewBasis       `json:"review_basis,omitempty"`
 	WorkspaceStrategy string                     `json:"workspace_strategy,omitempty"`
 	DeliverablePath   string                     `json:"deliverable_path,omitempty"`
 	Objective         string                     `json:"objective"`
@@ -21,6 +23,97 @@ type DirectiveTaskContext struct {
 	Artifact          *committedArtifactPolicy   `json:"committed_artifact_policy,omitempty"`
 	Prerequisites     []DirectivePrerequisite    `json:"prerequisites,omitempty"`
 	PrereqsTruncated  bool                       `json:"prerequisites_truncated,omitempty"`
+}
+
+type SnapshotReviewBasis struct {
+	Kind         string              `json:"kind"`
+	Instructions string              `json:"instructions"`
+	PeerBindings []ReviewPeerBinding `json:"peer_bindings,omitempty"`
+}
+
+type ReviewPeerBinding struct {
+	DeclaredTaskID string `json:"declared_task_id"`
+	TaskID         string `json:"task_id"`
+	State          string `json:"state"`
+	EvidenceID     string `json:"acceptance_evidence_id,omitempty"`
+	Revision       string `json:"revision,omitempty"`
+}
+
+func readReviewPeerBinding(tx *sql.Tx, task, declared string, requireAccepted bool) (ReviewPeerBinding, error) {
+	binding := ReviewPeerBinding{DeclaredTaskID: declared}
+	var generation int
+	var repairEvidence string
+	err := tx.QueryRow(`SELECT p.id,p.state,p.generation,COALESCE(json_extract(r.response,'$.acceptance_evidence_id'),'')
+		FROM tasks t JOIN tasks original ON original.mission_id=t.mission_id AND original.id=?2
+		LEFT JOIN capture_repair_closeouts r ON r.source_task_id=original.id AND original.state='SUPERSEDED'
+			AND json_extract(r.request,'$.rebind_dependents')=1 AND json_extract(r.response,'$.rebound_dependency_edges')>0
+		JOIN tasks p ON p.id=COALESCE(r.task_id,original.id) AND p.mission_id=t.mission_id AND p.state<>'SUPERSEDED'
+		JOIN task_dependencies d ON d.task_id=t.id AND d.prerequisite_id=p.id
+		WHERE t.id=?1 AND p.required_gate=?3`, task, declared, CommittedArtifactGate).Scan(&binding.TaskID, &binding.State, &generation, &repairEvidence)
+	if err != nil {
+		return ReviewPeerBinding{}, errors.New("dependency-aware check requires the corresponding direct artifact prerequisite")
+	}
+	if requireAccepted || binding.TaskID != declared {
+		acceptance, err := readTaskAcceptance(tx, binding.TaskID, generation, CommittedArtifactGate)
+		if err != nil || binding.State != core.Accepted || acceptance.Status != "RECORDED" ||
+			(binding.TaskID != declared && (repairEvidence == "" || acceptance.EvidenceID != repairEvidence)) {
+			return ReviewPeerBinding{}, errors.New("dependency-aware check lacks the exact accepted peer or verified replacement")
+		}
+		binding.EvidenceID, binding.Revision = acceptance.EvidenceID, acceptance.Revision
+	}
+	return binding, nil
+}
+
+// The exact snapshot relationship bounds what the reviewer can claim. Scope
+// checks and prerequisite evidence remain separately frozen in task_context.
+func readSnapshotReviewBasis(tx *sql.Tx, task string, context DirectiveTaskContext) (*SnapshotReviewBasis, error) {
+	basis := &SnapshotReviewBasis{Kind: "PINNED_SNAPSHOT", Instructions: "Distinguish artifact-local correctness, declared target-contract correctness, dependency-aware correctness based on exact accepted prerequisites, and executable correctness at the reviewed revision. Report unavailable peer artifacts and unexecuted checks. Do not claim that missing peers or a declared contract prove executable behavior."}
+	var integrated bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks t JOIN missions m ON m.id=t.mission_id JOIN integration_candidates i
+		ON i.mission_id=m.id AND i.project_id=m.project_id AND i.candidate_revision=? AND i.state='PROMOTED'
+		JOIN integration_acceptances a ON a.candidate_id=i.id AND a.verification_evidence=i.evidence WHERE t.id=?)`, context.SnapshotRevision, task).Scan(&integrated); err != nil {
+		return nil, err
+	}
+	if context.SnapshotCapture != nil {
+		if context.SnapshotCapture.OpenEndedScope != "" {
+			scope, err := ParseOpenEndedGitScope(context.SnapshotCapture.OpenEndedScope)
+			if err != nil {
+				return nil, err
+			}
+			seen := make(map[string]bool)
+			for _, check := range scope.Checks {
+				for _, peer := range check.PeerTasks {
+					if seen[peer] {
+						continue
+					}
+					binding, err := readReviewPeerBinding(tx, context.SnapshotCapture.SourceTaskID, peer, true)
+					if err != nil {
+						return nil, err
+					}
+					basis.PeerBindings = append(basis.PeerBindings, binding)
+					seen[peer] = true
+				}
+			}
+		}
+	}
+	if integrated && context.SnapshotCapture == nil {
+		basis.Kind = "ACCEPTED_INTEGRATED_REVISION"
+	} else if context.SnapshotCapture != nil {
+		basis.Kind = "CAPTURE_SNAPSHOT"
+		if context.SnapshotCapture.OpenEndedMeasurement != "" {
+			var measurement OpenEndedGitMeasurement
+			if json.Unmarshal([]byte(context.SnapshotCapture.OpenEndedMeasurement), &measurement) != nil {
+				return nil, errors.New("snapshot review basis requires its exact measured capture")
+			}
+			if measurement.Revision != context.SnapshotRevision {
+				basis.Kind = "BOUND_INTEGRATION_CANDIDATE"
+			}
+		}
+		basis.Instructions += " Apply every capture check to its declared basis; separate integration_checks are deferred obligations requiring pinned combined verification and exact protected promotion. A required capture check that cannot be established is not a PASS."
+	} else if len(context.Prerequisites) != 0 {
+		basis.Kind = "DEPENDENCY_SNAPSHOT"
+	}
+	return basis, nil
 }
 
 type DirectiveExecutionContext struct {

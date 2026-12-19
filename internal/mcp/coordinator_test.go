@@ -247,6 +247,59 @@ func TestCoordinatorTaskNeighborhoodIsReadOnlyAndScoped(t *testing.T) {
 	}
 }
 
+func TestCoordinatorCapacityPlanIsReadOnlyAndScoped(t *testing.T) {
+	db := newTestStore(t)
+	defer db.Close()
+	mission, _, err := db.AdmitProjectTask("lab", "plan delivery", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnrollSessionForProject("capacity-coordinator", "lab"); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorGrant("lab", mission.MissionID, "capacity-coordinator", 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "coordinator_capacity_plan"
+	args := map[string]any{"ordinary_workspaces": 3, "repair_workspaces": 2, "capture_snapshots": 3, "execution_slots": 3, "provisions": 11}
+	coordinator := &Server{Store: db, Project: "lab", Coordinator: &grant}
+	worker := &Server{Store: db, Project: "lab"}
+	for server, want := range map[*Server]bool{coordinator: true, worker: false} {
+		catalog, err := server.dispatch("tools/list", nil)
+		if err != nil || strings.Contains(store.Marshal(catalog), name) != want {
+			t.Fatalf("capacity plan catalog registration: %v", err)
+		}
+	}
+	if _, err := callCoordinatorTaskFixture(t, worker, name, args); err == nil {
+		t.Fatal("worker used coordinator planning")
+	}
+	body, err := callCoordinatorTaskFixture(t, coordinator, name, args)
+	if err != nil || !strings.Contains(store.Marshal(body), "ORDINARY_WORKSPACES") || !strings.Contains(store.Marshal(body), "EXECUTION_SLOTS") {
+		t.Fatalf("capacity MCP envelope: %+v, %v", body, err)
+	}
+	delete(args, "repair_workspaces")
+	if _, err := callCoordinatorTaskFixture(t, coordinator, name, args); err == nil {
+		t.Fatal("capacity plan accepted missing demand")
+	}
+	args["repair_workspaces"] = nil
+	if _, err := callCoordinatorTaskFixture(t, coordinator, name, args); err == nil {
+		t.Fatal("capacity plan accepted null demand")
+	}
+	args["repair_workspaces"] = 2
+	args["mission_id"] = "foreign"
+	if _, err := callCoordinatorTaskFixture(t, coordinator, name, args); err == nil {
+		t.Fatal("capacity plan accepted client scope")
+	}
+	delete(args, "mission_id")
+	if _, err := db.RevokeCoordinatorGrant(grant.ProjectID, grant.Version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callCoordinatorTaskFixture(t, coordinator, name, args); err == nil {
+		t.Fatal("revoked coordinator read planning")
+	}
+}
+
 func TestCoordinatorGovernanceIsReadOnlyAndScoped(t *testing.T) {
 	db := newTestStore(t)
 	defer db.Close()

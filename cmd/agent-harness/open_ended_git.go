@@ -278,13 +278,25 @@ func beginOpenEndedGitPromotion(db *store.Store, g committedArtifactGit, c store
 				return err
 			}
 		}
+		peerCaptures, err := db.CoordinatorIntegrationPeerCaptures(grant, c)
+		if err != nil {
+			return err
+		}
+		peerObservations := make(map[string]store.CommittedArtifactObservation)
+		for _, peer := range peerCaptures {
+			observed, err := g.observeIntegratedCapture(c.Revision, peer)
+			if err != nil {
+				return err
+			}
+			peerObservations[peer.WorkspaceID] = observed
+		}
 		if err := checkLocalOpenEndedPromotionBinding(binding, grant); err != nil {
 			return err
 		}
 		if err := confirm(); err != nil {
 			return err
 		}
-		result, err = db.BeginOpenEndedIntegrationPromotion(grant, c, combined, passedChecks)
+		result, err = db.BeginOpenEndedIntegrationPromotion(grant, c, combined, passedChecks, peerObservations)
 		return err
 	})
 	return result, err

@@ -199,6 +199,11 @@ func recordReviewAttestation(tx *sql.Tx, projectID string, a core.Assignment, ev
 		expected := make([]string, 0, len(scope.Checks))
 		for _, check := range scope.Checks {
 			expected = append(expected, check.ID)
+			for _, peer := range check.PeerTasks {
+				if _, err := readReviewPeerBinding(tx, capture.SourceTaskID, peer, true); err != nil {
+					return "", err
+				}
+			}
 		}
 		slices.Sort(expected)
 		provided := slices.Clone(attestation.PassedGitChecks)

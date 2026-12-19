@@ -87,6 +87,7 @@ func runCloseCaptureRepair(args []string) error {
 	f.StringVar(&input.Revision, "revision", "", "exact reviewed repair revision")
 	f.IntVar(&input.FindingVersion, "finding-version", 0, "current finding version")
 	f.BoolVar(&input.RebindDependents, "rebind-dependents", false, "authorize pending dependents to use the accepted repair and review")
+	f.StringVar(&input.RequiredIntegrationTarget, "require-integration-target", "", "require the rebound validator to use the exact accepted integration on this delegated target")
 	root := f.String("project-root", "", "installed project root")
 	confirm := f.Bool("confirm", false, "operator confirms closeout of the original failed work")
 	if err := f.Parse(args); err != nil {

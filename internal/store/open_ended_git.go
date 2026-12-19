@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 )
 
 const openEndedScopeVersion = 1
@@ -19,12 +20,13 @@ const maxOpenEndedFiles = 8
 // OpenEndedGitScope freezes the authorized paths and observable behavior
 // before a disposable task starts. It contains no predicted file digests.
 type OpenEndedGitScope struct {
-	Version      int                 `json:"version"`
-	BaseRevision string              `json:"base_revision"`
-	Paths        []OpenEndedGitPath  `json:"paths"`
-	MaxFiles     int                 `json:"max_files"`
-	MaxBytes     int64               `json:"max_bytes"`
-	Checks       []OpenEndedGitCheck `json:"checks"`
+	Version           int                 `json:"version"`
+	BaseRevision      string              `json:"base_revision"`
+	Paths             []OpenEndedGitPath  `json:"paths"`
+	MaxFiles          int                 `json:"max_files"`
+	MaxBytes          int64               `json:"max_bytes"`
+	Checks            []OpenEndedGitCheck `json:"checks"`
+	IntegrationChecks []OpenEndedGitCheck `json:"integration_checks,omitempty"`
 }
 
 type OpenEndedGitPath struct {
@@ -33,8 +35,10 @@ type OpenEndedGitPath struct {
 }
 
 type OpenEndedGitCheck struct {
-	ID          string `json:"id"`
-	Requirement string `json:"requirement"`
+	ID          string   `json:"id"`
+	Requirement string   `json:"requirement"`
+	Basis       string   `json:"basis,omitempty"`
+	PeerTasks   []string `json:"peer_tasks,omitempty"`
 }
 
 var openEndedPathComponent = regexp.MustCompile(`^[a-zA-Z0-9_.-]+$`)
@@ -48,7 +52,7 @@ func (s OpenEndedGitScope) validate() error {
 	if s.Version != openEndedScopeVersion || !reviewRevisionPattern.MatchString(s.BaseRevision) ||
 		len(s.Paths) == 0 || len(s.Paths) > maxOpenEndedFiles || s.MaxFiles < 1 || s.MaxFiles > len(s.Paths) ||
 		s.MaxBytes < 1 || s.MaxBytes > MaxArtifactBytes || len(s.Checks) == 0 || len(s.Checks) > 8 ||
-		len(Marshal(s)) > 4096 {
+		len(s.Checks)+len(s.IntegrationChecks) > 8 || len(Marshal(s)) > 4096 {
 		return errors.New("open-ended Git scope requires a bounded v1 base, path and byte budget, and behavioral checks")
 	}
 	paths := make(map[string]bool, len(s.Paths))
@@ -70,10 +74,27 @@ func (s OpenEndedGitScope) validate() error {
 		}
 		paths[key] = true
 	}
-	checks := make(map[string]bool, len(s.Checks))
-	for _, check := range s.Checks {
+	checks := make(map[string]bool, len(s.Checks)+len(s.IntegrationChecks))
+	for i, check := range append(slices.Clone(s.Checks), s.IntegrationChecks...) {
 		if !workflowKey.MatchString(check.ID) || checks[check.ID] || validateBlockerText("behavior", check.Requirement, 240) != nil {
 			return errors.New("open-ended Git checks require distinct names and bounded observable requirements")
+		}
+		if i < len(s.Checks) {
+			if !slices.Contains([]string{"", "ARTIFACT_LOCAL", "DECLARED_TARGET_CONTRACT", "DEPENDENCY_AWARE"}, check.Basis) ||
+				(check.Basis == "DECLARED_TARGET_CONTRACT" && len(s.IntegrationChecks) == 0) ||
+				(check.Basis == "DEPENDENCY_AWARE") != (len(check.PeerTasks) > 0) {
+				return errors.New("capture review basis requires explicit graph dependencies or a downstream integration check")
+			}
+		} else if check.Basis != "INTEGRATED_EXECUTABLE" {
+			return errors.New("integration checks require integrated executable basis")
+		}
+		if len(check.PeerTasks) > 8 {
+			return errors.New("behavioral check exceeds peer dependency bound")
+		}
+		for j, peer := range check.PeerTasks {
+			if validateCoordinatorIdentifier("peer task", peer) != nil || slices.Contains(check.PeerTasks[:j], peer) {
+				return errors.New("behavioral check requires distinct exact peer task references")
+			}
 		}
 		checks[check.ID] = true
 	}
@@ -91,6 +112,9 @@ func (g CoordinatorGrant) authorizeOpenEndedGit(policy *TeamStageArtifact) error
 	}
 	if !g.AllowOpenEndedGit || !validOpenEndedGitGrant(g) || policy.OpenEnded.BaseRevision != g.WorkspacePrepareBase {
 		return errors.New("open-ended Git admission requires explicit delegation and the grant's exact base")
+	}
+	if len(policy.OpenEnded.IntegrationChecks) != 0 && (!g.AllowIntegrationAccept || g.IntegrationTarget == "" || g.IntegrationRecipeSHA256 == "") {
+		return errors.New("integrated executable checks require a delegated target and pinned integration recipe")
 	}
 	return nil
 }
@@ -202,6 +226,13 @@ func (s *Store) AcceptCoordinatorOpenEndedCapture(grant CoordinatorGrant, target
 	if err := requireOpenEndedNonRepairCapture(tx, capture); err != nil {
 		return "", err
 	}
+	scope, err := ParseOpenEndedGitScope(capture.ScopeJSON)
+	if err != nil {
+		return "", err
+	}
+	if len(scope.IntegrationChecks) != 0 {
+		return "", errors.New("capture has deferred integrated executable checks and requires protected integration acceptance")
+	}
 	if err := requireUnusedOpenEndedPromotion(tx, grant, capture); err != nil {
 		return "", err
 	}
@@ -267,13 +298,14 @@ func requireUnusedOpenEndedPromotion(tx *sql.Tx, grant CoordinatorGrant, capture
 type openEndedPromotionProof struct {
 	Composed     [2]CommittedArtifactObservation
 	PassedChecks []string
+	Peers        map[string]CommittedArtifactObservation
 }
 
-func (s *Store) BeginOpenEndedIntegrationPromotion(grant CoordinatorGrant, c IntegrationCandidate, combined [2]CommittedArtifactObservation, passedChecks []string) (IntegrationCandidate, error) {
+func (s *Store) BeginOpenEndedIntegrationPromotion(grant CoordinatorGrant, c IntegrationCandidate, combined [2]CommittedArtifactObservation, passedChecks []string, peers map[string]CommittedArtifactObservation) (IntegrationCandidate, error) {
 	if !grant.AllowOpenEndedGit || !grant.AllowIntegrationAccept || len(passedChecks) == 0 || len(passedChecks) > 8 {
 		return IntegrationCandidate{}, errors.New("open-ended promotion requires the delegated integration and independently passed named checks")
 	}
-	return s.transitionIntegrationCandidate(c, "PROMOTING", c.Evidence, &grant, nil, &openEndedPromotionProof{Composed: combined, PassedChecks: passedChecks})
+	return s.transitionIntegrationCandidate(c, "PROMOTING", c.Evidence, &grant, nil, &openEndedPromotionProof{Composed: combined, PassedChecks: passedChecks, Peers: peers})
 }
 
 func requireOpenEndedCombinedCheck(tx *sql.Tx, grant CoordinatorGrant, c IntegrationCandidate) error {
@@ -316,6 +348,7 @@ func authorizeOpenEndedIntegrationPromotion(tx *sql.Tx, grant CoordinatorGrant, 
 		return err
 	}
 	allChecks := make([]string, 0, len(proof.PassedChecks))
+	seenPeers := make(map[string]bool)
 	for i, input := range inputs {
 		observation := proof.Composed[i]
 		if err := matchOpenEndedIntegrationObservation(c, input, observation); err != nil {
@@ -344,14 +377,34 @@ func authorizeOpenEndedIntegrationPromotion(tx *sql.Tx, grant CoordinatorGrant, 
 		if err != nil {
 			return err
 		}
+		peerCaptures, err := readIntegratedPeerCaptures(tx, c, input)
+		if err != nil {
+			return err
+		}
+		peerObservations := make(map[string]CommittedArtifactObservation)
+		for _, peer := range peerCaptures {
+			want, err := expectedIntegratedPeerObservation(tx, c, peer)
+			if err != nil || proof.Peers[peer.WorkspaceID] != want {
+				return errors.New("combined revision does not preserve the measured bytes of a required peer capture")
+			}
+			peerObservations[peer.WorkspaceID] = want
+			seenPeers[peer.WorkspaceID] = true
+		}
 		allChecks = append(allChecks, checks...)
-		if err := insertMissionEvent(tx, c.MissionID, "OPEN_ENDED_INTEGRATION_ATTESTED", map[string]any{
+		fields := map[string]any{
 			"project_id": c.ProjectID, "candidate_id": c.ID, "target_revision": c.TargetRevision, "candidate_revision": c.Revision,
 			"source_revision": input.Revision, "source_capture_sha256": input.SHA256, "verification_evidence_id": c.Evidence,
 			"passed_checks": checks, "authority_source": "operator_cli",
-		}); err != nil {
+		}
+		if len(peerObservations) != 0 {
+			fields["peer_observations"] = peerObservations
+		}
+		if err := insertMissionEvent(tx, c.MissionID, "OPEN_ENDED_INTEGRATION_ATTESTED", fields); err != nil {
 			return err
 		}
+	}
+	if len(seenPeers) != len(proof.Peers) {
+		return errors.New("integration peer observations differ from the declared peer set")
 	}
 	provided := slices.Clone(proof.PassedChecks)
 	slices.Sort(provided)
@@ -382,12 +435,120 @@ func openEndedCheckIDs(input WorkspaceArtifactCapture) ([]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	want := make([]string, 0, len(scope.Checks))
-	for _, check := range scope.Checks {
+	want := make([]string, 0, len(scope.Checks)+len(scope.IntegrationChecks))
+	for _, check := range append(slices.Clone(scope.Checks), scope.IntegrationChecks...) {
 		want = append(want, check.ID)
 	}
 	slices.Sort(want)
 	return want, nil
+}
+
+// Only exact candidate inputs and previously accepted integrations on the same
+// target chain can satisfy a declared peer. A superseded peer resolves through
+// its recorded repair closeout, never the rejected capture.
+func readIntegratedPeerCaptures(tx *sql.Tx, c IntegrationCandidate, capture WorkspaceArtifactCapture) ([]WorkspaceArtifactCapture, error) {
+	scope, err := ParseOpenEndedGitScope(capture.ScopeJSON)
+	if err != nil {
+		return nil, err
+	}
+	var captures []WorkspaceArtifactCapture
+	seen := make(map[string]bool)
+	for _, check := range scope.IntegrationChecks {
+		for _, peer := range check.PeerTasks {
+			var count int
+			var workspaceID string
+			err := tx.QueryRow(`WITH RECURSIVE prior(revision) AS (
+				SELECT ?1 UNION SELECT i.target_revision FROM integration_candidates i JOIN prior p ON p.revision=i.candidate_revision
+				JOIN integration_acceptances a ON a.candidate_id=i.id AND a.verification_evidence=i.evidence
+				WHERE i.project_id=?2 AND i.mission_id=?3 AND i.target_ref=?4 AND i.state='PROMOTED' LIMIT 64
+			), sources(workspace_id,revision,current_input) AS (
+				SELECT left_workspace,left_revision,1 FROM integration_candidates WHERE id=?5
+				UNION SELECT right_workspace,right_revision,1 FROM integration_candidates WHERE id=?5
+				UNION SELECT i.left_workspace,i.left_revision,0 FROM integration_candidates i JOIN prior p ON p.revision=i.candidate_revision
+				JOIN integration_acceptances a ON a.candidate_id=i.id AND a.verification_evidence=i.evidence
+				WHERE i.project_id=?2 AND i.mission_id=?3 AND i.target_ref=?4 AND i.state='PROMOTED'
+				UNION SELECT i.right_workspace,i.right_revision,0 FROM integration_candidates i JOIN prior p ON p.revision=i.candidate_revision
+				JOIN integration_acceptances a ON a.candidate_id=i.id AND a.verification_evidence=i.evidence
+				WHERE i.project_id=?2 AND i.mission_id=?3 AND i.target_ref=?4 AND i.state='PROMOTED'
+			) SELECT count(DISTINCT a.workspace_id),COALESCE(min(a.workspace_id),'') FROM sources s JOIN workspace_artifact_captures a ON a.workspace_id=s.workspace_id
+				JOIN workspace_candidates w ON w.workspace_id=a.workspace_id AND w.revision=s.revision AND w.state='PRESERVED'
+				JOIN tasks t ON t.id=a.task_id AND t.mission_id=?3 AND t.generation=a.generation
+				WHERE (s.current_input=1 OR t.state='ACCEPTED') AND ((t.id=?6 AND t.state<>'SUPERSEDED') OR EXISTS(SELECT 1 FROM capture_repair_closeouts r JOIN tasks original ON original.id=r.source_task_id
+					WHERE r.task_id=t.id AND original.id=?6 AND original.state='SUPERSEDED' AND t.state='ACCEPTED'))`, c.TargetRevision, c.ProjectID, c.MissionID, c.TargetRef, c.ID, peer).Scan(&count, &workspaceID)
+			if err != nil {
+				return nil, err
+			}
+			if count != 1 {
+				return nil, errors.New("integrated executable check lacks one exact peer capture in the candidate target chain")
+			}
+			if seen[workspaceID] {
+				continue
+			}
+			peer, found, err := readWorkspaceArtifactCapture(tx, Workspace{ID: workspaceID, ProjectID: c.ProjectID})
+			if err != nil || !found || peer.State != "PRESERVED" {
+				return nil, errors.New("integration peer has no preserved capture")
+			}
+			captures = append(captures, peer)
+			seen[workspaceID] = true
+		}
+	}
+	return captures, nil
+}
+
+func expectedIntegratedPeerObservation(tx *sql.Tx, c IntegrationCandidate, capture WorkspaceArtifactCapture) (CommittedArtifactObservation, error) {
+	observation := CommittedArtifactObservation{Revision: c.Revision, SHA256: capture.SHA256, Path: capture.Path}
+	if capture.ScopeJSON != "" {
+		measurement, err := capture.OpenEndedMeasurement()
+		if err != nil {
+			return CommittedArtifactObservation{}, err
+		}
+		observation.Size = measurement.totalBytes()
+	} else if err := tx.QueryRow(`SELECT blob_size FROM committed_artifact_verifications WHERE task_id=? AND blob_sha256=?`, capture.TaskID, capture.SHA256).Scan(&observation.Size); err != nil {
+		return CommittedArtifactObservation{}, err
+	}
+	return observation, nil
+}
+
+func (s *Store) CoordinatorIntegrationPeerCaptures(grant CoordinatorGrant, candidate IntegrationCandidate) ([]WorkspaceArtifactCapture, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if err := requireIntegrationPreparation(tx, grant, candidate); err != nil {
+		return nil, err
+	}
+	current, found, err := scanIntegration(tx.QueryRow(`SELECT `+integrationColumns+` FROM integration_candidates WHERE project_id=? AND id=?`, grant.ProjectID, candidate.ID))
+	if err != nil || !found || current != candidate || candidate.State != "VERIFIED" {
+		return nil, errors.New("peer capture observation requires the current verified candidate")
+	}
+	inputs, err := integrationArtifactInputs(tx, candidate)
+	if err != nil {
+		return nil, err
+	}
+	var peers []WorkspaceArtifactCapture
+	seen := make(map[string]bool)
+	for _, input := range inputs {
+		captures, err := readIntegratedPeerCaptures(tx, candidate, input)
+		if err != nil {
+			return nil, err
+		}
+		for _, peer := range captures {
+			if !seen[peer.WorkspaceID] {
+				peers = append(peers, peer)
+				seen[peer.WorkspaceID] = true
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	if err := s.validateCoordinatorGrant(ctx, grant); err != nil {
+		return nil, err
+	}
+	return peers, nil
 }
 
 func recordOpenEndedIntegrationAcceptance(tx *sql.Tx, grant CoordinatorGrant, c IntegrationCandidate, input WorkspaceArtifactCapture,
@@ -413,6 +574,18 @@ func requireOpenEndedIntegrationAttestation(tx *sql.Tx, grant CoordinatorGrant, 
 	if err := requireOpenEndedCombinedCheck(tx, grant, c); err != nil {
 		return err
 	}
+	peerCaptures, err := readIntegratedPeerCaptures(tx, c, capture)
+	if err != nil {
+		return err
+	}
+	peerObservations := make(map[string]CommittedArtifactObservation)
+	for _, peer := range peerCaptures {
+		want, err := expectedIntegratedPeerObservation(tx, c, peer)
+		if err != nil {
+			return err
+		}
+		peerObservations[peer.WorkspaceID] = want
+	}
 	want, err := openEndedCheckIDs(capture)
 	if err != nil {
 		return err
@@ -423,8 +596,9 @@ func requireOpenEndedIntegrationAttestation(tx *sql.Tx, grant CoordinatorGrant, 
 		AND json_extract(payload,'$.result.candidate_id')=? AND json_extract(payload,'$.result.target_revision')=?
 		AND json_extract(payload,'$.result.candidate_revision')=? AND json_extract(payload,'$.result.source_revision')=?
 		AND json_extract(payload,'$.result.source_capture_sha256')=? AND json_extract(payload,'$.result.verification_evidence_id')=?
-		AND json_extract(payload,'$.result.authority_source')='operator_cli' AND json_extract(payload,'$.result.passed_checks')=?)`,
-		c.MissionID, c.ProjectID, c.ID, c.TargetRevision, c.Revision, capture.Revision, capture.SHA256, c.Evidence, Marshal(want)).Scan(&attested); err != nil {
+		AND json_extract(payload,'$.result.authority_source')='operator_cli' AND json_extract(payload,'$.result.passed_checks')=?
+		AND COALESCE(json_extract(payload,'$.result.peer_observations'),'{}')=?)`,
+		c.MissionID, c.ProjectID, c.ID, c.TargetRevision, c.Revision, capture.Revision, capture.SHA256, c.Evidence, Marshal(want), Marshal(peerObservations)).Scan(&attested); err != nil {
 		return err
 	}
 	if !attested {

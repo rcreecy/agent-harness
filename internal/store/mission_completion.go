@@ -122,6 +122,20 @@ func missionCompletionBlockers(tx *sql.Tx, projectID, missionID string) (map[str
 	if integrations != 0 {
 		blockers["unresolved_integration_effects"] = integrations
 	}
+	var deferredChecks int
+	if err := tx.QueryRow(`SELECT count(*) FROM tasks t JOIN missions m ON m.id=t.mission_id
+		JOIN committed_artifact_policies p ON p.task_id=t.id
+		WHERE m.project_id=? AND m.id=? AND t.state='ACCEPTED' AND json_array_length(p.open_ended_scope,'$.integration_checks')>0
+		AND NOT EXISTS(SELECT 1 FROM workspace_artifact_captures c JOIN workspace_candidates w ON w.workspace_id=c.workspace_id AND w.state='PRESERVED'
+			JOIN integration_candidates i ON i.project_id=m.project_id AND i.mission_id=m.id AND i.state='PROMOTED'
+			AND ((i.left_workspace=c.workspace_id AND i.left_revision=w.revision) OR (i.right_workspace=c.workspace_id AND i.right_revision=w.revision))
+			JOIN integration_acceptances a ON a.candidate_id=i.id AND a.verification_evidence=i.evidence
+			WHERE c.task_id=t.id AND c.generation=t.generation)`, projectID, missionID).Scan(&deferredChecks); err != nil {
+		return nil, err
+	}
+	if deferredChecks != 0 {
+		blockers["unverified_integrated_checks"] = deferredChecks
+	}
 	return blockers, nil
 }
 

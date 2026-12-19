@@ -31,6 +31,10 @@ func (s *Server) coordinatorTools() []interface{} {
 	stableDelivery := s.RequireGrantVersion && !s.Coordinator.WorkspaceCleanupOnly() && !s.Coordinator.WriterArchiveRecoveryOnly()
 	if !s.Coordinator.WorkspaceCleanupOnly() && !s.Coordinator.WriterArchiveRecoveryOnly() {
 		available = append(available, map[string]interface{}{
+			"name": "coordinator_capacity_plan", "description": "Before admitting or expanding workstreams, compare proposed additional peak demand against current ordinary reservations (including base snapshots), repair headroom, capture snapshots, execution slots and remaining provisions. Supply zero for unneeded capacity. Count fit does not establish eligibility or authority. Returns aggregate retention recommendations requiring operator disposition; creates no reservations.",
+			"inputSchema": objectSchemaRequired(map[string]string{"ordinary_workspaces": "integer", "repair_workspaces": "integer", "capture_snapshots": "integer", "execution_slots": "integer", "provisions": "integer"}, "ordinary_workspaces", "repair_workspaces", "capture_snapshots", "execution_slots", "provisions"),
+			"annotations": map[string]bool{"readOnlyHint": true, "openWorldHint": false},
+		}, map[string]interface{}{
 			"name":        "coordinator_task_neighborhood",
 			"description": "Read a bounded current task neighborhood in the granted mission. Directions are inputs, consumers or both. Readback does not establish eligibility or acceptance.",
 			"inputSchema": map[string]any{"type": "object", "additionalProperties": false, "required": []string{"task_id"}, "properties": map[string]any{
@@ -339,8 +343,12 @@ func (s *Server) coordinatorTools() []interface{} {
 		fields := scope["properties"].(map[string]interface{})
 		fields["paths"] = map[string]any{"type": "array", "minItems": 1, "maxItems": 8,
 			"items": objectSchemaRequired(map[string]string{"path": "string", "mode": "string"}, "path", "mode")}
-		fields["checks"] = map[string]any{"type": "array", "minItems": 1, "maxItems": 8,
-			"items": objectSchemaRequired(map[string]string{"id": "string", "requirement": "string"}, "id", "requirement")}
+		checkSchema := objectSchemaRequired(map[string]string{"id": "string", "requirement": "string", "basis": "string"}, "id", "requirement")
+		checkSchema["properties"].(map[string]interface{})["peer_tasks"] = map[string]any{"type": "array", "maxItems": 8, "items": map[string]string{"type": "string"}}
+		fields["checks"] = map[string]any{"type": "array", "minItems": 1, "maxItems": 8, "items": checkSchema,
+			"description": "Capture checks: ARTIFACT_LOCAL, DECLARED_TARGET_CONTRACT (requires separate integration_checks), or DEPENDENCY_AWARE (requires exact direct accepted peer tasks). Omitted basis retains the existing scope semantics."}
+		fields["integration_checks"] = map[string]any{"type": "array", "maxItems": 7, "items": checkSchema,
+			"description": "Separate INTEGRATED_EXECUTABLE checks on the exact combined revision. List peer task IDs when behavior depends on other artifacts. The protected integration must verify these checks before final acceptance."}
 		artifactSchema = map[string]any{"oneOf": []any{knownAnswerArtifact, map[string]any{
 			"type": "object", "additionalProperties": false, "required": []string{"open_ended"}, "properties": map[string]any{"open_ended": scope},
 		}}}
@@ -577,6 +585,18 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 	decoder.DisallowUnknownFields()
 	var result any
 	switch name {
+	case "coordinator_capacity_plan":
+		var args map[string]*int
+		if decoder.Decode(&args) != nil || len(args) != 5 || args["ordinary_workspaces"] == nil || args["repair_workspaces"] == nil ||
+			args["capture_snapshots"] == nil || args["execution_slots"] == nil || args["provisions"] == nil {
+			return nil, errors.New("invalid capacity planning arguments")
+		}
+		view, err := s.Store.CoordinatorCapacityPlan(grant, store.CapacityDemand{OrdinaryWorkspaces: *args["ordinary_workspaces"],
+			RepairWorkspaces: *args["repair_workspaces"], CaptureSnapshots: *args["capture_snapshots"], ExecutionSlots: *args["execution_slots"], Provisions: *args["provisions"]})
+		if err != nil {
+			return nil, err
+		}
+		result = view
 	case "coordinator_governance":
 		var args store.GovernanceReadInput
 		if decoder.Decode(&args) != nil {

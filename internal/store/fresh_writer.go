@@ -141,6 +141,10 @@ func reserveFreshExecutionContext(tx *sql.Tx, grant CoordinatorGrant, reservatio
 		if err != nil {
 			return err
 		}
+		context.ReviewBasis, err = readSnapshotReviewBasis(tx, task, context)
+		if err != nil {
+			return err
+		}
 	default:
 		return errors.New("unsupported fresh execution role")
 	}

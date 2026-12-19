@@ -52,7 +52,9 @@ func rejectReboundValidatorFixtureIntegration(t *testing.T, ctx context.Context,
 	target := git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "commit.gpgSign=false",
 		"commit-tree", grant.WorkspacePrepareBase+"^{tree}", "-p", grant.WorkspacePrepareBase, "-m", "Advanced fixture target")
 	git("update-ref", grant.IntegrationTarget, target)
-	checkReboundValidatorFixtureCandidate(t, ctx, control, rejected.WorkspaceID, target, "rejected-workflow-input", "REJECTED")
+	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") != "rebound-explicit" {
+		checkReboundValidatorFixtureCandidate(t, ctx, control, rejected.WorkspaceID, target, "rejected-workflow-input", "REJECTED")
+	}
 }
 
 func checkReboundValidatorFixtureIntegration(t *testing.T, ctx context.Context, db *store.Store, grant store.CoordinatorGrant, control *productiveTaskObserver,
@@ -86,6 +88,13 @@ func checkReboundValidatorFixtureIntegration(t *testing.T, ctx context.Context, 
 		"--id", candidate.ID, "--target", candidate.TargetRef, "--base", candidate.TargetRevision, "--revision", candidate.Revision,
 		"--confirm-exclusive-git-custody", "--confirm"}
 	args = append(args, openEndedFixtureCheckFlags()...)
+	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "rebound-explicit" {
+		if out, err := exec.CommandContext(ctx, os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"), args...).CombinedOutput(); err == nil ||
+			!strings.Contains(string(out), "requires every approved named check exactly once") {
+			t.Fatalf("protected promotion accepted an omitted executable integration check: %s, %v", out, err)
+		}
+		args = append(args, "--passed-git-check", "integrated-batch")
+	}
 	if out, err := exec.CommandContext(ctx, os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"), args...).CombinedOutput(); err != nil {
 		t.Fatalf("promote the exact corrected integration: %s, %v", out, err)
 	}

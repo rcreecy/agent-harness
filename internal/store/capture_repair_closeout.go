@@ -10,12 +10,13 @@ import (
 )
 
 type CaptureRepairCloseoutInput struct {
-	TaskID           string `json:"repair_task_id"`
-	WorkspaceID      string `json:"workspace_id"`
-	ExpectedVersion  int    `json:"expected_version"`
-	Revision         string `json:"revision"`
-	FindingVersion   int    `json:"finding_version"`
-	RebindDependents bool   `json:"rebind_dependents,omitempty"`
+	TaskID                    string `json:"repair_task_id"`
+	WorkspaceID               string `json:"workspace_id"`
+	ExpectedVersion           int    `json:"expected_version"`
+	Revision                  string `json:"revision"`
+	FindingVersion            int    `json:"finding_version"`
+	RebindDependents          bool   `json:"rebind_dependents,omitempty"`
+	RequiredIntegrationTarget string `json:"required_integration_target,omitempty"`
 }
 
 type CaptureRepairCloseout struct {
@@ -50,6 +51,10 @@ func (s *Store) CloseCaptureRepairWithLockHeld(grant CoordinatorGrant, input Cap
 	}
 	if grant.WorkspaceCleanupOnly() || grant.WriterArchiveRecoveryOnly() {
 		return result, errors.New("maintenance grant does not authorize repair closeout")
+	}
+	if input.RequiredIntegrationTarget != "" && (!input.RebindDependents || !grant.AllowIntegrationAccept || grant.IntegrationRecipeSHA256 == "" ||
+		!IsIntegrationPreparationRef(input.RequiredIntegrationTarget) || input.RequiredIntegrationTarget != grant.IntegrationTarget) {
+		return result, errors.New("required validator integration must match the current delegated target and rebind decision")
 	}
 	var request, response string
 	err = tx.QueryRow(`SELECT c.request,c.response FROM capture_repair_closeouts c JOIN tasks t ON t.id=c.task_id
@@ -214,6 +219,26 @@ func (s *Store) CloseCaptureRepairWithLockHeld(grant CoordinatorGrant, input Cap
 			if targets > 1 {
 				return result, errors.New("repair closeout has multiple rejected integration targets")
 			}
+		}
+		if input.RequiredIntegrationTarget != "" {
+			if !prior.OpenEnded || result.ReboundEdges == 0 || (result.ReviewIntegrationTarget != "" && result.ReviewIntegrationTarget != input.RequiredIntegrationTarget) {
+				return result, errors.New("required validator integration conflicts with the rebound task or original target")
+			}
+			var boundValidator bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM team_stage_tasks producer JOIN team_stage_tasks review ON review.team_id=producer.team_id
+				JOIN team_instances i ON i.id=producer.team_id AND i.project_id=? AND i.mission_id=?
+				JOIN team_definitions def ON def.project_id=i.project_id AND def.name=i.definition_name AND def.version=i.definition_version
+				JOIN json_each(def.definition) stage ON json_extract(stage.value,'$.id')=review.stage_id
+				JOIN tasks t ON t.id=review.task_id AND t.mission_id=i.mission_id AND t.required_role='reviewer' AND t.required_gate=?
+				JOIN task_dependencies d ON d.task_id=t.id AND d.prerequisite_id=?
+				WHERE producer.task_id=? AND json_extract(stage.value,'$.accepted_artifact_from')=producer.stage_id)`,
+				grant.ProjectID, grant.MissionID, IndependentReviewGate, input.TaskID, result.SourceTaskID).Scan(&boundValidator); err != nil {
+				return result, err
+			}
+			if !boundValidator {
+				return result, errors.New("required integration needs an exact rebound accepted-artifact validator of the repaired producer")
+			}
+			result.ReviewIntegrationTarget = input.RequiredIntegrationTarget
 		}
 		ref := "revision=" + corrected.Revision + ";applies_to=" + source.Revision + ";ref=" + result.EvidenceID + ";assurance=OBSERVED"
 		update, err := tx.Exec(`UPDATE findings SET status='DISPOSED',disposition='VERIFIED',evidence=?,version=version+1,updated_at=?

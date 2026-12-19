@@ -80,6 +80,22 @@ func TestCompletedPinnedWorkspaceDoesNotConsumeNewMissionReservation(t *testing.
 			if !tc.pinned || !tc.completed || tc.mismatched {
 				limit--
 			}
+			// Forecast three writers plus one additional repair before any new
+			// reservation is created, including retained earlier mission custody.
+			demand := CapacityDemand{OrdinaryWorkspaces: 3, RepairWorkspaces: 1, CaptureSnapshots: 3, ExecutionSlots: 3, Provisions: 11}
+			plan, err := f.db.CoordinatorCapacityPlan(grant, demand)
+			if err != nil || plan.Ordinary.Remaining != limit || plan.Demand != demand {
+				t.Fatalf("unexpected pre-admission capacity: %+v %v", plan, err)
+			}
+			wantRetention := 0
+			if tc.completed && !tc.pinned && !tc.mismatched {
+				wantRetention = 1
+			}
+			if plan.CompletedRetentionCharges != wantRetention || (plan.Recommendation != "") != (wantRetention == 1) ||
+				strings.Contains(strings.Join(plan.Shortfalls, ","), "ORDINARY_WORKSPACES") != (limit < 4) ||
+				!strings.Contains(strings.Join(plan.Shortfalls, ","), "PROVISIONS") {
+				t.Fatalf("forecast did not identify exact retention/repair budget conflict: %+v", plan)
+			}
 			for i := 0; i < limit; i++ {
 				if _, err := f.db.CoordinatorReserveWorkspace(grant, "", "repo", fmt.Sprintf("worktree-%d", i), "GIT_WORKTREE"); err != nil {
 					t.Fatal(err)
