@@ -88,3 +88,54 @@ func TestDirectorOrderingV11(t *testing.T) {
 		t.Fatalf("%+v", v)
 	}
 }
+
+func TestDirectorOutlookV11(t *testing.T) {
+	one, two := 1, 2
+	base := DirectorBriefing{ObservedAt: directorFixtureClock.Format(time.RFC3339), State: "ACTIVE", Active: &one, NextWork: "READY",
+		Workstreams: []DirectorWorkstream{{ID: "docs", Name: "Documentation"}, {ID: "review", Name: "Review"}},
+		Activity:    []DirectorActivity{{Workstream: "docs", Execution: "OBSERVED_ACTIVE"}, {Workstream: "review", Execution: "WAITING_ON_APPROVAL"}},
+		Decisions:   []DirectorItem{{Kind: "NATIVE_INTERACTION", Reference: "review", Workstream: "review", Scope: "ASSIGNMENT", Owner: "NATIVE_OPERATOR"}},
+		Blockers:    []DirectorItem{{Kind: "TASK_DEPENDENCY", Reference: "integration", Condition: "review passes", Scope: "TASK"}}}
+	base.finish()
+	if base.Outlook.NewStarts != "UNCONFIRMED" || len(base.Outlook.Streams) != 2 || base.Outlook.Streams[0].ObservedActive != 1 || base.Outlook.Streams[1].HumanWaits != 1 || !strings.Contains(base.UnattendedOutlook, "Documentation") {
+		t.Fatalf("%+v", base.Outlook)
+	}
+	v := DirectorBriefing{State: "ACTIVE", NextWork: "READY", Eligible: []DirectorEligible{{Task: "tests"}}, ActivityPartial: true}
+	v.finish()
+	if v.Outlook.Eligible == nil || *v.Outlook.Eligible != 1 || v.Outlook.NewStarts != "UNCONFIRMED" || v.Active != nil {
+		t.Fatalf("%+v", v.Outlook)
+	}
+	v = DirectorBriefing{State: "ACTIVE", Active: &two, Provisions: &store.NativeWorkerProvisionBudget{Remaining: 0}, FreeSlots: &one}
+	v.finish()
+	if v.Outlook.NewStarts != "BLOCKED_PROVISIONS" || !strings.Contains(v.UnattendedOutlook, "may continue") {
+		t.Fatalf("%+v", v.Outlook)
+	}
+	v = DirectorBriefing{State: "ACTIVE", Active: &two, NextWork: "NONE", Provisions: &store.NativeWorkerProvisionBudget{Remaining: 4}, ConcurrencyCeiling: 2}
+	v.finish()
+	if v.Outlook.NewStarts != "NO_OBSERVED_ELIGIBLE_WORK" {
+		t.Fatalf("%+v", v.Outlook)
+	}
+	v = DirectorBriefing{State: "COMPLETED"}
+	v.finish()
+	if v.Outlook.NewStarts != "MISSION_COMPLETE" || !strings.Contains(v.UnattendedOutlook, "Cleanup eligibility unknown") {
+		t.Fatalf("%+v", v.Outlook)
+	}
+	v = DirectorBriefing{State: "ACTIVE", Active: &one, ActivityPartial: true, Health: DirectorHealth{HookEvent: "Stop"}}
+	v.finish()
+	if !strings.Contains(v.UnattendedOutlook, "at least 1") || !strings.Contains(v.Outlook.Coverage, "partial") {
+		t.Fatalf("%+v", v.Outlook)
+	}
+}
+
+func TestDirectorOutlookFencesV11(t *testing.T) {
+	for _, tc := range []struct{ fresh, state, want string }{
+		{"MISSION_PAUSED", "", "DISPATCH_HELD"}, {"DISPATCH_DISABLED", "", "DISPATCH_HELD"},
+		{"PROVISION_RECONCILIATION_REQUIRED", "", "RECONCILIATION_REQUIRED"}, {"READY", "RESTORE_PENDING", "RESTORE_FENCED"},
+	} {
+		v := DirectorBriefing{State: "ACTIVE", NextWork: tc.fresh, Health: DirectorHealth{ApprovalReadState: tc.state}, Workstreams: []DirectorWorkstream{{ID: "docs"}}, EligiblePartial: true, DecisionCoverage: "PARTIAL"}
+		v.finish()
+		if v.Outlook.NewStarts != tc.want || !v.Outlook.Streams[0].Partial {
+			t.Fatalf("%+v", v.Outlook)
+		}
+	}
+}

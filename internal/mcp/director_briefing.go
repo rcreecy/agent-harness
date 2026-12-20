@@ -18,6 +18,8 @@ import (
 // DirectorBriefing is an inspection projection. Distinct read transactions and
 // runtime observations are not an atomic snapshot of the mission.
 type DirectorBriefing struct {
+	Outlook            DirectorOutlook                     `json:"outlook"`
+	FreeSlots          *int                                `json:"observed_free_slots,omitempty"`
 	Lead               *DirectorItem                       `json:"lead,omitempty"`
 	Attention          []DirectorItem                      `json:"attention,omitempty"`
 	SchemaVersion      int                                 `json:"schema_version"`
@@ -44,6 +46,7 @@ type DirectorBriefing struct {
 	ConcurrencyCeiling int                                 `json:"concurrency_ceiling"`
 	Workstreams        []DirectorWorkstream                `json:"workstreams"`
 	WorkstreamsPartial bool                                `json:"workstreams_partial"`
+	EligiblePartial    bool                                `json:"eligible_partial"`
 	Eligible           []DirectorEligible                  `json:"eligible_tasks"`
 	NextWork           string                              `json:"next_work"`
 	UnattendedOutlook  string                              `json:"unattended_outlook"`
@@ -62,6 +65,7 @@ type DirectorWorkstream struct {
 }
 
 type DirectorEligible struct {
+	Objective         string                   `json:"objective,omitempty"`
 	Task              string                   `json:"task_id"`
 	Version           int                      `json:"task_version"`
 	Workstream        string                   `json:"workstream_id,omitempty"`
@@ -70,6 +74,7 @@ type DirectorEligible struct {
 }
 
 type DirectorHealth struct {
+	ApprovalReadState  string                          `json:"approval_read_state,omitempty"`
 	Implementation     string                          `json:"implementation"`
 	ActivationMode     string                          `json:"activation_mode"`
 	DispatchMode       string                          `json:"dispatch_mode"`
@@ -179,14 +184,14 @@ func directorClip(s string, n int) string {
 }
 
 func (v *DirectorBriefing) finish() {
+	directorResourceBlockers(v)
 	rankDirector(v)
+	projectDirectorOutlook(v)
 	top := "No blocker confirmed in visible sources."
 	if v.Lead != nil {
 		top = "Attention: " + v.Lead.Kind + ". " + directorClip(v.Lead.Condition, 80)
 	}
-	if len(v.Decisions) > 0 {
-		v.UnattendedOutlook = "Pending human decision holds affected work; other eligible starts are unconfirmed."
-	}
+
 	if v.ActivityPartial || v.AcceptedPartial || v.WorkstreamsPartial || v.DecisionCoverage == "PARTIAL" {
 		top = "Current evidence is incomplete. " + top
 	}
@@ -280,11 +285,12 @@ func projectDirector(grant store.CoordinatorGrant, mission store.CoordinatorMiss
 			v.Active = &n
 		}
 	}
+	v.EligiblePartial = fresh == nil || fresh.Truncated
 	if fresh != nil {
 		v.NextWork = fresh.State
 		v.Resources = fresh.WorkspaceReservationCapacity
 		for _, task := range fresh.Tasks {
-			v.Eligible = append(v.Eligible, DirectorEligible{Task: task.TaskID, Version: task.ExpectedVersion, Workstream: task.WorkstreamID, Profile: task.Profile, WorkspaceStrategy: task.WorkspaceStrategy})
+			v.Eligible = append(v.Eligible, DirectorEligible{Task: task.TaskID, Objective: directorText(task.Objective), Version: task.ExpectedVersion, Workstream: task.WorkstreamID, Profile: task.Profile, WorkspaceStrategy: task.WorkspaceStrategy})
 		}
 		for _, b := range fresh.Blocked {
 			v.Blockers = append(v.Blockers, DirectorItem{Kind: "FRESH_WORK_BLOCKED", Scope: "TASK", Reference: b.TaskID, State: directorText(b.Cause), Condition: "Check recorded eligibility and prerequisites.", Owner: "COORDINATOR", Surface: "coordinator_context"})
@@ -359,8 +365,15 @@ func (s *Server) readDirectorBriefing(grant store.CoordinatorGrant) (DirectorBri
 		workstreams, workstreamsErr := s.Store.CoordinatorWorkstreams(grant)
 		reviews, more, reviewErr := s.Store.CoordinatorPendingNativeReviews(grant)
 		health := directorHealth(inventory)
+		var freeSlots *int
 		if snapshot, err := s.Store.ProjectSnapshot(grant.ProjectID); err == nil {
 			health.DispatchMode = directorText(snapshot.DispatchMode)
+			used, usedOK := snapshot.AssignmentCapacity["live_assignments"]
+			limit, limitOK := snapshot.AssignmentCapacity["effective_limit"]
+			if usedOK && limitOK {
+				n := max(0, min(limit, grant.MaxConcurrency)-used)
+				freeSlots = &n
+			}
 			health.HookCoverage = directorText(snapshot.HookObservation.Coverage)
 			health.HookEvent = directorText(snapshot.HookObservation.EventName)
 			health.HookAt = directorText(snapshot.HookObservation.RecordedAt)
@@ -379,6 +392,8 @@ func (s *Server) readDirectorBriefing(grant store.CoordinatorGrant) (DirectorBri
 		if mission == after && stateErr == nil && afterStateErr == nil && state == afterState {
 			v := projectDirector(grant, mission, progress, inventory, fresh, budget, time.Now())
 			v.Health = health
+			v.Health.ApprovalReadState = state.Status
+			v.FreeSlots = freeSlots
 			addDirectorDecisions(&v, inventory, reviews, reviewComplete)
 			addDirectorRecovery(&v, inventory, requests, requestErr == nil)
 			for i := range v.Recovery {
@@ -546,6 +561,11 @@ func directorReport(v DirectorBriefing) string {
 	b.WriteString("\n## Retained evidence\n\n")
 	for _, e := range v.Evidence {
 		line(e.Task + " | " + e.Evidence + " | " + e.Revision + " | " + e.Assurance)
+	}
+	b.WriteString("\n## Outlook\n\n")
+	line(v.UnattendedOutlook)
+	for _, stop := range v.Outlook.Stops {
+		line(stop)
 	}
 	b.WriteString("\n## Health and limits\n\n")
 	line("Activation record: " + v.Health.ActivationMode)
