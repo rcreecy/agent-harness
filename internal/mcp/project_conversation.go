@@ -53,19 +53,20 @@ type ProjectAdvice struct {
 	Proposal DirectorProposal `json:"proposal"`
 }
 type ProjectBriefing struct {
-	SchemaVersion     int                  `json:"schema_version"`
-	Project           string               `json:"project_id"`
-	ScopeRevision     int                  `json:"scope_revision"`
-	Epoch             int                  `json:"dispatch_epoch"`
-	Coverage          string               `json:"coverage"`
-	Partial           bool                 `json:"partial"`
-	Missions          []ProjectMissionView `json:"missions"`
-	DirectorDecisions []ProjectAttention   `json:"director_decisions"`
-	NativeActions     []ProjectAttention   `json:"native_actions"`
-	Advisory          []ProjectAdvice      `json:"advisory"`
-	Attention         []ProjectAttention   `json:"attention"`
-	Brief             string               `json:"brief"`
-	Report            string               `json:"report_markdown"`
+	NativeInspection  []ProjectNativeInspection `json:"native_inspection,omitempty"`
+	SchemaVersion     int                       `json:"schema_version"`
+	Project           string                    `json:"project_id"`
+	ScopeRevision     int                       `json:"scope_revision"`
+	Epoch             int                       `json:"dispatch_epoch"`
+	Coverage          string                    `json:"coverage"`
+	Partial           bool                      `json:"partial"`
+	Missions          []ProjectMissionView      `json:"missions"`
+	DirectorDecisions []ProjectAttention        `json:"director_decisions"`
+	NativeActions     []ProjectAttention        `json:"native_actions"`
+	Advisory          []ProjectAdvice           `json:"advisory"`
+	Attention         []ProjectAttention        `json:"attention"`
+	Brief             string                    `json:"brief"`
+	Report            string                    `json:"report_markdown"`
 }
 
 func composeProjectBriefing(scope projectScope, observations []DirectorBriefing, now time.Time) ProjectBriefing {
@@ -177,6 +178,12 @@ func composeProjectBriefing(scope projectScope, observations []DirectorBriefing,
 			}
 		}
 	}
+	p.NativeInspection = projectNativeInspections(p)
+	for _, route := range p.NativeInspection {
+		if route.State == "UNCONFIRMED_WAIT" {
+			p.Partial = true
+		}
+	}
 	p.Brief = projectBriefText(p)
 	var report strings.Builder
 	report.WriteString("# Project briefing\n\n")
@@ -188,6 +195,9 @@ func composeProjectBriefing(scope projectScope, observations []DirectorBriefing,
 	}
 	for _, item := range p.Attention {
 		fmt.Fprintf(&report, "    %s | %s\n", directorText(item.Mission), directorText(item.Explanation))
+	}
+	for _, route := range p.NativeInspection {
+		fmt.Fprintf(&report, "    %s | %s | %s\n", directorText(route.Mission), directorText(route.Surface), directorText(route.Next))
 	}
 	p.Report = report.String()
 	return p
@@ -214,6 +224,9 @@ func projectBriefText(p ProjectBriefing) string {
 	top := "No human action confirmed in visible records."
 	if p.Partial {
 		top = "Coverage is incomplete; inspect current scoped records."
+	}
+	if len(p.Attention) == 0 && len(p.NativeInspection) > 0 {
+		top = "A native wait needs scoped confirmation; inspect the original binding."
 	}
 	if len(p.Attention) > 0 {
 		a := p.Attention[0]

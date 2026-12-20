@@ -200,3 +200,22 @@ func confirmProjectIntent(choices []projectIntent, displayedFingerprint string, 
 	}
 	return v
 }
+
+type projectBatchPreview struct {
+	Status  string
+	Reason  string
+	Entries []projectIntentPreview
+}
+
+// Existing scoped operations have individual transactions. Do not imply
+// rollback across several separate effects.
+func previewProjectBatch(choices []projectIntent, c projectIntentContext, allOrNothing bool) projectBatchPreview {
+	if len(choices) > 1 && allOrNothing {
+		return projectBatchPreview{Status: "ATOMIC_BATCH_UNAVAILABLE", Reason: "No authorized atomic batch route; leave all requested changes untouched."}
+	}
+	v := projectBatchPreview{Status: "INDIVIDUAL_AUTHORITY_CHECKS", Reason: "Each independent change needs its own current authority and observed result."}
+	for _, p := range choices {
+		v.Entries = append(v.Entries, previewProjectIntent(p, c))
+	}
+	return v
+}
