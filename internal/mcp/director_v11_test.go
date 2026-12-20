@@ -7,6 +7,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"agent-harness/internal/activation"
 	"agent-harness/internal/store"
 )
 
@@ -59,21 +60,30 @@ func TestDirectorOrderingV11(t *testing.T) {
 		{[]DirectorItem{docs, uncertain}, []DirectorItem{native}, "native"},
 		{[]DirectorItem{docs, uncertain, {Kind: "RESOURCE_SHORTFALL", Reference: "slots"}}, []DirectorItem{local}, "zzz"},
 		{nil, []DirectorItem{local, mission}, "Z"},
+		{[]DirectorItem{{Kind: "WORKSTREAM_HOLD", Scope: "WORKSTREAM", Reference: "A"}}, []DirectorItem{mission}, "Z"},
 		{nil, []DirectorItem{{Kind: "PROTECTED_REVIEW", Reference: "A", Owner: "DIRECTOR", Deadline: deadline(40)}, {Kind: "PROTECTED_REVIEW", Reference: "B", Owner: "DIRECTOR", Deadline: deadline(15)}}, "B"},
 	} {
-		for i := 0; i < 2; i++ {
+		var canonical string
+		for i := 0; i < 3; i++ {
 			v := DirectorBriefing{ObservedAt: directorFixtureClock.Format(time.RFC3339), Blockers: tc.blocks, Decisions: tc.decisions}
 			v.finish()
 			if v.Lead == nil || v.Lead.Reference != tc.lead {
 				t.Fatalf("lead want %q: %+v", tc.lead, v.Lead)
 			}
 			before := store.Marshal(v)
+			if canonical != "" && before != canonical {
+				t.Fatal("permuted attention changed structured/rendered results")
+			}
+			canonical = before
 			v.finish()
 			if store.Marshal(v) != before {
 				t.Fatal("rendering changed normalized view")
 			}
 			slices.Reverse(tc.blocks)
 			slices.Reverse(tc.decisions)
+			if len(tc.blocks) > 2 {
+				tc.blocks[0], tc.blocks[1] = tc.blocks[1], tc.blocks[0]
+			}
 		}
 	}
 	v := DirectorBriefing{ObservedAt: directorFixtureClock.Format(time.RFC3339), Decisions: []DirectorItem{
@@ -183,6 +193,16 @@ func TestDirectorComparableSnapshotUnavailableV11(t *testing.T) {
 	v := DirectorBriefing{ProjectID: "lab", MissionID: "B", Objective: "Mission B", Accepted: &four, State: "ACTIVE", ObservedAt: directorFixtureClock.Format(time.RFC3339)}
 	v.finish()
 	if !strings.Contains(v.Brief, "Accepted with evidence: 4") || !strings.Contains(v.Brief, "comparable prior snapshot") || strings.Contains(v.Brief, "newly accepted") {
+		t.Fatal(v.Brief)
+	}
+}
+
+func TestDirectorRecordedWakeFallbackV11(t *testing.T) {
+	one := 1
+	v := DirectorBriefing{State: "ACTIVE", NextWork: "READY", Eligible: []DirectorEligible{{Task: "tests", Objective: "Tests"}}, FreeSlots: &one, Provisions: &store.NativeWorkerProvisionBudget{Remaining: 1},
+		Health: DirectorHealth{ActivationMode: "ACTIVE", DispatchMode: "ENABLED", Scheduler: activation.SchedulerObservation{RecordedCheck: "PASS", Registration: "WAKE_RECORDED", WakeExpiresAt: directorFixtureClock.Add(time.Hour).Format(time.RFC3339)}}, ObservedAt: directorFixtureClock.Format(time.RFC3339)}
+	v.finish()
+	if v.Outlook.NewStarts != "UNCONFIRMED" || !strings.Contains(v.Brief, "New starts are unconfirmed") {
 		t.Fatal(v.Brief)
 	}
 }
