@@ -238,6 +238,20 @@ func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
 	if audit, err := f.db.CoordinatorApprovalAudit(grant); err != nil || len(audit.Entries) != 6 {
 		t.Fatalf("accepted task lost approval fixture history: %+v %v", audit, err)
 	}
+	if recorded, found, err := f.db.CoordinatorWorkspaceCaptureRecord(grant, workspace.ID, task.TaskID, assignment.ID, assignment.Generation); err != nil || !found || recorded.State != "PRESERVED" || recorded.Revision != capture.Revision {
+		t.Fatalf("accepted capture record: %+v %v %v", recorded, found, err)
+	}
+	if _, found, err := f.db.CoordinatorWorkspaceCaptureRecord(grant, workspace.ID, task.TaskID, assignment.ID, assignment.Generation+1); err == nil || found {
+		t.Fatal("wrong generation exposed capture")
+	}
+	if _, found, err := f.db.CoordinatorWorkspaceCaptureRecord(grant, workspace.ID, task.TaskID, "foreign-assignment", assignment.Generation); err == nil || found {
+		t.Fatal("wrong assignment exposed capture")
+	}
+	foreign := grant
+	foreign.ProjectID = "foreign"
+	if _, found, err := f.db.CoordinatorWorkspaceCaptureRecord(foreign, workspace.ID, task.TaskID, assignment.ID, assignment.Generation); err == nil || found {
+		t.Fatal("foreign grant exposed capture")
+	}
 	// Simulate an accepted capture preserved by the historical replay path.
 	if _, err := f.db.db.Exec(`UPDATE fresh_writer_contexts SET settled_turn_id=NULL WHERE reservation_id=?`, pending.ID); err != nil {
 		t.Fatal(err)

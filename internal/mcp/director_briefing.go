@@ -90,25 +90,36 @@ type DirectorHealth struct {
 }
 
 type DirectorRecovery struct {
-	Outbox        string `json:"outbox_id,omitempty"`
-	Reservation   string `json:"reservation_id,omitempty"`
-	Request       string `json:"request_id,omitempty"`
-	Task          string `json:"task_id,omitempty"`
-	Assignment    string `json:"assignment_id,omitempty"`
-	Generation    int    `json:"generation,omitempty"`
-	OriginalTurn  string `json:"original_turn_id,omitempty"`
-	Delivery      string `json:"delivery_state"`
-	Receipt       string `json:"receipt_state"`
-	NativeState   string `json:"native_state"`
-	Handoff       string `json:"handoff_state"`
-	TaskState     string `json:"task_state,omitempty"`
-	Slot          string `json:"execution_slot,omitempty"`
-	LastConfirmed string `json:"last_confirmed"`
-	NextCheck     string `json:"next_supported_check"`
-	ObservedAt    string `json:"observed_at,omitempty"`
+	Workspace          string `json:"workspace_id,omitempty"`
+	CapturedRevision   string `json:"captured_revision,omitempty"`
+	CaptureTaskVersion int    `json:"capture_task_version,omitempty"`
+	Capture            string `json:"capture_state"`
+	Verification       string `json:"verification_state"`
+	Acceptance         string `json:"acceptance_state"`
+	AcceptanceEvidence string `json:"acceptance_evidence_id,omitempty"`
+	Cleanup            string `json:"cleanup_state"`
+	CleanupObligation  string `json:"cleanup_obligation,omitempty"`
+	Summary            string `json:"summary"`
+	Outbox             string `json:"outbox_id,omitempty"`
+	Reservation        string `json:"reservation_id,omitempty"`
+	Request            string `json:"request_id,omitempty"`
+	Task               string `json:"task_id,omitempty"`
+	Assignment         string `json:"assignment_id,omitempty"`
+	Generation         int    `json:"generation,omitempty"`
+	OriginalTurn       string `json:"original_turn_id,omitempty"`
+	Delivery           string `json:"delivery_state"`
+	Receipt            string `json:"receipt_state"`
+	NativeState        string `json:"native_state"`
+	Handoff            string `json:"handoff_state"`
+	TaskState          string `json:"task_state,omitempty"`
+	Slot               string `json:"execution_slot,omitempty"`
+	LastConfirmed      string `json:"last_confirmed"`
+	NextCheck          string `json:"next_supported_check"`
+	ObservedAt         string `json:"observed_at,omitempty"`
 }
 
 type DirectorEvidence struct {
+	Generation int    `json:"generation,omitempty"`
 	Task       string `json:"task_id"`
 	Evidence   string `json:"evidence_id"`
 	Revision   string `json:"revision,omitempty"`
@@ -191,6 +202,9 @@ func (v *DirectorBriefing) finish() {
 	projectDirectorOutlook(v)
 	v.Proposals = briefingProposals(*v)
 	v.Brief = directorBriefText(*v)
+	for i := range v.Recovery {
+		finalizeDirectorRecovery(&v.Recovery[i], v.Evidence)
+	}
 	sort.Slice(v.Activity, func(i, j int) bool { return v.Activity[i].Reservation < v.Activity[j].Reservation })
 	sort.Slice(v.Evidence, func(i, j int) bool { return v.Evidence[i].Task < v.Evidence[j].Task })
 	v.Report = directorReport(*v)
@@ -214,7 +228,7 @@ func projectDirector(grant store.CoordinatorGrant, mission store.CoordinatorMiss
 		for _, a := range progress.AcceptedTasks.Items {
 			if a.Acceptance.Status == "RECORDED" && a.Acceptance.EvidenceID != "" {
 				n++
-				v.Evidence = append(v.Evidence, DirectorEvidence{Task: a.ID, Evidence: a.Acceptance.EvidenceID, Revision: a.Acceptance.Revision, AcceptedAt: a.Acceptance.AcceptedAt, Assurance: a.Acceptance.Assurance})
+				v.Evidence = append(v.Evidence, DirectorEvidence{Task: a.ID, Generation: a.Generation, Evidence: a.Acceptance.EvidenceID, Revision: a.Acceptance.Revision, AcceptedAt: a.Acceptance.AcceptedAt, Assurance: a.Acceptance.Assurance})
 			}
 		}
 		v.Accepted = &n
@@ -328,11 +342,12 @@ func (s *Server) readDirectorBriefing(grant store.CoordinatorGrant) (DirectorBri
 		targets := map[string]store.FreshRecoveryTarget{}
 		for _, a := range inventoryAssignments(inventory) {
 			if a.StartReceiptUnconfirmed || a.StartedTurnID != "" {
-				if t, err := s.Store.FreshRecoveryTarget(grant, a.ReservationID); err == nil && t.Assignment.ID == a.AssignmentID && t.Assignment.Generation == a.Generation {
+				if t, err := s.Store.FreshRecoveryTarget(grant, a.ReservationID); err == nil && t.Assignment.ID == a.AssignmentID && t.Assignment.TaskID == a.TaskID && t.Workspace.ID == a.WorkspaceID && t.Assignment.Generation == a.Generation {
 					targets[a.ReservationID] = t
 				}
 			}
 		}
+		recoveryEvidence := s.readDirectorRecoveryEvidence(grant, inventory)
 		workstreams, workstreamsErr := s.Store.CoordinatorWorkstreams(grant)
 		reviews, more, reviewErr := s.Store.CoordinatorPendingNativeReviews(grant)
 		health := directorHealth(inventory)
@@ -369,6 +384,11 @@ func (s *Server) readDirectorBriefing(grant store.CoordinatorGrant) (DirectorBri
 			addDirectorRecovery(&v, inventory, requests, requestErr == nil)
 			for i := range v.Recovery {
 				r := &v.Recovery[i]
+				if obs, ok := recoveryEvidence[r.Reservation]; ok {
+					applyDirectorCapture(r, obs.Capture)
+					r.Cleanup = obs.Cleanup
+					r.CleanupObligation = obs.Obligation
+				}
 				if target, ok := targets[r.Reservation]; ok && target.StartedTurnID == r.OriginalTurn {
 					r.Outbox = target.OutboxID
 					if target.StartedTurnID != "" {
@@ -419,14 +439,23 @@ func addDirectorDecisions(v *DirectorBriefing, inventory *activation.NativeAssig
 }
 
 func addDirectorRecovery(v *DirectorBriefing, inventory *activation.NativeAssignmentInventory, requests []store.NativeWorkerRequest, requestsRead bool) {
+	scoped := make([]store.NativeWorkerRequest, 0, len(requests))
+	for _, r := range requests {
+		if r.ProjectID == v.ProjectID && r.MissionID == v.MissionID {
+			scoped = append(scoped, r)
+		} else {
+			requestsRead = false
+		}
+	}
 	if len(requests) >= 10 {
 		v.Limitations = append(v.Limitations, "Recent worker request read is bounded; absence beyond the window is unknown.")
 	}
 	if !requestsRead {
 		v.Limitations = append(v.Limitations, "Recent worker request read unavailable.")
 	}
+	requests = scoped
 	for _, a := range inventoryAssignments(inventory) {
-		r := DirectorRecovery{Reservation: a.ReservationID, Task: a.TaskID, Assignment: a.AssignmentID, Generation: a.Generation,
+		r := DirectorRecovery{Reservation: a.ReservationID, Task: a.TaskID, Assignment: a.AssignmentID, Generation: a.Generation, Workspace: a.WorkspaceID,
 			OriginalTurn: a.StartedTurnID, Delivery: a.DeliveryState, NativeState: a.Execution, Receipt: "UNCONFIRMED", Handoff: "UNCONFIRMED",
 			TaskState: a.TaskState, Slot: a.ExecutionSlot, LastConfirmed: "Recorded assignment", NextCheck: "Inspect exact reservation in coordinator_native_assignments.", ObservedAt: a.CheckedAt}
 		if a.StartedTurnID != "" && !a.StartReceiptUnconfirmed {
@@ -473,7 +502,7 @@ func addDirectorRecovery(v *DirectorBriefing, inventory *activation.NativeAssign
 		}
 	}
 	sort.Slice(v.Recovery, func(i, j int) bool { return v.Recovery[i].Reservation < v.Recovery[j].Reservation })
-	v.Limitations = append(v.Limitations, "Historical expired approvals and disposed runtimes are not present in current assignment inventory. No native disposition or handoff can be inferred from absence. No recovery action ran.")
+	v.Limitations = append(v.Limitations, "Current assignment inventory cannot establish historical expiry or disposition; absence proves neither a native decision nor a handoff. No recovery action ran.")
 }
 
 func inventoryAssignments(inventory *activation.NativeAssignmentInventory) []activation.NativeAssignmentStatus {
@@ -531,7 +560,9 @@ func directorReport(v DirectorBriefing) string {
 		line(a.Task + " | " + a.Reservation + " | " + a.Execution + " | slot " + a.Slot + " | " + a.ObservedAt)
 	}
 	for _, r := range v.Recovery {
-		line(r.Task + " | " + r.Reservation + " | " + r.Outbox + " | " + r.OriginalTurn + " | " + r.Receipt + " | " + r.Handoff + " | " + r.NextCheck)
+		line(r.Task + " | " + r.Reservation + " | " + r.Outbox + " | " + r.OriginalTurn)
+		line(r.Summary)
+		line("Next inspection: " + r.NextCheck)
 	}
 	for _, w := range v.Workstreams {
 		line(fmt.Sprintf("Workstream %s | held %t", w.ID, w.Held))

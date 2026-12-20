@@ -134,7 +134,7 @@ func TestDirectorDecisionsAndRecovery(t *testing.T) {
 	v := projectDirector(g, store.CoordinatorMissionAvailability{State: "ACTIVE", Objective: "Parser"}, nil, &inventory, nil, nil, time.Unix(1, 0))
 	reviews := []store.PendingNativeReview{{TaskID: "q1", Version: 3, EvidenceID: "e3", Outcome: "PASS"}, {TaskID: "q1", Version: 3, EvidenceID: "e3", Outcome: "PASS"}}
 	addDirectorDecisions(&v, &inventory, reviews, true)
-	addDirectorRecovery(&v, &inventory, []store.NativeWorkerRequest{{NativeWorkerReservation: store.NativeWorkerReservation{ID: "pending", RequestID: "r7", State: "UNKNOWN"}}}, true)
+	addDirectorRecovery(&v, &inventory, []store.NativeWorkerRequest{{NativeWorkerReservation: store.NativeWorkerReservation{ID: "pending", ProjectID: "p", MissionID: "m", RequestID: "r7", State: "UNKNOWN"}}}, true)
 	v.finish()
 	if len(v.Decisions) != 2 || v.Decisions[0].Owner != "NATIVE_OPERATOR" || v.Decisions[1].Owner != "DIRECTOR" || v.Active == nil || *v.Active != 1 {
 		t.Fatalf("%+v", v)

@@ -9,9 +9,9 @@ import (
 )
 
 func TestDirectorAdvisoryChoicesV11(t *testing.T) {
-	v := DirectorBriefing{State: "ACTIVE", Decisions: []DirectorItem{{Kind: "NATIVE_INTERACTION", Owner: "NATIVE_OPERATOR", Reference: "review"}}, Resources: &store.WorkspaceReservationCapacity{Limit: 2, Used: 2}}
+	v := DirectorBriefing{State: "ACTIVE", Active: func() *int { n := 1; return &n }(), Workstreams: []DirectorWorkstream{{ID: "docs", Name: "Documentation"}}, Activity: []DirectorActivity{{Workstream: "docs", Execution: "OBSERVED_ACTIVE"}}, Decisions: []DirectorItem{{Kind: "NATIVE_INTERACTION", Owner: "NATIVE_OPERATOR", Reference: "review"}}, Resources: &store.WorkspaceReservationCapacity{Limit: 2, Used: 2}}
 	v.finish()
-	if len(v.Decisions) != 1 || len(v.Proposals) != 1 || v.Proposals[0].Kind != "CUSTODY_INSPECTION" || !strings.Contains(v.Proposals[0].Recommendation, "proof") {
+	if !strings.Contains(v.UnattendedOutlook, "Documentation") || len(v.Decisions) != 1 || len(v.Proposals) != 1 || v.Proposals[0].Kind != "CUSTODY_INSPECTION" || !strings.Contains(v.Proposals[0].Recommendation, "proof") {
 		t.Fatalf("%+v", v)
 	}
 	g := store.CoordinatorGrant{Version: 3, MaxConcurrency: 3}

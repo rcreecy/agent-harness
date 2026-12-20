@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -207,6 +208,38 @@ func (s *Store) CoordinatorWorkspaceCaptureReplay(grant CoordinatorGrant, worksp
 	return coordinatorWorkspaceCaptureReplay(tx, grant, workspace, task, version)
 }
 
+// CoordinatorWorkspaceCaptureRecord reads the exact current or accepted
+// capture for a scoped assignment when its older capture version is not known
+// to the caller. It uses the same binding checks as the read-only replay path.
+func (s *Store) CoordinatorWorkspaceCaptureRecord(grant CoordinatorGrant, workspace, task, assignment string, generation int) (WorkspaceArtifactCapture, bool, error) {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return WorkspaceArtifactCapture{}, false, err
+	}
+	defer tx.Rollback()
+	if err := requireCoordinatorArtifactVerification(tx, grant); err != nil {
+		return WorkspaceArtifactCapture{}, false, err
+	}
+	if !grant.AllowWorkspaceCapture {
+		return WorkspaceArtifactCapture{}, false, errors.New("workspace capture requires explicit managed writer delegation")
+	}
+	w, err := readScopedWorkspace(tx, workspaceColumns, grant, workspace)
+	if err != nil {
+		return WorkspaceArtifactCapture{}, false, err
+	}
+	c, found, err := readWorkspaceArtifactCapture(tx, w)
+	if err != nil || !found {
+		return WorkspaceArtifactCapture{}, false, err
+	}
+	if c.TaskID != task || c.AssignmentID != assignment || c.Generation != generation {
+		return WorkspaceArtifactCapture{}, false, errors.New("recorded capture belongs to another assignment or generation")
+	}
+	_, verified, found, err := coordinatorWorkspaceCaptureReplay(tx, grant, workspace, task, c.TaskVersion)
+	if err != nil || !found {
+		return WorkspaceArtifactCapture{}, false, err
+	}
+	return verified, true, nil
+}
 func coordinatorWorkspaceCaptureReplay(tx *sql.Tx, grant CoordinatorGrant, workspace, task string, version int) (Workspace, WorkspaceArtifactCapture, bool, error) {
 	if err := requireCoordinatorArtifactVerification(tx, grant); err != nil {
 		return Workspace{}, WorkspaceArtifactCapture{}, false, err
