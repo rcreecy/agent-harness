@@ -385,9 +385,10 @@ type missionFinding struct {
 }
 
 type missionTaskBlocker struct {
-	TaskID       string `json:"task_id,omitempty"`
-	WorkstreamID string `json:"workstream_id,omitempty"`
-	TaskVersion  int    `json:"task_version"`
+	DisplayObjective string `json:"-"`
+	TaskID           string `json:"task_id,omitempty"`
+	WorkstreamID     string `json:"workstream_id,omitempty"`
+	TaskVersion      int    `json:"task_version"`
 	blockerSnapshot
 }
 
@@ -432,7 +433,7 @@ func (s *Store) CoordinatorMissionProgress(grant CoordinatorGrant) (MissionProgr
 		return MissionProgress{}, err
 	}
 	view.TaskBlockers, err = readSnapshotPage(ctx, tx, `SELECT substr(CAST(t.id AS BLOB),1,?3),
-		COALESCE(substr(CAST(tw.workstream_id AS BLOB),1,?3),''),t.version,
+		COALESCE(substr(CAST(tw.workstream_id AS BLOB),1,?3),''),t.version,substr(t.objective,1,160),
 		substr(CAST(b.cause AS BLOB),1,?4),substr(CAST(b.unblock_condition AS BLOB),1,?5)
 		FROM task_blockers b JOIN tasks t ON `+currentTaskBlocker+`
 		JOIN missions m ON m.id=t.mission_id
@@ -440,7 +441,7 @@ func (s *Store) CoordinatorMissionProgress(grant CoordinatorGrant) (MissionProgr
 		WHERE m.project_id=?1 AND m.id=?2
 		ORDER BY t.priority DESC,rtrim(b.opened_at,'Z') DESC,t.id LIMIT ?6`,
 		func(rows *sql.Rows, item *missionTaskBlocker) error {
-			err := rows.Scan(&item.TaskID, &item.WorkstreamID, &item.TaskVersion, &item.Cause, &item.UnblockCondition)
+			err := rows.Scan(&item.TaskID, &item.WorkstreamID, &item.TaskVersion, &item.DisplayObjective, &item.Cause, &item.UnblockCondition)
 			item.DetailsOmitted = omitLongSnapshotFields(&item.TaskID, &item.WorkstreamID)
 			item.blockerSnapshot.validateText()
 			return err

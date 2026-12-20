@@ -240,7 +240,7 @@ func projectDirector(grant store.CoordinatorGrant, mission store.CoordinatorMiss
 			}
 		}
 		for _, b := range progress.TaskBlockers.Items {
-			v.Blockers = append(v.Blockers, DirectorItem{Kind: "TASK_DEPENDENCY", Scope: "TASK", Reference: b.TaskID, Task: b.TaskID, Version: b.TaskVersion, Workstream: b.WorkstreamID,
+			v.Blockers = append(v.Blockers, DirectorItem{Kind: "TASK_DEPENDENCY", Label: directorText(b.DisplayObjective), Scope: "TASK", Reference: b.TaskID, Task: b.TaskID, Version: b.TaskVersion, Workstream: b.WorkstreamID,
 				State: directorText(b.Cause), Condition: directorText(b.UnblockCondition), Owner: "UNKNOWN", Surface: "coordinator_task_neighborhood"})
 		}
 		if progress.TaskBlockers.Truncated || progress.BlockingFindings.Truncated {

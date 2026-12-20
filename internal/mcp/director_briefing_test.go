@@ -23,7 +23,7 @@ func TestDirectorBriefingScopedRead(t *testing.T) {
 	if err := db.EnrollSessionForProject("coordinator", "lab"); err != nil {
 		t.Fatal(err)
 	}
-	mission, _, err := db.AdmitProjectTask("lab", "parser upgrade", "TEST")
+	mission, task, err := db.AdmitProjectTask("lab", "Guide review", "TEST")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,6 +34,9 @@ func TestDirectorBriefingScopedRead(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if _, err := db.BlockTask("lab", task.ID, task.Version, "DEPENDENCY", "fixture", "tests pass"); err != nil {
+		t.Fatal(err)
+	}
 	s := &Server{Store: db, Project: "lab", Coordinator: &grant}
 	beforeRows := directorFixtureRows(t, db)
 	before, err := db.ProjectSnapshot("lab")
@@ -42,7 +45,7 @@ func TestDirectorBriefingScopedRead(t *testing.T) {
 	}
 	for range 2 {
 		v, err := callCoordinatorTaskFixture(t, s, "coordinator_director_briefing", map[string]any{})
-		if err != nil || strings.Contains(store.Marshal(v), "FOREIGN_94") || v["mission_id"] != grant.MissionID {
+		if err != nil || strings.Contains(store.Marshal(v), "FOREIGN_94") || v["mission_id"] != grant.MissionID || !strings.Contains(v["brief"].(string), "Guide review waits until tests pass") {
 			t.Fatalf("scope: %v %v", v, err)
 		}
 	}

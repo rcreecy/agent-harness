@@ -100,9 +100,9 @@ func TestDirectorOutlookV11(t *testing.T) {
 	if base.Outlook.NewStarts != "UNCONFIRMED" || len(base.Outlook.Streams) != 2 || base.Outlook.Streams[0].ObservedActive != 1 || base.Outlook.Streams[1].HumanWaits != 1 || !strings.Contains(base.UnattendedOutlook, "Documentation") {
 		t.Fatalf("%+v", base.Outlook)
 	}
-	v := DirectorBriefing{State: "ACTIVE", NextWork: "READY", Eligible: []DirectorEligible{{Task: "tests"}}, ActivityPartial: true}
+	v := DirectorBriefing{State: "ACTIVE", NextWork: "READY", Eligible: []DirectorEligible{{Task: "tests", Objective: "Tests"}}, ActivityPartial: true}
 	v.finish()
-	if v.Outlook.Eligible == nil || *v.Outlook.Eligible != 1 || v.Outlook.NewStarts != "UNCONFIRMED" || v.Active != nil {
+	if v.Outlook.Eligible == nil || *v.Outlook.Eligible != 1 || v.Outlook.NewStarts != "UNCONFIRMED" || v.Active != nil || !strings.Contains(v.Brief, "Tests is an observed eligible choice") {
 		t.Fatalf("%+v", v.Outlook)
 	}
 	v = DirectorBriefing{State: "ACTIVE", Active: &two, Provisions: &store.NativeWorkerProvisionBudget{Remaining: 0}, FreeSlots: &one}
@@ -173,5 +173,16 @@ func TestDirectorCombinedBriefBudgetV11(t *testing.T) {
 	brief := directorBriefText(v)
 	if utf8.RuneCountInString(brief) > 640 || len(strings.Split(brief, "\n")) > 5 || !strings.Contains(brief, "18:01 UTC") || !strings.Contains(brief, "Evidence is incomplete") || !strings.Contains(brief, "cannot start") {
 		t.Fatalf("length %d\n%s", utf8.RuneCountInString(brief), brief)
+	}
+}
+
+func TestDirectorComparableSnapshotUnavailableV11(t *testing.T) {
+	four := 4
+	// The prior mission differs. The renderer receives only the currently
+	// authorized facts and must give no inferred delta.
+	v := DirectorBriefing{ProjectID: "lab", MissionID: "B", Objective: "Mission B", Accepted: &four, State: "ACTIVE", ObservedAt: directorFixtureClock.Format(time.RFC3339)}
+	v.finish()
+	if !strings.Contains(v.Brief, "Accepted with evidence: 4") || !strings.Contains(v.Brief, "comparable prior snapshot") || strings.Contains(v.Brief, "newly accepted") {
+		t.Fatal(v.Brief)
 	}
 }
