@@ -127,6 +127,7 @@ type DirectorActivity struct {
 }
 
 type DirectorItem struct {
+	Label          string   `json:"label,omitempty"`
 	Deadline       string   `json:"verified_deadline,omitempty"`
 	Task           string   `json:"task_id,omitempty"`
 	Revision       string   `json:"source_revision,omitempty"`
@@ -187,39 +188,7 @@ func (v *DirectorBriefing) finish() {
 	directorResourceBlockers(v)
 	rankDirector(v)
 	projectDirectorOutlook(v)
-	top := "No blocker confirmed in visible sources."
-	if v.Lead != nil {
-		top = "Attention: " + v.Lead.Kind + ". " + directorClip(v.Lead.Condition, 80)
-	}
-
-	if v.ActivityPartial || v.AcceptedPartial || v.WorkstreamsPartial || v.DecisionCoverage == "PARTIAL" {
-		top = "Current evidence is incomplete. " + top
-	}
-	if v.State == "PENDING_INITIALIZATION" {
-		top = "Provide an objective for planning."
-	}
-	if v.State == "PARTIAL" {
-		top = "Context changed. Refresh before interpreting mission status."
-	}
-	progress := "Accepted tasks with evidence: unknown."
-	if v.Accepted != nil {
-		prefix := ""
-		if v.AcceptedPartial {
-			prefix = "at least "
-		}
-		progress = fmt.Sprintf("Accepted tasks with evidence: %s%d.", prefix, *v.Accepted)
-	}
-	activity := "Current activity: unknown."
-	if v.Active != nil {
-		prefix := ""
-		if v.ActivityPartial {
-			prefix = "at least "
-		}
-		activity = fmt.Sprintf("Observed active turns: %s%d.", prefix, *v.Active)
-	}
-	lines := []string{top, "Objective: " + directorClip(v.Objective, 120), progress, activity,
-		"Next: " + directorClip(v.NextWork, 80), directorClip(v.UnattendedOutlook, 90)}
-	v.Brief = strings.Join(lines, "\n")
+	v.Brief = directorBriefText(*v)
 	sort.Slice(v.Activity, func(i, j int) bool { return v.Activity[i].Reservation < v.Activity[j].Reservation })
 	sort.Slice(v.Evidence, func(i, j int) bool { return v.Evidence[i].Task < v.Evidence[j].Task })
 	v.Report = directorReport(*v)
@@ -543,7 +512,8 @@ func directorReport(v DirectorBriefing) string {
 	}
 	b.WriteString("\n## Decisions and blockers\n\n")
 	for _, i := range v.Attention {
-		line(i.Kind + " " + i.Reference + " | " + i.Owner + " | " + i.Condition)
+		line(directorItemExplanation(v, i))
+		line("Scoped reference: " + i.Reference + " | " + i.Owner)
 	}
 	b.WriteString("\n## Activity and recovery\n\n")
 	for _, a := range v.Activity {

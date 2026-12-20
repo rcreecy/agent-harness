@@ -139,3 +139,39 @@ func TestDirectorOutlookFencesV11(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectorBriefingV11(t *testing.T) {
+	three, one := 3, 1
+	v := DirectorBriefing{State: "ACTIVE", Objective: "Parser upgrade", Accepted: &three, Active: &one, ObservedAt: directorFixtureClock.Format(time.RFC3339),
+		Blockers: []DirectorItem{{Kind: "TASK_DEPENDENCY", Label: "Guide review", Condition: "tests pass", Scope: "TASK"}}}
+	v.finish()
+	if len(strings.Split(v.Brief, "\n")) > 5 || utf8.RuneCountInString(v.Brief) > 640 || !strings.Contains(v.Brief, "Guide review") || !strings.Contains(v.Brief, "tests pass") || !strings.Contains(v.Brief, "3") || !strings.Contains(v.Brief, "1 active") || strings.Contains(v.Brief, "TASK_DEPENDENCY") {
+		t.Fatal(v.Brief)
+	}
+	t.Log(v.Brief)
+	v = DirectorBriefing{State: "ACTIVE", Objective: strings.Repeat("界", 950), ActivityPartial: true, DecisionCoverage: "PARTIAL", ObservedAt: directorFixtureClock.Format(time.RFC3339),
+		Decisions: []DirectorItem{{Kind: "NATIVE_INTERACTION", Label: "Guide reviewer", Reference: "native", Scope: "ASSIGNMENT", Condition: "inspect request", Owner: "NATIVE_OPERATOR"}}}
+	v.finish()
+	if !utf8.ValidString(v.Brief) || utf8.RuneCountInString(v.Brief) > 640 || len(strings.Split(v.Brief, "\n")) > 5 || !strings.Contains(v.Brief, "Guide reviewer") || !strings.Contains(v.Brief, "Codex") || !strings.Contains(v.Brief, "unknown") {
+		t.Fatal(v.Brief)
+	}
+	t.Log(v.Brief)
+	two := 2
+	v = DirectorBriefing{State: "ACTIVE", Accepted: &two, Active: &one}
+	v.finish()
+	if !strings.Contains(v.Brief, "comparable") || !strings.Contains(v.Brief, "2") || !strings.Contains(v.Brief, "1 active") {
+		t.Fatal(v.Brief)
+	}
+}
+
+func TestDirectorCombinedBriefBudgetV11(t *testing.T) {
+	n := 999999999
+	v := DirectorBriefing{Objective: strings.Repeat("界", 950), ObservedAt: directorFixtureClock.Format(time.RFC3339), Accepted: &n, Active: &n, AcceptedPartial: true, ActivityPartial: true,
+		Lead:      &DirectorItem{Kind: "FRESH_WORK_BLOCKED", Label: strings.Repeat("界", 48), Condition: strings.Repeat("界", 92), Deadline: directorFixtureClock.Add(time.Minute).Format(time.RFC3339)},
+		Attention: []DirectorItem{{Kind: "TASK_DEPENDENCY", Label: strings.Repeat("界", 48), Condition: strings.Repeat("界", 92)}},
+		Outlook:   DirectorOutlook{NewStarts: "NO_OBSERVED_ELIGIBLE_WORK", Streams: []DirectorStreamOutlook{{Name: strings.Repeat("界", 36), ObservedActive: 1}}}}
+	brief := directorBriefText(v)
+	if utf8.RuneCountInString(brief) > 640 || len(strings.Split(brief, "\n")) > 5 || !strings.Contains(brief, "18:01 UTC") || !strings.Contains(brief, "Evidence is incomplete") || !strings.Contains(brief, "cannot start") {
+		t.Fatalf("length %d\n%s", utf8.RuneCountInString(brief), brief)
+	}
+}
