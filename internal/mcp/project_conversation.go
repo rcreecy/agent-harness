@@ -27,6 +27,7 @@ type projectScope struct {
 }
 
 type ProjectMissionView struct {
+	TaskStates       map[string]int       `json:"task_states,omitempty"`
 	ID               string               `json:"mission_id"`
 	Version          int                  `json:"mission_version"`
 	Objective        string               `json:"objective"`
@@ -131,7 +132,7 @@ func composeProjectBriefing(scope projectScope, observations []DirectorBriefing,
 		}
 		v.Decisions = current
 		rankDirector(&v)
-		p.Missions = append(p.Missions, ProjectMissionView{ID: id, Version: v.MissionVersion, Objective: directorText(v.Objective), State: v.State, ObservedAt: v.ObservedAt, Accepted: v.Accepted, AcceptedPartial: v.AcceptedPartial, Active: v.Active, ActivityPartial: v.ActivityPartial, DecisionCoverage: v.DecisionCoverage, Outlook: directorText(v.UnattendedOutlook), NewStarts: v.Outlook.NewStarts, Recovery: v.Recovery, Workstreams: v.Workstreams})
+		p.Missions = append(p.Missions, ProjectMissionView{ID: id, Version: v.MissionVersion, TaskStates: v.TaskStates, Objective: directorText(v.Objective), State: v.State, ObservedAt: v.ObservedAt, Accepted: v.Accepted, AcceptedPartial: v.AcceptedPartial, Active: v.Active, ActivityPartial: v.ActivityPartial, DecisionCoverage: v.DecisionCoverage, Outlook: directorText(v.UnattendedOutlook), NewStarts: v.Outlook.NewStarts, Recovery: v.Recovery, Workstreams: v.Workstreams})
 		if v.ActivityPartial || v.AcceptedPartial || v.WorkstreamsPartial || v.EligiblePartial || v.Active == nil || v.DecisionCoverage != "OBSERVED_NATIVE_WAITS_AND_PENDING_REVIEWS" {
 			p.Partial = true
 		}
