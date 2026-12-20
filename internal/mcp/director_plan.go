@@ -24,36 +24,54 @@ type directorPlanInput struct {
 }
 
 type directorPlanStage struct {
-	ID              string                    `json:"id"`
-	Role            string                    `json:"role"`
-	Profile         *store.AgentDefinitionRef `json:"profile"`
-	Prerequisites   []string                  `json:"prerequisites,omitempty"`
-	Gate            string                    `json:"gate"`
-	RepairAllowance int                       `json:"repair_allowance"`
+	Deliverable       string                    `json:"deliverable,omitempty"`
+	WorkspaceStrategy string                    `json:"workspace_strategy,omitempty"`
+	ID                string                    `json:"id"`
+	Role              string                    `json:"role"`
+	Profile           *store.AgentDefinitionRef `json:"profile"`
+	Prerequisites     []string                  `json:"prerequisites,omitempty"`
+	Gate              string                    `json:"gate"`
+	RepairAllowance   int                       `json:"repair_allowance"`
+}
+
+type DirectorProvisionEstimate struct {
+	Base       *int   `json:"base_estimate"`
+	Contingent int    `json:"contingent_estimate"`
+	Assumption string `json:"assumption"`
+}
+
+type DirectorPlanAlternative struct {
+	Capacity   store.CapacityPlan `json:"capacity"`
+	Waves      int                `json:"conditional_waves"`
+	Status     string             `json:"status"`
+	Assumption string             `json:"assumption"`
 }
 
 type DirectorPlan struct {
-	Proposals         []DirectorProposal           `json:"proposals,omitempty"`
-	SchemaVersion     int                          `json:"schema_version"`
-	ProjectID         string                       `json:"project_id"`
-	MissionID         string                       `json:"mission_id"`
-	GrantVersion      int                          `json:"grant_version"`
-	MissionVersion    int                          `json:"mission_version"`
-	Outcome           string                       `json:"outcome"`
-	Exclusions        string                       `json:"exclusions"`
-	SuccessCriteria   string                       `json:"success_criteria"`
-	Deliverables      string                       `json:"deliverables"`
-	Team              *store.TeamDefinitionVersion `json:"team,omitempty"`
-	Stages            []directorPlanStage          `json:"stages,omitempty"`
-	Capacity          store.CapacityPlan           `json:"capacity"`
-	DelegationCeiling int                          `json:"delegation_ceiling"`
-	RequestedIncrease int                          `json:"requested_concurrency_increase"`
-	Fit               string                       `json:"fit"`
-	Assumptions       []string                     `json:"assumptions"`
-	RepairAllowance   int                          `json:"repair_allowance"`
-	DependencyOrder   []string                     `json:"dependency_order"`
-	ReservedActions   []string                     `json:"reserved_actions"`
-	Summary           string                       `json:"summary"`
+	ProvisionEstimate      DirectorProvisionEstimate    `json:"provision_estimate"`
+	Alternative            *DirectorPlanAlternative     `json:"alternative,omitempty"`
+	AlternativeUnavailable string                       `json:"alternative_unavailable,omitempty"`
+	Proposals              []DirectorProposal           `json:"proposals,omitempty"`
+	SchemaVersion          int                          `json:"schema_version"`
+	ProjectID              string                       `json:"project_id"`
+	MissionID              string                       `json:"mission_id"`
+	GrantVersion           int                          `json:"grant_version"`
+	MissionVersion         int                          `json:"mission_version"`
+	Outcome                string                       `json:"outcome"`
+	Exclusions             string                       `json:"exclusions"`
+	SuccessCriteria        string                       `json:"success_criteria"`
+	Deliverables           string                       `json:"deliverables"`
+	Team                   *store.TeamDefinitionVersion `json:"team,omitempty"`
+	Stages                 []directorPlanStage          `json:"stages,omitempty"`
+	Capacity               store.CapacityPlan           `json:"capacity"`
+	DelegationCeiling      int                          `json:"delegation_ceiling"`
+	RequestedIncrease      int                          `json:"requested_concurrency_increase"`
+	Fit                    string                       `json:"fit"`
+	Assumptions            []string                     `json:"assumptions"`
+	RepairAllowance        int                          `json:"repair_allowance"`
+	DependencyOrder        []string                     `json:"dependency_order"`
+	ReservedActions        []string                     `json:"reserved_actions"`
+	Summary                string                       `json:"summary"`
 }
 
 func (in directorPlanInput) demand() (store.CapacityDemand, error) {
@@ -86,7 +104,7 @@ func projectDirectorPlan(grant store.CoordinatorGrant, mission store.Coordinator
 		p.Team = &store.TeamDefinitionVersion{Name: team.Name, Version: team.Version}
 		for _, s := range team.Stages {
 			p.DependencyOrder = append(p.DependencyOrder, s.ID)
-			p.Stages = append(p.Stages, directorPlanStage{ID: s.ID, Role: s.Role, Profile: s.AgentDefinition, Prerequisites: s.Prerequisites, Gate: s.Gate, RepairAllowance: s.MaxReviewRepairs})
+			p.Stages = append(p.Stages, directorPlanStage{ID: s.ID, Deliverable: directorText(s.Objective), WorkspaceStrategy: s.FreshWorkspace, Role: s.Role, Profile: s.AgentDefinition, Prerequisites: s.Prerequisites, Gate: s.Gate, RepairAllowance: s.MaxReviewRepairs})
 		}
 	} else {
 		p.Assumptions = append(p.Assumptions, "Team and profile pins remain to be selected; dependency order is a draft.")
@@ -101,6 +119,19 @@ func projectDirectorPlan(grant store.CoordinatorGrant, mission store.Coordinator
 	}
 	if p.RequestedIncrease > 0 {
 		p.Summary += fmt.Sprintf(" Requested concurrency exceeds delegated ceiling by %d; use the existing protected authority route.", p.RequestedIncrease)
+	}
+	if p.RepairAllowance > 0 {
+		p.ProvisionEstimate = DirectorProvisionEstimate{Contingent: 2 * p.RepairAllowance, Assumption: "Estimate assumes one fresh repair worker and one independent re-review per allowed repair; confirm actual routes."}
+		if base := capacity.Demand.Provisions - p.ProvisionEstimate.Contingent; base >= 0 {
+			p.ProvisionEstimate.Base = &base
+			p.Summary += fmt.Sprintf(" Under the stated repair assumption, %d base plus %d contingent provisions equals %d.", base, p.ProvisionEstimate.Contingent, capacity.Demand.Provisions)
+		} else {
+			p.Fit = "CONSTRAINED"
+			p.Assumptions = append(p.Assumptions, "Total provision estimate cannot cover even the stated repair contingency; recompute the draft.")
+		}
+	} else {
+		n := capacity.Demand.Provisions
+		p.ProvisionEstimate = DirectorProvisionEstimate{Base: &n, Assumption: "No repair allowance was included in this estimate."}
 	}
 	p.Proposals = planProposals(capacity)
 	return p
@@ -131,9 +162,39 @@ func (s *Server) readDirectorPlan(grant store.CoordinatorGrant, in directorPlanI
 	if err != nil {
 		return DirectorPlan{}, errors.New("capacity forecast unavailable")
 	}
+	// Verify one lower-peak alternative without changing cumulative demand,
+	// dependencies, retained workspace demand or acceptance requirements.
+	var alternative *DirectorPlanAlternative
+	alternativeUnavailable := ""
+	if slots := capacity.ExecutionSlots.Remaining; slots > 0 && slots < demand.ExecutionSlots {
+		waves := (demand.ExecutionSlots + slots - 1) / slots
+		alternativeDemand := demand
+		alternativeDemand.ExecutionSlots = slots
+		check, err := s.Store.CoordinatorCapacityPlan(grant, alternativeDemand)
+		if err != nil || check.Ordinary != capacity.Ordinary || check.CaptureSnapshots != capacity.CaptureSnapshots ||
+			check.ExecutionSlots != capacity.ExecutionSlots || check.Provisions != capacity.Provisions || check.CompletedRetentionCharges != capacity.CompletedRetentionCharges {
+			alternativeUnavailable = "Capacity observation changed or alternative check unavailable; refresh before comparing."
+		} else {
+			status := "FITS_STATED_COUNTS"
+			if len(check.Shortfalls) > 0 {
+				status = "CONSTRAINED"
+			}
+			alternative = &DirectorPlanAlternative{Capacity: check, Waves: waves, Status: status, Assumption: "Only if work is independent; same total provisions, retained resource estimates and review gates. No allocation or guarantee."}
+		}
+	}
 	after, err := s.Store.CoordinatorMissionAvailability(grant)
 	if err != nil || before != after {
 		return DirectorPlan{}, errors.New("draft context changed; refresh coordinator context")
 	}
-	return projectDirectorPlan(grant, before, in, team, capacity), nil
+	p := projectDirectorPlan(grant, before, in, team, capacity)
+	if alternative != nil && p.RepairAllowance > 0 && p.ProvisionEstimate.Base == nil {
+		alternative.Status = "CONSTRAINED"
+		alternative.Assumption += " Total demand still cannot cover declared repair contingency."
+	}
+	p.Alternative = alternative
+	p.AlternativeUnavailable = alternativeUnavailable
+	if alternative != nil {
+		p.Summary += fmt.Sprintf(" Conditional alternative: %d waves at peak %d, with %d total provisions unchanged.", alternative.Waves, alternative.Capacity.Demand.ExecutionSlots, alternative.Capacity.Demand.Provisions)
+	}
+	return p, nil
 }

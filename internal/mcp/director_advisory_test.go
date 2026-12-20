@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"os"
 	"strings"
 	"testing"
 
@@ -25,5 +26,36 @@ func TestDirectorAdvisoryChoicesV11(t *testing.T) {
 	p = projectDirectorPlan(g, store.CoordinatorMissionAvailability{}, directorPlanInput{}, nil, capacity)
 	if len(p.Proposals) != 0 || len(v.Decisions) != 1 {
 		t.Fatalf("%+v", p)
+	}
+}
+
+func TestDirectorPlanContingencyV11(t *testing.T) {
+	one := 1
+	p := projectDirectorPlan(store.CoordinatorGrant{MaxConcurrency: 2}, store.CoordinatorMissionAvailability{}, directorPlanInput{RepairAllowance: &one}, nil,
+		store.CapacityPlan{Demand: store.CapacityDemand{ExecutionSlots: 2, Provisions: 6}, ExecutionSlots: store.NativeWorkerProvisionBudget{Remaining: 2}, Provisions: store.NativeWorkerProvisionBudget{Remaining: 5}, Shortfalls: []string{"PROVISIONS"}})
+	if p.ProvisionEstimate.Base == nil || *p.ProvisionEstimate.Base != 4 || p.ProvisionEstimate.Contingent != 2 || !strings.Contains(p.Summary, "4 base plus 2 contingent") || p.Fit != "CONSTRAINED" {
+		t.Fatalf("%+v", p)
+	}
+	t.Log(p.Summary)
+}
+
+func TestDirectorPlanWorkflowStaticV11(t *testing.T) {
+	skill, e := os.ReadFile("../../docs/skills/harness/SKILL.md")
+	if e != nil {
+		t.Fatal(e)
+	}
+	refs, e := os.ReadFile("../../docs/skills/harness/references/inspection.md")
+	if e != nil {
+		t.Fatal(e)
+	}
+	for _, term := range []string{"source, target and success criteria", "paused or unavailable", "unvalidated draft", "Never substitute zero", "independent review", "total provisions", "No retry occurred"} {
+		if !strings.Contains(string(skill), term) {
+			t.Errorf("missing static routing requirement %q", term)
+		}
+	}
+	for _, term := range []string{"ARM64", "Four base plus two contingent", "Paused release team", "Migration without criteria", "Missing snapshot", "three and one", "No grant change", "no operator authority"} {
+		if !strings.Contains(string(refs), term) {
+			t.Errorf("missing static walkthrough %q", term)
+		}
 	}
 }

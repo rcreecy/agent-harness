@@ -286,6 +286,18 @@ func TestDirectorPlanScopedRead(t *testing.T) {
 	if err != nil || v["fit"] != "FITS_STATED_COUNTS" || store.Marshal(v["dependency_order"]) != "[\"implement\",\"review\"]" || !strings.Contains(store.Marshal(v), "\"profile\":{\"name\":\"dev\",\"version\":1}") {
 		t.Fatalf("%+v %v", v, err)
 	}
+	args["execution_slots"] = 3
+	wave, err := callCoordinatorTaskFixture(t, s, "coordinator_director_plan", args)
+	if err != nil || wave["fit"] != "CONSTRAINED" || !strings.Contains(store.Marshal(wave["alternative"]), "\"conditional_waves\":2") || !strings.Contains(wave["summary"].(string), "3 total provisions unchanged") {
+		t.Fatalf("%+v %v", wave, err)
+	}
+	args["repair_allowance"] = 2
+	wave, err = callCoordinatorTaskFixture(t, s, "coordinator_director_plan", args)
+	if err != nil || wave["fit"] != "CONSTRAINED" || !strings.Contains(store.Marshal(wave["alternative"]), "\"status\":\"CONSTRAINED\"") {
+		t.Fatalf("inconsistent contingency wave %+v %v", wave, err)
+	}
+	args["repair_allowance"] = 0
+	args["execution_slots"] = 1
 	args["provisions"] = nil
 	if _, err := callCoordinatorTaskFixture(t, s, "coordinator_director_plan", args); err == nil {
 		t.Fatal("null estimate accepted")
