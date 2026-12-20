@@ -33,6 +33,7 @@ type directorPlanStage struct {
 }
 
 type DirectorPlan struct {
+	Proposals         []DirectorProposal           `json:"proposals,omitempty"`
 	SchemaVersion     int                          `json:"schema_version"`
 	ProjectID         string                       `json:"project_id"`
 	MissionID         string                       `json:"mission_id"`
@@ -101,6 +102,7 @@ func projectDirectorPlan(grant store.CoordinatorGrant, mission store.Coordinator
 	if p.RequestedIncrease > 0 {
 		p.Summary += fmt.Sprintf(" Requested concurrency exceeds delegated ceiling by %d; use the existing protected authority route.", p.RequestedIncrease)
 	}
+	p.Proposals = planProposals(capacity)
 	return p
 }
 

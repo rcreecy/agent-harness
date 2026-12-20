@@ -18,6 +18,7 @@ import (
 // DirectorBriefing is an inspection projection. Distinct read transactions and
 // runtime observations are not an atomic snapshot of the mission.
 type DirectorBriefing struct {
+	Proposals          []DirectorProposal                  `json:"proposals,omitempty"`
 	Outlook            DirectorOutlook                     `json:"outlook"`
 	FreeSlots          *int                                `json:"observed_free_slots,omitempty"`
 	Lead               *DirectorItem                       `json:"lead,omitempty"`
@@ -188,6 +189,7 @@ func (v *DirectorBriefing) finish() {
 	directorResourceBlockers(v)
 	rankDirector(v)
 	projectDirectorOutlook(v)
+	v.Proposals = briefingProposals(*v)
 	v.Brief = directorBriefText(*v)
 	sort.Slice(v.Activity, func(i, j int) bool { return v.Activity[i].Reservation < v.Activity[j].Reservation })
 	sort.Slice(v.Evidence, func(i, j int) bool { return v.Evidence[i].Task < v.Evidence[j].Task })
@@ -514,6 +516,15 @@ func directorReport(v DirectorBriefing) string {
 	for _, i := range v.Attention {
 		line(directorItemExplanation(v, i))
 		line("Scoped reference: " + i.Reference + " | " + i.Owner)
+	}
+	b.WriteString("\n## Advisory options (no recorded approval)\n\n")
+	for _, p := range v.Proposals {
+		line(p.Trigger)
+		line(p.Impact)
+		line(p.Recommendation)
+		for _, opt := range p.Options {
+			line(opt)
+		}
 	}
 	b.WriteString("\n## Activity and recovery\n\n")
 	for _, a := range v.Activity {
