@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -136,21 +137,37 @@ type DirectorItem struct {
 	ObservedAt     string   `json:"observed_at,omitempty"`
 }
 
-// Keep record content inert and omit suspicious or non-displayable text.
-// Arbitrary secrets in free-form objectives cannot be recognized reliably.
-func directorText(s string) string {
-	if strings.ContainsAny(s, "\\/[]<>`") || strings.Contains(strings.ToLower(s), "secret") ||
-		strings.Contains(strings.ToLower(s), "token=") || strings.Contains(strings.ToLower(s), "password") {
-		return "[content omitted]"
-	}
-	for _, r := range s {
-		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
-			return "[content omitted]"
-		}
-	}
-	return directorClip(strings.TrimSpace(s), 512)
-}
+var (
+	directorANSI         = regexp.MustCompile(`\x1b\[[0-?]*[ -/]*[@-~]`)
+	directorAuthHeader   = regexp.MustCompile(`(?i)\bauthorization\s*[:=]\s*(?:bearer|basic)\s+[^\s,;]+`)
+	directorCredential   = regexp.MustCompile(`(?i)\b(password|passwd|token|api[ _-]?key|secret|authorization)\s*[:=]\s*(?:"[^"]*"|'[^']*'|[^\s,;]+)`)
+	directorSecretMarker = regexp.MustCompile(`(?i)\b(?:secret|token|password)_[a-z0-9_-]+\b`)
+	directorLink         = regexp.MustCompile(`\[([^\]\r\n]*)\]\([^\r\n)]*\)`)
+	directorURI          = regexp.MustCompile(`(?i)\b(?:[a-z][a-z0-9+.-]*://|javascript:|data:|mailto:|file:)[^\s<>]+|\bwww\.[^\s<>]+`)
+	directorTraversal    = regexp.MustCompile(`(?i)(^|[\s="'([{:])[^ \t\r\n"'<>|]*[\\/]\.\.[\\/][^\s"'<>|]*`)
+	directorPrivatePath  = regexp.MustCompile(`(?i)(^|[\s="'([ {:\x60])(?:[a-z]:[\\/]|[\\/]{2}|[\\/]|~[\\/]|\.\.[\\/])[^\s"'<>|]*`)
+)
 
+// Only free-text display fields pass through this screen. Canonical identity
+// fields retain their original value. Unlabeled secrets remain a producer risk.
+func directorText(s string) string {
+	s = directorANSI.ReplaceAllString(s, "")
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.IsSpace(r) {
+			return ' '
+		}
+		return r
+	}, s)
+	s = directorAuthHeader.ReplaceAllString(s, "authorization=[redacted]")
+	s = directorCredential.ReplaceAllString(s, "${1}=[redacted]")
+	s = directorSecretMarker.ReplaceAllString(s, "[redacted]")
+	s = directorLink.ReplaceAllString(s, "${1} [link omitted]")
+	s = directorURI.ReplaceAllString(s, "[link omitted]")
+	s = directorTraversal.ReplaceAllString(s, "${1}[path omitted]")
+	s = directorPrivatePath.ReplaceAllString(s, "${1}[path omitted]")
+	s = strings.NewReplacer("<", "‹", ">", "›", "`", "'", "][", "] [").Replace(s)
+	return directorClip(strings.Join(strings.Fields(s), " "), 512)
+}
 func directorClip(s string, n int) string {
 	if utf8.RuneCountInString(s) <= n {
 		return s
