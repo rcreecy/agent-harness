@@ -125,7 +125,8 @@ type TeamInstance struct {
 	Stages            []TeamStageTask `json:"stages"`
 }
 
-func orderTeamStages(stages []TeamStage) ([]TeamStage, error) {
+// OrderTeamStages validates and orders the workflow using its declared prerequisites.
+func OrderTeamStages(stages []TeamStage) ([]TeamStage, error) {
 	if len(stages) == 0 || len(stages) > teamStageLimit {
 		return nil, errors.New("team definition requires 1 through 12 stages")
 	}
@@ -189,7 +190,7 @@ func (s *Store) CoordinatorPublishTeamDefinition(grant CoordinatorGrant, name st
 	if !workflowKey.MatchString(name) || expectedVersion < 0 || expectedVersion == math.MaxInt {
 		return TeamDefinition{}, errors.New("team publication requires a lowercase name and valid expected version")
 	}
-	if _, err := orderTeamStages(stages); err != nil {
+	if _, err := OrderTeamStages(stages); err != nil {
 		return TeamDefinition{}, err
 	}
 	body := Marshal(stages)
@@ -356,7 +357,7 @@ func (s *Store) CoordinatorInstantiateTeam(grant CoordinatorGrant, requestID str
 	if err != nil {
 		return TeamInstance{}, err
 	}
-	ordered, err := orderTeamStages(definition.Stages)
+	ordered, err := OrderTeamStages(definition.Stages)
 	if err != nil {
 		return TeamInstance{}, err
 	}

@@ -1,0 +1,584 @@
+package mcp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"time"
+	"unicode"
+	"unicode/utf8"
+
+	"agent-harness/internal/activation"
+	"agent-harness/internal/store"
+)
+
+// DirectorBriefing is an inspection projection. Distinct read transactions and
+// runtime observations are not an atomic snapshot of the mission.
+type DirectorBriefing struct {
+	SchemaVersion      int                                 `json:"schema_version"`
+	ProjectID          string                              `json:"project_id"`
+	MissionID          string                              `json:"mission_id,omitempty"`
+	GrantVersion       int                                 `json:"grant_version"`
+	MissionVersion     int                                 `json:"mission_version,omitempty"`
+	ObservedAt         string                              `json:"observed_at,omitempty"`
+	State              string                              `json:"state"`
+	Objective          string                              `json:"objective,omitempty"`
+	Accepted           *int                                `json:"accepted_with_evidence"`
+	AcceptedPartial    bool                                `json:"accepted_partial"`
+	TaskStates         map[string]int                      `json:"task_states,omitempty"`
+	Evidence           []DirectorEvidence                  `json:"evidence_references"`
+	Activity           []DirectorActivity                  `json:"activity"`
+	Active             *int                                `json:"observed_active"`
+	ActivityPartial    bool                                `json:"activity_partial"`
+	DecisionCoverage   string                              `json:"decision_coverage"`
+	Recovery           []DirectorRecovery                  `json:"recovery"`
+	Decisions          []DirectorItem                      `json:"decisions"`
+	Blockers           []DirectorItem                      `json:"blockers"`
+	Resources          *store.WorkspaceReservationCapacity `json:"ordinary_workspaces,omitempty"`
+	Provisions         *store.NativeWorkerProvisionBudget  `json:"provisions,omitempty"`
+	ConcurrencyCeiling int                                 `json:"concurrency_ceiling"`
+	Workstreams        []DirectorWorkstream                `json:"workstreams"`
+	WorkstreamsPartial bool                                `json:"workstreams_partial"`
+	Eligible           []DirectorEligible                  `json:"eligible_tasks"`
+	NextWork           string                              `json:"next_work"`
+	UnattendedOutlook  string                              `json:"unattended_outlook"`
+	Limitations        []string                            `json:"limitations"`
+	Health             DirectorHealth                      `json:"health"`
+	Report             string                              `json:"report_markdown"`
+	Brief              string                              `json:"brief"`
+}
+
+type DirectorWorkstream struct {
+	ID          string         `json:"id"`
+	Name        string         `json:"name"`
+	Held        bool           `json:"held"`
+	HoldVersion int            `json:"hold_version"`
+	TaskCounts  map[string]int `json:"task_counts"`
+}
+
+type DirectorEligible struct {
+	Task              string                   `json:"task_id"`
+	Version           int                      `json:"task_version"`
+	Workstream        string                   `json:"workstream_id,omitempty"`
+	Profile           store.AgentDefinitionRef `json:"profile"`
+	WorkspaceStrategy string                   `json:"workspace_strategy"`
+}
+
+type DirectorHealth struct {
+	Implementation     string                          `json:"implementation"`
+	ActivationMode     string                          `json:"activation_mode"`
+	DispatchMode       string                          `json:"dispatch_mode"`
+	HookCoverage       string                          `json:"hook_coverage"`
+	HookEvent          string                          `json:"hook_event,omitempty"`
+	HookAt             string                          `json:"hook_observed_at,omitempty"`
+	Scheduler          activation.SchedulerObservation `json:"scheduler_record"`
+	RuntimeObservation string                          `json:"runtime_observation"`
+	HostedCI           string                          `json:"hosted_ci"`
+	ProductiveRecovery string                          `json:"productive_recovery"`
+	Scope              string                          `json:"evidence_scope"`
+}
+
+type DirectorRecovery struct {
+	Outbox        string `json:"outbox_id,omitempty"`
+	Reservation   string `json:"reservation_id,omitempty"`
+	Request       string `json:"request_id,omitempty"`
+	Task          string `json:"task_id,omitempty"`
+	Assignment    string `json:"assignment_id,omitempty"`
+	Generation    int    `json:"generation,omitempty"`
+	OriginalTurn  string `json:"original_turn_id,omitempty"`
+	Delivery      string `json:"delivery_state"`
+	Receipt       string `json:"receipt_state"`
+	NativeState   string `json:"native_state"`
+	Handoff       string `json:"handoff_state"`
+	TaskState     string `json:"task_state,omitempty"`
+	Slot          string `json:"execution_slot,omitempty"`
+	LastConfirmed string `json:"last_confirmed"`
+	NextCheck     string `json:"next_supported_check"`
+	ObservedAt    string `json:"observed_at,omitempty"`
+}
+
+type DirectorEvidence struct {
+	Task       string `json:"task_id"`
+	Evidence   string `json:"evidence_id"`
+	Revision   string `json:"revision,omitempty"`
+	AcceptedAt string `json:"accepted_at,omitempty"`
+	Assurance  string `json:"assurance,omitempty"`
+}
+
+type DirectorActivity struct {
+	Task        string `json:"task_id"`
+	Workstream  string `json:"workstream_id,omitempty"`
+	Role        string `json:"role"`
+	Reservation string `json:"reservation_id"`
+	Turn        string `json:"turn_id,omitempty"`
+	Execution   string `json:"execution"`
+	Slot        string `json:"slot,omitempty"`
+	ObservedAt  string `json:"observed_at,omitempty"`
+}
+
+type DirectorItem struct {
+	Task           string   `json:"task_id,omitempty"`
+	Revision       string   `json:"source_revision,omitempty"`
+	Kind           string   `json:"kind"`
+	Scope          string   `json:"scope,omitempty"`
+	Options        []string `json:"options,omitempty"`
+	Recommendation string   `json:"recommendation,omitempty"`
+	Evidence       string   `json:"evidence_id,omitempty"`
+	Reference      string   `json:"reference"`
+	Version        int      `json:"version,omitempty"`
+	Workstream     string   `json:"workstream,omitempty"`
+	State          string   `json:"state,omitempty"`
+	Condition      string   `json:"release_condition"`
+	Owner          string   `json:"owner"`
+	Surface        string   `json:"resolution_surface"`
+	ObservedAt     string   `json:"observed_at,omitempty"`
+}
+
+// Keep record content inert and omit suspicious or non-displayable text.
+// Arbitrary secrets in free-form objectives cannot be recognized reliably.
+func directorText(s string) string {
+	if strings.ContainsAny(s, "\\/[]<>`") || strings.Contains(strings.ToLower(s), "secret") ||
+		strings.Contains(strings.ToLower(s), "token=") || strings.Contains(strings.ToLower(s), "password") {
+		return "[content omitted]"
+	}
+	for _, r := range s {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
+			return "[content omitted]"
+		}
+	}
+	return directorClip(strings.TrimSpace(s), 512)
+}
+
+func directorClip(s string, n int) string {
+	if utf8.RuneCountInString(s) <= n {
+		return s
+	}
+	return string([]rune(s)[:n-1]) + "…"
+}
+
+func (v *DirectorBriefing) finish() {
+	sort.Slice(v.Blockers, func(i, j int) bool {
+		a, b := v.Blockers[i], v.Blockers[j]
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
+		}
+		if a.Reference != b.Reference {
+			return a.Reference < b.Reference
+		}
+		return a.Version < b.Version
+	})
+	top := "No blocker confirmed in visible sources."
+	if len(v.Blockers) > 0 {
+		top = "Attention: " + v.Blockers[0].Kind + ". " + directorClip(v.Blockers[0].Condition, 80)
+	}
+	if len(v.Decisions) > 0 {
+		v.UnattendedOutlook = "Pending human decision holds affected work; other eligible starts are unconfirmed."
+		top = "Attention: " + v.Decisions[0].Kind + ". " + directorClip(v.Decisions[0].Condition, 80)
+	}
+	if v.ActivityPartial || v.AcceptedPartial || v.WorkstreamsPartial || v.DecisionCoverage == "PARTIAL" {
+		top = "Current evidence is incomplete. " + top
+	}
+	if v.State == "PENDING_INITIALIZATION" {
+		top = "Provide an objective for planning."
+	}
+	if v.State == "PARTIAL" {
+		top = "Context changed. Refresh before interpreting mission status."
+	}
+	progress := "Accepted tasks with evidence: unknown."
+	if v.Accepted != nil {
+		prefix := ""
+		if v.AcceptedPartial {
+			prefix = "at least "
+		}
+		progress = fmt.Sprintf("Accepted tasks with evidence: %s%d.", prefix, *v.Accepted)
+	}
+	activity := "Current activity: unknown."
+	if v.Active != nil {
+		prefix := ""
+		if v.ActivityPartial {
+			prefix = "at least "
+		}
+		activity = fmt.Sprintf("Observed active turns: %s%d.", prefix, *v.Active)
+	}
+	lines := []string{top, "Objective: " + directorClip(v.Objective, 120), progress, activity,
+		"Next: " + directorClip(v.NextWork, 80), directorClip(v.UnattendedOutlook, 90)}
+	v.Brief = strings.Join(lines, "\n")
+	sort.Slice(v.Activity, func(i, j int) bool { return v.Activity[i].Reservation < v.Activity[j].Reservation })
+	sort.Slice(v.Evidence, func(i, j int) bool { return v.Evidence[i].Task < v.Evidence[j].Task })
+	v.Report = directorReport(*v)
+}
+
+func projectDirector(grant store.CoordinatorGrant, mission store.CoordinatorMissionAvailability, progress *store.MissionProgress,
+	inventory *activation.NativeAssignmentInventory, fresh *store.FreshWork, budget *store.NativeWorkerProvisionBudget, now time.Time) DirectorBriefing {
+	v := DirectorBriefing{SchemaVersion: 1, ProjectID: grant.ProjectID, MissionID: grant.MissionID, GrantVersion: grant.Version,
+		MissionVersion: mission.Version, State: mission.State, Objective: directorText(mission.Objective),
+		ConcurrencyCeiling: grant.MaxConcurrency, Provisions: budget, NextWork: "Unknown; inspect current context.",
+		UnattendedOutlook: "Unattended starts and future progress are unconfirmed.",
+		Limitations: []string{"Source reads are separately observed; collection time is not worker activity time.",
+			"Usage, ETA and comparable prior baseline unavailable."}, Blockers: []DirectorItem{}}
+	if !now.IsZero() {
+		v.ObservedAt = now.UTC().Format(time.RFC3339Nano)
+	}
+	v.Health = directorHealth(inventory)
+	v.AcceptedPartial = progress == nil
+	if progress != nil {
+		n := 0
+		for _, a := range progress.AcceptedTasks.Items {
+			if a.Acceptance.Status == "RECORDED" && a.Acceptance.EvidenceID != "" {
+				n++
+				v.Evidence = append(v.Evidence, DirectorEvidence{Task: a.ID, Evidence: a.Acceptance.EvidenceID, Revision: a.Acceptance.Revision, AcceptedAt: a.Acceptance.AcceptedAt, Assurance: a.Acceptance.Assurance})
+			}
+		}
+		v.Accepted = &n
+		v.AcceptedPartial = progress.AcceptedTasks.Truncated || progress.TaskStates["ACCEPTED"] != n
+		v.TaskStates = progress.TaskStates
+		for cause, count := range progress.CompletionBlockers {
+			if count > 0 {
+				v.Blockers = append(v.Blockers, DirectorItem{Kind: "MISSION_CLOSEOUT", Scope: "MISSION", Reference: directorText(cause), State: fmt.Sprintf("%d outstanding", count), Condition: "Resolve the recorded completion blocker.", Owner: "COORDINATOR", Surface: "coordinator_context"})
+			}
+		}
+		for _, b := range progress.TaskBlockers.Items {
+			v.Blockers = append(v.Blockers, DirectorItem{Kind: "TASK_DEPENDENCY", Scope: "TASK", Reference: b.TaskID, Task: b.TaskID, Version: b.TaskVersion, Workstream: b.WorkstreamID,
+				State: directorText(b.Cause), Condition: directorText(b.UnblockCondition), Owner: "UNKNOWN", Surface: "coordinator_task_neighborhood"})
+		}
+		if progress.TaskBlockers.Truncated || progress.BlockingFindings.Truncated {
+			v.Limitations = append(v.Limitations, "Blocker coverage partial.")
+		}
+		for _, f := range progress.BlockingFindings.Items {
+			v.Blockers = append(v.Blockers, DirectorItem{Kind: "BLOCKING_FINDING", Scope: "TASK", Reference: f.ID, Task: f.TaskID, Revision: f.Revision, State: f.Impact, Condition: "Resolve finding with existing independent evidence gate.", Owner: "COORDINATOR", Surface: "coordinator_task_neighborhood"})
+		}
+	}
+	v.ActivityPartial = inventory == nil
+	if inventory != nil {
+		n := 0
+		v.ActivityPartial = inventory.Truncated
+		for _, a := range inventory.Assignments {
+			v.Activity = append(v.Activity, DirectorActivity{Task: a.TaskID, Workstream: a.WorkstreamID, Role: a.Role, Reservation: a.ReservationID, Turn: a.TurnID, Execution: a.Execution, Slot: a.ExecutionSlot, ObservedAt: a.CheckedAt})
+			switch a.Execution {
+			case "OBSERVED_ACTIVE":
+				n++
+			case "COMPLETED_WITHOUT_HANDOFF":
+				v.Blockers = append(v.Blockers, DirectorItem{Kind: "MISSING_HANDOFF", Reference: a.ReservationID, Scope: "ASSIGNMENT", Workstream: a.WorkstreamID, Condition: "Inspect the original turn and handoff evidence; retain custody.", Owner: "COORDINATOR", Surface: "coordinator_native_assignments"})
+			case "OBSERVED_IDLE", "WAITING_ON_APPROVAL", "WAITING_ON_USER_INPUT":
+			default:
+				v.ActivityPartial = true
+			}
+		}
+		if n > 0 || !v.ActivityPartial {
+			v.Active = &n
+		}
+	}
+	if fresh != nil {
+		v.NextWork = fresh.State
+		v.Resources = fresh.WorkspaceReservationCapacity
+		for _, task := range fresh.Tasks {
+			v.Eligible = append(v.Eligible, DirectorEligible{Task: task.TaskID, Version: task.ExpectedVersion, Workstream: task.WorkstreamID, Profile: task.Profile, WorkspaceStrategy: task.WorkspaceStrategy})
+		}
+		for _, b := range fresh.Blocked {
+			v.Blockers = append(v.Blockers, DirectorItem{Kind: "FRESH_WORK_BLOCKED", Scope: "TASK", Reference: b.TaskID, State: directorText(b.Cause), Condition: "Check recorded eligibility and prerequisites.", Owner: "COORDINATOR", Surface: "coordinator_context"})
+		}
+		if fresh.Truncated {
+			v.Limitations = append(v.Limitations, "Fresh work inventory partial.")
+		}
+	}
+	if mission.State == "COMPLETED" {
+		v.NextWork = "Mission completed; inspect retained evidence."
+	}
+	if mission.InitializationPending {
+		v.NextWork = "Draft an objective; initialization requires existing authority."
+	}
+	v.finish()
+	return v
+}
+
+func (s *Server) readDirectorBriefing(grant store.CoordinatorGrant) (DirectorBriefing, error) {
+	if grant.WorkspaceCleanupOnly() || grant.WriterArchiveRecoveryOnly() {
+		return DirectorBriefing{}, errors.New("director briefing requires mission management authority")
+	}
+	for attempt := 0; attempt < 2; attempt++ {
+		mission, err := s.Store.CoordinatorMissionAvailability(grant)
+		if err != nil {
+			return DirectorBriefing{}, errors.New("director briefing context unavailable")
+		}
+		var progress *store.MissionProgress
+		if p, err := s.Store.CoordinatorMissionProgress(grant); err == nil {
+			progress = &p
+		}
+		var inventory *activation.NativeAssignmentInventory
+		state, stateErr := s.Store.CoordinatorApprovalReadState(grant)
+		if s.InspectNativeAssignments != nil && stateErr == nil && state.Available {
+			if p, err := s.InspectNativeAssignments(); err == nil {
+				inventory = &p
+			}
+		}
+		if inventory == nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			items, _, err := s.Store.CoordinatorNativeAssignmentInventory(ctx, grant)
+			cancel()
+			if err == nil {
+				// Durable assignments alone cannot establish a live observation.
+				inventory = &activation.NativeAssignmentInventory{Truncated: true}
+				for _, item := range items {
+					inventory.Assignments = append(inventory.Assignments, activation.NativeAssignmentStatus{NativeAssignmentInventoryItem: item, Execution: "UNKNOWN"})
+				}
+			}
+		}
+		var fresh *store.FreshWork
+		if s.LaunchFreshWriter != nil || s.LaunchFreshSnapshotReviewer != nil {
+			if p, err := s.Store.CoordinatorFreshWork(grant, s.LaunchFreshWriter != nil, s.LaunchFreshSnapshotReviewer != nil); err == nil {
+				fresh = &p
+			}
+		}
+		var budget *store.NativeWorkerProvisionBudget
+		if p, err := s.Store.CoordinatorNativeWorkerProvisionBudget(grant); err == nil {
+			budget = &p
+		}
+		requests, requestErr := s.Store.CoordinatorNativeWorkerRequests(grant)
+		// The target reader verifies the receipt binding without replaying or
+		// contacting native Codex. Absence does not imply failed delivery.
+		targets := map[string]store.FreshRecoveryTarget{}
+		for _, a := range inventoryAssignments(inventory) {
+			if a.StartReceiptUnconfirmed || a.StartedTurnID != "" {
+				if t, err := s.Store.FreshRecoveryTarget(grant, a.ReservationID); err == nil && t.Assignment.ID == a.AssignmentID && t.Assignment.Generation == a.Generation {
+					targets[a.ReservationID] = t
+				}
+			}
+		}
+		workstreams, workstreamsErr := s.Store.CoordinatorWorkstreams(grant)
+		reviews, more, reviewErr := s.Store.CoordinatorPendingNativeReviews(grant)
+		health := directorHealth(inventory)
+		if snapshot, err := s.Store.ProjectSnapshot(grant.ProjectID); err == nil {
+			health.DispatchMode = directorText(snapshot.DispatchMode)
+			health.HookCoverage = directorText(snapshot.HookObservation.Coverage)
+			health.HookEvent = directorText(snapshot.HookObservation.EventName)
+			health.HookAt = directorText(snapshot.HookObservation.RecordedAt)
+		}
+		if s.ProjectRuntime != nil {
+			mode, scheduler := s.ProjectRuntime()
+			health.ActivationMode = directorText(mode)
+			health.Scheduler = activation.SchedulerObservation{RecordedCheck: directorText(scheduler.RecordedCheck), Registration: directorText(scheduler.Registration), AutonomousContinuation: directorText(scheduler.AutonomousContinuation), WakeExpiresAt: directorText(scheduler.WakeExpiresAt)}
+		}
+		reviewComplete := reviewErr == nil && !more
+		after, err := s.Store.CoordinatorMissionAvailability(grant)
+		if err != nil {
+			return DirectorBriefing{}, errors.New("director briefing context unavailable")
+		}
+		afterState, afterStateErr := s.Store.CoordinatorApprovalReadState(grant)
+		if mission == after && stateErr == nil && afterStateErr == nil && state == afterState {
+			v := projectDirector(grant, mission, progress, inventory, fresh, budget, time.Now())
+			v.Health = health
+			addDirectorDecisions(&v, inventory, reviews, reviewComplete)
+			addDirectorRecovery(&v, inventory, requests, requestErr == nil)
+			for i := range v.Recovery {
+				r := &v.Recovery[i]
+				if target, ok := targets[r.Reservation]; ok && target.StartedTurnID == r.OriginalTurn {
+					r.Outbox = target.OutboxID
+					if target.StartedTurnID != "" {
+						r.Receipt = "EXACT_RECEIPT_VERIFIED"
+					}
+				}
+			}
+			v.WorkstreamsPartial = workstreamsErr != nil || workstreams.Truncated
+			for _, w := range workstreams.Items {
+				v.Workstreams = append(v.Workstreams, DirectorWorkstream{ID: w.ID, Name: directorText(w.Name), Held: w.Held, HoldVersion: w.HoldVersion, TaskCounts: w.TaskCounts})
+				if w.Held {
+					v.Blockers = append(v.Blockers, DirectorItem{Kind: "WORKSTREAM_HOLD", Scope: "WORKSTREAM", Reference: w.ID, Version: w.HoldVersion, Owner: "COORDINATOR", Condition: "Existing workstream hold must be cleared through its authorized control.", Surface: "coordinator_workstreams"})
+				}
+			}
+			sort.Slice(v.Workstreams, func(i, j int) bool { return v.Workstreams[i].ID < v.Workstreams[j].ID })
+			v.finish()
+			return v, nil
+		}
+	}
+	v := DirectorBriefing{SchemaVersion: 1, ProjectID: grant.ProjectID, State: "PARTIAL", AcceptedPartial: true, ActivityPartial: true,
+		NextWork: "Refresh coordinator context.", UnattendedOutlook: "Future progress is unknown."}
+	v.finish()
+	return v, nil
+}
+
+func addDirectorDecisions(v *DirectorBriefing, inventory *activation.NativeAssignmentInventory, reviews []store.PendingNativeReview, reviewComplete bool) {
+	v.DecisionCoverage = "PARTIAL"
+	if inventory != nil && !v.ActivityPartial && reviewComplete {
+		v.DecisionCoverage = "OBSERVED_NATIVE_WAITS_AND_PENDING_REVIEWS"
+	}
+	for _, r := range reviews {
+		v.Decisions = append(v.Decisions, DirectorItem{Kind: "PROTECTED_REVIEW", Reference: r.TaskID, Task: r.TaskID, Version: r.Version, Evidence: r.EvidenceID,
+			Scope: "TASK", State: r.Outcome, Owner: "DIRECTOR", Condition: "Inspect exact report and record independent disposition.",
+			Surface: "protected operator review procedure", Recommendation: "Inspect the exact report and independent evidence before deciding.", Options: []string{"Accept if independently verified", "Decline or request remediation", "Defer"}})
+	}
+	if inventory != nil {
+		for _, a := range inventory.Assignments {
+			if (a.Execution == "WAITING_ON_APPROVAL" || a.Execution == "WAITING_ON_USER_INPUT") &&
+				a.NativeInteraction == "NATIVE_CLIENT_REQUIRED" && a.TurnStatus == "inProgress" && a.TurnID != "" && a.NativeSessionID != "" {
+				v.Decisions = append(v.Decisions, DirectorItem{Kind: "NATIVE_INTERACTION", Reference: a.ReservationID, Task: a.TaskID,
+					Scope: "ASSIGNMENT", Workstream: a.WorkstreamID, State: a.Execution, Owner: "NATIVE_OPERATOR",
+					Condition: "Inspect original pending request in official Codex client.",
+					Surface:   "official native Codex client", Options: []string{"Inspect native choices", "Defer"}, ObservedAt: a.CheckedAt})
+			}
+		}
+	}
+	sort.Slice(v.Decisions, func(i, j int) bool {
+		a, b := v.Decisions[i], v.Decisions[j]
+		if a.Kind != b.Kind {
+			return a.Kind < b.Kind
+		}
+		if a.Reference != b.Reference {
+			return a.Reference < b.Reference
+		}
+		return a.Version > b.Version
+	})
+	// Only duplicate identical records from the same scoped source; do not
+	// collapse competing versions or payloads into a decision.
+	unique := v.Decisions[:0]
+	for _, item := range v.Decisions {
+		if len(unique) > 0 && store.Marshal(unique[len(unique)-1]) == store.Marshal(item) {
+			continue
+		}
+		unique = append(unique, item)
+	}
+	v.Decisions = unique
+	filtered := make([]DirectorItem, 0, len(unique))
+	for i, item := range unique {
+		if (i > 0 && unique[i-1].Kind == item.Kind && unique[i-1].Reference == item.Reference) ||
+			(i+1 < len(unique) && unique[i+1].Kind == item.Kind && unique[i+1].Reference == item.Reference) {
+			v.DecisionCoverage = "PARTIAL"
+			v.Limitations = append(v.Limitations, "Competing decision records require a refreshed scoped read.")
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	v.Decisions = filtered
+}
+
+func addDirectorRecovery(v *DirectorBriefing, inventory *activation.NativeAssignmentInventory, requests []store.NativeWorkerRequest, requestsRead bool) {
+	if len(requests) >= 10 {
+		v.Limitations = append(v.Limitations, "Recent worker request read is bounded; absence beyond the window is unknown.")
+	}
+	if !requestsRead {
+		v.Limitations = append(v.Limitations, "Recent worker request read unavailable.")
+	}
+	for _, a := range inventoryAssignments(inventory) {
+		r := DirectorRecovery{Reservation: a.ReservationID, Task: a.TaskID, Assignment: a.AssignmentID, Generation: a.Generation,
+			OriginalTurn: a.StartedTurnID, Delivery: a.DeliveryState, NativeState: a.Execution, Receipt: "UNCONFIRMED", Handoff: "UNCONFIRMED",
+			TaskState: a.TaskState, Slot: a.ExecutionSlot, LastConfirmed: "Recorded assignment", NextCheck: "Inspect exact reservation in coordinator_native_assignments.", ObservedAt: a.CheckedAt}
+		if a.StartedTurnID != "" && !a.StartReceiptUnconfirmed {
+			r.Receipt = "RECORDED"
+			r.LastConfirmed = "Recorded original turn identity"
+		}
+		if a.StartReceiptUnconfirmed {
+			r.NextCheck = "Inspect original reservation and durable receipt; retain uncertainty and custody."
+			v.Blockers = append(v.Blockers, DirectorItem{Kind: "UNCERTAIN_DELIVERY", Reference: a.ReservationID, Scope: "ASSIGNMENT", Owner: "COORDINATOR", Condition: "Recover exact original receipt through existing authorized procedure.", Surface: "coordinator_native_assignments"})
+		}
+		if a.AssignmentState == "HANDOFF" {
+			r.Handoff = "RECORDED_CLAIM"
+			r.LastConfirmed = "Recorded handoff claim"
+			r.NextCheck = "Inspect exact capture and independent acceptance evidence."
+		}
+		if a.ArtifactHandoffMissing {
+			r.Handoff = "MISSING"
+			r.NextCheck = "Inspect original terminal turn and recorded handoff. Retain custody."
+		}
+		for _, request := range requests {
+			if request.ID == a.ReservationID {
+				r.Request = request.RequestID
+				break
+			}
+		}
+		v.Recovery = append(v.Recovery, r)
+	}
+	for _, request := range requests {
+		if request.State != "UNKNOWN" && request.State != "PENDING" {
+			continue
+		}
+		found := false
+		for _, r := range v.Recovery {
+			if r.Reservation == request.ID {
+				found = true
+				break
+			}
+		}
+		if !found {
+			v.Blockers = append(v.Blockers, DirectorItem{Kind: "ALLOCATION_UNRESOLVED", Scope: "ASSIGNMENT", Reference: request.ID, State: request.State, Owner: "COORDINATOR", Condition: "Inspect the original allocation request and retain custody.", Surface: "coordinator_context"})
+			v.Recovery = append(v.Recovery, DirectorRecovery{Reservation: request.ID, Request: request.RequestID,
+				Delivery: request.State, Receipt: "UNCONFIRMED", NativeState: "UNKNOWN", Handoff: "UNCONFIRMED", LastConfirmed: "Recorded allocation request",
+				NextCheck: "Inspect current grant and original recorded request identity in coordinator_context. Retain custody."})
+		}
+	}
+	sort.Slice(v.Recovery, func(i, j int) bool { return v.Recovery[i].Reservation < v.Recovery[j].Reservation })
+	v.Limitations = append(v.Limitations, "Historical expired approvals and disposed runtimes are not present in current assignment inventory. No native disposition or handoff can be inferred from absence. No recovery action ran.")
+}
+
+func inventoryAssignments(inventory *activation.NativeAssignmentInventory) []activation.NativeAssignmentStatus {
+	if inventory == nil {
+		return nil
+	}
+	return inventory.Assignments
+}
+
+func directorHealth(inventory *activation.NativeAssignmentInventory) DirectorHealth {
+	h := DirectorHealth{Implementation: "READ_ONLY_PROJECTION", ActivationMode: "UNKNOWN", DispatchMode: "UNKNOWN", HookCoverage: "UNKNOWN",
+		Scheduler:          activation.SchedulerObservation{RecordedCheck: "UNKNOWN", Registration: "UNKNOWN", AutonomousContinuation: "UNKNOWN"},
+		RuntimeObservation: "UNKNOWN", HostedCI: "NOT_OBSERVED_BY_THIS_READ", ProductiveRecovery: "QUALIFICATION_NOT_ESTABLISHED_BY_THIS_READ",
+		Scope: "Project metadata and separately observed current mission assignments"}
+	for _, a := range inventoryAssignments(inventory) {
+		if a.CheckedAt != "" && (a.Execution == "OBSERVED_ACTIVE" || a.Execution == "OBSERVED_IDLE" || a.Execution == "WAITING_ON_APPROVAL" || a.Execution == "WAITING_ON_USER_INPUT") {
+			h.RuntimeObservation = "SOME_ASSIGNMENTS_OBSERVED"
+			break
+		}
+	}
+	return h
+}
+
+// Render the handoff from the same projection; indented literal text keeps
+// untrusted strings inert in Markdown. Exact native contents are not collected.
+func directorReport(v DirectorBriefing) string {
+	var b strings.Builder
+	b.WriteString("# Director handoff\n\n")
+	line := func(s string) { b.WriteString("    " + directorText(s) + "\n") }
+	line(fmt.Sprintf("Project %s | mission %s | grant %d | mission version %d", v.ProjectID, v.MissionID, v.GrantVersion, v.MissionVersion))
+	if v.ObservedAt != "" {
+		line("Collected " + v.ObservedAt)
+	} else {
+		line("Collection time unknown")
+	}
+	for _, s := range strings.Split(v.Brief, "\n") {
+		line(s)
+	}
+	b.WriteString("\n## Decisions and blockers\n\n")
+	for _, items := range [][]DirectorItem{v.Decisions, v.Blockers} {
+		for _, i := range items {
+			line(i.Kind + " " + i.Reference + " | " + i.Owner + " | " + i.Condition)
+		}
+	}
+	b.WriteString("\n## Activity and recovery\n\n")
+	for _, a := range v.Activity {
+		line(a.Task + " | " + a.Reservation + " | " + a.Execution + " | slot " + a.Slot + " | " + a.ObservedAt)
+	}
+	for _, r := range v.Recovery {
+		line(r.Task + " | " + r.Reservation + " | " + r.Outbox + " | " + r.OriginalTurn + " | " + r.Receipt + " | " + r.Handoff + " | " + r.NextCheck)
+	}
+	for _, w := range v.Workstreams {
+		line(fmt.Sprintf("Workstream %s | held %t", w.ID, w.Held))
+	}
+	for _, task := range v.Eligible {
+		line(fmt.Sprintf("Eligible choice %s v%d | %s@%d", task.Task, task.Version, task.Profile.Name, task.Profile.Version))
+	}
+	b.WriteString("\n## Retained evidence\n\n")
+	for _, e := range v.Evidence {
+		line(e.Task + " | " + e.Evidence + " | " + e.Revision + " | " + e.Assurance)
+	}
+	b.WriteString("\n## Health and limits\n\n")
+	line("Activation record: " + v.Health.ActivationMode)
+	line("Dispatch record: " + v.Health.DispatchMode)
+	line("Scheduler registration: " + v.Health.Scheduler.Registration)
+	line("Hook observation: " + v.Health.HookCoverage + " " + v.Health.HookEvent + " " + v.Health.HookAt)
+	line("Runtime observation: " + v.Health.RuntimeObservation)
+	line("Hosted CI: " + v.Health.HostedCI)
+	line("Productive recovery: " + v.Health.ProductiveRecovery)
+	for _, s := range v.Limitations {
+		line(s)
+	}
+	return b.String()
+}
