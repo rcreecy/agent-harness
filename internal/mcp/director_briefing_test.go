@@ -147,7 +147,7 @@ func TestDirectorDecisionsAndRecovery(t *testing.T) {
 			t.Fatalf("%+v", r)
 		}
 	}
-	if !strings.Contains(v.Brief, "NATIVE_INTERACTION") {
+	if v.Lead == nil || v.Lead.Kind != "UNCERTAIN_DELIVERY" {
 		t.Fatal(v.Brief)
 	}
 	// A conflicting version suppresses the choice until a refreshed read.

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -38,5 +39,52 @@ func TestDirectorDisplaySafetyV11(t *testing.T) {
 				t.Error("invalid UTF-8")
 			}
 		}
+	}
+}
+
+func TestDirectorOrderingV11(t *testing.T) {
+	// Packet C07–C11. Deadlines are synthetic only; no producer supplies them.
+	deadline := func(min int) string {
+		return directorFixtureClock.Add(time.Duration(min) * time.Minute).Format(time.RFC3339)
+	}
+	docs := DirectorItem{Kind: "TASK_DEPENDENCY", Reference: "aaa", Scope: "TASK", Condition: "docs need tests"}
+	uncertain := DirectorItem{Kind: "UNCERTAIN_DELIVERY", Reference: "zzz", Scope: "ASSIGNMENT", Condition: "inspect original receipt"}
+	local := DirectorItem{Kind: "PROTECTED_REVIEW", Reference: "A", Scope: "TASK", Owner: "DIRECTOR"}
+	mission := DirectorItem{Kind: "PROTECTED_REVIEW", Reference: "Z", Scope: "MISSION", Owner: "DIRECTOR"}
+	native := DirectorItem{Kind: "NATIVE_INTERACTION", Reference: "native", Scope: "ASSIGNMENT", Owner: "NATIVE_OPERATOR", Deadline: deadline(10), Surface: "official native Codex client"}
+	for _, tc := range []struct {
+		blocks, decisions []DirectorItem
+		lead              string
+	}{
+		{[]DirectorItem{docs, uncertain}, []DirectorItem{native}, "native"},
+		{[]DirectorItem{docs, uncertain, {Kind: "RESOURCE_SHORTFALL", Reference: "slots"}}, []DirectorItem{local}, "zzz"},
+		{nil, []DirectorItem{local, mission}, "Z"},
+		{nil, []DirectorItem{{Kind: "PROTECTED_REVIEW", Reference: "A", Owner: "DIRECTOR", Deadline: deadline(40)}, {Kind: "PROTECTED_REVIEW", Reference: "B", Owner: "DIRECTOR", Deadline: deadline(15)}}, "B"},
+	} {
+		for i := 0; i < 2; i++ {
+			v := DirectorBriefing{ObservedAt: directorFixtureClock.Format(time.RFC3339), Blockers: tc.blocks, Decisions: tc.decisions}
+			v.finish()
+			if v.Lead == nil || v.Lead.Reference != tc.lead {
+				t.Fatalf("lead want %q: %+v", tc.lead, v.Lead)
+			}
+			before := store.Marshal(v)
+			v.finish()
+			if store.Marshal(v) != before {
+				t.Fatal("rendering changed normalized view")
+			}
+			slices.Reverse(tc.blocks)
+			slices.Reverse(tc.decisions)
+		}
+	}
+	v := DirectorBriefing{ObservedAt: directorFixtureClock.Format(time.RFC3339), Decisions: []DirectorItem{
+		{Kind: "PROTECTED_REVIEW", Reference: "q1", Version: 3, Evidence: "e3"},
+		{Kind: "PROTECTED_REVIEW", Reference: "q2", Version: 3, Evidence: "e5"},
+		{Kind: "PROTECTED_REVIEW", Reference: "q1", Version: 3, Evidence: "e3"},
+		{Kind: "PROTECTED_REVIEW", Reference: "q2", Version: 2, Evidence: "e4"},
+		{Kind: "NATIVE_INTERACTION", Reference: "expired", Deadline: deadline(-1)},
+	}}
+	v.finish()
+	if len(v.Decisions) != 1 || v.Decisions[0].Reference != "q1" || v.DecisionCoverage != "PARTIAL" {
+		t.Fatalf("%+v", v)
 	}
 }

@@ -18,6 +18,8 @@ import (
 // DirectorBriefing is an inspection projection. Distinct read transactions and
 // runtime observations are not an atomic snapshot of the mission.
 type DirectorBriefing struct {
+	Lead               *DirectorItem                       `json:"lead,omitempty"`
+	Attention          []DirectorItem                      `json:"attention,omitempty"`
 	SchemaVersion      int                                 `json:"schema_version"`
 	ProjectID          string                              `json:"project_id"`
 	MissionID          string                              `json:"mission_id,omitempty"`
@@ -120,6 +122,7 @@ type DirectorActivity struct {
 }
 
 type DirectorItem struct {
+	Deadline       string   `json:"verified_deadline,omitempty"`
 	Task           string   `json:"task_id,omitempty"`
 	Revision       string   `json:"source_revision,omitempty"`
 	Kind           string   `json:"kind"`
@@ -176,23 +179,13 @@ func directorClip(s string, n int) string {
 }
 
 func (v *DirectorBriefing) finish() {
-	sort.Slice(v.Blockers, func(i, j int) bool {
-		a, b := v.Blockers[i], v.Blockers[j]
-		if a.Kind != b.Kind {
-			return a.Kind < b.Kind
-		}
-		if a.Reference != b.Reference {
-			return a.Reference < b.Reference
-		}
-		return a.Version < b.Version
-	})
+	rankDirector(v)
 	top := "No blocker confirmed in visible sources."
-	if len(v.Blockers) > 0 {
-		top = "Attention: " + v.Blockers[0].Kind + ". " + directorClip(v.Blockers[0].Condition, 80)
+	if v.Lead != nil {
+		top = "Attention: " + v.Lead.Kind + ". " + directorClip(v.Lead.Condition, 80)
 	}
 	if len(v.Decisions) > 0 {
 		v.UnattendedOutlook = "Pending human decision holds affected work; other eligible starts are unconfirmed."
-		top = "Attention: " + v.Decisions[0].Kind + ". " + directorClip(v.Decisions[0].Condition, 80)
 	}
 	if v.ActivityPartial || v.AcceptedPartial || v.WorkstreamsPartial || v.DecisionCoverage == "PARTIAL" {
 		top = "Current evidence is incomplete. " + top
@@ -436,37 +429,7 @@ func addDirectorDecisions(v *DirectorBriefing, inventory *activation.NativeAssig
 			}
 		}
 	}
-	sort.Slice(v.Decisions, func(i, j int) bool {
-		a, b := v.Decisions[i], v.Decisions[j]
-		if a.Kind != b.Kind {
-			return a.Kind < b.Kind
-		}
-		if a.Reference != b.Reference {
-			return a.Reference < b.Reference
-		}
-		return a.Version > b.Version
-	})
-	// Only duplicate identical records from the same scoped source; do not
-	// collapse competing versions or payloads into a decision.
-	unique := v.Decisions[:0]
-	for _, item := range v.Decisions {
-		if len(unique) > 0 && store.Marshal(unique[len(unique)-1]) == store.Marshal(item) {
-			continue
-		}
-		unique = append(unique, item)
-	}
-	v.Decisions = unique
-	filtered := make([]DirectorItem, 0, len(unique))
-	for i, item := range unique {
-		if (i > 0 && unique[i-1].Kind == item.Kind && unique[i-1].Reference == item.Reference) ||
-			(i+1 < len(unique) && unique[i+1].Kind == item.Kind && unique[i+1].Reference == item.Reference) {
-			v.DecisionCoverage = "PARTIAL"
-			v.Limitations = append(v.Limitations, "Competing decision records require a refreshed scoped read.")
-			continue
-		}
-		filtered = append(filtered, item)
-	}
-	v.Decisions = filtered
+	normalizeDirectorDecisions(v)
 }
 
 func addDirectorRecovery(v *DirectorBriefing, inventory *activation.NativeAssignmentInventory, requests []store.NativeWorkerRequest, requestsRead bool) {
@@ -564,10 +527,8 @@ func directorReport(v DirectorBriefing) string {
 		line(s)
 	}
 	b.WriteString("\n## Decisions and blockers\n\n")
-	for _, items := range [][]DirectorItem{v.Decisions, v.Blockers} {
-		for _, i := range items {
-			line(i.Kind + " " + i.Reference + " | " + i.Owner + " | " + i.Condition)
-		}
+	for _, i := range v.Attention {
+		line(i.Kind + " " + i.Reference + " | " + i.Owner + " | " + i.Condition)
 	}
 	b.WriteString("\n## Activity and recovery\n\n")
 	for _, a := range v.Activity {
