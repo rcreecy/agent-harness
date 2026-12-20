@@ -7,6 +7,13 @@ import (
 	"unicode/utf8"
 )
 
+func plural(n int, singular, plural string) string {
+	if n == 1 {
+		return singular
+	}
+	return plural
+}
+
 func directorItemLabel(v DirectorBriefing, i DirectorItem) string {
 	if i.Label != "" {
 		return directorClip(directorText(i.Label), 48)
@@ -104,7 +111,7 @@ func directorBriefText(v DirectorBriefing) string {
 		if v.ActivityPartial {
 			prefix = "at least "
 		}
-		activity = fmt.Sprintf("Observed %s%d active turns.", prefix, *v.Active)
+		activity = fmt.Sprintf("Observed %s%d active %s.", prefix, *v.Active, plural(*v.Active, "turn", "turns"))
 		for _, s := range v.Outlook.Streams {
 			if s.ObservedActive > 0 && s.Name != "" {
 				activity += " " + directorClip(s.Name, 36) + " may continue."
@@ -112,19 +119,24 @@ func directorBriefText(v DirectorBriefing) string {
 			}
 		}
 	}
-	next := "No comparable prior snapshot; progress change is unknown."
+	next := "Inspect current eligible work and obligations."
 	for _, i := range v.Attention {
 		if i.Kind == "TASK_DEPENDENCY" {
 			next = directorItemExplanation(v, i)
 			break
 		}
 	}
-	if len(v.Eligible) > 0 && next == "No comparable prior snapshot; progress change is unknown." {
+	if len(v.Eligible) > 0 && next == "Inspect current eligible work and obligations." {
 		label := directorClip(v.Eligible[0].Objective, 52)
 		if label == "" {
 			label = "Fresh task"
 		}
 		next = label + " is an observed eligible choice."
+	}
+	if v.State == "COMPLETED" {
+		next = "Inspect retained evidence and cleanup eligibility."
+	} else if v.Lead != nil && next == "Inspect current eligible work and obligations." {
+		next = directorItemExplanation(v, *v.Lead)
 	}
 	start := "New starts are unconfirmed."
 	switch v.Outlook.NewStarts {

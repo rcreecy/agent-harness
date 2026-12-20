@@ -18,6 +18,7 @@ import (
 // DirectorBriefing is an inspection projection. Distinct read transactions and
 // runtime observations are not an atomic snapshot of the mission.
 type DirectorBriefing struct {
+	Comparison         string                              `json:"comparison,omitempty"`
 	Proposals          []DirectorProposal                  `json:"proposals,omitempty"`
 	Outlook            DirectorOutlook                     `json:"outlook"`
 	FreeSlots          *int                                `json:"observed_free_slots,omitempty"`
@@ -166,6 +167,7 @@ var (
 	directorLink         = regexp.MustCompile(`\[([^\]\r\n]*)\]\([^\r\n)]*\)`)
 	directorURI          = regexp.MustCompile(`(?i)\b(?:[a-z][a-z0-9+.-]*://|javascript:|data:|mailto:|file:)[^\s<>]+|\bwww\.[^\s<>]+`)
 	directorTraversal    = regexp.MustCompile(`(?i)(^|[\s="'([{:])[^ \t\r\n"'<>|]*[\\/]\.\.[\\/][^\s"'<>|]*`)
+	directorQuotedPath   = regexp.MustCompile(`(?i)"(?:[a-z]:[\\/]|[\\/]{2}|[\\/]|~[\\/]|\.\.[\\/])[^"\r\n]*"|'(?:[a-z]:[\\/]|[\\/]{2}|[\\/]|~[\\/]|\.\.[\\/])[^'\r\n]*'`)
 	directorPrivatePath  = regexp.MustCompile(`(?i)(^|[\s="'([ {:\x60])(?:[a-z]:[\\/]|[\\/]{2}|[\\/]|~[\\/]|\.\.[\\/])[^\s"'<>|]*`)
 )
 
@@ -185,6 +187,7 @@ func directorText(s string) string {
 	s = directorLink.ReplaceAllString(s, "${1} [link omitted]")
 	s = directorURI.ReplaceAllString(s, "[link omitted]")
 	s = directorTraversal.ReplaceAllString(s, "${1}[path omitted]")
+	s = directorQuotedPath.ReplaceAllString(s, "[path omitted]")
 	s = directorPrivatePath.ReplaceAllString(s, "${1}[path omitted]")
 	s = strings.NewReplacer("<", "‹", ">", "›", "`", "'", "][", "] [").Replace(s)
 	return directorClip(strings.Join(strings.Fields(s), " "), 512)
@@ -200,6 +203,7 @@ func (v *DirectorBriefing) finish() {
 	directorResourceBlockers(v)
 	rankDirector(v)
 	projectDirectorOutlook(v)
+	v.Comparison = "Progress comparison unavailable without a compatible authorized snapshot."
 	v.Proposals = briefingProposals(*v)
 	v.Brief = directorBriefText(*v)
 	for i := range v.Recovery {
@@ -295,6 +299,9 @@ func projectDirector(grant store.CoordinatorGrant, mission store.CoordinatorMiss
 }
 
 func (s *Server) readDirectorBriefing(grant store.CoordinatorGrant) (DirectorBriefing, error) {
+	return s.readDirectorBriefingWithMetadata(grant, true)
+}
+func (s *Server) readDirectorBriefingWithMetadata(grant store.CoordinatorGrant, includeProjectMetadata bool) (DirectorBriefing, error) {
 	if grant.WorkspaceCleanupOnly() || grant.WriterArchiveRecoveryOnly() {
 		return DirectorBriefing{}, errors.New("director briefing requires mission management authority")
 	}
@@ -352,22 +359,24 @@ func (s *Server) readDirectorBriefing(grant store.CoordinatorGrant) (DirectorBri
 		reviews, more, reviewErr := s.Store.CoordinatorPendingNativeReviews(grant)
 		health := directorHealth(inventory)
 		var freeSlots *int
-		if snapshot, err := s.Store.ProjectSnapshot(grant.ProjectID); err == nil {
-			health.DispatchMode = directorText(snapshot.DispatchMode)
-			used, usedOK := snapshot.AssignmentCapacity["live_assignments"]
-			limit, limitOK := snapshot.AssignmentCapacity["effective_limit"]
-			if usedOK && limitOK {
-				n := max(0, min(limit, grant.MaxConcurrency)-used)
-				freeSlots = &n
+		if includeProjectMetadata {
+			if snapshot, err := s.Store.ProjectSnapshot(grant.ProjectID); err == nil {
+				health.DispatchMode = directorText(snapshot.DispatchMode)
+				used, usedOK := snapshot.AssignmentCapacity["live_assignments"]
+				limit, limitOK := snapshot.AssignmentCapacity["effective_limit"]
+				if usedOK && limitOK {
+					n := max(0, min(limit, grant.MaxConcurrency)-used)
+					freeSlots = &n
+				}
+				health.HookCoverage = directorText(snapshot.HookObservation.Coverage)
+				health.HookEvent = directorText(snapshot.HookObservation.EventName)
+				health.HookAt = directorText(snapshot.HookObservation.RecordedAt)
 			}
-			health.HookCoverage = directorText(snapshot.HookObservation.Coverage)
-			health.HookEvent = directorText(snapshot.HookObservation.EventName)
-			health.HookAt = directorText(snapshot.HookObservation.RecordedAt)
-		}
-		if s.ProjectRuntime != nil {
-			mode, scheduler := s.ProjectRuntime()
-			health.ActivationMode = directorText(mode)
-			health.Scheduler = activation.SchedulerObservation{RecordedCheck: directorText(scheduler.RecordedCheck), Registration: directorText(scheduler.Registration), AutonomousContinuation: directorText(scheduler.AutonomousContinuation), WakeExpiresAt: directorText(scheduler.WakeExpiresAt)}
+			if s.ProjectRuntime != nil {
+				mode, scheduler := s.ProjectRuntime()
+				health.ActivationMode = directorText(mode)
+				health.Scheduler = activation.SchedulerObservation{RecordedCheck: directorText(scheduler.RecordedCheck), Registration: directorText(scheduler.Registration), AutonomousContinuation: directorText(scheduler.AutonomousContinuation), WakeExpiresAt: directorText(scheduler.WakeExpiresAt)}
+			}
 		}
 		reviewComplete := reviewErr == nil && !more
 		after, err := s.Store.CoordinatorMissionAvailability(grant)
@@ -400,7 +409,7 @@ func (s *Server) readDirectorBriefing(grant store.CoordinatorGrant) (DirectorBri
 			for _, w := range workstreams.Items {
 				v.Workstreams = append(v.Workstreams, DirectorWorkstream{ID: w.ID, Name: directorText(w.Name), Held: w.Held, HoldVersion: w.HoldVersion, TaskCounts: w.TaskCounts})
 				if w.Held {
-					v.Blockers = append(v.Blockers, DirectorItem{Kind: "WORKSTREAM_HOLD", Scope: "WORKSTREAM", Reference: w.ID, Version: w.HoldVersion, Owner: "COORDINATOR", Condition: "Existing workstream hold must be cleared through its authorized control.", Surface: "coordinator_workstreams"})
+					v.Blockers = append(v.Blockers, DirectorItem{Kind: "WORKSTREAM_HOLD", Scope: "WORKSTREAM", Reference: w.ID, Workstream: w.ID, Label: directorText(w.Name), Version: w.HoldVersion, Owner: "COORDINATOR", Condition: "Existing workstream hold must be cleared through its authorized control.", Surface: "coordinator_workstreams"})
 				}
 			}
 			sort.Slice(v.Workstreams, func(i, j int) bool { return v.Workstreams[i].ID < v.Workstreams[j].ID })

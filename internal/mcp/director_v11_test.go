@@ -169,7 +169,7 @@ func TestDirectorBriefingV11(t *testing.T) {
 	two := 2
 	v = DirectorBriefing{State: "ACTIVE", Accepted: &two, Active: &one}
 	v.finish()
-	if !strings.Contains(v.Brief, "comparable") || !strings.Contains(v.Brief, "2") || !strings.Contains(v.Brief, "1 active") {
+	if !strings.Contains(v.Comparison, "unavailable") || !strings.Contains(v.Brief, "2") || !strings.Contains(v.Brief, "1 active") {
 		t.Fatal(v.Brief)
 	}
 }
@@ -192,7 +192,7 @@ func TestDirectorComparableSnapshotUnavailableV11(t *testing.T) {
 	// authorized facts and must give no inferred delta.
 	v := DirectorBriefing{ProjectID: "lab", MissionID: "B", Objective: "Mission B", Accepted: &four, State: "ACTIVE", ObservedAt: directorFixtureClock.Format(time.RFC3339)}
 	v.finish()
-	if !strings.Contains(v.Brief, "Accepted with evidence: 4") || !strings.Contains(v.Brief, "comparable prior snapshot") || strings.Contains(v.Brief, "newly accepted") {
+	if !strings.Contains(v.Brief, "Accepted with evidence: 4") || !strings.Contains(v.Comparison, "unavailable") || strings.Contains(v.Brief, "newly accepted") {
 		t.Fatal(v.Brief)
 	}
 }
