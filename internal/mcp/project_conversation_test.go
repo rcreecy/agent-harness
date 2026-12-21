@@ -130,6 +130,9 @@ func TestProjectMobileNamedHoldAndActivity(t *testing.T) {
 		strings.Contains(v.Brief, "WORKSTREAM_HOLD") || len(strings.Split(v.Brief, "\n")) > 5 || utf8.RuneCountInString(v.Brief) > 640 {
 		t.Fatal("X12: named hold, activity or dependency missing from brief")
 	}
+	if !strings.Contains(v.UnattendedOutlook, "Observed one active writer") || strings.Contains(v.Report, "1 active turns") {
+		t.Fatal("X12: expanded output lost singular activity grammar")
+	}
 	t.Log(v.Brief)
 }
 

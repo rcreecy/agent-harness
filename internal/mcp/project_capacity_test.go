@@ -120,7 +120,8 @@ func TestProjectIndependentMissionWaitAndFence(t *testing.T) {
 func TestProjectCapacityForecastLimit(t *testing.T) {
 	p := projectDirectorPlan(store.CoordinatorGrant{MaxConcurrency: 3}, store.CoordinatorMissionAvailability{}, directorPlanInput{}, nil,
 		store.CapacityPlan{Demand: store.CapacityDemand{ExecutionSlots: 1, Provisions: 1}, ExecutionSlots: store.NativeWorkerProvisionBudget{Remaining: 2}, Provisions: store.NativeWorkerProvisionBudget{Remaining: 0}, Shortfalls: []string{"PROVISIONS"}})
-	if p.Fit != "CONSTRAINED" || len(p.Proposals) != 1 || p.Proposals[0].Kind != "PROVISION_SHORTFALL" {
+	if p.Fit != "CONSTRAINED" || len(p.Proposals) != 1 || p.Proposals[0].Kind != "PROVISION_SHORTFALL" ||
+		!strings.Contains(p.Summary, "1 execution slot requested") || !strings.Contains(p.Summary, "1 provision estimated") {
 		t.Fatalf("%+v", p)
 	}
 	t.Log(p.Summary)

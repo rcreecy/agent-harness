@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"agent-harness/internal/activation"
 	"agent-harness/internal/core"
 	"agent-harness/internal/store"
 )
@@ -121,16 +122,37 @@ func TestProjectResponsiveWorkerBarrier(t *testing.T) {
 		t.Fatal("guide event not recorded on original assignment")
 	}
 	t.Log("Late guide handoff recorded once; parser topic and assigned custody preserved.")
-	// A cancellable synthetic observation barrier proves the fixture can
-	// stop only its read. The installed MCP protocol has no cancellation
-	// adapter in this increment.
+	// Cancel the actual read's injected observation source while the worker
+	// remains held. Native host request cancellation is still unqualified.
 	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	observing, cancelled := make(chan struct{}), make(chan error, 1)
-	go func() { close(observing); <-ctx.Done(); cancelled <- ctx.Err() }()
-	<-observing
+	cancelServer := &Server{Store: db, Project: "lab", Coordinator: &grant, InspectNativeAssignments: func() (activation.NativeAssignmentInventory, error) {
+		close(observing)
+		<-ctx.Done()
+		return activation.NativeAssignmentInventory{}, ctx.Err()
+	}}
+	go func() {
+		view, err := cancelServer.readProjectBriefing(grant)
+		if err == nil && (len(view.Missions) != 1 || !view.Missions[0].ActivityPartial ||
+			view.Missions[0].DecisionCoverage != "PARTIAL" || view.Missions[0].Active != nil) {
+			err = errors.New("cancelled observation reported complete coverage")
+		}
+		cancelled <- err
+	}()
+	select {
+	case <-observing:
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled observation did not begin")
+	}
 	cancel()
-	if err := <-cancelled; err != context.Canceled {
-		t.Fatal(err)
+	select {
+	case err := <-cancelled:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled read waited for worker")
 	}
 	if after != directorFixtureRows(t, db) {
 		t.Fatal("cancellation altered durable work")
@@ -170,5 +192,5 @@ func TestProjectResponsiveWorkerBarrier(t *testing.T) {
 	if err != nil || !strings.Contains(store.Marshal(v), "\"VERIFYING\":1") {
 		t.Fatalf("next scoped read %+v %v", v, err)
 	}
-	t.Log("Observation cancelled independently; original worker released once; next scoped read reports VERIFYING, not accepted.")
+	t.Log("Cancelled observation returned a partial project read before worker release; original worker released once; next scoped read reports VERIFYING, not accepted.")
 }

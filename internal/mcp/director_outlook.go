@@ -106,7 +106,11 @@ func projectDirectorOutlook(v *DirectorBriefing) {
 			if v.ActivityPartial {
 				prefix = "at least "
 			}
-			text = append(text, fmt.Sprintf("Observed %s%d active turns; they may continue.", prefix, *v.Active))
+			subject := fmt.Sprintf("Observed %s%d active %s", prefix, *v.Active, plural(*v.Active, "turn", "turns"))
+			if role := directorSingleActiveRole(*v); role != "" {
+				subject = "Observed one active " + role
+			}
+			text = append(text, subject+"; work may continue.")
 		}
 	}
 	for _, d := range v.Decisions {

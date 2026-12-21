@@ -113,7 +113,7 @@ func projectDirectorPlan(grant store.CoordinatorGrant, mission store.Coordinator
 	if len(capacity.Shortfalls) > 0 || p.RequestedIncrease > 0 {
 		p.Fit = "CONSTRAINED"
 	}
-	p.Summary = fmt.Sprintf("Draft only. %d execution slots requested; %d available. %d provisions estimated; %d available.", capacity.Demand.ExecutionSlots, capacity.ExecutionSlots.Remaining, capacity.Demand.Provisions, capacity.Provisions.Remaining)
+	p.Summary = fmt.Sprintf("Draft only. %d execution %s requested; %d available. %d %s estimated; %d available.", capacity.Demand.ExecutionSlots, plural(capacity.Demand.ExecutionSlots, "slot", "slots"), capacity.ExecutionSlots.Remaining, capacity.Demand.Provisions, plural(capacity.Demand.Provisions, "provision", "provisions"), capacity.Provisions.Remaining)
 	if short := capacity.Demand.Provisions - capacity.Provisions.Remaining; short > 0 {
 		p.Summary += fmt.Sprintf(" Provision shortfall: %d. Staggering starts cannot cover the total budget.", short)
 	}
