@@ -119,8 +119,8 @@ func (s *Store) CoordinatorCapacityPlan(grant CoordinatorGrant, demand CapacityD
 		return CapacityPlan{}, err
 	}
 	plan.ExecutionSlots.Limit = min(plan.ExecutionSlots.Limit, grant.MaxConcurrency)
-	plan.Provisions.Limit = nativeWorkerProvisionLimit(grant)
-	if err := tx.QueryRowContext(ctx, countNativeWorkerAttempts, grant.ProjectID, grant.MissionID, grant.Version).Scan(&plan.Provisions.Used); err != nil {
+	plan.Provisions, err = readNativeProvisionBudget(tx, grant)
+	if err != nil {
 		return CapacityPlan{}, err
 	}
 	for _, capacity := range []*NativeWorkerProvisionBudget{&plan.CaptureSnapshots, &plan.ExecutionSlots, &plan.Provisions} {

@@ -84,21 +84,23 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 		result.WorkspaceReservationCapacity = &capacity
 	}
 	var mode string
-	var used int
 	var unresolved bool
 	if err := tx.QueryRowContext(ctx, `SELECT (SELECT value FROM runtime_state WHERE key='dispatch_mode'),
-		(`+countNativeWorkerAttempts+`),
 		EXISTS(SELECT 1 FROM native_worker_provisions p WHERE p.project_id=? AND p.mission_id=? AND p.state IN ('PENDING','UNKNOWN')
 			AND NOT EXISTS(SELECT 1 FROM workspace_native_writers w WHERE w.reservation_id=p.id)
 			AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.reservation_id=p.id))`,
-		grant.ProjectID, grant.MissionID, grant.Version, grant.ProjectID, grant.MissionID).Scan(&mode, &used, &unresolved); err != nil {
+		grant.ProjectID, grant.MissionID).Scan(&mode, &unresolved); err != nil {
 		return FreshWork{}, err
 	}
 	if mode != "ENABLED" {
 		result.State = "DISPATCH_DISABLED"
 		return result, nil
 	}
-	if used >= nativeWorkerProvisionLimit(grant) {
+	budget, err := readNativeProvisionBudget(tx, grant)
+	if err != nil {
+		return FreshWork{}, err
+	}
+	if budget.Remaining == 0 {
 		result.State = "PROVISION_BUDGET_EXHAUSTED"
 		return result, nil
 	}

@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"agent-harness/internal/activation"
 	"agent-harness/internal/core"
@@ -19,11 +20,11 @@ import (
 
 func runCoordinator() error {
 	if len(os.Args) < 3 {
-		return errors.New("usage: agent-harness coordinator status|enable|revoke|approval-panel|project-read-membership --project-root <path>")
+		return errors.New("usage: agent-harness coordinator status|enable|revoke|approval-panel|project-read-membership|authorize-rotation --project-root <path>")
 	}
 	operation := os.Args[2]
-	if operation == "project-read-membership" {
-		return runCoordinatorProjectReadMembership(os.Args[3:])
+	if operation == "project-read-membership" || operation == "authorize-rotation" {
+		return runCoordinatorProjectReadMembershipOperation(operation, os.Args[3:])
 	}
 	if operation != "status" && operation != "enable" && operation != "revoke" && operation != "approval-panel" {
 		return errors.New("unsupported coordinator operation")
@@ -370,13 +371,20 @@ func disposableProjectReadMembership(binding activation.CoordinatorBinding, gran
 }
 
 func runCoordinatorProjectReadMembership(args []string) error {
-	f := flag.NewFlagSet("coordinator project-read-membership", flag.ContinueOnError)
+	return runCoordinatorProjectReadMembershipOperation("project-read-membership", args)
+}
+
+func runCoordinatorProjectReadMembershipOperation(operation string, args []string) error {
+	f := flag.NewFlagSet("coordinator "+operation, flag.ContinueOnError)
 	root := f.String("project-root", "", "approved disposable project root")
 	version := f.Int("expected-version", -1, "current coordinator grant version")
 	revision := f.Int("expected-membership-revision", -1, "current read membership revision, zero for initial issue")
 	confirm := f.Bool("confirm", false, "explicitly authorize this read membership change")
 	var peers repeatedStrings
 	f.Var(&peers, "peer-mission", "exact authorized peer mission; repeat for each peer; omit to revoke")
+	var targets repeatedStrings
+	f.Var(&targets, "mission-target", "exact mission and independently authorized local target, mission=ref; repeat")
+	total := f.Int("max-total-provisions", 0, "cumulative rotation provision ceiling")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -402,6 +410,34 @@ func runCoordinatorProjectReadMembership(args []string) error {
 	}
 	if grant.Version != *version || grant.SessionID != session || !disposableProjectReadMembership(binding, grant) {
 		return errors.New("project read membership requires a current eligible stable disposable grant")
+	}
+	if operation == "authorize-rotation" {
+		if len(peers) != 0 {
+			return errors.New("rotation cannot change read membership")
+		}
+		roster := []store.RotationMission{}
+		for _, target := range targets {
+			mission, ref, ok := strings.Cut(target, "=")
+			if !ok {
+				return errors.New("mission-target requires mission=ref")
+			}
+			roster = append(roster, store.RotationMission{MissionID: mission, IntegrationTarget: ref})
+		}
+		if binding.Manifest.DispatchMode != "ACTIVE" {
+			return errors.New("rotation requires active disposable delivery")
+		}
+		if err := db.AuthorizeMissionRotation(grant, *revision, roster, *total); err != nil {
+			return err
+		}
+		view, err := db.MissionRotationView(grant)
+		if err != nil {
+			return err
+		}
+		fmt.Println(store.Marshal(view))
+		return nil
+	}
+	if len(targets) != 0 || *total != 0 {
+		return errors.New("rotation options require authorize-rotation")
 	}
 	membership, err := db.SetCoordinatorProjectReadMembership(grant, *revision, peers)
 	if err != nil {
@@ -1087,6 +1123,12 @@ func openFollowingCoordinatorMCP(root string) (*mcp.Server, error) {
 				return errors.New("disposable project read membership no longer available")
 			}
 			return nil
+		}
+		server.RotateMission = func(target, request string, revision int) (store.MissionRotationReceipt, error) {
+			if err := server.ConfirmProjectReadMembership(); err != nil {
+				return store.MissionRotationReceipt{}, err
+			}
+			return db.RotateMission(grant, target, request, revision)
 		}
 		return server
 	}

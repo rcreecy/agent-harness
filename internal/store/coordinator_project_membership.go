@@ -135,13 +135,7 @@ func (s *Store) SetCoordinatorProjectReadMembership(grant CoordinatorGrant, expe
 		}
 		next := ProjectReadMembership{ProjectID: grant.ProjectID, SessionID: grant.SessionID,
 			GrantVersion: grant.Version, Revision: current.Revision + 1, Epoch: epoch, Peers: peers}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO runtime_state(key,value) VALUES(?,?)
-			ON CONFLICT(key) DO UPDATE SET value=excluded.value`, projectReadMembershipKey(grant), Marshal(next)); err != nil {
-			return err
-		}
-		if err := insertMissionEvent(tx, grant.MissionID, "COORDINATOR_PROJECT_READ_MEMBERSHIP_CHANGED", map[string]any{
-			"project_id": grant.ProjectID, "grant_version": grant.Version, "membership_revision": next.Revision,
-			"dispatch_epoch": epoch, "peer_missions": peers}); err != nil {
+		if err := writeProjectReadMembership(tx, grant, next); err != nil {
 			return err
 		}
 		if err := tx.Commit(); err != nil {
@@ -151,6 +145,16 @@ func (s *Store) SetCoordinatorProjectReadMembership(grant CoordinatorGrant, expe
 		return nil
 	})
 	return result, err
+}
+
+func writeProjectReadMembership(tx *sql.Tx, grant CoordinatorGrant, membership ProjectReadMembership) error {
+	if _, err := tx.Exec(`INSERT INTO runtime_state(key,value) VALUES(?,?)
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`, projectReadMembershipKey(grant), Marshal(membership)); err != nil {
+		return err
+	}
+	return insertMissionEvent(tx, grant.MissionID, "COORDINATOR_PROJECT_READ_MEMBERSHIP_CHANGED", map[string]any{
+		"project_id": grant.ProjectID, "grant_version": grant.Version, "membership_revision": membership.Revision,
+		"dispatch_epoch": membership.Epoch, "peer_missions": membership.Peers})
 }
 
 // CoordinatorProjectReadSnapshot reads explicitly authorized peers in one

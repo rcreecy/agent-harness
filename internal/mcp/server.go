@@ -22,6 +22,7 @@ type Server struct {
 	// Only approved disposable manual planning connections and fixtures enable this adapter.
 	ProjectReadMembershipEnabled bool
 	ConfirmProjectReadMembership func() error
+	RotateMission                func(target, request string, revision int) (store.MissionRotationReceipt, error)
 	RefreshCoordinator           func(method, tool string) (*Server, func() error, error)
 	RequireGrantVersion          bool
 
@@ -268,7 +269,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			Arguments map[string]interface{}
 		}{Name: name, Arguments: arguments}
 		switch p.Name {
-		case "coordinator_project_resolve", "coordinator_project_briefing", "coordinator_project_history", "coordinator_director_plan", "coordinator_director_briefing", "coordinator_governance", "coordinator_capacity_plan", "coordinator_task_neighborhood", "coordinator_context", "coordinator_integration_candidates", "coordinator_integration_inputs", "coordinator_integration_prepare", "coordinator_integration_check", "coordinator_integration_accept", "coordinator_integration_accept_and_continue", "coordinator_workspace_capture_artifact", "coordinator_initialize", "coordinator_amend_objective", "coordinator_task_admit", "coordinator_set_concurrency",
+		case "coordinator_rotate_mission", "coordinator_project_resolve", "coordinator_project_briefing", "coordinator_project_history", "coordinator_director_plan", "coordinator_director_briefing", "coordinator_governance", "coordinator_capacity_plan", "coordinator_task_neighborhood", "coordinator_context", "coordinator_integration_candidates", "coordinator_integration_inputs", "coordinator_integration_prepare", "coordinator_integration_check", "coordinator_integration_accept", "coordinator_integration_accept_and_continue", "coordinator_workspace_capture_artifact", "coordinator_initialize", "coordinator_amend_objective", "coordinator_task_admit", "coordinator_set_concurrency",
 			"coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock", "coordinator_reconcile", "coordinator_fill_capacity", "coordinator_provision_reviewer", "coordinator_provision_snapshot_reviewer", "coordinator_launch_fresh_reviewer", "coordinator_recover_fresh_execution", "coordinator_settle_capture_review", "coordinator_settle_failed_capture_review", "coordinator_provision_implementation",
 			"coordinator_workstreams", "coordinator_workstream_create", "coordinator_workstream_set_hold", "coordinator_worker_status", "coordinator_native_assignments", "coordinator_approval_inbox", "coordinator_retry_prelaunch", "coordinator_provision_workspace_writer", "coordinator_launch_fresh_writer", "coordinator_workspace_prepare", "coordinator_prepare_capture_snapshot", "coordinator_adopt_unassigned_writer", "coordinator_capture_directory_deliverable", "coordinator_read_directory_deliverable",
 			"coordinator_teams", "coordinator_team_definition", "coordinator_team_publish", "coordinator_team_publish_reference", "coordinator_team_instantiate", "coordinator_team_set_state", "coordinator_review_artifact", "coordinator_read_committed_artifact", "coordinator_continue_approved_review", "coordinator_review_continuation_status",

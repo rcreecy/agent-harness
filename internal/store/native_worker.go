@@ -61,12 +61,7 @@ func (s *Store) CoordinatorNativeWorkerProvisionBudget(grant CoordinatorGrant) (
 	if err := requireNativeWorkerGrant(tx, grant); err != nil {
 		return NativeWorkerProvisionBudget{}, err
 	}
-	budget := NativeWorkerProvisionBudget{Limit: nativeWorkerProvisionLimit(grant)}
-	if err := tx.QueryRow(countNativeWorkerAttempts, grant.ProjectID, grant.MissionID, grant.Version).Scan(&budget.Used); err != nil {
-		return NativeWorkerProvisionBudget{}, err
-	}
-	budget.Remaining = max(0, budget.Limit-budget.Used)
-	return budget, nil
+	return readNativeProvisionBudget(tx, grant)
 }
 
 // These predicates are shared by advisory selection and the atomic native
@@ -377,13 +372,11 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 	}
 	var mode string
 	var unresolved bool
-	var attempts int
 	if err := tx.QueryRow(`SELECT (SELECT value FROM runtime_state WHERE key='dispatch_mode'),
 		EXISTS(SELECT 1 FROM native_worker_provisions p WHERE project_id=? AND mission_id=? AND state IN ('PENDING','UNKNOWN')
 			AND NOT EXISTS(SELECT 1 FROM workspace_native_writers w WHERE w.reservation_id=p.id)
-			AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.reservation_id=p.id)),
-		(`+countNativeWorkerAttempts+`)`,
-		grant.ProjectID, grant.MissionID, grant.ProjectID, grant.MissionID, grant.Version).Scan(&mode, &unresolved, &attempts); err != nil {
+			AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.reservation_id=p.id))`,
+		grant.ProjectID, grant.MissionID).Scan(&mode, &unresolved); err != nil {
 		return NativeWorkerReservation{}, err
 	}
 	if mode != "ENABLED" {
@@ -412,8 +405,21 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 	if unresolved && !(role == core.RoleReviewer && workspaceID != "") {
 		return NativeWorkerReservation{}, errors.New("reconcile the outstanding native worker provisioning attempt before requesting another")
 	}
-	if attempts >= nativeWorkerProvisionLimit(grant) {
+	budget, err := readNativeProvisionBudget(tx, grant)
+	if err != nil {
+		return NativeWorkerReservation{}, err
+	}
+	if budget.Remaining == 0 {
 		return NativeWorkerReservation{}, errors.New("native worker provisioning attempt budget exhausted for this grant")
+	}
+	if role == core.RoleReviewer && workspaceID == "" {
+		rotation, err := readMissionRotation(tx, grant)
+		if err != nil {
+			return NativeWorkerReservation{}, err
+		}
+		if rotation != nil {
+			return NativeWorkerReservation{}, errors.New("managed rotation requires task-bound snapshot reviewers")
+		}
 	}
 	if role == core.RoleReviewer && workspaceID == "" && grant.MaxProvisionAttempts > NativeRouteWorkerLimit {
 		var enrolled int

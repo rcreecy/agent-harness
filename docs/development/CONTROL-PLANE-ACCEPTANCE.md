@@ -989,3 +989,7 @@ On source `ebc57e6` with Codex 0.178.0-alpha.5, the separately authorized attend
 
 No acceptance scenario changed status. The exact resume sequence and no-duplicate rules are in [STATE](STATE.md#2026-12-10-connected-desktop-productive-trial-checkpoint).
 | Staggered acceptance dependency (AH-024) | Verified with fixture writer output and installed Windows verifier | The combined candidate retained prior accepted bytes, verified and promoted the exact revision, rejected ref drift, and released its dependent. Connected execution and retirement remain open. | [Evidence](STATE.md#staggered-integration-after-the-target-moves) |
+
+### Coordinator-managed grant rotation (AH-023, ADR-023)
+
+Implementation and isolated store/MCP regressions cover operator roster authorization, one current mission mutation grant, atomic grant/membership/receipt, cumulative provisions, shared slots and restart recovery. Read membership alone cannot rotate a grant. The connected writer interval gate remains open until two original native intervals overlap under coordinator-managed rotation. Prior connected reviewer overlap remains separate evidence. Harness native approval response remains disabled.

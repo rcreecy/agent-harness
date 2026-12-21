@@ -38,6 +38,9 @@ func (s *Server) coordinatorTools() []interface{} {
 			"annotations": map[string]bool{"readOnlyHint": true, "openWorldHint": false},
 		})
 	}
+	if s.RotateMission != nil {
+		available = append(available, map[string]any{"name": "coordinator_rotate_mission", "description": "Select an explicitly operator-authorized mission for mutation. Does not launch work or change project capacity. Read coordinator_context after rotation before any other mutation. Never infer a target from conversation focus.", "inputSchema": objectSchemaRequired(map[string]string{"mission_id": "string", "request_id": "string", "membership_revision": "integer"}, "mission_id", "request_id", "membership_revision")})
+	}
 	mission, err := s.Store.CoordinatorMissionAvailability(*s.Coordinator)
 	if err != nil {
 		return available
@@ -610,6 +613,23 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			return nil, err
 		}
 		result = view
+	case "coordinator_rotate_mission":
+		if s.RotateMission == nil {
+			return nil, errors.New("mission rotation is unavailable")
+		}
+		var args struct {
+			MissionID          string `json:"mission_id"`
+			RequestID          string `json:"request_id"`
+			MembershipRevision int    `json:"membership_revision"`
+		}
+		if err := decoder.Decode(&args); err != nil {
+			return nil, err
+		}
+		receipt, err := s.RotateMission(args.MissionID, args.RequestID, args.MembershipRevision)
+		if err != nil {
+			return nil, err
+		}
+		result = receipt
 	case "coordinator_project_resolve":
 		var args struct {
 			Reference               string `json:"reference"`
@@ -1183,6 +1203,14 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 			"verify_and_continue_delegated":        artifactVerificationDelegated && dispatchDelegated && s.VerifyArtifactForContinuation != nil,
 		}
 		if available {
+			if s.RotateMission != nil && s.ProjectReadMembershipEnabled {
+				rotation, err := s.Store.MissionRotationView(grant)
+				if err != nil {
+					context["mission_rotation_status"] = "UNAVAILABLE"
+				} else if rotation != nil {
+					context["mission_rotation"] = rotation
+				}
+			}
 			if grant.IntegrationTarget != "" {
 				context["integration_target"] = grant.IntegrationTarget
 			}

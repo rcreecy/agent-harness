@@ -847,6 +847,9 @@ func TestDisposableStableProjectReadMembership(t *testing.T) {
 	if got := call("coordinator_task_set_priority", grant.Version, map[string]any{"task_id": peerTask.ID, "expected_version": peerTask.Version, "priority": 10}); !strings.Contains(got, `"error"`) {
 		t.Fatal("peer mutation did not fail", got)
 	}
+	if got := call("coordinator_rotate_mission", grant.Version, map[string]any{"mission_id": peer.MissionID, "request_id": "unapproved", "membership_revision": 1}); !strings.Contains(got, `"error"`) {
+		t.Fatal("read membership alone authorized rotation", got)
+	}
 	if got := call("coordinator_project_read_membership", grant.Version, map[string]any{}); !strings.Contains(got, `"error"`) {
 		t.Fatal("membership writer exposed by MCP", got)
 	}

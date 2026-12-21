@@ -275,11 +275,21 @@ func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
 }
 
 func TestFreshWriterCrossMissionRotationPreservesSharedCapacity(t *testing.T) {
+	t.Run("shared slots", func(t *testing.T) { testFreshWriterManagedRotation(t, 4) })
+	t.Run("aggregate attempts", func(t *testing.T) { testFreshWriterManagedRotation(t, 3) })
+}
+
+func testFreshWriterManagedRotation(t *testing.T, total int) {
 	f := newWorkerHoldFixture(t)
 	grant := f.grant
 	grant.WorkspaceWriters, grant.AllowWorkspaceCapture, grant.AllowTeamArtifactAdmission = true, true, true
 	grant.WritableCodexProfile = filepath.Join(t.TempDir(), "private-profile")
 	grant.ArtifactGitExecutable = grant.CodexExecutable
+	grant.SnapshotReviewerProfile = grant.WritableCodexProfile
+	grant.WorkspacePrepareRoot = t.TempDir()
+	grant.WorkspacePrepareBase = strings.Repeat("a", 40)
+	grant.MaxProvisionAttempts = 3
+	grant.IntegrationTarget = "refs/heads/agent-harness/first"
 	grant = issueNativeWorkerFixture(t, f.db, grant)
 	if _, err := f.db.SetProjectConcurrency(grant.ProjectID, 1, 2); err != nil {
 		t.Fatal(err)
@@ -330,29 +340,61 @@ func TestFreshWriterCrossMissionRotationPreservesSharedCapacity(t *testing.T) {
 		}
 		return reservation, a, outbox
 	}
-	rotate := func(g CoordinatorGrant, mission string) CoordinatorGrant {
-		t.Helper()
-		// Synthetic operator issuance retains the same fixture socket and profile.
-		g.MissionID, g.Version = mission, g.Version+1
-		tx, err := f.db.db.Begin()
-		if err != nil {
-			t.Fatal(err)
-		}
-		defer tx.Rollback()
-		if err := writeCoordinatorGrant(tx, g, "COORDINATOR_GRANT_ISSUED", "fixture rotation"); err != nil {
-			t.Fatal(err)
-		}
-		if err := tx.Commit(); err != nil {
-			t.Fatal(err)
-		}
-		return g
-	}
-	firstWorker, first, firstOutbox := start(grant, "first", workerFixtureUUID, fixtureInterruptTurn)
 	peer, _, err := f.db.AdmitProjectTask(grant.ProjectID, "Independent peer", "TEST")
 	if err != nil {
 		t.Fatal(err)
 	}
-	next := rotate(grant, peer.MissionID)
+	member, err := f.db.SetCoordinatorProjectReadMembership(grant, 0, []string{peer.MissionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.RotateMission(grant, peer.MissionID, "unapproved", member.Revision); err == nil {
+		t.Fatal("unapproved rotation")
+	}
+	if err := f.db.AuthorizeMissionRotation(grant, member.Revision, []RotationMission{{MissionID: grant.MissionID, IntegrationTarget: grant.IntegrationTarget}, {MissionID: peer.MissionID, IntegrationTarget: "refs/heads/agent-harness/FIRST"}}, 3); err == nil {
+		t.Fatal("aliased target authorized")
+	}
+	if err := f.db.AuthorizeMissionRotation(grant, member.Revision, []RotationMission{{MissionID: grant.MissionID, IntegrationTarget: grant.IntegrationTarget}, {MissionID: peer.MissionID, IntegrationTarget: "refs/heads/agent-harness/second"}}, total); err != nil {
+		t.Fatal(err)
+	}
+	rotate := func(g CoordinatorGrant, mission, request string) CoordinatorGrant {
+		t.Helper()
+		receipt, err := f.db.RotateMission(g, mission, request, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		next, err := f.db.CoordinatorGrant(g.ProjectID)
+		if err != nil || next.Version != receipt.GrantVersion {
+			t.Fatal("rotation not current", err)
+		}
+		replay, err := f.db.RotateMission(next, mission, request, 1)
+		if err != nil || replay != receipt {
+			t.Fatal("receipt not recoverable", err)
+		}
+		return next
+	}
+	failedWorkspace, failedTask := prepare(grant, "failed")
+	failed, err := f.db.ReserveFreshWriter(grant, "failed", failedWorkspace.ID, failedTask.ID, failedTask.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = f.db.FinishNativeWorker(grant, failed.ID, NativeWorkerFailedDefinite, ""); err != nil {
+		t.Fatal(err)
+	}
+	firstWorker, first, firstOutbox := start(grant, "first", workerFixtureUUID, fixtureInterruptTurn)
+	if _, err := f.db.db.Exec(`CREATE TRIGGER fail_rotation BEFORE INSERT ON events WHEN NEW.kind='COORDINATOR_PROJECT_READ_MEMBERSHIP_CHANGED' BEGIN SELECT RAISE(ABORT,'fixture rollback'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.RotateMission(grant, peer.MissionID, "rotate-peer", 1); err == nil {
+		t.Fatal("rotation bypassed atomic write")
+	}
+	if current, err := f.db.CoordinatorGrant(grant.ProjectID); err != nil || current != grant {
+		t.Fatal("failed rotation changed authority", err)
+	}
+	if _, err := f.db.db.Exec(`DROP TRIGGER fail_rotation`); err != nil {
+		t.Fatal(err)
+	}
+	next := rotate(grant, peer.MissionID, "rotate-peer")
 	if _, err := f.db.FreshRecoveryTarget(next, firstWorker.ID); err == nil {
 		t.Fatal("peer grant acquired original recovery authority")
 	}
@@ -367,11 +409,21 @@ func TestFreshWriterCrossMissionRotationPreservesSharedCapacity(t *testing.T) {
 		t.Fatal("cross-mission live capacity was not shared", err)
 	}
 	w, task := prepare(next, "third")
-	if _, err := f.db.ReserveFreshWriter(next, "third", w.ID, task.ID, task.Version); !errors.Is(err, errAssignmentCapacity) {
-		t.Fatal("third fresh reservation bypassed shared capacity", err)
+	_, err = f.db.ReserveFreshWriter(next, "third", w.ID, task.ID, task.Version)
+	if total == 4 && !errors.Is(err, errAssignmentCapacity) || total == 3 && (err == nil || !strings.Contains(err.Error(), "provisioning attempt budget exhausted")) {
+		t.Fatal("third reservation bypassed shared limit", err)
 	}
-	back := rotate(next, grant.MissionID)
+	back := rotate(next, grant.MissionID, "rotate-back")
 	f.reopen(t)
+	if budget, err := f.db.CoordinatorNativeWorkerProvisionBudget(back); err != nil || budget.Used != 2 || budget.Remaining != total-3 {
+		t.Fatal("rotation refunded provision", budget, err)
+	}
+	if view, err := f.db.MissionRotationView(back); err != nil || view.TotalBudget.Used != 3 || view.TotalBudget.Remaining != total-3 {
+		t.Fatal("shared budget lost", view, err)
+	}
+	if _, err := f.db.RotateMission(back, peer.MissionID, "rotate-peer", 1); err == nil {
+		t.Fatal("displaced receipt could replay")
+	}
 	if _, err := f.db.FreshRecoveryTarget(back, peerWorker.ID); err == nil {
 		t.Fatal("rotated grant acquired peer recovery authority")
 	}
@@ -383,4 +435,40 @@ func TestFreshWriterCrossMissionRotationPreservesSharedCapacity(t *testing.T) {
 	if err != nil || view.AssignmentCapacity["live_assignments"] != 2 {
 		t.Fatal("rotation changed occupied slots", err)
 	}
+	root := t.TempDir()
+	backup, restored := filepath.Join(root, "backup.db"), filepath.Join(root, "restored.db")
+	if err := f.db.Backup(backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := Restore(backup, restored); err != nil {
+		t.Fatal(err)
+	}
+	restoredStore, err := Open(restored)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restoredStore.Close()
+	if _, err := restoredStore.RotateMission(back, peer.MissionID, "restored", 1); err == nil {
+		t.Fatal("restore-pending grant rotated")
+	}
+	if _, err := f.db.SetCoordinatorProjectReadMembership(back, 1, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.RotateMission(back, peer.MissionID, "revoked", 2); err == nil {
+		t.Fatal("revoked membership allowed rotation")
+	}
+	if budget, err := f.db.CoordinatorNativeWorkerProvisionBudget(back); err != nil || budget.Used != 2 || budget.Remaining != total-3 {
+		t.Fatal("membership revocation refunded budget", budget, err)
+	}
+	if _, err := f.db.IssueCoordinatorGrant(back.ProjectID, peer.MissionID, back.SessionID, back.Version, 2); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := f.db.CoordinatorGrant(back.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view, err := f.db.MissionRotationView(replacement); err != nil || view != nil {
+		t.Fatal("ordinary replacement inherited rotation", view, err)
+	}
+
 }
