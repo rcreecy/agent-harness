@@ -8,6 +8,9 @@ import (
 	"strings"
 	"time"
 
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+
 	"agent-harness/internal/core"
 	"agent-harness/internal/nativequeue"
 )
@@ -58,12 +61,7 @@ func (s *Store) CoordinatorNativeWorkerProvisionBudget(grant CoordinatorGrant) (
 	if err := requireNativeWorkerGrant(tx, grant); err != nil {
 		return NativeWorkerProvisionBudget{}, err
 	}
-	budget := NativeWorkerProvisionBudget{Limit: nativeWorkerProvisionLimit(grant)}
-	if err := tx.QueryRow(countNativeWorkerAttempts, grant.ProjectID, grant.MissionID, grant.Version).Scan(&budget.Used); err != nil {
-		return NativeWorkerProvisionBudget{}, err
-	}
-	budget.Remaining = max(0, budget.Limit-budget.Used)
-	return budget, nil
+	return readNativeProvisionBudget(tx, grant)
 }
 
 // These predicates are shared by advisory selection and the atomic native
@@ -118,6 +116,7 @@ func unassignedBoundNativeWorkers(db interface {
 		AND `+noUnresolvedNativeGoalForRoute+`
 		AND `+noUnresolvedNativeInterruptForRoute+`
 		AND `+noWorkerDispatchHold+`
+		AND NOT EXISTS(SELECT 1 FROM fresh_writer_contexts f WHERE f.reservation_id=p.id)
 		AND `+fmt.Sprintf(noPriorRejectedReviewer, "?7")+`
 		AND (?7='' OR EXISTS(SELECT 1 FROM tasks t WHERE t.id=?7 AND `+snapshotReviewerRoute+`))
 		AND (?7<>'' OR NOT EXISTS(SELECT 1 FROM workspace_native_reviewers sr WHERE sr.reservation_id=p.id))
@@ -161,6 +160,11 @@ type NativeWorkerReservation struct {
 	CreatedAt                     string `json:"created_at"`
 	FinishedAt                    string `json:"finished_at,omitempty"`
 	Fresh                         bool   `json:"fresh"`
+}
+
+type NativeWorkerRequest struct {
+	NativeWorkerReservation
+	UnclaimedFresh *FreshUnclaimedLaunch `json:"unclaimed_fresh,omitempty"`
 }
 
 // CoordinatorNativeWorker returns one scoped allocation and its current local
@@ -210,9 +214,9 @@ func (s *Store) CoordinatorNativeWorkerWithContext(ctx context.Context, grant Co
 	return item, status, err
 }
 
-// CoordinatorNativeWorkerRequests recovers recent provisions from the current
-// grant's exact project and mission without authorizing another attempt.
-func (s *Store) CoordinatorNativeWorkerRequests(grant CoordinatorGrant) ([]NativeWorkerReservation, error) {
+// CoordinatorNativeWorkerRequests prioritizes fresh pre-assignment obligations
+// over recent provisions. Readback never authorizes another attempt.
+func (s *Store) CoordinatorNativeWorkerRequests(grant CoordinatorGrant) ([]NativeWorkerRequest, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -220,23 +224,29 @@ func (s *Store) CoordinatorNativeWorkerRequests(grant CoordinatorGrant) ([]Nativ
 		return nil, err
 	}
 	defer tx.Rollback()
-	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
+	mission, err := requireCoordinatorGrantBinding(tx, grant)
+	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.QueryContext(ctx, `SELECT `+nativeWorkerColumns+` FROM native_worker_provisions
-		WHERE project_id=? AND mission_id=? ORDER BY rtrim(created_at,'Z') DESC,id DESC LIMIT ?`,
+	rows, err := tx.QueryContext(ctx, `SELECT `+nativeWorkerColumns+` FROM native_worker_provisions p
+		WHERE project_id=? AND mission_id=? ORDER BY EXISTS(
+			SELECT 1 FROM fresh_writer_contexts f WHERE f.reservation_id=p.id AND f.outbox_id IS NULL
+			AND p.state<>'FAILED_DEFINITE'
+			AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.reservation_id=p.id AND r.archived=1)
+			AND NOT EXISTS(SELECT 1 FROM writable_worker_retirements r WHERE r.reservation_id=p.id AND r.finished_at IS NOT NULL)
+		) DESC,rtrim(created_at,'Z') DESC,id DESC LIMIT ?`,
 		grant.ProjectID, grant.MissionID, nativeWorkerReadbackLimit)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	result := make([]NativeWorkerReservation, 0, nativeWorkerReadbackLimit)
+	result := make([]NativeWorkerRequest, 0, nativeWorkerReadbackLimit)
 	for rows.Next() {
 		item, err := readNativeWorker(rows)
 		if err != nil {
 			return nil, err
 		}
-		result = append(result, item)
+		result = append(result, NativeWorkerRequest{NativeWorkerReservation: item})
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -245,8 +255,15 @@ func (s *Store) CoordinatorNativeWorkerRequests(grant CoordinatorGrant) ([]Nativ
 		return nil, err
 	}
 	for i := range result {
-		if err := loadNativeWorkerWorkspace(tx, &result[i]); err != nil {
+		item := &result[i].NativeWorkerReservation
+		if err := loadNativeWorkerWorkspace(tx, item); err != nil {
 			return nil, err
+		}
+		if item.WorkspaceID != "" && item.State != NativeWorkerFailedDefinite {
+			result[i].UnclaimedFresh, err = readUnclaimedFreshLaunch(tx, grant, mission, *item)
+			if err != nil {
+				return nil, err
+			}
 		}
 	}
 	return result, nil
@@ -275,7 +292,7 @@ func (s *Store) unresolvedNativeProvisionItems(projectID string) ([]NativeWorker
 // second native attempt. The actuator holds its dispatch lock across the first
 // reservation, native observation, and finish.
 func (s *Store) ReserveNativeWorker(grant CoordinatorGrant, requestID, role string) (NativeWorkerReservation, error) {
-	return s.reserveNativeWorker(grant, requestID, role, "", "", 0)
+	return s.reserveNativeWorker(grant, requestID, role, "", "", 0, false)
 }
 
 func (s *Store) ReserveWorkspaceWriter(grant CoordinatorGrant, requestID, workspaceID, taskID string, version int) (NativeWorkerReservation, error) {
@@ -283,18 +300,26 @@ func (s *Store) ReserveWorkspaceWriter(grant CoordinatorGrant, requestID, worksp
 		validateCoordinatorIdentifier("task", taskID) != nil || version < 1 {
 		return NativeWorkerReservation{}, errors.New("workspace writer requires explicit delegation, workspace, task and task version")
 	}
-	return s.reserveNativeWorker(grant, requestID, core.RoleImplementation, workspaceID, taskID, version)
+	return s.reserveNativeWorker(grant, requestID, core.RoleImplementation, workspaceID, taskID, version, false)
 }
 
 func (s *Store) ReserveSnapshotReviewer(grant CoordinatorGrant, requestID, workspaceID, taskID string, version int) (NativeWorkerReservation, error) {
+	return s.reserveManagedSnapshotReviewer(grant, requestID, workspaceID, taskID, version, false)
+}
+
+func (s *Store) ReserveFreshSnapshotReviewer(grant CoordinatorGrant, requestID, workspaceID, taskID string, version int) (NativeWorkerReservation, error) {
+	return s.reserveManagedSnapshotReviewer(grant, requestID, workspaceID, taskID, version, true)
+}
+
+func (s *Store) reserveManagedSnapshotReviewer(grant CoordinatorGrant, requestID, workspaceID, taskID string, version int, fresh bool) (NativeWorkerReservation, error) {
 	if grant.SnapshotReviewerProfile == "" || validateCoordinatorIdentifier("workspace", workspaceID) != nil ||
 		validateCoordinatorIdentifier("task", taskID) != nil || version < 1 {
 		return NativeWorkerReservation{}, errors.New("snapshot reviewer requires explicit delegation, workspace, task and task version")
 	}
-	return s.reserveNativeWorker(grant, requestID, core.RoleReviewer, workspaceID, taskID, version)
+	return s.reserveNativeWorker(grant, requestID, core.RoleReviewer, workspaceID, taskID, version, fresh)
 }
 
-func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, workspaceID, taskID string, version int) (NativeWorkerReservation, error) {
+func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, workspaceID, taskID string, version int, fresh bool) (NativeWorkerReservation, error) {
 	if err := validateCoordinatorIdentifier("request", requestID); err != nil {
 		return NativeWorkerReservation{}, err
 	}
@@ -316,6 +341,9 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 	previous, err := readNativeWorker(tx.QueryRow(`SELECT `+nativeWorkerColumns+` FROM native_worker_provisions
 		WHERE project_id=? AND mission_id=? AND request_id=?`, grant.ProjectID, grant.MissionID, requestID))
 	if err == nil {
+		if err := requireExecutionRequestMode(tx, previous.ID, fresh); err != nil {
+			return NativeWorkerReservation{}, err
+		}
 		if previous.Role != role {
 			return NativeWorkerReservation{}, errors.New("native provisioning request is already bound to a different worker role")
 		}
@@ -344,13 +372,11 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 	}
 	var mode string
 	var unresolved bool
-	var attempts int
 	if err := tx.QueryRow(`SELECT (SELECT value FROM runtime_state WHERE key='dispatch_mode'),
 		EXISTS(SELECT 1 FROM native_worker_provisions p WHERE project_id=? AND mission_id=? AND state IN ('PENDING','UNKNOWN')
 			AND NOT EXISTS(SELECT 1 FROM workspace_native_writers w WHERE w.reservation_id=p.id)
-			AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.reservation_id=p.id)),
-		(`+countNativeWorkerAttempts+`)`,
-		grant.ProjectID, grant.MissionID, grant.ProjectID, grant.MissionID, grant.Version).Scan(&mode, &unresolved, &attempts); err != nil {
+			AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers r WHERE r.reservation_id=p.id))`,
+		grant.ProjectID, grant.MissionID).Scan(&mode, &unresolved); err != nil {
 		return NativeWorkerReservation{}, err
 	}
 	if mode != "ENABLED" {
@@ -379,8 +405,21 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 	if unresolved && !(role == core.RoleReviewer && workspaceID != "") {
 		return NativeWorkerReservation{}, errors.New("reconcile the outstanding native worker provisioning attempt before requesting another")
 	}
-	if attempts >= nativeWorkerProvisionLimit(grant) {
+	budget, err := readNativeProvisionBudget(tx, grant)
+	if err != nil {
+		return NativeWorkerReservation{}, err
+	}
+	if budget.Remaining == 0 {
 		return NativeWorkerReservation{}, errors.New("native worker provisioning attempt budget exhausted for this grant")
+	}
+	if role == core.RoleReviewer && workspaceID == "" {
+		rotation, err := readMissionRotation(tx, grant)
+		if err != nil {
+			return NativeWorkerReservation{}, err
+		}
+		if rotation != nil {
+			return NativeWorkerReservation{}, errors.New("managed rotation requires task-bound snapshot reviewers")
+		}
 	}
 	if role == core.RoleReviewer && workspaceID == "" && grant.MaxProvisionAttempts > NativeRouteWorkerLimit {
 		var enrolled int
@@ -396,6 +435,11 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 			return NativeWorkerReservation{}, errors.New("retire an idle general reviewer before allocating another in this grant")
 		}
 	}
+	if workspaceID != "" && !fresh {
+		if err := requireLegacyRuntimeProfile(tx, taskID); err != nil {
+			return NativeWorkerReservation{}, err
+		}
+	}
 	reservation := NativeWorkerReservation{ID: core.NewID(), ProjectID: grant.ProjectID, MissionID: grant.MissionID,
 		GrantVersion: grant.Version, CoordinatorSessionID: grant.SessionID, RequestID: requestID, Role: role,
 		State: NativeWorkerPending, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano)}
@@ -405,7 +449,7 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 		return NativeWorkerReservation{}, err
 	}
 	if workspaceID != "" && role == core.RoleReviewer {
-		if err := reserveSnapshotReviewer(tx, grant, reservation.ID, workspaceID, taskID, version); err != nil {
+		if err := reserveSnapshotReviewer(tx, grant, reservation.ID, workspaceID, taskID, version, fresh); err != nil {
 			return NativeWorkerReservation{}, err
 		}
 		reservation.WorkspaceID = workspaceID
@@ -417,6 +461,11 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 		reservation.ProvisionGrantVersion, reservation.ProvisionCoordinatorSessionID = grant.Version, grant.SessionID
 	} else if role == core.RoleImplementation && grant.WritableCodexProfile != "" {
 		if _, err := tx.Exec(`INSERT INTO writable_worker_fences(project_id,reservation_id) VALUES(?,?)`, grant.ProjectID, reservation.ID); err != nil {
+			return NativeWorkerReservation{}, err
+		}
+	}
+	if fresh {
+		if err := reserveFreshExecutionContext(tx, grant, reservation.ID, workspaceID, taskID, role, version); err != nil {
 			return NativeWorkerReservation{}, err
 		}
 	}
@@ -434,6 +483,29 @@ func (s *Store) reserveNativeWorker(grant CoordinatorGrant, requestID, role, wor
 // current grant that reserved it. An observed new worker is enrolled in this
 // transaction. Uncertainty never enrolls a session or permits a retry.
 func (s *Store) FinishNativeWorker(grant CoordinatorGrant, reservationID, state, nativeSessionID string) (NativeWorkerReservation, error) {
+	return s.finishNativeWorker(grant, reservationID, state, nativeSessionID, nil)
+}
+
+func (s *Store) FinishFreshNativeWorker(grant CoordinatorGrant, reservationID, state, nativeSessionID string,
+	runtime *core.ProfileRuntime,
+) (NativeWorkerReservation, error) {
+	if runtime != nil && (!runtime.Valid() || *runtime == (core.ProfileRuntime{}) || nativeSessionID == "") {
+		return NativeWorkerReservation{}, errors.New("fresh native runtime observation requires an exact allocated thread and valid readback")
+	}
+	// Retry the receipt transaction with the already observed result. Native provisioning is outside this retry.
+	for attempt := 0; ; attempt++ {
+		reservation, err := s.finishNativeWorker(grant, reservationID, state, nativeSessionID, runtime)
+		var locked *sqlite.Error
+		if attempt == 2 || !errors.As(err, &locked) || locked.Code()&0xff != sqlite3.SQLITE_BUSY {
+			return reservation, err
+		}
+		time.Sleep(time.Duration(attempt+1) * 50 * time.Millisecond)
+	}
+}
+
+func (s *Store) finishNativeWorker(grant CoordinatorGrant, reservationID, state, nativeSessionID string,
+	runtime *core.ProfileRuntime,
+) (NativeWorkerReservation, error) {
 	if err := validateCoordinatorIdentifier("reservation", reservationID); err != nil {
 		return NativeWorkerReservation{}, err
 	}
@@ -503,6 +575,15 @@ func (s *Store) FinishNativeWorker(grant CoordinatorGrant, reservationID, state,
 	}
 	if rows, err := result.RowsAffected(); err != nil || rows != 1 {
 		return NativeWorkerReservation{}, errors.New("native provisioning reservation changed before finish")
+	}
+	if runtime != nil {
+		updated, err := tx.Exec(`UPDATE fresh_writer_contexts SET observed_runtime=? WHERE reservation_id=?`, Marshal(runtime), reservation.ID)
+		if err != nil {
+			return NativeWorkerReservation{}, err
+		}
+		if rows, err := updated.RowsAffected(); err != nil || rows != 1 {
+			return NativeWorkerReservation{}, errors.New("native runtime observation has no fresh execution context")
+		}
 	}
 	if err := recordNativeWorkerEvent(tx, reservation, "NATIVE_WORKER_PROVISION_"+state); err != nil {
 		return NativeWorkerReservation{}, err

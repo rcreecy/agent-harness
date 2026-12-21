@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -24,8 +25,9 @@ var errCommittedArtifactPolicyRequired = errors.New("committed artifact gate req
 var errInvalidCommittedArtifactPolicy = errors.New("stored committed artifact policy is invalid")
 
 type committedArtifactPolicy struct {
-	Path           string `json:"path"`
-	ExpectedSHA256 string `json:"expected_sha256"`
+	Path           string             `json:"path"`
+	ExpectedSHA256 string             `json:"expected_sha256"`
+	OpenEnded      *OpenEndedGitScope `json:"open_ended,omitempty"`
 }
 
 // CommittedArtifactVerificationTarget is the exact local handoff the Git reader
@@ -38,6 +40,7 @@ type CommittedArtifactVerificationTarget struct {
 	Assignment     core.Assignment `json:"assignment"`
 	Path           string          `json:"path"`
 	ExpectedSHA256 string          `json:"expected_sha256"`
+	OpenEndedScope string          `json:"-"`
 }
 
 // CommittedArtifactObservation contains bounded blob data observed by the
@@ -318,7 +321,8 @@ const committedArtifactHandoffBinding = `
 	AND s.status IN ('ENROLLED','PROVISIONAL')`
 
 const committedArtifactPolicyColumns = `CASE WHEN length(CAST(p.repo_path AS BLOB))<=?1 THEN p.repo_path END,
-	CASE WHEN length(CAST(p.expected_sha256 AS BLOB))=64 THEN p.expected_sha256 END`
+	CASE WHEN length(CAST(p.expected_sha256 AS BLOB)) IN (0,64) THEN p.expected_sha256 END,
+	CASE WHEN length(CAST(p.open_ended_scope AS BLOB))<=4096 THEN p.open_ended_scope WHEN p.open_ended_scope IS NOT NULL THEN '' END`
 
 // CoordinatorCommittedArtifactHandoffs lists pending verification in the granted
 // mission without opening Git or performing any task transition.
@@ -345,14 +349,14 @@ func (s *Store) CoordinatorCommittedArtifactHandoffs(grant CoordinatorGrant) ([]
 	var handoffs []CommittedArtifactHandoff
 	for rows.Next() {
 		var handoff CommittedArtifactHandoff
-		var path, digest sql.NullString
-		if err := rows.Scan(&handoff.TaskID, &handoff.Version, &handoff.WorkspaceID, &path, &digest); err != nil {
+		var path, digest, scope sql.NullString
+		if err := rows.Scan(&handoff.TaskID, &handoff.Version, &handoff.WorkspaceID, &path, &digest, &scope); err != nil {
 			return nil, false, err
 		}
 		if err := validateCoordinatorIdentifier("task", handoff.TaskID); err != nil || handoff.Version < 1 {
 			continue
 		}
-		if _, err := storedCommittedArtifactPolicy(path, digest); err != nil {
+		if _, err := storedCommittedArtifactPolicy(path, digest, scope); err != nil {
 			continue
 		}
 		if len(handoffs) == limit {
@@ -375,6 +379,12 @@ func (s *Store) AdmitCommittedArtifactTask(projectID, missionID, objective, role
 }
 
 func (p committedArtifactPolicy) validate() error {
+	if p.OpenEnded != nil {
+		if p.Path != "" || p.ExpectedSHA256 != "" {
+			return errors.New("open-ended Git scope cannot include a known-answer path or digest")
+		}
+		return p.OpenEnded.validate()
+	}
 	if len(p.Path) > committedArtifactPathMaxBytes || !utf8.ValidString(p.Path) ||
 		strings.ContainsAny(p.Path, "\\:") || strings.IndexFunc(p.Path, unicode.IsControl) >= 0 {
 		return errors.New("committed artifact requires a bounded repository-relative Git path with forward slashes")
@@ -391,25 +401,52 @@ func (p committedArtifactPolicy) validate() error {
 }
 
 func insertCommittedArtifactPolicy(tx *sql.Tx, taskID string, policy committedArtifactPolicy) error {
-	_, err := tx.Exec(`INSERT INTO committed_artifact_policies(task_id,repo_path,expected_sha256) VALUES(?,?,?)`,
-		taskID, policy.Path, policy.ExpectedSHA256)
+	var scope any
+	if policy.OpenEnded != nil {
+		for _, check := range append(slices.Clone(policy.OpenEnded.Checks), policy.OpenEnded.IntegrationChecks...) {
+			for _, peer := range check.PeerTasks {
+				var scoped bool
+				if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM tasks t JOIN tasks p ON p.mission_id=t.mission_id
+					WHERE t.id=? AND p.id=? AND p.id<>t.id AND p.required_gate=?)`, taskID, peer, CommittedArtifactGate).Scan(&scoped); err != nil {
+					return err
+				}
+				if !scoped {
+					return errors.New("behavioral check peer must be another artifact task in this mission")
+				}
+				if check.Basis == "DEPENDENCY_AWARE" {
+					if _, err := readReviewPeerBinding(tx, taskID, peer, false); err != nil {
+						return err
+					}
+				}
+			}
+		}
+		scope = Marshal(policy.OpenEnded)
+	}
+	_, err := tx.Exec(`INSERT INTO committed_artifact_policies(task_id,repo_path,expected_sha256,open_ended_scope) VALUES(?,?,?,?)`,
+		taskID, policy.Path, policy.ExpectedSHA256, scope)
 	return err
 }
 
 func readCommittedArtifactPolicy(tx *sql.Tx, taskID string) (committedArtifactPolicy, error) {
-	var path, digest sql.NullString
-	err := tx.QueryRow(`SELECT `+committedArtifactPolicyColumns+` FROM committed_artifact_policies p WHERE p.task_id=?2`, committedArtifactPathMaxBytes, taskID).Scan(&path, &digest)
+	var path, digest, scope sql.NullString
+	err := tx.QueryRow(`SELECT `+committedArtifactPolicyColumns+` FROM committed_artifact_policies p WHERE p.task_id=?2`, committedArtifactPathMaxBytes, taskID).Scan(&path, &digest, &scope)
 	if errors.Is(err, sql.ErrNoRows) {
 		return committedArtifactPolicy{}, errCommittedArtifactPolicyRequired
 	}
 	if err != nil {
 		return committedArtifactPolicy{}, err
 	}
-	return storedCommittedArtifactPolicy(path, digest)
+	return storedCommittedArtifactPolicy(path, digest, scope)
 }
 
-func storedCommittedArtifactPolicy(path, digest sql.NullString) (committedArtifactPolicy, error) {
+func storedCommittedArtifactPolicy(path, digest, scope sql.NullString) (committedArtifactPolicy, error) {
 	policy := committedArtifactPolicy{Path: path.String, ExpectedSHA256: digest.String}
+	if scope.Valid {
+		if json.Unmarshal([]byte(scope.String), &policy.OpenEnded) != nil || policy.OpenEnded == nil ||
+			Marshal(policy.OpenEnded) != scope.String {
+			return committedArtifactPolicy{}, errInvalidCommittedArtifactPolicy
+		}
+	}
 	if !path.Valid || !digest.Valid || policy.validate() != nil {
 		return committedArtifactPolicy{}, errInvalidCommittedArtifactPolicy
 	}
@@ -451,11 +488,11 @@ func readCommittedArtifactTarget(tx *sql.Tx, projectID, missionID, taskID string
 	target.ProjectID, target.TaskID = projectID, taskID
 	a := &target.Assignment
 	a.TaskID, a.State = taskID, "HANDOFF"
-	var path, digest sql.NullString
+	var path, digest, scope sql.NullString
 	var policyPresent bool
 	err := tx.QueryRow(`SELECT m.id,t.version,a.id,a.session_id,a.generation,p.task_id IS NOT NULL,`+committedArtifactPolicyColumns+committedArtifactHandoffBinding+`
 		AND t.id=?4 AND (?5='' OR m.id=?5)`, committedArtifactPathMaxBytes, projectID, CommittedArtifactGate, taskID, missionID).
-		Scan(&target.MissionID, &target.Version, &a.ID, &a.SessionID, &a.Generation, &policyPresent, &path, &digest)
+		Scan(&target.MissionID, &target.Version, &a.ID, &a.SessionID, &a.Generation, &policyPresent, &path, &digest, &scope)
 	if errors.Is(err, sql.ErrNoRows) {
 		return CommittedArtifactVerificationTarget{}, errors.New("task has no verifiable committed artifact handoff in this project")
 	}
@@ -465,9 +502,12 @@ func readCommittedArtifactTarget(tx *sql.Tx, projectID, missionID, taskID string
 	if !policyPresent {
 		return CommittedArtifactVerificationTarget{}, errCommittedArtifactPolicyRequired
 	}
-	policy, err := storedCommittedArtifactPolicy(path, digest)
+	policy, err := storedCommittedArtifactPolicy(path, digest, scope)
 	if err != nil {
 		return CommittedArtifactVerificationTarget{}, err
+	}
+	if policy.OpenEnded != nil {
+		target.OpenEndedScope = scope.String
 	}
 	target.Path, target.ExpectedSHA256 = policy.Path, policy.ExpectedSHA256
 	return target, nil
@@ -599,15 +639,39 @@ func artifactCapacityAuthorized(tx *sql.Tx, grant CoordinatorGrant, request stri
 }
 
 func recordCommittedArtifactAcceptance(tx *sql.Tx, current CommittedArtifactVerificationTarget, observation CommittedArtifactObservation, grant *CoordinatorGrant) (string, error) {
+	repair, err := readCaptureRepairContext(tx, current.TaskID)
+	if err != nil {
+		return "", err
+	}
+	if repair != nil {
+		return "", errors.New("repair acceptance requires protected capture repair closeout")
+	}
+	return recordVerifiedCommittedArtifactAcceptance(tx, current, observation, grant)
+}
+
+func recordVerifiedCommittedArtifactAcceptance(tx *sql.Tx, current CommittedArtifactVerificationTarget,
+	observation CommittedArtifactObservation, grant *CoordinatorGrant,
+) (string, error) {
 	if !reviewRevisionPattern.MatchString(observation.Revision) || observation.Size < 0 || observation.Size > MaxArtifactBytes {
 		return "", errors.New("committed artifact requires a bounded exact Git observation")
+	}
+	if current.OpenEndedScope != "" {
+		return "", errors.New("open-ended Git acceptance requires exact reviewed candidate verification")
 	}
 	if current.Path != observation.Path || current.ExpectedSHA256 != observation.SHA256 {
 		return "", errors.New("observed Git blob does not match the committed artifact policy")
 	}
+	if err := requireFreshCaptureForAcceptance(tx, current); err != nil {
+		return "", err
+	}
 	if err := requireCapturedArtifactReview(tx, current); err != nil {
 		return "", err
 	}
+	return recordArtifactVerification(tx, current, observation, grant)
+}
+
+func recordArtifactVerification(tx *sql.Tx, current CommittedArtifactVerificationTarget,
+	observation CommittedArtifactObservation, grant *CoordinatorGrant) (string, error) {
 	a := current.Assignment
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	evidenceID, err := insertEvidence(tx, a, CommittedArtifactGate, "OBSERVED", "PASS", "sha256:"+observation.SHA256, "LOCAL", now)
@@ -629,6 +693,27 @@ func recordCommittedArtifactAcceptance(tx *sql.Tx, current CommittedArtifactVeri
 		return "", err
 	}
 	return evidenceID, nil
+}
+
+func requireFreshCaptureForAcceptance(tx *sql.Tx, target CommittedArtifactVerificationTarget) error {
+	var unsettled bool
+	err := tx.QueryRow(`SELECT EXISTS(
+		SELECT 1 FROM workspace_native_writers w
+		JOIN fresh_writer_contexts f ON f.reservation_id=w.reservation_id
+		WHERE w.assignment_id=? AND w.task_id=?
+		AND NOT EXISTS (SELECT 1 FROM workspace_artifact_captures c
+			JOIN workspace_candidates g ON g.workspace_id=c.workspace_id
+			WHERE c.workspace_id=w.workspace_id AND c.task_id=w.task_id AND c.assignment_id=w.assignment_id
+			AND c.generation=? AND f.generation=c.generation AND c.path=? AND c.sha256=?
+			AND g.state='PRESERVED' AND f.started_turn_id IS NOT NULL AND f.settled_turn_id=f.started_turn_id))`,
+		target.Assignment.ID, target.TaskID, target.Assignment.Generation, target.Path, target.ExpectedSHA256).Scan(&unsettled)
+	if err != nil {
+		return err
+	}
+	if unsettled {
+		return errors.New("fresh committed artifact acceptance requires a preserved capture settled on its exact native turn")
+	}
+	return nil
 }
 
 func requireCoordinatorArtifactVerification(tx *sql.Tx, grant CoordinatorGrant) error {

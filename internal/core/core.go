@@ -10,13 +10,14 @@ import (
 )
 
 const (
-	Pending   = "PENDING"
-	Ready     = "READY"
-	Assigned  = "ASSIGNED"
-	Running   = "RUNNING"
-	Verifying = "VERIFYING"
-	Accepted  = "ACCEPTED"
-	Blocked   = "BLOCKED"
+	Pending    = "PENDING"
+	Ready      = "READY"
+	Assigned   = "ASSIGNED"
+	Running    = "RUNNING"
+	Verifying  = "VERIFYING"
+	Accepted   = "ACCEPTED"
+	Blocked    = "BLOCKED"
+	Superseded = "SUPERSEDED"
 )
 
 const (

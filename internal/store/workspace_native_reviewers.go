@@ -19,6 +19,7 @@ type SnapshotReviewer struct {
 	Archived         bool
 	GoalCheckpoint   bool
 	GoalAttempted    bool
+	ArchiveTurnID    string
 }
 
 // RecordSnapshotReviewerNativeIdentity records the confirmed thread/start
@@ -139,7 +140,41 @@ func snapshotReviewerForArchive(tx *sql.Tx, grant CoordinatorGrant, reservation 
 	if err != nil || goal {
 		return item, route, errors.New("settle the snapshot reviewer's native Goal before archive")
 	}
+	if !route.Archived {
+		route.ArchiveTurnID, err = snapshotArchiveTurn(tx, item)
+		if err != nil {
+			return item, route, err
+		}
+	}
 	return item, route, nil
+}
+
+func snapshotArchiveTurn(tx *sql.Tx, worker NativeWorkerReservation) (string, error) {
+	assignment := core.Assignment{SessionID: worker.NativeSessionID}
+	var started, settled, outbox string
+	err := tx.QueryRow(`SELECT COALESCE(f.started_turn_id,''),COALESCE(f.settled_turn_id,f.started_turn_id,''),COALESCE(f.outbox_id,''),
+		COALESCE(a.id,''),COALESCE(a.task_id,''),COALESCE(a.generation,0)
+		FROM fresh_writer_contexts f JOIN workspace_native_reviewers r ON r.reservation_id=f.reservation_id
+		LEFT JOIN assignments a ON a.id=r.assignment_id AND a.task_id=r.task_id AND a.session_id=? AND a.generation=f.generation
+		WHERE f.reservation_id=? AND (f.settled_turn_id IS NOT NULL OR (a.state='RELEASED' AND EXISTS(
+			SELECT 1 FROM coordinator_worktree_requests c JOIN tasks t ON t.id=a.task_id AND t.mission_id=c.mission_id
+				AND t.generation=a.generation AND t.state='ACCEPTED'
+			WHERE c.workspace_id=r.workspace_id AND c.project_id=? AND c.mission_id=?)))`,
+		worker.NativeSessionID, worker.ID, worker.ProjectID, worker.MissionID).
+		Scan(&started, &settled, &outbox, &assignment.ID, &assignment.TaskID, &assignment.Generation)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	directive, state, err := readDirectiveBinding(tx, outbox)
+	if err != nil || assignment.ID == "" || !nativequeue.ValidThreadID(started) || settled != started ||
+		!directive.matches(worker.ProjectID, assignment) || directive.ReceiptKind != "native_turn" ||
+		directive.QueuedMessageID != started || state != "DELIVERED" {
+		return "", errors.New("settled snapshot reviewer archive requires its original delivered native turn")
+	}
+	return started, nil
 }
 
 func (s *Store) ReserveSnapshotReviewerArchive(grant CoordinatorGrant, reservation string, alreadyArchived bool) (bool, error) {
@@ -206,6 +241,7 @@ func (s *Store) FinishSnapshotReviewerArchive(grant CoordinatorGrant, reservatio
 	}
 	if err := insertMissionEvent(tx, grant.MissionID, "SNAPSHOT_REVIEWER_ARCHIVED", map[string]any{
 		"project_id": grant.ProjectID, "workspace_id": route.Workspace.ID, "reservation_id": reservation, "grant_version": grant.Version,
+		"native_turn_id": route.ArchiveTurnID,
 	}); err != nil {
 		return err
 	}
@@ -213,6 +249,14 @@ func (s *Store) FinishSnapshotReviewerArchive(grant CoordinatorGrant, reservatio
 }
 
 func (s *Store) ReplaySnapshotReviewer(grant CoordinatorGrant, request, workspace, task string, version int) (NativeWorkerReservation, bool, error) {
+	return s.replaySnapshotReviewer(grant, request, workspace, task, version, false)
+}
+
+func (s *Store) ReplayFreshSnapshotReviewer(grant CoordinatorGrant, request, workspace, task string, version int) (NativeWorkerReservation, bool, error) {
+	return s.replaySnapshotReviewer(grant, request, workspace, task, version, true)
+}
+
+func (s *Store) replaySnapshotReviewer(grant CoordinatorGrant, request, workspace, task string, version int, fresh bool) (NativeWorkerReservation, bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return NativeWorkerReservation{}, false, err
@@ -227,6 +271,9 @@ func (s *Store) ReplaySnapshotReviewer(grant CoordinatorGrant, request, workspac
 		return NativeWorkerReservation{}, false, nil
 	}
 	if err != nil {
+		return NativeWorkerReservation{}, false, err
+	}
+	if err := requireExecutionRequestMode(tx, item.ID, fresh); err != nil {
 		return NativeWorkerReservation{}, false, err
 	}
 	reviewer, found, err := readSnapshotReviewer(tx, item.ID)
@@ -267,7 +314,7 @@ func (s *Store) NativeReviewerWorkspace(grant CoordinatorGrant, session string) 
 	return readSnapshotReviewer(s.db, reservation)
 }
 
-func reserveSnapshotReviewer(tx *sql.Tx, grant CoordinatorGrant, reservation, workspace, task string, version int) error {
+func reserveSnapshotReviewer(tx *sql.Tx, grant CoordinatorGrant, reservation, workspace, task string, version int, fresh bool) error {
 	if err := requireTeamNativeDispatch(tx, task); err != nil {
 		return err
 	}
@@ -281,6 +328,22 @@ func reserveSnapshotReviewer(tx *sql.Tx, grant CoordinatorGrant, reservation, wo
 	if stage != nil && stage.MaxReviewRepairs != 0 {
 		return errors.New("snapshot reviewer route is unavailable for stages that require native review repair")
 	}
+	if !fresh {
+		var repair bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM coordinator_capture_snapshot_requests r
+			JOIN workspace_artifact_captures c ON c.workspace_id=r.source_workspace_id JOIN capture_repairs repair ON repair.task_id=c.task_id
+			WHERE r.workspace_id=? AND r.review_task_id=?)`, workspace, task).Scan(&repair); err != nil {
+			return err
+		}
+		var accessRetry bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM native_task_repairs r WHERE r.task_id=?
+ AND json_extract(r.response,'$.snapshot_id')=? AND `+isReviewRepair+`)`, task, workspace).Scan(&accessRetry); err != nil {
+			return err
+		}
+		if repair || accessRetry {
+			return errors.New("a repaired capture or access retry requires a fresh snapshot reviewer")
+		}
+	}
 	result, err := tx.Exec(`INSERT INTO workspace_native_reviewers(reservation_id,workspace_id,task_id,requested_version,task_version,socket_path,profile_path)
 		SELECT ?,w.id,t.id,t.version,t.version,?,? FROM workspaces w
 		JOIN tasks t ON t.id=? AND t.mission_id=w.mission_id
@@ -291,7 +354,10 @@ func reserveSnapshotReviewer(tx *sql.Tx, grant CoordinatorGrant, reservation, wo
 	AND (NOT EXISTS(SELECT 1 FROM coordinator_capture_snapshot_requests r WHERE r.review_task_id=t.id)
 		OR EXISTS(SELECT 1 FROM coordinator_capture_snapshot_requests r WHERE r.review_task_id=t.id AND r.workspace_id=w.id))
 		AND NOT EXISTS(SELECT 1 FROM workspace_native_reviewers other JOIN native_worker_provisions p ON p.id=other.reservation_id
-			WHERE (other.workspace_id=w.id OR other.task_id=t.id) AND p.state<>'FAILED_DEFINITE' AND other.archived=0)`,
+			WHERE (other.workspace_id=w.id OR other.task_id=t.id) AND p.state<>'FAILED_DEFINITE' AND other.archived=0)
+ AND NOT EXISTS(SELECT 1 FROM native_task_repairs r JOIN workspace_native_reviewers attempt ON attempt.task_id=r.task_id
+ WHERE r.task_id=t.id AND r.generation=t.generation AND json_extract(r.response,'$.snapshot_id')=w.id AND `+isReviewRepair+`
+ AND attempt.requested_version>r.expected_version)`,
 		reservation, grant.NativeSocket, grant.SnapshotReviewerProfile, task, workspace, grant.ProjectID, grant.MissionID, version)
 	if err != nil {
 		return err

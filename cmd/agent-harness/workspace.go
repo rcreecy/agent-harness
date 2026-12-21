@@ -224,6 +224,7 @@ func checkCoordinatorWorktreePool(m activation.Manifest, pool, profile, socket s
 func prepareCoordinatorWorkspace(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant, request, workstream, strategy string) (store.Workspace, error) {
 	m := binding.Manifest
 	base := grant.WorkspacePrepareBase
+	snapshot := strategy == "READ_ONLY_SNAPSHOT"
 	if store.IsDirectoryWorkspace(strategy) {
 		base = ""
 	}
@@ -244,7 +245,13 @@ func prepareCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 		if !availability.MutationsAvailable || availability.State != "ACTIVE" {
 			return errors.New("worktree preparation requires an active mission")
 		}
-		return checkCoordinatorWorktreePool(m, grant.WorkspacePrepareRoot, grant.WritableCodexProfile, grant.NativeSocket)
+		if err := checkCoordinatorWorktreePool(m, grant.WorkspacePrepareRoot, grant.WritableCodexProfile, grant.NativeSocket); err != nil {
+			return err
+		}
+		if snapshot && grant.SnapshotReviewerProfile != grant.WritableCodexProfile {
+			return checkCoordinatorWorktreePool(m, grant.WorkspacePrepareRoot, grant.SnapshotReviewerProfile, grant.NativeSocket)
+		}
+		return nil
 	}
 	err := db.WithDispatchLock(func() error {
 		if err := authorize(); err != nil {
@@ -265,7 +272,7 @@ func prepareCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 			}
 			var err error
 			w, err = db.Workspace(grant.ProjectID, w.ID)
-			if err != nil || w.State != "RESERVED" && w.State != "PROVISIONING" {
+			if err != nil || w.State != "RESERVED" && w.State != "PROVISIONING" && !(snapshot && w.State == "READY") {
 				return err
 			}
 			if w.Repository != m.ProjectRoot || w.Directory != filepath.Join(grant.WorkspacePrepareRoot, w.ID) ||
@@ -276,6 +283,29 @@ func prepareCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 			if store.IsDirectoryWorkspace(strategy) {
 				w, err = manageScratchDirectory(db, m, w, "prepare-scratch", true)
 				return err
+			}
+			if snapshot {
+				return withIntegrationGitConfig(g, func() error {
+					return withReadOnlyFileCustody([]string{grant.WorkspacePrepareRoot}, func() error {
+						if err := authorize(); err != nil {
+							return err
+						}
+						if err := verifyWorkspaceBase(g, w.BaseRevision); err != nil {
+							return err
+						}
+						prepare := func() error {
+							if w.State == "READY" {
+								return snapshotRevisionVerifier(g.root, g.executable)(w)
+							}
+							w, err = manageRevisionSnapshot(db, g, w, "prepare-snapshot", true)
+							return err
+						}
+						if w.AdminID != "" {
+							return nativecontrol.WithDirectoryIdentity(w.Directory, w.AdminID, prepare)
+						}
+						return prepare()
+					})
+				})
 			}
 			return withWorktreePreparationCustody(g, grant.WorkspacePrepareRoot, func() error {
 				if err := authorize(); err != nil {
@@ -457,11 +487,28 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 		}
 		return action()
 	}
+	withPreservedRef := func(action func() error) error {
+		if capture.Revision == "" {
+			return action()
+		}
+		return holdVerifiedGitRefs(g, []string{capture.Ref}, capture.Revision, func(check func() error) error {
+			if err := check(); err != nil {
+				return err
+			}
+			return action()
+		})
+	}
 	transition := func(state, reason string) (store.Workspace, error) {
 		result := w
 		err := perform(func() error {
 			var err error
-			if capture.Revision != "" && (state == "CLEANUP_PENDING" || state == "REMOVED") {
+			if state == "REMOVED" && capture.Revision != "" {
+				return withPreservedRef(func() error {
+					result, err = db.TransitionPreservedWorkspaceCleanup(w, state, reason, capture)
+					return err
+				})
+			}
+			if capture.Revision != "" && state == "CLEANUP_PENDING" {
 				result, err = db.TransitionPreservedWorkspaceCleanup(w, state, reason, capture)
 			} else {
 				result, err = db.TransitionWorkspace(w, state, w.AdminID, reason)
@@ -470,11 +517,17 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 		})
 		return result, err
 	}
-	gitEffect := func(args ...string) (attempted bool, err error) {
+	gitEffect := func(preserveRef bool, args ...string) (attempted bool, err error) {
 		err = perform(func() error {
-			attempted = true
-			_, err := g.workspaceGit(4096, args...)
-			return err
+			action := func() error {
+				attempted = true
+				_, err := g.workspaceGit(4096, args...)
+				return err
+			}
+			if preserveRef {
+				return withPreservedRef(action)
+			}
+			return action()
 		})
 		return attempted, err
 	}
@@ -517,7 +570,7 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 		return w, errors.New("could not confirm registration before exact removal")
 	}
 	if reg.Lock == workspaceLock(w) {
-		if attempted, err := gitEffect("worktree", "unlock", "--", w.Directory); err != nil {
+		if attempted, err := gitEffect(false, "worktree", "unlock", "--", w.Directory); err != nil {
 			if !attempted {
 				return w, err
 			}
@@ -542,7 +595,7 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 		// inventory just proved every file against the base or preserved tree.
 		remove = append(remove, "--force")
 	}
-	if attempted, err := gitEffect(append(remove, "--", w.Directory)...); err != nil {
+	if attempted, err := gitEffect(true, append(remove, "--", w.Directory)...); err != nil {
 		if !attempted {
 			return w, err
 		}
@@ -572,6 +625,5 @@ func verifyPreservedCleanupArtifact(g committedArtifactGit, w store.Workspace, c
 	if err != nil || ref != capture.Revision {
 		return errors.New("cleanup requires the exact preserved candidate reference")
 	}
-	_, err = g.verifyArtifactCandidate(store.CommittedArtifactVerificationTarget{Path: capture.Path, ExpectedSHA256: capture.SHA256}, w.BaseRevision, capture.Revision)
-	return err
+	return g.verifyCapturedWorkspaceCandidate(w.BaseRevision, capture)
 }

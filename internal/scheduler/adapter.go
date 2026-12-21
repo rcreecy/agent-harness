@@ -3,6 +3,7 @@ package scheduler
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,7 +13,10 @@ import (
 	"time"
 )
 
-const maxCommandOutput = 128 << 10
+const (
+	maxCommandOutput = 128 << 10
+	maxDedupeKey     = 128
+)
 
 type cappedBuffer struct {
 	bytes.Buffer
@@ -53,6 +57,7 @@ type Result struct {
 	Thread          string `json:"thread,omitempty"`
 	QueuedMessageID string `json:"queuedMessageId,omitempty"`
 	Raw             string `json:"raw,omitempty"`
+	dedupeKey       string
 }
 
 type CommandRunner func(context.Context, []string) ([]byte, error)
@@ -101,8 +106,14 @@ func (a Adapter) EnsureWake(ctx context.Context, spec TriggerSpec) (Result, erro
 	if spec.Thread != a.coordinator {
 		return Result{}, errors.New("trigger target is not the enrolled coordinator")
 	}
-	args := []string{"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", approvedScriptPath, "schedule", "-Thread", spec.Thread, "-At", spec.Earliest.UTC().Format(time.RFC3339Nano), "-Expires", spec.Expires.UTC().Format(time.RFC3339Nano), "-EveryMinutes", fmt.Sprint(spec.EveryMinutes), "-DedupeKey", dedupe(spec), "-Message", directive(spec)}
-	return a.invoke(ctx, args)
+	key := dedupe(spec)
+	args := []string{"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", approvedScriptPath, "schedule", "-Thread", spec.Thread, "-At", spec.Earliest.UTC().Format(time.RFC3339Nano), "-Expires", spec.Expires.UTC().Format(time.RFC3339Nano), "-EveryMinutes", fmt.Sprint(spec.EveryMinutes), "-DedupeKey", key, "-Message", directive(spec)}
+	result, err := a.invoke(ctx, args)
+	// A recurring caller retains its intent on an unconfirmed reply.
+	if err == nil && spec.EveryMinutes > 0 && (!validID(result.ID) || result.Status != "registered" || result.Thread != spec.Thread || result.dedupeKey != key) {
+		err = errors.New("scheduler registration did not confirm the requested wake")
+	}
+	return result, err
 }
 
 func (a Adapter) InspectWake(ctx context.Context, registrationID string) (Result, error) {
@@ -130,7 +141,17 @@ func (a Adapter) Cancel(ctx context.Context, registrationID string, expectedRevi
 	if current.Revision != expectedRevision {
 		return Result{}, errors.New("stale scheduler revision")
 	}
-	return a.invoke(ctx, []string{"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", approvedScriptPath, "cancel", "-Id", registrationID, "-Revision", fmt.Sprint(expectedRevision)})
+	if current.Thread != a.coordinator {
+		return current, errors.New("scheduler wake does not match the enrolled coordinator")
+	}
+	if current.Status == "canceled" {
+		return current, nil
+	}
+	result, err := a.invoke(ctx, []string{"-NoProfile", "-ExecutionPolicy", "Bypass", "-File", approvedScriptPath, "cancel", "-Id", registrationID, "-Revision", fmt.Sprint(expectedRevision)})
+	if err == nil && (result.ID != registrationID || result.Revision != expectedRevision || result.Thread != a.coordinator || result.Status != "canceled") {
+		err = errors.New("scheduler cancellation did not confirm the requested wake")
+	}
+	return result, err
 }
 
 func (a Adapter) invoke(ctx context.Context, args []string) (Result, error) {
@@ -172,6 +193,7 @@ func (a Adapter) invoke(ctx context.Context, args []string) (Result, error) {
 			Revision        int    `json:"revision"`
 			Thread          string `json:"thread"`
 			QueuedMessageID string `json:"queuedMessageId"`
+			DedupeKey       string `json:"dedupeKey"`
 		} `json:"schedule"`
 	}
 	if err := json.Unmarshal(data, &envelope); err != nil {
@@ -181,7 +203,7 @@ func (a Adapter) invoke(ctx context.Context, args []string) (Result, error) {
 		return Result{Raw: string(data)}, errors.New("scheduler rejected request")
 	}
 	return Result{ID: envelope.Schedule.ID, Status: envelope.Schedule.Status, DeliveryState: envelope.Schedule.DeliveryState, Revision: envelope.Schedule.Revision,
-		Thread: envelope.Schedule.Thread, QueuedMessageID: envelope.Schedule.QueuedMessageID, Raw: string(data)}, nil
+		Thread: envelope.Schedule.Thread, QueuedMessageID: envelope.Schedule.QueuedMessageID, Raw: string(data), dedupeKey: envelope.Schedule.DedupeKey}, nil
 }
 
 func validate(s TriggerSpec) error {
@@ -211,14 +233,27 @@ func validID(v string) bool {
 	return true
 }
 func dedupe(s TriggerSpec) string {
-	return "agent-harness/" + s.Instance + "/" + s.TriggerID + "/" + fmt.Sprint(s.Generation)
+	key := "agent-harness/" + s.Instance + "/" + s.TriggerID + "/" + fmt.Sprint(s.Generation)
+	if len(key) <= maxDedupeKey {
+		return key
+	}
+	return fmt.Sprintf("agent-harness/sha256/%x", sha256.Sum256([]byte(key)))
 }
 func directive(s TriggerSpec) string {
 	next := "reconcile current authoritative state once"
+	boundary := ";do not dispatch from this message"
 	if s.Mission == "activation-canary" && s.EveryMinutes == 0 {
 		next = "call Agent Harness project_status once; if the returned project_id matches this wake and activation_mode is CANARY, reply AGENT_HARNESS_CANARY_OK and report the mode; otherwise report the observed result"
 	} else if s.EveryMinutes > 0 {
-		next = "run one bounded mission continuation: read coordinator_context and confirm this project and mission match the current grant; call coordinator_reconcile at most once if delegated; await native approvals and never retry unknown delivery from this wake"
+		boundary = ";current-grant coordinator tools only; never send direct worker messages"
+		next = "Read coordinator_context. Require matching project and mission, available=true, mutations_available=true and an unpaused mission. " +
+			"Use current grant_version from context. " +
+			"Read coordinator_native_assignments if available. One mutation, or at most six prepare/launch actions (one of each per independent READY task). Recheck context, authority, slot/workspace/provision limits before each; stop on uncertainty or refusal. " +
+			"Recover start_receipt_unconfirmed by reservation_id with coordinator_recover_fresh_execution. Use resume_unclaimed only for the exact launch with a true hint in recent_worker_requests[].unclaimed_fresh. Use handoffs and fresh_work to preserve, settle, prepare or launch a pinned READY task. " +
+			"If delegated, archive one archive_required reservation via coordinator_retire_completed_managed_writer (cleanup_workspace:false) or coordinator_retire_reviewer. " +
+			"Require coordinator_workspace_cleanup_preview before versioned removal. Report custody blockers. " +
+			"If delegated and mission_progress.completion_state is READY with cleanup settled, call coordinator_mission_complete with mission_version. " +
+			"Use coordinator_reconcile for delegated legacy work only if fresh_work is absent or NONE. Reuse IDs for replay. Report native approvals and protected decisions. Never resend an uncertain effect"
 	}
-	return "AGENT-HARNESS v1;kind=RECONCILE_WAKE;instance=" + s.Instance + ";project=" + s.Project + ";mission=" + s.Mission + ";trigger=" + s.TriggerID + ";generation=" + fmt.Sprint(s.Generation) + ";next=" + next + ";do not dispatch from this message"
+	return "AGENT-HARNESS v1;kind=RECONCILE_WAKE;instance=" + s.Instance + ";project=" + s.Project + ";mission=" + s.Mission + ";trigger=" + s.TriggerID + ";generation=" + fmt.Sprint(s.Generation) + ";next=" + next + boundary
 }

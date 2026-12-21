@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 
 	"agent-harness/internal/activation"
 	"agent-harness/internal/core"
@@ -19,14 +20,18 @@ import (
 
 func runCoordinator() error {
 	if len(os.Args) < 3 {
-		return errors.New("usage: agent-harness coordinator status|enable|revoke --project-root <path>")
+		return errors.New("usage: agent-harness coordinator status|enable|revoke|approval-panel|project-read-membership|authorize-rotation --project-root <path>")
 	}
 	operation := os.Args[2]
-	if operation != "status" && operation != "enable" && operation != "revoke" {
+	if operation == "project-read-membership" || operation == "authorize-rotation" {
+		return runCoordinatorProjectReadMembershipOperation(operation, os.Args[3:])
+	}
+	if operation != "status" && operation != "enable" && operation != "revoke" && operation != "approval-panel" {
 		return errors.New("unsupported coordinator operation")
 	}
 	f := flag.NewFlagSet("coordinator "+operation, flag.ContinueOnError)
 	root := f.String("project-root", "", "already bootstrapped and enrolled project root")
+	stableWorkspace := f.Bool("stable-workspace", false, "prepare a Desktop workspace that follows approved grants for this enrollment")
 	expected := f.Int("expected-version", -1, "current grant version, zero for first setup")
 	mission := f.String("mission", "", "existing mission, omit to authorize one new objective")
 	ceiling := f.Int("max-concurrency", 0, "maximum assignments the coordinator can authorize, 1 through 4")
@@ -52,6 +57,7 @@ func runCoordinator() error {
 	captureWorkspaces := f.Bool("allow-workspace-capture", false, "delegate capture of approved managed writer handoffs under exclusive private runtime custody")
 	artifactGit := f.String("artifact-git", "", "delegate committed-artifact verification using this approved absolute Git executable")
 	teamArtifacts := f.Bool("allow-team-artifact-admission", false, "delegate admission of pinned committed-artifact policies for team workflow stages")
+	openEndedGit := f.Bool("allow-open-ended-git", false, "delegate ADR-020 scope admission in a disposable project")
 	integrationTarget := f.String("integration-target", "", "delegate candidate preparation for this exact dedicated Harness local branch using --artifact-git")
 	integrationAccept := f.Bool("allow-integration-acceptance", false, "delegate task acceptance from an exact operator-promoted integration revision")
 	integrationRecipePath := f.String("integration-recipe", "", "delegate the exact locally approved JSON verification recipe")
@@ -59,6 +65,9 @@ func runCoordinator() error {
 	confirm := f.Bool("confirm", false, "explicitly authorize this delegation change")
 	if err := f.Parse(os.Args[3:]); err != nil {
 		return err
+	}
+	if *stableWorkspace && operation != "enable" {
+		return errors.New("--stable-workspace requires coordinator enable")
 	}
 	if operation != "status" && (!*confirm || *expected < 0 || *expected == math.MaxInt) {
 		return errors.New("grant changes require --confirm and a current --expected-version")
@@ -77,6 +86,13 @@ func runCoordinator() error {
 		*artifactGit == "" || *recoverWriterProfile != "" || (*cleanupWorkspaces && !*workspaceWriters) ||
 		(*writableProfile != "" && *writableProfile != *snapshotProfile)) {
 		return errors.New("snapshot reviewer delegation requires an existing mission, private worker runtime, dispatch and approved Git")
+	}
+	if *openEndedGit && (operation != "enable" || !*teamArtifacts || !*captureWorkspaces || !*workspaceWriters ||
+		*writableProfile == "" || *snapshotProfile == "" || *workspaceBase == "") {
+		return errors.New("open-ended Git requires explicit artifact admission, managed capture, approved base and fresh writers and reviewers")
+	}
+	if *openEndedGit && *integrationAccept && *integrationRecipePath == "" {
+		return errors.New("open-ended Git integration acceptance requires a pinned --integration-recipe before enabling the grant")
 	}
 	if *teamArtifacts && (operation != "enable" || *mission == "" || *artifactGit == "" || *recoverWriterProfile != "" ||
 		(*cleanupWorkspaces && !*workspaceWriters)) {
@@ -100,7 +116,7 @@ func runCoordinator() error {
 		return err
 	}
 	open := store.Open
-	if operation == "status" {
+	if operation == "status" || operation == "approval-panel" {
 		open = store.OpenReadOnly
 	}
 	db, err := open(binding.Database)
@@ -116,6 +132,9 @@ func runCoordinator() error {
 	var workspace string
 	switch operation {
 	case "enable":
+		if *openEndedGit && binding.Manifest.Profile != "disposable" {
+			return errors.New("open-ended Git is restricted to disposable projects")
+		}
 		if *expected != current.Version {
 			return errors.New("coordinator grant version changed")
 		}
@@ -213,7 +232,22 @@ func runCoordinator() error {
 				return err
 			}
 		}
-		workspace, err = binding.PrepareWorkspace(current.Version + 1)
+		if *stableWorkspace || binding.HasStableWorkspace() {
+			err = db.WithDispatchLock(func() error {
+				current, err := activation.BindCoordinator(*root)
+				if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != project {
+					return errors.New("coordinator workspace setup lost its project binding")
+				}
+				approved, err := current.ApprovedSession()
+				if err != nil || approved != session {
+					return errors.New("coordinator workspace setup lost its approved enrollment")
+				}
+				workspace, err = current.PrepareStableWorkspace()
+				return err
+			})
+		} else {
+			workspace, err = binding.PrepareWorkspace(current.Version + 1)
+		}
 		if err != nil {
 			return err
 		}
@@ -241,6 +275,7 @@ func runCoordinator() error {
 				WorkspacePrepareRoot: *workspacePool, WorkspacePrepareBase: *workspaceBase,
 				AllowUnusedWorktreeCleanup: *cleanupUnusedWorktrees,
 				AllowTeamArtifactAdmission: *teamArtifacts,
+				AllowOpenEndedGit:          *openEndedGit,
 				SnapshotReviewerProfile:    *snapshotProfile,
 			}, *expected)
 		} else if *snapshotProfile != "" {
@@ -296,6 +331,14 @@ func runCoordinator() error {
 		current = grant
 	case "revoke":
 		current, err = db.RevokeCoordinatorGrant(project, *expected)
+	case "approval-panel":
+		view, err := activation.ReadApprovalInbox(db, current, func() (activation.NativeAssignmentInventory, error) {
+			return activation.InspectNativeAssignmentInventory(binding, current)
+		})
+		if err != nil {
+			return err
+		}
+		return activation.RenderApprovalPanel(os.Stdout, view)
 	case "status":
 		if current.Active {
 			workspace = binding.Workspace(current.Version)
@@ -308,6 +351,102 @@ func runCoordinator() error {
 	return nil
 }
 
+// Read membership is limited to explicitly scoped disposable qualification grants.
+func disposableProjectReadMembership(binding activation.CoordinatorBinding, grant store.CoordinatorGrant) bool {
+	m := binding.Manifest
+	if m.Profile != "disposable" || m.Autostart || m.LoopScheduleID != "" || m.LoopRegistrationPending ||
+		!binding.HasStableWorkspace() || !grant.Active || grant.MissionID == "" {
+		return false
+	}
+	if m.DispatchMode == "MANUAL" {
+		return grant == (store.CoordinatorGrant{
+			ProjectID: grant.ProjectID, MissionID: grant.MissionID, SessionID: grant.SessionID,
+			Version: grant.Version, MaxConcurrency: grant.MaxConcurrency, Active: true,
+		})
+	}
+	return m.DispatchMode == "ACTIVE" && m.CanaryVerified && m.TaskCanaryVerified &&
+		m.NativeDelivery == "PASS" && m.Scheduler == "PASS" && grant.WorkspaceWriters &&
+		grant.CodexExecutable != "" && grant.NativeSocket != "" && grant.WorkspacePrepareRoot != "" &&
+		!grant.InitializeMission && !grant.WorkspaceCleanupOnly() && !grant.WriterArchiveRecoveryOnly()
+}
+
+func runCoordinatorProjectReadMembership(args []string) error {
+	return runCoordinatorProjectReadMembershipOperation("project-read-membership", args)
+}
+
+func runCoordinatorProjectReadMembershipOperation(operation string, args []string) error {
+	f := flag.NewFlagSet("coordinator "+operation, flag.ContinueOnError)
+	root := f.String("project-root", "", "approved disposable project root")
+	version := f.Int("expected-version", -1, "current coordinator grant version")
+	revision := f.Int("expected-membership-revision", -1, "current read membership revision, zero for initial issue")
+	confirm := f.Bool("confirm", false, "explicitly authorize this read membership change")
+	var peers repeatedStrings
+	f.Var(&peers, "peer-mission", "exact authorized peer mission; repeat for each peer; omit to revoke")
+	var targets repeatedStrings
+	f.Var(&targets, "mission-target", "exact mission and independently authorized local target, mission=ref; repeat")
+	total := f.Int("max-total-provisions", 0, "cumulative rotation provision ceiling")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 || !*confirm || *version < 1 || *revision < 0 {
+		return errors.New("project read membership requires confirmation and exact grant and membership versions")
+	}
+	binding, err := activation.BindCoordinator(*root)
+	if err != nil {
+		return err
+	}
+	session, err := binding.ApprovedSession()
+	if err != nil {
+		return err
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	grant, err := db.CoordinatorGrant(binding.Manifest.ProjectID)
+	if err != nil {
+		return err
+	}
+	if grant.Version != *version || grant.SessionID != session || !disposableProjectReadMembership(binding, grant) {
+		return errors.New("project read membership requires a current eligible stable disposable grant")
+	}
+	if operation == "authorize-rotation" {
+		if len(peers) != 0 {
+			return errors.New("rotation cannot change read membership")
+		}
+		roster := []store.RotationMission{}
+		for _, target := range targets {
+			mission, ref, ok := strings.Cut(target, "=")
+			if !ok {
+				return errors.New("mission-target requires mission=ref")
+			}
+			roster = append(roster, store.RotationMission{MissionID: mission, IntegrationTarget: ref})
+		}
+		if binding.Manifest.DispatchMode != "ACTIVE" {
+			return errors.New("rotation requires active disposable delivery")
+		}
+		if err := db.AuthorizeMissionRotation(grant, *revision, roster, *total); err != nil {
+			return err
+		}
+		view, err := db.MissionRotationView(grant)
+		if err != nil {
+			return err
+		}
+		fmt.Println(store.Marshal(view))
+		return nil
+	}
+	if len(targets) != 0 || *total != 0 {
+		return errors.New("rotation options require authorize-rotation")
+	}
+	membership, err := db.SetCoordinatorProjectReadMembership(grant, *revision, peers)
+	if err != nil {
+		return err
+	}
+	fmt.Println(store.Marshal(membership))
+	return nil
+}
+
 func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 	if version < 1 {
 		return nil, errors.New("coordinator MCP requires a positive grant version")
@@ -316,7 +455,7 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := binding.CheckWorkspace(version); err != nil {
+	if err := binding.CheckPinnedWorkspace(version); err != nil {
 		return nil, err
 	}
 	session, err := binding.ApprovedSession()
@@ -338,6 +477,10 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	return bindCoordinatorTools(root, binding, db, grant), nil
+}
+
+func bindCoordinatorTools(root string, binding activation.CoordinatorBinding, db *store.Store, grant store.CoordinatorGrant) *mcp.Server {
 	server := &mcp.Server{Store: db, Project: grant.ProjectID, Coordinator: &grant,
 		ProjectRuntime: func() (string, activation.SchedulerObservation) {
 			return activation.ObservedProjectRuntime(binding.Database, grant.ProjectID)
@@ -361,6 +504,20 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		if grant.AllowWorkspaceCapture {
 			server.CaptureWorkspaceArtifact = func(workspace, task string, version int) (store.WorkspaceArtifactCapture, error) {
 				return prepareCoordinatorWorkspaceArtifact(db, binding, grant, workspace, task, version)
+			}
+			server.ReadAcceptedCommittedArtifact = func(task, evidence, path string) (store.AcceptedCommittedArtifact, error) {
+				if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+					return store.AcceptedCommittedArtifact{}, err
+				}
+				git := committedArtifactGit{root: binding.Manifest.ProjectRoot, executable: grant.ArtifactGitExecutable}
+				artifact, err := db.CoordinatorReadCommittedArtifactFile(grant, task, evidence, path, git.root, git.readArtifactBlobWithMode)
+				if err != nil {
+					return store.AcceptedCommittedArtifact{}, err
+				}
+				if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+					return store.AcceptedCommittedArtifact{}, err
+				}
+				return artifact, nil
 			}
 		}
 		if grant.AllowArtifactWorkspace {
@@ -471,11 +628,26 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			if err != nil || approvedSession != grant.SessionID {
 				return nil, errors.New("coordinator enrollment binding changed")
 			}
+			reader := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: current.Manifest.ProjectRoot}
 			target, err := db.CoordinatorCommittedArtifactTarget(grant, taskID)
 			if err != nil {
+				if !continuation && grant.AllowOpenEndedGit {
+					replay, replayErr := replayOpenEndedGitAcceptance(db, reader, grant, taskID, version, revision)
+					if replayErr != nil {
+						return nil, replayErr
+					}
+					if replay != nil {
+						if bindingErr := checkCoordinatorEffectBinding(binding, grant); bindingErr != nil {
+							return nil, bindingErr
+						}
+						return replay, nil
+					}
+				}
 				return nil, err
 			}
-			reader := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: current.Manifest.ProjectRoot}
+			if target.OpenEndedScope != "" {
+				return verifyOpenEndedGitAcceptance(db, reader, grant, target, version, revision, continuation)
+			}
 			return reader.verify(target, version, revision, func(observation store.CommittedArtifactObservation, confirmHead func() error) (string, error) {
 				if continuation {
 					return db.CoordinatorAcceptArtifactForContinuation(grant, target, observation, confirmHead)
@@ -539,6 +711,30 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			}
 		}
 		if grant.CodexExecutable != "" && grant.WorkspaceWriters {
+			if grant.FreshWriterDelegated() {
+				server.LaunchFreshWriter = func(request, workspaceID, taskID string, version int, resume bool) (map[string]any, error) {
+					if !workspaceIDPattern.MatchString(workspaceID) {
+						return nil, errors.New("fresh writer requires an exact workspace UUID")
+					}
+					return activation.LaunchFreshWriter(binding, grant, request, workspaceID, taskID, version, resume,
+						func(m activation.Manifest, w store.Workspace) error {
+							if w.Strategy == "ARTIFACT_DIRECTORY" {
+								return checkDirectoryWriterProvisioningSource(m, grant, w)
+							}
+							if err := checkWorktreeProvisioningSource(m, grant.ArtifactGitExecutable, w); err != nil {
+								return err
+							}
+							origin, capture, found, err := db.CaptureRepairSource(grant, taskID)
+							if err != nil || !found {
+								return err
+							}
+							if w.BaseRevision != origin.BaseRevision || filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot {
+								return errors.New("capture repair requires a worktree at the rejected candidate's approved base and pool")
+							}
+							return verifyCaptureRepairSource(grant.ArtifactGitExecutable, m.ProjectRoot, origin, capture)
+						})
+				}
+			}
 			server.AdoptUnassignedWriter = func(reservationID string) (store.NativeWorkerReservation, error) {
 				if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
 					return store.NativeWorkerReservation{}, err
@@ -559,19 +755,7 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 					result, provisionErr = activation.ProvisionDelegatedWorkspaceWriter(current, grant, request, workspaceID, taskID, version,
 						func(w store.Workspace) error {
 							if store.IsDirectoryWorkspace(w.Strategy) {
-								if filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot ||
-									checkCoordinatorWorktreePool(current.Manifest, grant.WorkspacePrepareRoot, grant.WritableCodexProfile, grant.NativeSocket) != nil {
-									return errors.New("scratch writer requires the current approved workspace pool")
-								}
-								root, err := os.OpenRoot(filepath.Dir(w.Directory))
-								if err != nil {
-									return err
-								}
-								defer root.Close()
-								if state, err := inspectScratchDirectory(w, root); err != nil || state != "ELIGIBLE" {
-									return errors.New("scratch writer provisioning requires its empty owned directory")
-								}
-								return nil
+								return checkDirectoryWriterProvisioningSource(current.Manifest, grant, w)
 							}
 							return checkWorktreeProvisioningSource(current.Manifest, grant.ArtifactGitExecutable, w)
 						})
@@ -680,7 +864,32 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 		}
 	}
 	if grant.NativeSocket != "" && !grant.WriterArchiveRecoveryOnly() {
+		if !grant.WorkspaceCleanupOnly() && (grant.WorkspaceWriters || grant.SnapshotReviewerProfile != "") {
+			server.RecoverFreshExecution = func(reservation string) (map[string]any, error) {
+				if !workspaceIDPattern.MatchString(reservation) {
+					return nil, errors.New("fresh recovery requires an exact reservation UUID")
+				}
+				return activation.RecoverFreshExecution(binding, grant, reservation)
+			}
+		}
 		if grant.SnapshotReviewerProfile != "" {
+			if !grant.WorkspaceCleanupOnly() {
+				server.SettleCaptureReview = func(reservation, evidence string, failedOnly bool) (map[string]any, error) {
+					if !workspaceIDPattern.MatchString(reservation) || !workspaceIDPattern.MatchString(evidence) {
+						return nil, errors.New("capture review settlement requires exact reservation and evidence UUIDs")
+					}
+					return activation.SettleCaptureReview(binding, grant, reservation, evidence, failedOnly)
+				}
+			}
+			server.LaunchFreshSnapshotReviewer = func(request, workspace, task string, version int, resume bool) (map[string]any, error) {
+				if !workspaceIDPattern.MatchString(workspace) {
+					return nil, errors.New("fresh reviewer requires an exact workspace UUID")
+				}
+				if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
+					return nil, err
+				}
+				return activation.LaunchFreshSnapshotReviewer(binding, grant, request, workspace, task, version, resume, verifySnapshot)
+			}
 			server.ProvisionSnapshotReviewer = func(request, workspace, task string, version int) (store.NativeWorkerReservation, error) {
 				if !workspaceIDPattern.MatchString(workspace) {
 					return store.NativeWorkerReservation{}, errors.New("reviewer provisioning requires an exact workspace UUID")
@@ -717,7 +926,7 @@ func openCoordinatorMCP(root string, version int) (*mcp.Server, error) {
 			return activation.ProvisionDelegatedReviewer(current, grant, requestID)
 		}
 	}
-	return server, nil
+	return server
 }
 
 func retireCoordinatorManagedWriter(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant, reservationID string, cleanup bool) (any, error) {
@@ -803,7 +1012,7 @@ func cleanupCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 			}
 		}
 		if w.Strategy == "READ_ONLY_SNAPSHOT" {
-			result, err = cleanupCoordinatorSnapshot(db, binding, grant, w, version)
+			result, err = cleanupCoordinatorSnapshot(db, binding, grant, w, version, !confirmOnly)
 			return err
 		}
 		if store.IsDirectoryWorkspace(w.Strategy) {
@@ -858,4 +1067,99 @@ func cleanupCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 		return err
 	})
 	return result, err
+}
+
+// openFollowingCoordinatorMCP keeps the transport at one approved workspace.
+// Every request uses one immutable grant and its original store fences.
+func openFollowingCoordinatorMCP(root string) (*mcp.Server, error) {
+	binding, err := activation.BindCoordinator(root)
+	if err != nil {
+		return nil, err
+	}
+	if err := binding.CheckStableWorkspace(); err != nil {
+		return nil, err
+	}
+	session, err := binding.ApprovedSession()
+	if err != nil {
+		return nil, err
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		return nil, err
+	}
+	read := func() (activation.CoordinatorBinding, store.CoordinatorGrant, error) {
+		current, err := activation.BindCoordinator(root)
+		if err != nil || current.Database != binding.Database || current.Manifest.ProjectID != binding.Manifest.ProjectID {
+			return current, store.CoordinatorGrant{}, errors.New("stable coordinator project binding changed")
+		}
+		approved, err := current.ApprovedSession()
+		if err != nil || approved != session {
+			return current, store.CoordinatorGrant{}, errors.New("stable coordinator enrollment changed")
+		}
+		if err := current.CheckStableWorkspace(); err != nil {
+			return current, store.CoordinatorGrant{}, err
+		}
+		grant, err := db.CoordinatorGrant(current.Manifest.ProjectID)
+		if err != nil {
+			return current, grant, err
+		}
+		if grant.SessionID != session {
+			return current, grant, errors.New("stable coordinator grant is outside its enrollment")
+		}
+		return current, grant, db.ValidateCoordinatorGrant(grant)
+	}
+	current, grant, err := read()
+	if err != nil {
+		_ = db.Close()
+		return nil, err
+	}
+	bind := func(current activation.CoordinatorBinding, grant store.CoordinatorGrant) *mcp.Server {
+		server := bindCoordinatorTools(root, current, db, grant)
+		server.RequireGrantVersion = true
+		server.ProjectReadMembershipEnabled = disposableProjectReadMembership(current, grant)
+		server.ConfirmProjectReadMembership = func() error {
+			binding, latest, err := read()
+			if err != nil || latest != grant || !disposableProjectReadMembership(binding, latest) {
+				return errors.New("disposable project read membership no longer available")
+			}
+			return nil
+		}
+		server.RotateMission = func(target, request string, revision int) (store.MissionRotationReceipt, error) {
+			if err := server.ConfirmProjectReadMembership(); err != nil {
+				return store.MissionRotationReceipt{}, err
+			}
+			return db.RotateMission(grant, target, request, revision)
+		}
+		return server
+	}
+	active := bind(current, grant)
+	server := &mcp.Server{Store: db, ConfirmPendingWorkspaceCleanup: active.ConfirmPendingWorkspaceCleanup}
+	server.RefreshCoordinator = func(method, tool string) (*mcp.Server, func() error, error) {
+		current, next, err := read()
+		if err != nil {
+			return nil, nil, err
+		}
+		if next == grant {
+			active.ProjectReadMembershipEnabled = disposableProjectReadMembership(current, next)
+			return active, nil, nil
+		}
+		if next.Version <= grant.Version {
+			return nil, nil, errors.New("stable coordinator grant version did not advance")
+		}
+		if method == "tools/list" {
+			return bind(current, next), nil, nil
+		}
+		if tool != "coordinator_context" {
+			return nil, nil, errors.New("coordinator grant changed; read coordinator_context before continuing")
+		}
+		replacement := bind(current, next)
+		return replacement, func() error {
+			if err := db.ValidateCoordinatorGrant(next); err != nil {
+				return err
+			}
+			active, grant = replacement, next
+			return nil
+		}, nil
+	}
+	return server, nil
 }

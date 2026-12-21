@@ -10,6 +10,228 @@ import (
 	"agent-harness/internal/core"
 )
 
+func TestCompletedPinnedWorkspaceDoesNotConsumeNewMissionReservation(t *testing.T) {
+	for _, tc := range []struct {
+		name                          string
+		pinned, completed, mismatched bool
+	}{
+		{name: "completed pinned", pinned: true, completed: true},
+		{name: "completed unpinned", completed: true},
+		{name: "active pinned", pinned: true},
+		{name: "completed pinned mismatched request", pinned: true, completed: true, mismatched: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWorkerHoldFixture(t)
+			grant := f.grant
+			grant.WorkspaceWriters, grant.AllowWorkspaceCleanup, grant.AllowArtifactWorkspace = true, true, true
+			grant.WritableCodexProfile, grant.WorkspacePrepareRoot = t.TempDir(), t.TempDir()
+			grant.WorkspacePrepareBase, grant.ArtifactGitExecutable = strings.Repeat("a", 40), grant.CodexExecutable
+			grant = issueNativeWorkerFixture(t, f.db, grant)
+			old, err := f.db.CoordinatorReserveWorkspace(grant, "", "repo", "old-artifact", "ARTIFACT_DIRECTORY")
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err = f.db.TransitionWorkspace(old, "PROVISIONING", "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err = f.db.RecordWorkspaceDirectory(old, "fixture-identity")
+			if err != nil {
+				t.Fatal(err)
+			}
+			old, err = f.db.TransitionWorkspace(old, "READY", old.AdminID, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.pinned {
+				old, err = f.db.CoordinatorSetWorkspaceRetention(grant, old.ID, old.Version, true)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.completed {
+				// The fixture's initial task is accepted; use the real completion transition.
+				if _, err := f.db.db.Exec(`UPDATE tasks SET state='ACCEPTED' WHERE mission_id=?`, grant.MissionID); err != nil {
+					t.Fatal(err)
+				}
+				mission, err := f.db.CoordinatorMissionAvailability(grant)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if completed, err := f.db.CoordinatorCompleteMission(grant, mission.Version); err != nil || completed["completion_state"] != "COMPLETED" {
+					t.Fatalf("completion: %+v %v", completed, err)
+				}
+				init, err := f.db.IssueCoordinatorInitializationGrant(grant.ProjectID, grant.SessionID, grant.Version, 3)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.db.CoordinatorInitializeMission(init, "next-mission", "Prepare a new bounded mission"); err != nil {
+					t.Fatal(err)
+				}
+				grant.Version, grant.MissionID = init.Version, init.MissionID
+				grant = issueNativeWorkerFixture(t, f.db, grant)
+				if tc.mismatched {
+					if _, err := f.db.db.Exec(`UPDATE coordinator_worktree_requests SET mission_id=? WHERE workspace_id=?`, grant.MissionID, old.ID); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			limit := instanceConcurrencyLimit
+			if !tc.pinned || !tc.completed || tc.mismatched {
+				limit--
+			}
+			// Forecast three writers plus one additional repair before any new
+			// reservation is created, including retained earlier mission custody.
+			demand := CapacityDemand{OrdinaryWorkspaces: 3, RepairWorkspaces: 1, CaptureSnapshots: 3, ExecutionSlots: 3, Provisions: 11}
+			plan, err := f.db.CoordinatorCapacityPlan(grant, demand)
+			if err != nil || plan.Ordinary.Remaining != limit || plan.Demand != demand {
+				t.Fatalf("unexpected pre-admission capacity: %+v %v", plan, err)
+			}
+			wantRetention := 0
+			if tc.completed && !tc.pinned && !tc.mismatched {
+				wantRetention = 1
+			}
+			if plan.CompletedRetentionCharges != wantRetention || (plan.Recommendation != "") != (wantRetention == 1) ||
+				strings.Contains(strings.Join(plan.Shortfalls, ","), "ORDINARY_WORKSPACES") != (limit < 4) ||
+				!strings.Contains(strings.Join(plan.Shortfalls, ","), "PROVISIONS") {
+				t.Fatalf("forecast did not identify exact retention/repair budget conflict: %+v", plan)
+			}
+			for i := 0; i < limit; i++ {
+				if _, err := f.db.CoordinatorReserveWorkspace(grant, "", "repo", fmt.Sprintf("worktree-%d", i), "GIT_WORKTREE"); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := f.db.CoordinatorReserveWorkspace(grant, "", "repo", "over-limit", "GIT_WORKTREE"); err == nil {
+				t.Fatal("outstanding reservation bound bypassed")
+			}
+			tx, err := f.db.db.Begin()
+			if err != nil {
+				t.Fatal(err)
+			}
+			capacity, err := readWorkspaceReservationCapacity(tx, grant.ProjectID, grant.MissionID)
+			_ = tx.Rollback()
+			wantOther := 0
+			if tc.completed && (!tc.pinned || tc.mismatched) {
+				wantOther = 1
+			}
+			if err != nil || capacity != (WorkspaceReservationCapacity{Limit: instanceConcurrencyLimit, Used: instanceConcurrencyLimit,
+				CurrentMission: instanceConcurrencyLimit - wantOther, OtherReservations: wantOther}) {
+				t.Fatalf("project reservation readback disagrees with enforcement: %+v, %v", capacity, err)
+			}
+			stored, err := f.db.Workspace(grant.ProjectID, old.ID)
+			if err != nil || stored != old {
+				t.Fatalf("retained workspace changed: %+v %v", stored, err)
+			}
+			if tc.pinned {
+				if _, err := f.db.TransitionWorkspace(old, "CLEANUP_PENDING", old.AdminID, ""); err == nil {
+					t.Fatal("reservation exemption released pinned custody")
+				}
+			}
+		})
+	}
+}
+
+func TestProjectWorkspaceCapacityAfterHeldWorkerFinishes(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	s := f.db
+	b, err := s.IssueCoordinatorGrant(f.grant.ProjectID, f.grant.MissionID, f.grant.SessionID, f.grant.Version, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetProjectConcurrency(b.ProjectID, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := s.CoordinatorCreateWorkstream(b, "guide", "Guide", "Guide fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, err := s.CoordinatorAdmitTaskInWorkstream(b, "guide-task", "Guide task", "TEST", core.RoleImplementation, nil, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnrollSessionForProjectRole("guide-writer", b.ProjectID, core.RoleImplementation); err != nil {
+		t.Fatal(err)
+	}
+	ass, err := s.ClaimIdempotentForProject(work.ID, b.ProjectID, "guide-writer", work.Version, "guide-claim")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Operator fixture changes the preparation authority in sequence. The
+	// existing cooperative assignment remains owned and no worker is launched.
+	prepare := f.grant
+	prepare.Version = b.Version
+	prepare.WorkspaceWriters = true
+	prepare.WritableCodexProfile, prepare.WorkspacePrepareRoot = t.TempDir(), t.TempDir()
+	prepare.ArtifactGitExecutable, prepare.WorkspacePrepareBase = prepare.CodexExecutable, strings.Repeat("a", 40)
+	b = issueNativeWorkerFixture(t, s, prepare)
+	for i := 0; i < instanceConcurrencyLimit-1; i++ {
+		if _, err := s.CoordinatorReserveWorkspace(b, ws.ID, "repo", fmt.Sprintf("retained-%d", i), "GIT_WORKTREE"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := make(chan struct{})
+	result := make(chan error, 2)
+	for _, name := range []string{"last-a", "last-b"} {
+		go func(name string) {
+			<-start
+			result <- s.WithDispatchLock(func() error {
+				_, err := s.CoordinatorReserveWorkspace(b, ws.ID, "repo", name, "GIT_WORKTREE")
+				return err
+			})
+		}(name)
+	}
+	close(start)
+	wins := 0
+	for range 2 {
+		if err := <-result; err == nil {
+			wins++
+		} else if !strings.Contains(err.Error(), "delegated worktree reservation limit reached") {
+			t.Fatal("X04: unexpected contender refusal", err)
+		}
+	}
+	if wins != 1 {
+		t.Fatalf("X04: last workspace had %d successful contenders", wins)
+	}
+	if _, err := s.CoordinatorSetWorkstreamHold(b, ws.ID, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	demand := CapacityDemand{OrdinaryWorkspaces: 1, ExecutionSlots: 1}
+	held, err := s.CoordinatorCapacityPlan(b, demand)
+	if err != nil || held.ExecutionSlots.Remaining != 0 || held.Ordinary.Remaining != 0 {
+		t.Fatalf("X05: hold released capacity: %+v %v", held, err)
+	}
+	if _, err := s.Checkpoint(ass, "fixture guide handoff"); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := s.SubmitEvidence(ass, "TEST", "OBSERVED", "sha256:fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Accept(ass, evidence); err != nil {
+		t.Fatal(err)
+	}
+	a, peer, err := s.AdmitProjectTaskForRole(b.ProjectID, "Parser", "TEST", core.RoleImplementation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := s.IssueCoordinatorGrant(b.ProjectID, a.MissionID, b.SessionID, b.Version, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := s.CoordinatorCapacityPlan(next, demand)
+	if err != nil || plan.ExecutionSlots.Remaining != 1 || plan.Ordinary.Remaining != 0 ||
+		plan.Ordinary.OtherReservations != instanceConcurrencyLimit || strings.Join(plan.Shortfalls, ",") != "ORDINARY_WORKSPACES" {
+		t.Fatalf("X05: slot release changed retained workspace charge: %+v %v", plan, err)
+	}
+	if err := s.EnrollSessionForProjectRole("parser-worker", b.ProjectID, core.RoleImplementation); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimIdempotentForProject(peer.ID, b.ProjectID, "parser-worker", peer.Version, "parser-no-workspace"); err != nil {
+		t.Fatal("workspace-free fixture claim blocked:", err)
+	}
+	t.Log("last workspace: one reservation; held guide finished; one slot became available, four other-mission reservations remained; workspace-free parser claimed.")
+}
+
 func TestCoordinatorWorktreeReservationIsScopedReplayableAndBounded(t *testing.T) {
 	f := newWorkerHoldFixture(t)
 	s, previous := f.db, f.grant
@@ -74,12 +296,82 @@ func TestCoordinatorWorktreeReservationIsScopedReplayableAndBounded(t *testing.T
 	if replay, err := reserve(f.db, current, lane.ID, request); err != nil || replay != w {
 		t.Fatalf("replacement replay = %+v, %v", replay, err)
 	}
+	preparations, err := f.db.CoordinatorUnfinishedWorkspacePreparations(current)
+	if err != nil || len(preparations) != instanceConcurrencyLimit {
+		t.Fatalf("replacement preparation inventory = %+v, %v", preparations, err)
+	}
+	found := false
+	for _, preparation := range preparations {
+		if preparation.WorkspaceID == operator.ID {
+			t.Fatal("worktree replay inventory included an operator-owned workspace")
+		}
+		if preparation.WorkspaceID == w.ID {
+			found = preparation == (UnfinishedWorkspacePreparation{RequestID: request, WorkspaceID: w.ID, Workstream: lane.ID,
+				Strategy: "GIT_WORKTREE", State: "RESERVED"})
+		}
+	}
+	if !found {
+		t.Fatalf("replacement lost the workstream preparation: %+v", preparations)
+	}
 	if _, err := f.db.db.Exec(`UPDATE events SET payload=json_remove(payload,'$.result.project_id')
 		WHERE kind='WORKSPACE_RESERVED' AND json_extract(payload,'$.result.workspace_id')=?`, w.ID); err != nil {
 		t.Fatal(err)
 	}
 	if history, err := f.db.CoordinatorWorkspaceHistory(current, w.ID); err != nil || len(history.Events) != 1 || history.Events[0].Kind != "WORKSPACE_RESERVED" {
 		t.Fatalf("legacy delegated workspace history = %+v, %v", history, err)
+	}
+	mission, err := f.db.CoordinatorMissionAvailability(current)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.CoordinatorSetMissionPaused(current, mission.Version, true); err != nil {
+		t.Fatal(err)
+	}
+	if items, err := f.db.CoordinatorUnfinishedWorkspacePreparations(current); err != nil || len(items) != 0 {
+		t.Fatalf("paused mission exposed workspace replay: %+v, %v", items, err)
+	}
+	if _, err := f.db.CoordinatorSetMissionPaused(current, mission.Version+1, false); err != nil {
+		t.Fatal(err)
+	}
+	current.WorkspacePrepareBase = strings.Repeat("b", 40)
+	current = issueNativeWorkerFixture(t, f.db, current)
+	if items, err := f.db.CoordinatorUnfinishedWorkspacePreparations(current); err != nil || len(items) != 0 {
+		t.Fatalf("grant with a different Git base exposed old preparations: %+v, %v", items, err)
+	}
+}
+
+func TestCoordinatorBaseSnapshotRequiresCurrentReviewerPoolAndBase(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	grant := f.grant
+	grant.WorkspaceWriters = true
+	grant.WritableCodexProfile = t.TempDir()
+	grant.ArtifactGitExecutable = grant.CodexExecutable
+	grant.WorkspacePrepareRoot = t.TempDir()
+	grant.WorkspacePrepareBase = strings.Repeat("a", 40)
+	grant = issueNativeWorkerFixture(t, f.db, grant)
+	reserve := func(g CoordinatorGrant) (Workspace, error) {
+		return f.db.CoordinatorReserveWorkspace(g, "", "repo", "base-snapshot", "READ_ONLY_SNAPSHOT")
+	}
+	if _, err := reserve(grant); err == nil {
+		t.Fatal("base snapshot reservation lacked reviewer authority")
+	}
+	grant.SnapshotReviewerProfile = t.TempDir()
+	grant = issueNativeWorkerFixture(t, f.db, grant)
+	snapshot, err := reserve(grant)
+	if err != nil || snapshot.BaseRevision != grant.WorkspacePrepareBase || snapshot.Strategy != "READ_ONLY_SNAPSHOT" {
+		t.Fatalf("snapshot was not pinned to the delegated base: %+v, %v", snapshot, err)
+	}
+	replacement := issueNativeWorkerFixture(t, f.db, grant)
+	if replay, err := reserve(replacement); err != nil || replay != snapshot {
+		t.Fatalf("same-base replacement lost the reservation: %+v, %v", replay, err)
+	}
+	replacement.WorkspacePrepareBase = strings.Repeat("b", 40)
+	replacement = issueNativeWorkerFixture(t, f.db, replacement)
+	if _, err := reserve(replacement); err == nil {
+		t.Fatal("snapshot replay changed the approved base")
+	}
+	if pending, err := f.db.CoordinatorUnfinishedWorkspacePreparations(replacement); err != nil || len(pending) != 0 {
+		t.Fatalf("changed base exposed the earlier snapshot preparation: %+v, %v", pending, err)
 	}
 }
 

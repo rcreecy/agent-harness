@@ -68,6 +68,44 @@ func TestSnapshotArchiveGoalLostReplyNeverResends(t *testing.T) {
 	}
 }
 
+func TestSettledSnapshotArchiveReconcilesExactTurnWithoutResending(t *testing.T) {
+	workspace, profile := t.TempDir(), t.TempDir()
+	listed := func(id int) string {
+		return fmt.Sprintf(`{"id":%d,"result":{"data":[{"id":%q,"cwd":%q,"ephemeral":false}],"nextCursor":null}}`, id, testThread, workspace)
+	}
+	const otherTurn = "11111111-1111-4111-8111-111111111111"
+	for _, tc := range []struct {
+		name, status, turn, reason string
+		state                      State
+	}{
+		{"exact archived turn", `"notLoaded"`, testTurn, "", Observed},
+		{"different archived turn", `"notLoaded"`, otherTurn, "archived_settled_turn_mismatch", Mismatch},
+		{"still loaded", `"idle"`, testTurn, "archive_readback_unconfirmed", Unknown},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			metadata := strings.Replace(threadReply(testThread, workspace, tc.status, "[]"), `"id":2`, `"id":5`, 1)
+			replies := append(workspaceProbeReplies(profile, "mxc", "ready"), listed(4), metadata, listed(6),
+				fmt.Sprintf(`{"id":7,"result":{"data":[{"id":%q,"status":"completed","items":[]}]}}`, tc.turn))
+			var sent bytes.Buffer
+			client := newRPCClient(strings.NewReader(strings.Join(replies, "\n")+"\n"), &sent)
+			confirmations := 0
+			got, err := archiveWorker(client, workspace, profile, testThread, func(archived bool) (bool, error) {
+				confirmations++
+				if !archived {
+					t.Fatal("reconciliation did not read the archived worker")
+				}
+				return false, nil
+			}, true, archiveTurnConstraint{id: testTurn}, &snapshotArchiveGoal{})
+			if err != nil || got.State != tc.state || got.Reason != tc.reason || confirmations != 1 {
+				t.Fatalf("unexpected archive reconciliation: %+v, confirmations %d, %v", got, confirmations, err)
+			}
+			if strings.Contains(sent.String(), `"method":"thread/archive"`) {
+				t.Fatal("reconciliation resent the archive command")
+			}
+		})
+	}
+}
+
 func TestSnapshotProvisionStopsBeforeUnreservedGoal(t *testing.T) {
 	workspace := t.TempDir()
 	var sent bytes.Buffer

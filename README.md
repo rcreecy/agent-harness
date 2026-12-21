@@ -1,12 +1,12 @@
 # Agent Harness
 
-Coordinate Codex tasks on Windows and trace a change from assignment through review, recovery and acceptance.
+Coordinate engineering delivery on Windows through one native Codex conversation. Trace scoped objectives, fresh specialist execution, independent review, recovery and acceptance.
 
 **[Documentation](https://creecy.me/projects/agent-harness/)** · [Quickstart](#quickstart) · [Architecture](https://creecy.me/projects/agent-harness/architecture/) · [Issues](https://github.com/rcreecy/agent-harness/issues)
 
 The coordinator loses its connection while a worker is editing a file. Did the task finish? Is it safe to retry? Agent Harness keeps local records of tasks, sessions and evidence so an operator can inspect what happened before deciding whether to resume.
 
-**Current scope** — Use Agent Harness locally in a disposable lab. Guarded setup, pending self-enrollment, explicit approval, preflight, and pause are available; production enrollment, automatic dispatch, autostart, and live-agent integration remain disabled by default.
+**Current scope** — Agent Harness is moving toward a supervised private alpha for one Director. Connected disposable trials have demonstrated headless specialist delivery, actual concurrent writers and reviewers, scoped grant rotation, scheduled continuation through closeout, and recovery of an original native turn after a lost transport acknowledgment. Protected acceptance and local promotion remain explicit Director decisions. The productive recovery trial still requires final protected closeout. Ordinary repositories, production enrollment, unattended deployment, autostart and Harness-native approval responses remain outside the qualified scope. Automatic dispatch is off by default. See the [current private-alpha acceptance record](docs/development/PRIVATE-ALPHA-ACCEPTANCE.md).
 
 ## Safety boundary
 
@@ -20,7 +20,7 @@ The harness does not replace the standalone scheduler and must not be connected 
 
 - Windows 10/11 amd64.
 - Go 1.27 or compatible on `PATH`. The lab verified `go1.27.4 windows/amd64`.
-- Codex Desktop signed in through its native flow for the coordinator chat. The disposable App Server probes used `codex-cli 0.174.0-alpha.17`.
+- Codex Desktop signed in through its native flow for the coordinator chat. Recent connected disposable trials used `codex-cli 0.178.0-alpha.5`.
 - No SQLite CLI is required; the application uses the pinned pure-Go `modernc.org/sqlite` driver.
 
 ### Build
@@ -30,9 +30,9 @@ From the Agent Harness checkout, build and check the local executable.
 ```powershell
 go version
 go mod verify
-go test ./...
-go vet ./...
-go build -trimpath -o .\bin\agent-harness.exe .\cmd\agent-harness
+go test -mod=readonly -count=1 ./...
+go vet -mod=readonly ./...
+go build -mod=readonly -trimpath -o .\bin\agent-harness.exe .\cmd\agent-harness
 .\bin\agent-harness.exe doctor
 ```
 
@@ -45,7 +45,7 @@ go build -trimpath -o .\bin\agent-harness.exe .\cmd\agent-harness
 | Set up a disposable coordinator chat | [Coordinator guide](docs/COORDINATOR.md) |
 | Follow the relationships between tasks, evidence and decisions | [Interactive graph model](https://creecy.me/projects/agent-harness/graph-model/) |
 | Understand how the coordinator works | [Architecture](https://creecy.me/projects/agent-harness/architecture/) |
-| Check which scenarios have passed | [Acceptance ledger](docs/development/CONTROL-PLANE-ACCEPTANCE.md) |
+| Check private-alpha readiness | [Current acceptance record](docs/development/PRIVATE-ALPHA-ACCEPTANCE.md) · [Historical acceptance ledger](docs/development/CONTROL-PLANE-ACCEPTANCE.md) |
 | Recover an interrupted session | [Emergency recovery](docs/OPERATIONS.md#reconcile-and-resume-an-activated-instance) |
 
 ## Operator reference
@@ -142,7 +142,9 @@ The hook command requires its database to resolve under `AGENT_HARNESS_STATE_ROO
 .\bin\agent-harness.exe session enroll --session <NATIVE_SESSION_ID> --project lab --role coordinator
 ```
 
-### Role-aware worker loop
+### Role-aware worker loop (legacy compatibility)
+
+For the current profile-driven route, the enrolled coordinator admits pinned tasks and launches fresh isolated native workers within an approved disposable grant. The following cooperative enrollment and task-claim commands remain available for existing compatibility workflows.
 
 Tasks and sessions are role-fenced. The supported roles mirror the historical project stack: `coordinator`, `implementation`, `reviewer`, `watchdog`, `acquisition`, and `security`. Explicit enrollment remains supported for trusted expansion, while fresh workers may self-register provisionally through MCP. Provisional registration is cooperative metadata, not authentication or production approval.
 
@@ -306,7 +308,7 @@ Artifact files are bounded per file and in total, and manifest hashes are verifi
 
 Use only a disposable project and an explicitly enrolled session. A project-local MCP configuration must be trusted and reviewed by the operator. Native tests should report task state, generation, version, hook event, coverage, unsupported status, and session/project binding.
 
-The validated disposable path has demonstrated native Luna 5.6 CLI MCP calls, `UserPromptSubmit` hook capture, and iPhone Remote MCP readback. A stale native MCP process may require a new disposable session; the harness does not force-restart a connected native thread.
+The validated disposable path includes native MCP calls, `UserPromptSubmit` hook capture, and an observed iPhone Remote briefing in the same coordinator conversation. A cached MCP catalog may require a Codex Desktop restart when the tool surface changes. The stable linked workspace supports approved grant replacement in the same enrolled conversation. Native approval-response handling remains disabled.
 
 </details>
 
@@ -332,9 +334,9 @@ Use `-Profile production-like` for an isolated production-shaped rehearsal; it s
 The standard local gate is:
 
 ```powershell
-go test ./... -count=1
-go vet ./...
-go build -trimpath -o .\bin\agent-harness.exe .\cmd\agent-harness
+go test -mod=readonly -count=1 ./...
+go vet -mod=readonly ./...
+go build -mod=readonly -trimpath -o .\bin\agent-harness.exe .\cmd\agent-harness
 ```
 
 Current lab evidence also covers corruption rejection, foreign-database rejection, destination overwrite protection, artifact hash/copy bounds, paused restore fencing, unknown outbox inspection, orphan reporting, and a 1,000-event inert hook sample. The Go race detector is unavailable on the validated host because CGO is disabled.

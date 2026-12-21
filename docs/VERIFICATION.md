@@ -34,6 +34,17 @@ The [control plane acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md) m
 | AH-024 | V-INTEGRATION-01–02 | Semantic conflict, stale target and exact remediation verification |
 | AH-025 | V-TEAM-01–04 | Versioned reusable organizations, cross-team work and permission negatives |
 | AH-026 | V-END-TO-END-01, V-ENDURANCE-01 | Single connected coordinator, actual elapsed/usage measures, interventions and final obligations |
+| AH-027 | DR-01–05 | Connected Desktop mission management, coordinator replacement, continuation, accurate status and headless delivery |
+| AH-028 | EX-01–07, EX-09–11, PR-01–04, MG-01–03 | Observed fresh native execution, immutable context, safe replay, policy fences and mixed-mode recovery |
+| AH-029 | EX-08, EX-12, TM-05–06 | Capacity-one progress through preserved handoff to a fresh reviewer, exact integration safeguards, budget and cleanup evidence |
+| AH-030 | TM-01–06, PR-02–04 | Exact workflow and profile versions, software review and repair, writing and editorial verification |
+| AH-031 | G01–G06, G10 | Scoped committed task projection, evidence provenance, deterministic caps, rollback isolation and unchanged admission and recovery |
+| AH-033 | AP-01–02 and observation portions of AP-06, AP-09–15, AP-17, AP-20, AP-24–25 | Isolated typed framing, scoped fixture audit, explicit unknowns, passive presentation, current-grant read and restore fence. Native-response and actual installed/signed-in qualification remain open. |
+| AH-032 | F01–F09 | Framework-only governance, symmetric authority, independent reasons, notice and replay fences, scoped recovery, two synthetic effect models and zero live bindings |
+
+Record respecification gate outcomes in the [task-first acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md#task-first-execution). Native launch, productive handoff, independent acceptance and connected supervision require distinct observations.
+
+**DR-05.** In a disposable connected Desktop mission, submit one outcome and grant bounded execution authority. Observe a fresh writer and independent reviewer complete their routine handoffs through the private runtime, with exact revisions and receipts. Continue into an eligible downstream stage and retire workers through the coordinator. The acceptance run MUST record zero worker terminals and zero routine per-worker Director actions. Rotate the approved grant in the same linked Desktop workspace and verify that calls stop until the coordinator reads its new context and that calls stamped with the displaced grant still fail after refresh or reconnect. Verify that the coordinator recovers prior work through its original references. A separate negative case MUST surface an operation that exceeds the grant through the coordinator, with a bounded decision or a blocked outcome. Verify that native permissions and revision-bound independent acceptance still hold. Record material decisions and routine actions separately. Attended terminal diagnostics provide evidence for their specific native gates only.
 
 ## Test cases (normative behavior)
 

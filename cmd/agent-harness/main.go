@@ -123,6 +123,10 @@ func main() {
 		switch os.Args[2] {
 		case "repair-review":
 			run = runReviewRepair
+		case "authorize-capture-repair":
+			run = runAuthorizeCaptureRepair
+		case "close-capture-repair":
+			run = runCloseCaptureRepair
 		case "admit-artifact":
 			run = runCommittedArtifactAdmission
 		case "verify-artifact":
@@ -301,7 +305,7 @@ func runOutbox(s *store.Store) {
 
 func runTask(s *store.Store) {
 	if len(os.Args) < 3 || (os.Args[2] != "admit" && os.Args[2] != "recover" && os.Args[2] != "writer-status" && os.Args[2] != "block" && os.Args[2] != "unblock" && os.Args[2] != "prioritize") {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness task admit|admit-artifact|verify-artifact|approve-review|repair-review|recover|archive-interrupted-writer|repair-native|writer-status|block|unblock|prioritize ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness task admit|admit-artifact|verify-artifact|approve-review|repair-review|authorize-capture-repair|close-capture-repair|recover|archive-interrupted-writer|repair-native|writer-status|block|unblock|prioritize ...")
 		os.Exit(2)
 	}
 	if os.Args[2] == "block" || os.Args[2] == "unblock" {
@@ -453,13 +457,14 @@ func runEnroll() {
 
 func runActivate() {
 	if len(os.Args) < 3 {
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-reconcile-canceled|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|mission-loop-start|mission-loop-stop|canary|dispatch|pause|resume ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-reconcile-canceled|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|mission-loop-check|mission-loop-start|mission-loop-stop|canary|dispatch|pause|resume ...")
 		os.Exit(2)
 	}
 	subcommand := os.Args[2]
 	f := flag.NewFlagSet("activate "+subcommand, flag.ExitOnError)
 	root := f.String("project-root", "", "registered project root")
 	code := f.String("code", "", "pending enrollment approval code")
+	keepStable := f.Bool("keep-stable-workspace", false, "retain the linked disposable workspace during an approved coordinator transfer")
 	owner := f.String("owner", "", "rollback owner")
 	procedure := f.String("procedure", "", "rollback procedure")
 	evidence := f.String("evidence", "", "operator-observed native canary evidence reference")
@@ -473,9 +478,25 @@ func runActivate() {
 	limit := f.Int("limit", 1, "maximum tasks to reconcile (1-10)")
 	confirm := f.Bool("confirm", false, "explicit operator confirmation")
 	_ = f.Parse(os.Args[3:])
+	if *keepStable && (subcommand != "approve" || !*confirm) {
+		fmt.Fprintln(os.Stderr, "stable workspace transfer requires activate approve --confirm")
+		os.Exit(2)
+	}
 	if *projectScheduler && subcommand != "canary-start" {
 		fmt.Fprintln(os.Stderr, "--project-scheduler-namespace requires canary-start")
 		os.Exit(2)
+	}
+	if subcommand == "mission-loop-check" {
+		if *missionID == "" {
+			fmt.Fprintln(os.Stderr, "--mission is required")
+			os.Exit(2)
+		}
+		if err := activation.CheckMissionLoop(*root, *missionID); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "mission_loop_check", "route": "OBSERVED", "registration": "NOT_ATTEMPTED"}))
+		return
 	}
 	m, err := activation.Load(*root)
 	if err != nil {
@@ -486,7 +507,7 @@ func runActivate() {
 	case "preflight":
 		fmt.Println(store.Marshal(activation.PreflightReport(m)))
 	case "approve":
-		updated, enrollment, err := activation.Approve(m, *code)
+		updated, enrollment, err := activation.ApproveWithStableWorkspace(m, *code, *keepStable)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -607,7 +628,7 @@ func runActivate() {
 		}
 		fmt.Println(store.Marshal(map[string]any{"ok": true, "operation": "resume", "manifest": updated}))
 	default:
-		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-reconcile-canceled|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|mission-loop-start|mission-loop-stop|canary|dispatch|pause ...")
+		fmt.Fprintln(os.Stderr, "usage: agent-harness activate preflight|approve|rollback-authority|evidence|canary-start|canary-reconcile-canceled|canary-verify|task-canary-start|task-canary-verify|reconcile|mission-continue|mission-loop-check|mission-loop-start|mission-loop-stop|canary|dispatch|pause ...")
 		os.Exit(2)
 	}
 }
@@ -762,8 +783,9 @@ func runMCP(dbPath string) {
 	db := f.String("db", dbPath, "local database path")
 	coordinatorRoot := f.String("coordinator-root", "", "approved project root for delegated coordinator MCP")
 	grantVersion := f.Int("grant-version", 0, "delegated coordinator grant version")
+	followGrant := f.Bool("follow-grant", false, "follow approved grant renewals in the stable coordinator workspace")
 	_ = f.Parse(os.Args[2:])
-	if *coordinatorRoot != "" || *grantVersion != 0 {
+	if *coordinatorRoot != "" || *grantVersion != 0 || *followGrant {
 		explicitScope := false
 		f.Visit(func(arg *flag.Flag) {
 			explicitScope = explicitScope || arg.Name == "db" || arg.Name == "project"
@@ -772,7 +794,17 @@ func runMCP(dbPath string) {
 			fmt.Fprintln(os.Stderr, "coordinator MCP derives its project and database from the approved manifest")
 			os.Exit(2)
 		}
-		server, err := openCoordinatorMCP(*coordinatorRoot, *grantVersion)
+		var server *mcp.Server
+		var err error
+		if *followGrant {
+			if *coordinatorRoot == "" || *grantVersion != 0 {
+				fmt.Fprintln(os.Stderr, "--follow-grant requires --coordinator-root without --grant-version")
+				os.Exit(2)
+			}
+			server, err = openFollowingCoordinatorMCP(*coordinatorRoot)
+		} else {
+			server, err = openCoordinatorMCP(*coordinatorRoot, *grantVersion)
+		}
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			os.Exit(1)
@@ -810,7 +842,18 @@ func runMCP(dbPath string) {
 	server := &mcp.Server{Store: s, Project: *project, RuntimeID: writer.RuntimeID, ProcessID: writer.ProcessID, ProcessStartedAt: writer.ProcessStartedAt,
 		ProjectRuntime: func() (string, activation.SchedulerObservation) {
 			return activation.ObservedProjectRuntime(*db, *project)
-		}, ReviewArtifactRoot: func() (string, error) { return activation.ObservedReviewArtifactRoot(*db, *project) }}
+		}, ReviewArtifactRoot: func() (string, error) { return activation.ObservedReviewArtifactRoot(*db, *project) },
+		MeasureWorkerDeliverable: func(w store.Workspace) (store.DirectoryDeliverableMeasurement, error) {
+			return measureWorkerDeliverable(*db, *project, w)
+		},
+		ReadCommittedPrerequisite: func(target store.CommittedPrerequisiteTarget) ([]byte, error) {
+			root, err := activation.ObservedWorkerProjectRoot(*db, *project)
+			if err != nil || !sameArtifactPath(root, target.Repository) {
+				return nil, errors.New("committed prerequisite repository does not match the installed project")
+			}
+			g := committedArtifactGit{root: root, executable: target.GitExecutable}
+			return g.readArtifactBlobWithMode(target.Revision, target.Path, target.Size, target.Mode)
+		}}
 	if err := server.Serve(os.Stdin, os.Stdout); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)

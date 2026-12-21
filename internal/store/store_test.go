@@ -426,6 +426,84 @@ func TestBackupAndRestoreVerifyIntegrityAndRefuseOverwrite(t *testing.T) {
 	}
 }
 
+func TestRestoreDoesNotPublishBeforePauseSucceeds(t *testing.T) {
+	root := t.TempDir()
+	backup, destination := filepath.Join(root, "backup.db"), filepath.Join(root, "restore", "state.db")
+	source, err := Open(backup)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer source.Close()
+	if _, err = source.DemoForProject("lab"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.db.Exec(`CREATE TRIGGER fixture_restore_fault BEFORE UPDATE OF state ON outbox
+		WHEN NEW.state='UNKNOWN' BEGIN SELECT RAISE(ABORT,'fixture rejects pause'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Restore(backup, destination); err == nil || !strings.Contains(err.Error(), "fixture rejects pause") {
+		t.Fatalf("restore did not encounter the injected pause failure: %v", err)
+	}
+	if _, err := os.Stat(destination); !os.IsNotExist(err) {
+		t.Fatalf("restore exposed a destination before pausing: %v", err)
+	}
+	if _, err := source.db.Exec(`DROP TRIGGER fixture_restore_fault`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.db.Exec(`CREATE TRIGGER fixture_ignore_pause BEFORE UPDATE ON runtime_state
+		WHEN NEW.key='dispatch_mode' AND NEW.value='PAUSED' BEGIN SELECT RAISE(IGNORE); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Restore(backup, destination); err == nil || !strings.Contains(err.Error(), "did not retain the pause fence") {
+		t.Fatalf("restore accepted an ignored pause update: %v", err)
+	}
+	if _, err := os.Stat(destination); !os.IsNotExist(err) {
+		t.Fatalf("restore exposed a destination without its pause fence: %v", err)
+	}
+	if _, err := source.db.Exec(`DROP TRIGGER fixture_ignore_pause`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.db.Exec(`CREATE TRIGGER fixture_ignore_restore_custody BEFORE INSERT ON runtime_state
+		WHEN NEW.key='restore_pending' BEGIN SELECT RAISE(IGNORE); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := Restore(backup, destination); err == nil || !strings.Contains(err.Error(), "did not retain the pause fence") {
+		t.Fatalf("restore accepted an absent custody marker: %v", err)
+	}
+	if _, err := os.Stat(destination); !os.IsNotExist(err) {
+		t.Fatalf("restore exposed a destination without its custody marker: %v", err)
+	}
+	if _, err := source.db.Exec(`DROP TRIGGER fixture_ignore_restore_custody`); err != nil {
+		t.Fatal(err)
+	}
+	journal := destination + "-journal"
+	if err := os.WriteFile(journal, []byte("stale destination journal"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := Restore(backup, destination); err == nil || !strings.Contains(err.Error(), "existing SQLite sidecar") {
+		t.Fatalf("restore accepted a stale journal: %v", err)
+	}
+	if _, err := os.Stat(destination); !os.IsNotExist(err) {
+		t.Fatalf("restore published over stale SQLite state: %v", err)
+	}
+	if err := os.Remove(journal); err != nil {
+		t.Fatal(err)
+	}
+	if err := Restore(backup, destination); err != nil {
+		t.Fatalf("restore could not reuse the destination after the failed attempt: %v", err)
+	}
+	occupied := filepath.Join(root, "occupied.db")
+	if err := os.WriteFile(occupied, []byte("existing destination"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := publishRestoredDatabase(destination, occupied); err == nil {
+		t.Fatal("publish replaced an occupied destination")
+	}
+	if body, err := os.ReadFile(occupied); err != nil || string(body) != "existing destination" {
+		t.Fatalf("publish changed the occupied destination: %q, %v", body, err)
+	}
+}
+
 func TestRestoreRejectsCorruptedBackup(t *testing.T) {
 	root := t.TempDir()
 	source := filepath.Join(root, "source.db")
@@ -585,6 +663,64 @@ func TestOutboxSubmissionCanBeReconciledAsDeliveredUnknown(t *testing.T) {
 	}
 	if err := s.SetOutboxState(outboxID, "DELIVERED_UNKNOWN"); err != nil {
 		t.Fatalf("submitted outbox could not be reconciled: %v", err)
+	}
+}
+
+func TestOutboxSubmissionWaitsForConcurrentWriter(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "db")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	if err := s.EnrollSessionForProject("session", "project"); err != nil {
+		t.Fatal(err)
+	}
+	_, _, assignment, err := s.CreateCanary("project", "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	outbox, err := s.QueueTaskDirective(assignment, "project")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer other.Close()
+	writer, err := other.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Rollback()
+	if _, err := writer.Exec(`UPDATE runtime_state SET value=value WHERE key='dispatch_mode'`); err != nil {
+		t.Fatal(err)
+	}
+	started := make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		close(started)
+		result <- s.SetOutboxSubmittedUnknown(outbox, "queued-once")
+	}()
+	<-started
+	select {
+	case err := <-result:
+		t.Fatalf("receipt persistence returned while another writer held the database: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	if err := writer.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err != nil {
+		t.Fatal(err)
+	}
+	status, err := s.DirectiveStatus("project", assignment, outbox)
+	if err != nil || status["state"] != "SUBMITTED_UNKNOWN" || status["queued_message_id"] != "queued-once" {
+		t.Fatalf("exact receipt not retained: %+v, %v", status, err)
+	}
+	if err := s.SetOutboxSubmittedUnknown(outbox, "different-receipt"); err == nil {
+		t.Fatal("an already submitted directive accepted a replacement receipt")
 	}
 }
 

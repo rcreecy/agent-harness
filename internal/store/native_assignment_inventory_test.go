@@ -61,7 +61,7 @@ func TestPriorWriterObservationRequiresExactRuntimeRoute(t *testing.T) {
 			t.Fatal(err)
 		}
 		items, more, err := db.CoordinatorNativeAssignmentInventory(context.Background(), grant)
-		if err != nil || more || len(items) != 1 || items[0].CurrentGrant || items[0].AssignmentID != a.ID || items[0].PriorWriterSession != tc.session {
+		if err != nil || more || len(items) != 1 || items[0].CurrentGrant || items[0].AssignmentID != a.ID || items[0].PriorNativeSession != tc.session {
 			t.Fatalf("prior workspace route: %+v, %v", items, err)
 		}
 		if _, _, err := db.CoordinatorNativeAssignmentInventory(context.Background(), previous); err == nil {

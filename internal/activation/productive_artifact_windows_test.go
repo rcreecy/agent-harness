@@ -40,7 +40,7 @@ func productiveTaskWriterEnabled() bool {
 
 func productiveWorktreeWriters() bool {
 	mode := os.Getenv(productiveTaskWriter)
-	return mode == "worktrees" || mode == "worktree-blocker" || mode == "worktree-interrupt" || mode == "worktree-repair" || mode == "worktree-coordinator-replacement" || mode == productiveThreeWorkstreams || mode == productiveReviewSuccessor || mode == productiveReplacementSuccessor || mode == productiveCaptureReview
+	return mode == "worktrees" || mode == "worktree-blocker" || mode == "worktree-interrupt" || mode == "worktree-repair" || mode == "worktree-coordinator-replacement" || mode == productiveThreeWorkstreams || mode == productiveReviewSuccessor || mode == productiveReplacementSuccessor || mode == productiveCaptureReview || productiveFreshWriterMode(mode)
 }
 
 func checkProductiveWriterHandoff(t *testing.T, ctx context.Context, socket, profile string, binding CoordinatorBinding,
@@ -185,7 +185,7 @@ func checkProductiveWriterFile(t *testing.T, path, contents string) {
 	if err != nil || string(raw) != contents {
 		t.Fatal("independent writer artifact bytes did not match the task")
 	}
-	t.Logf("independent readback verified the exact worker-produced file, sha256=%x", sha256.Sum256(raw))
+	t.Logf("independent readback verified the exact file bytes, sha256=%x", sha256.Sum256(raw))
 }
 
 func checkNativeCoordinatorWritableWorker(t *testing.T, ctx context.Context, binding CoordinatorBinding,
@@ -1022,6 +1022,16 @@ func prepareProductiveArtifact(t *testing.T, ctx context.Context, git, workspace
 		t.Fatal(err)
 	}
 	gitRun("add", "--", productiveArtifactPath)
+	if os.Getenv(freshWriterProbe) == "writing" {
+		path := filepath.Join(workspace, writingFixtureSourcePath)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(writingFixtureSource), 0600); err != nil {
+			t.Fatal(err)
+		}
+		gitRun("add", "--", writingFixtureSourcePath)
+	}
 	if os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE") == "1" {
 		const auxiliary = "preserved-base-fixture.txt"
 		if err := os.WriteFile(filepath.Join(workspace, auxiliary), []byte("Fixture base blob outside the accepted artifact.\n"), 0600); err != nil {
@@ -1044,18 +1054,54 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	if os.Getenv(productiveTaskRecovery) == "runtime-outage" || workspaceWriters {
 		ceiling = "2"
 	}
-	if os.Getenv(productiveTaskWriter) == productiveThreeWorkstreams || os.Getenv(snapshotReviewerPolicyProbe) == "capture" {
+	parallelGit := os.Getenv(freshWriterProbe) == freshParallelGit
+	if os.Getenv(productiveTaskWriter) == productiveThreeWorkstreams || os.Getenv(snapshotReviewerPolicyProbe) == "capture" || parallelGit {
 		ceiling = "3"
+	}
+	headlessHandoff := productiveHeadlessHandoff(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial))
+	if headlessHandoff {
+		ceiling = "1"
+	}
+	signedInLoss := os.Getenv(productiveTaskPreflight) == signedInTransportRecovery
+	if signedInLoss {
+		ceiling = "1"
 	}
 	args := []string{"coordinator", "enable", "--project-root", manifest.ProjectRoot,
 		"--mission", plan.MissionID, "--expected-version", fmt.Sprint(plan.Version), "--max-concurrency", ceiling, "--dispatch-codex", codex,
 		"--worker-socket", socket, "--artifact-git", git, "--confirm"}
-	interrupt := os.Getenv(productiveTaskRecovery) == "reviewer-interrupt" || os.Getenv(snapshotReviewerPolicyProbe) == "capture"
+	if headlessHandoff {
+		args = append(args, "--max-provision-attempts", "2")
+	}
+	if signedInLoss {
+		args = append(args, "--max-provision-attempts", "1")
+	}
+	freshWriting := os.Getenv(freshWriterProbe) == "writing"
+	writerMode := os.Getenv(productiveTaskWriter)
+	openEndedFixture := isOpenEndedFixture(os.Getenv(freshWriterProbe))
+	openEnded := openEndedFixture || writerMode == productiveFreshOpenEnded
+	if openEnded {
+		args = append(args, "--allow-open-ended-git")
+	}
+	if os.Getenv(freshWriterProbe) == freshOpenEndedIntegration || mixedOpenEndedFixture() || reboundValidatorFixture() {
+		args = append(args, openEndedFixtureRecipe(t, codex, manifest)...)
+	}
+	if reboundValidatorFixture() {
+		args = append(args, "--max-provision-attempts", "5")
+	}
+	freshSteering := os.Getenv(freshWriterProbe) == "steering"
+	interrupt := os.Getenv(productiveTaskRecovery) == "reviewer-interrupt" || os.Getenv(snapshotReviewerPolicyProbe) == "capture" ||
+		os.Getenv(freshWriterProbe) == "handoff" || isCaptureRepairFixture(os.Getenv(freshWriterProbe)) || freshWriting || openEndedFixture
 	if interrupt {
 		args = append(args, "--allow-reviewer-interruption")
 	}
-	if os.Getenv(snapshotReviewerPolicyProbe) == "capture" {
+	if os.Getenv(snapshotReviewerPolicyProbe) == "capture" || os.Getenv(freshWriterProbe) != "" ||
+		productiveFreshWriterMode(writerMode) {
 		args = append(args, "--allow-team-artifact-admission")
+	}
+	if writerMode == productiveFreshDelivery {
+		createAttendedIntegrationTarget(t, ctx, git, manifest.ProjectRoot, base)
+		args = append(args, "--integration-target", attendedDeliveryTarget, "--allow-integration-acceptance",
+			"--allow-managed-writer-retirement", "--allow-snapshot-cleanup")
 	}
 	writerProfile := ""
 	if productiveTaskWritableRecovery() || productiveTaskWriterEnabled() {
@@ -1064,7 +1110,9 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 	}
 	if workspaceWriters {
 		args = append(args, "--workspace-writers")
-		if os.Getenv(snapshotReviewerPolicyProbe) != "" || os.Getenv(productiveTaskWriter) == productiveCaptureReview {
+		if mode := os.Getenv(freshWriterProbe); os.Getenv(snapshotReviewerPolicyProbe) != "" || mode == "review" || mode == "recovery" ||
+			mode == "handoff" || isCaptureRepairFixture(mode) || mode == "replacement-handoff" || freshWriting || freshSteering || openEnded || parallelGit ||
+			writerMode == productiveCaptureReview || writerMode == productiveFreshHandoff || productiveFreshDeliveryMode(writerMode) {
 			args = append(args, "--snapshot-reviewer-profile", writerProfile)
 		}
 		if productiveWorktrees {
@@ -1072,7 +1120,8 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		} else {
 			args = append(args, "--allow-managed-goal-pause")
 		}
-		if os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE") == "1" || os.Getenv(productiveTaskWriter) == productiveReviewSuccessor ||
+		if os.Getenv(freshWriterProbe) != "" || productiveFreshWriterMode(writerMode) ||
+			os.Getenv("AGENT_HARNESS_MXC_WORKTREE_PREPARATION_PROBE") == "1" || os.Getenv(productiveTaskWriter) == productiveReviewSuccessor ||
 			os.Getenv(snapshotReviewerPolicyProbe) == "capture" || os.Getenv(productiveTaskWriter) == productiveCaptureReview ||
 			os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" || os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" {
 			pool := filepath.Join(filepath.Dir(manifest.ProjectRoot), "wt")
@@ -1083,15 +1132,18 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 			if os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" {
 				args = append(args, "--allow-scratch-workspace")
 			}
-			if os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" {
+			if os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" || freshWriting || freshSteering {
 				args = append(args, "--allow-artifact-workspace")
 			}
-			if os.Getenv(snapshotReviewerPolicyProbe) == "capture" {
+			if os.Getenv(snapshotReviewerPolicyProbe) == "capture" || isCaptureRepairFixture(os.Getenv(freshWriterProbe)) || freshWriting || openEnded {
 				args = append(args, "--allow-snapshot-cleanup")
 			}
 		}
-		if mode := os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE"); mode == "1" || mode == "single" {
+		if mode := os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE"); mode == "1" || mode == "single" || mode == "mixed" {
 			args = append(args, "--integration-target", "refs/heads/agent-harness/integration-continuation", "--allow-integration-acceptance")
+			if mode == "mixed" {
+				args = append(args, "--max-provision-attempts", "5")
+			}
 		}
 		if mode := os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE"); mode == "1" || mode == "replacement" {
 			for i := range args {
@@ -1104,14 +1156,20 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		if os.Getenv("AGENT_HARNESS_MXC_CAPACITY_CONTINUATION_PROBE") == "provision-budget" {
 			args = append(args, "--max-provision-attempts", "6")
 		}
-		if os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE") == "1" || os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" {
+		if os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE") == "1" || os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE") == "1" ||
+			isCaptureRepairFixture(os.Getenv(freshWriterProbe)) || freshWriting || openEnded {
 			args = append(args, "--allow-managed-writer-retirement")
 		}
-		if os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE") == "1" {
+		if os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE") == "1" || (os.Getenv(freshWriterProbe) != "" && !freshWriting && !freshSteering) {
 			args = append(args, "--allow-workspace-capture")
 		}
+		if freshWriting {
+			args = append(args, "--max-provision-attempts", "4")
+		}
+		if freshSteering {
+			args = append(args, "--max-provision-attempts", "2")
+		}
 	}
-	writerMode := os.Getenv(productiveTaskWriter)
 	writerInterrupt := writerMode == "interrupt" || writerMode == "worktree-interrupt" || writerMode == "worktree-repair" || writerMode == productiveCaptureReview || os.Getenv(productiveTaskRecovery) == "workspace-writers"
 	if writerInterrupt {
 		args = append(args, "--allow-writer-interruption")
@@ -1131,6 +1189,12 @@ func prepareProductiveArtifactGrant(t *testing.T, ctx context.Context, harness, 
 		response.Grant.AllowReviewerInterrupt != interrupt || response.Grant.AllowWriterInterrupt != writerInterrupt ||
 		response.Grant.WritableCodexProfile != writerProfile {
 		t.Fatalf("disposable artifact grant was not confirmed: %v", err)
+	}
+	if headlessHandoff && (response.Grant.MaxConcurrency != 1 || response.Grant.MaxProvisionAttempts != 2) {
+		t.Fatal("headless handoff requires one live slot and exactly two worker provisioning attempts")
+	}
+	if signedInLoss && (response.Grant.MaxConcurrency != 1 || response.Grant.MaxProvisionAttempts != 1) {
+		t.Fatal("signed-in loss requires one slot and one worker provisioning attempt")
 	}
 	return response.Grant
 }
@@ -1162,6 +1226,18 @@ func connectProductiveArtifactCoordinator(t *testing.T, ctx context.Context, soc
 }
 
 func callProductiveCoordinator(ctx context.Context, control *productiveTaskObserver, tool string, args any, target any) error {
+	if control.grantVersion > 0 && tool != "coordinator_context" {
+		body, err := json.Marshal(args)
+		if err != nil {
+			return err
+		}
+		var stamped map[string]json.RawMessage
+		if err := json.Unmarshal(body, &stamped); err != nil || stamped == nil {
+			return errors.New("stable fixture requires object arguments")
+		}
+		stamped["grant_version"] = json.RawMessage(fmt.Sprint(control.grantVersion))
+		args = stamped
+	}
 	return callProductiveMCP(ctx, control, "agent_harness_control", tool, args, target)
 }
 
@@ -1176,7 +1252,9 @@ func callProductiveMCP(ctx context.Context, control *productiveTaskObserver, ser
 	if err != nil {
 		return fmt.Errorf("native MCP %s: %w", tool, err)
 	}
-	if frame.Error != nil && os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" {
+	if frame.Error != nil && (os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE") == "1" || isCaptureRepairFixture(os.Getenv(freshWriterProbe)) ||
+		os.Getenv(freshWriterProbe) == "writing" || os.Getenv(freshWriterProbe) == "steering" || os.Getenv(freshWriterProbe) == "replacement-handoff" ||
+		os.Getenv(freshWriterProbe) == "handoff" || os.Getenv(freshWriterProbe) == freshParallelGit || os.Getenv(freshWriterProbe) == freshPreclaimProbe) {
 		return fmt.Errorf("native MCP %s: %.500s", tool, frame.Error)
 	}
 	if frame.Error != nil || json.Unmarshal(frame.Result, &result) != nil {

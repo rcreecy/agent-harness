@@ -2,8 +2,10 @@ package store
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -15,8 +17,11 @@ func TestReferenceTeamsReleaseWritingAndRequireIndependentEditorialAcceptance(t 
 	s, planning, _ := sessionAuthorityFixture(t)
 	project := planning.ProjectID
 	artifact := &TeamStageArtifact{Path: "feature.txt", ExpectedSHA256: strings.Repeat("a", 64)}
-	if _, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 2, artifact, nil); err == nil {
+	if _, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 3, artifact, nil); err == nil {
 		t.Fatal("unknown reference version was published")
+	}
+	if _, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 2, artifact, nil); err == nil {
+		t.Fatal("fresh development reference was published without profile pins")
 	}
 	if _, err := s.CoordinatorPublishReferenceTeam(planning, "engineering", 0, "software-development", 1, nil, nil); err == nil {
 		t.Fatal("development was published without its exact artifact policy")
@@ -39,6 +44,28 @@ func TestReferenceTeamsReleaseWritingAndRequireIndependentEditorialAcceptance(t 
 	engineering, err := s.CoordinatorInstantiateTeam(grant, "feature", input)
 	if err != nil || len(engineering.Stages) != 2 || engineering.Stages[0].StageID != "implement" || engineering.Stages[1].State != core.Pending {
 		t.Fatalf("engineering instance: %+v, %v", engineering, err)
+	}
+	writer, err := s.CoordinatorPublishAgentDefinition(grant, "implementer", 0, AgentDefinitionInput{
+		Role: core.RoleImplementation, Description: "Implement the exact change", Instructions: "Write only within the assigned worktree.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reviewer, err := s.CoordinatorPublishAgentDefinition(grant, "validator", 0, AgentDefinitionInput{
+		Role: core.RoleReviewer, Description: "Verify the exact change", Instructions: "Review the pinned read-only snapshot.",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := s.CoordinatorPublishReferenceTeam(grant, dev.Name, dev.Version, "software-development", 2, artifact,
+		map[string]AgentDefinitionRef{"implement": writer.AgentDefinitionRef, "validate": reviewer.AgentDefinitionRef})
+	if err != nil || fresh.Version != 2 || fresh.Stages[0].FreshWorkspace != "GIT_WORKTREE" ||
+		fresh.Stages[1].FreshWorkspace != "READ_ONLY_SNAPSHOT" {
+		t.Fatalf("version 2 did not publish the exact fresh routes: %+v, %v", fresh, err)
+	}
+	original, err := s.CoordinatorTeamDefinition(grant, dev.Name, dev.Version)
+	if err != nil || original.Stages[0].FreshWorkspace != "" || original.Stages[1].FreshWorkspace != "" {
+		t.Fatalf("fresh reference publication altered the original version: %+v, %v", original, err)
 	}
 	if _, err := s.CoordinatorPublishReferenceTeam(planning, "writing", 0, "technical-writing", 1, nil, nil); !errors.Is(err, core.ErrStaleVersion) {
 		t.Fatalf("displaced grant published a reference: %v", err)
@@ -251,6 +278,134 @@ func TestReferenceTeamsReleaseWritingAndRequireIndependentEditorialAcceptance(t 
 	for _, team := range []TeamInstance{engineering, consumer} {
 		if done, err := s.CoordinatorSetTeamState(grant, team.ID, team.Lifecycle.Version, teamRetired); err != nil || done.Lifecycle.State != teamRetired {
 			t.Fatalf("reference team did not reach accepted retirement: %+v, %v", done, err)
+		}
+	}
+}
+
+func TestReferenceSpecialistExamplesKeepExactPins(t *testing.T) {
+	s, grant, _ := sessionAuthorityFixture(t)
+	type publication struct {
+		Name            string `json:"name"`
+		ExpectedVersion int    `json:"expected_version"`
+		AgentDefinitionInput
+	}
+	raw, err := os.ReadFile(filepath.Join("..", "..", "examples", "specialist-profiles.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var examples []publication
+	if err := json.Unmarshal(raw, &examples); err != nil || len(examples) != 4 {
+		t.Fatalf("invalid specialist examples: %v", err)
+	}
+	profiles := make(map[string]AgentDefinition)
+	for _, example := range examples {
+		profile, err := s.CoordinatorPublishAgentDefinition(grant, example.Name, example.ExpectedVersion, example.AgentDefinitionInput)
+		if err != nil {
+			t.Fatal(err)
+		}
+		replay, err := s.CoordinatorPublishAgentDefinition(grant, example.Name, example.ExpectedVersion, example.AgentDefinitionInput)
+		if err != nil || replay != profile {
+			t.Fatalf("profile replay: %+v, %v", replay, err)
+		}
+		profiles[profile.Name] = profile
+	}
+	engineer, reviewer := profiles["implementation-engineer"], profiles["code-reviewer"]
+	writer, editor := profiles["technical-writer"], profiles["technical-editor"]
+	artifact := &TeamStageArtifact{Path: "calculator.go", ExpectedSHA256: fmt.Sprintf("%x", sha256.Sum256([]byte("package calculator\n\nfunc Add(a, b int) int { return a + b }\n")))}
+	software := map[string]AgentDefinitionRef{"implement": engineer.AgentDefinitionRef, "validate": reviewer.AgentDefinitionRef}
+	writing := map[string]AgentDefinitionRef{"draft": writer.AgentDefinitionRef, "edit": editor.AgentDefinitionRef, "revise": writer.AgentDefinitionRef, "validate": editor.AgentDefinitionRef}
+	for _, item := range []struct {
+		name     string
+		version  int
+		artifact *TeamStageArtifact
+		pins     map[string]AgentDefinitionRef
+	}{{"software-development", 2, artifact, software}, {"technical-writing", 3, nil, writing}} {
+		def, err := s.CoordinatorPublishReferenceTeam(grant, item.name, 0, item.name, item.version, item.artifact, item.pins)
+		if err != nil || len(def.Stages) != len(item.pins) {
+			t.Fatalf("reference publication: %+v, %v", def, err)
+		}
+		replay, err := s.CoordinatorPublishReferenceTeam(grant, item.name, 0, item.name, item.version, item.artifact, item.pins)
+		if err != nil || replay.Version != def.Version {
+			t.Fatalf("reference replay: %+v, %v", replay, err)
+		}
+		for _, stage := range def.Stages {
+			if stage.AgentDefinition == nil || *stage.AgentDefinition != item.pins[stage.ID] {
+				t.Fatalf("stage changed profile pin: %+v", stage)
+			}
+		}
+	}
+	wrong := map[string]AgentDefinitionRef{"implement": reviewer.AgentDefinitionRef, "validate": reviewer.AgentDefinitionRef}
+	if _, err := s.CoordinatorPublishReferenceTeam(grant, "bad-roles", 0, "software-development", 2, artifact, wrong); err == nil {
+		t.Fatal("accepted a reviewer profile for implementation")
+	}
+	team, err := s.CoordinatorInstantiateTeam(grant, "specialist-writing", TeamInstanceInput{
+		Name: "specialist-writing", DefinitionName: "technical-writing", DefinitionVersion: 1, Objective: "Document the fixture",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stage := TeamStage{ID: "work", Objective: "Check bounds", Role: core.RoleImplementation, Gate: "TEST"}
+	if _, err := s.CoordinatorPublishTeamDefinition(grant, "duplicate-specialist", 0, []TeamStage{stage, stage}); err == nil {
+		t.Fatal("published duplicate stage identifiers")
+	}
+	var tooMany []TeamStage
+	for i := 0; i <= teamStageLimit; i++ {
+		stage.ID = fmt.Sprintf("stage-%d", i)
+		tooMany = append(tooMany, stage)
+	}
+	if _, err := s.CoordinatorPublishTeamDefinition(grant, "large-specialist", 0, tooMany); err == nil {
+		t.Fatal("published more than twelve stages")
+	}
+	originalTask, err := s.CoordinatorAdmitTaskWithProfile(grant, "original-engineer", "Use the original profile", "TEST",
+		core.RoleImplementation, nil, "", &engineer.AgentDefinitionRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	update := engineer.AgentDefinitionInput
+	update.Instructions += " Report one reproducible negative check when applicable."
+	v2, err := s.CoordinatorPublishAgentDefinition(grant, engineer.Name, engineer.Version, update)
+	if err != nil || v2.Version != 2 {
+		t.Fatalf("profile update: %+v, %v", v2, err)
+	}
+	newTask, err := s.CoordinatorAdmitTaskWithProfile(grant, "selected-engineer", "Use the explicitly selected revision", "TEST",
+		core.RoleImplementation, nil, "", &v2.AgentDefinitionRef)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := s.IssueCoordinatorGrant(grant.ProjectID, grant.MissionID, grant.SessionID, grant.Version, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := OpenReadOnly(s.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopened.Close()
+	for _, stage := range team.Stages {
+		view, err := reopened.CoordinatorTaskNeighborhood(replacement, TaskNeighborhoodInput{TaskID: stage.TaskID, Relations: []string{"PINS"}})
+		pin := writing[stage.StageID]
+		if err != nil || len(view.Edges) != 1 || view.Edges[0].To != fmt.Sprintf("profile:%s@%d", pin.Name, pin.Version) ||
+			view.Edges[0].Source != "team_stage_tasks" {
+			t.Fatalf("replacement lost stage pin: %s, %v", Marshal(view), err)
+		}
+	}
+	for _, item := range []struct {
+		task core.Task
+		pin  AgentDefinitionRef
+	}{{originalTask, engineer.AgentDefinitionRef}, {newTask, v2.AgentDefinitionRef}} {
+		view, err := reopened.CoordinatorTaskNeighborhood(replacement, TaskNeighborhoodInput{TaskID: item.task.ID, Relations: []string{"PINS"}})
+		if err != nil || len(view.Edges) != 1 || view.Edges[0].Source != "task_profile_pins" ||
+			view.Edges[0].To != fmt.Sprintf("profile:%s@%d", item.pin.Name, item.pin.Version) {
+			t.Fatalf("replacement lost ordinary task %s's explicitly selected profile: %s, %v", item.task.ID, Marshal(view), err)
+		}
+	}
+	frozen, err := reopened.CoordinatorTeamDefinition(replacement, "software-development", 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stage := range frozen.Stages {
+		if stage.AgentDefinition == nil || *stage.AgentDefinition != software[stage.ID] {
+			t.Fatalf("reopened workflow lost its version: %+v", stage)
 		}
 	}
 }

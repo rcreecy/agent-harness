@@ -33,20 +33,20 @@ func requireTeamNativeDispatch(tx *sql.Tx, taskID string) error {
 var workflowKey = regexp.MustCompile(`^[a-z][a-z0-9-]{0,47}$`)
 
 type TeamStage struct {
-	ID               string              `json:"id"`
-	Objective        string              `json:"objective"`
-	Role             string              `json:"role"`
-	Gate             string              `json:"gate"`
-	Prerequisites    []string            `json:"prerequisites,omitempty"`
-	Artifact         *TeamStageArtifact  `json:"artifact,omitempty"`
-	AgentDefinition  *AgentDefinitionRef `json:"agent_definition,omitempty"`
-	MaxReviewRepairs int                 `json:"max_review_repairs,omitempty"`
+	ID                   string              `json:"id"`
+	Objective            string              `json:"objective"`
+	Role                 string              `json:"role"`
+	Gate                 string              `json:"gate"`
+	Prerequisites        []string            `json:"prerequisites,omitempty"`
+	Artifact             *TeamStageArtifact  `json:"artifact,omitempty"`
+	AgentDefinition      *AgentDefinitionRef `json:"agent_definition,omitempty"`
+	MaxReviewRepairs     int                 `json:"max_review_repairs,omitempty"`
+	FreshWorkspace       string              `json:"fresh_workspace,omitempty"`
+	RequiredShare        string              `json:"required_share,omitempty"`
+	AcceptedArtifactFrom string              `json:"accepted_artifact_from,omitempty"`
 }
 
-type TeamStageArtifact struct {
-	Path           string `json:"path"`
-	ExpectedSHA256 string `json:"expected_sha256"`
-}
+type TeamStageArtifact = committedArtifactPolicy
 
 func validTeamArtifactAdmissionGrant(grant CoordinatorGrant) bool {
 	return !grant.AllowTeamArtifactAdmission || (!grant.InitializeMission && grant.ArtifactGitExecutable != "" &&
@@ -54,6 +54,30 @@ func validTeamArtifactAdmissionGrant(grant CoordinatorGrant) bool {
 }
 
 func (stage TeamStage) validateGate() error {
+	switch stage.FreshWorkspace {
+	case "":
+	case "GIT_WORKTREE":
+		if stage.Role != core.RoleImplementation || stage.Gate != CommittedArtifactGate {
+			return errors.New("a fresh Git worktree stage requires an implementation profile and committed artifact policy")
+		}
+	case "ARTIFACT_DIRECTORY":
+		if stage.Role != core.RoleImplementation || stage.RequiredShare != "DELIVERABLE" || stage.Gate != IndependentReviewGate {
+			return errors.New("a fresh artifact directory stage requires a writer and a shared deliverable")
+		}
+	case "READ_ONLY_SNAPSHOT":
+		if stage.Role != core.RoleReviewer || stage.Gate != IndependentReviewGate {
+			return errors.New("a fresh snapshot stage requires a reviewer")
+		}
+	default:
+		return errors.New("unsupported fresh workflow workspace")
+	}
+	if stage.FreshWorkspace != "" && (stage.AgentDefinition == nil || stage.MaxReviewRepairs != 0) {
+		return errors.New("a fresh workspace stage requires a pinned profile and excludes legacy review repair")
+	}
+	if stage.RequiredShare != "" && !((stage.RequiredShare == "DELIVERABLE" && stage.FreshWorkspace == "ARTIFACT_DIRECTORY") ||
+		(stage.RequiredShare == "REVIEW_REPORT" && stage.FreshWorkspace == "READ_ONLY_SNAPSHOT")) {
+		return errors.New("workflow share requirement does not match the fresh workspace")
+	}
 	if stage.MaxReviewRepairs != 0 && (stage.MaxReviewRepairs != 1 || stage.Role != core.RoleReviewer || stage.Gate != IndependentReviewGate) {
 		return errors.New("one review repair may be enabled for an INDEPENDENT_REVIEW reviewer stage")
 	}
@@ -62,7 +86,10 @@ func (stage TeamStage) validateGate() error {
 		if stage.Artifact == nil {
 			return errCommittedArtifactPolicyRequired
 		}
-		return committedArtifactPolicy(*stage.Artifact).validate()
+		if stage.Artifact.OpenEnded != nil && stage.FreshWorkspace != "GIT_WORKTREE" {
+			return errors.New("open-ended Git stages require the fresh managed worktree route")
+		}
+		return stage.Artifact.validate()
 	case "TEST", IndependentReviewGate:
 		if stage.Artifact != nil {
 			return errors.New("artifact policy requires COMMITTED_ARTIFACT")
@@ -98,7 +125,8 @@ type TeamInstance struct {
 	Stages            []TeamStageTask `json:"stages"`
 }
 
-func orderTeamStages(stages []TeamStage) ([]TeamStage, error) {
+// OrderTeamStages validates and orders the workflow using its declared prerequisites.
+func OrderTeamStages(stages []TeamStage) ([]TeamStage, error) {
 	if len(stages) == 0 || len(stages) > teamStageLimit {
 		return nil, errors.New("team definition requires 1 through 12 stages")
 	}
@@ -131,6 +159,12 @@ func orderTeamStages(stages []TeamStage) ([]TeamStage, error) {
 			}
 			seen[prerequisite] = true
 		}
+		if stage.AcceptedArtifactFrom != "" && (stage.FreshWorkspace != "READ_ONLY_SNAPSHOT" ||
+			!seen[stage.AcceptedArtifactFrom] || !slices.ContainsFunc(stages, func(source TeamStage) bool {
+			return source.ID == stage.AcceptedArtifactFrom && source.Gate == CommittedArtifactGate
+		})) {
+			return nil, errors.New("accepted artifact review requires a fresh snapshot and a direct committed artifact prerequisite")
+		}
 	}
 	ordered := make([]TeamStage, 0, len(stages))
 	emitted := map[string]bool{}
@@ -156,7 +190,7 @@ func (s *Store) CoordinatorPublishTeamDefinition(grant CoordinatorGrant, name st
 	if !workflowKey.MatchString(name) || expectedVersion < 0 || expectedVersion == math.MaxInt {
 		return TeamDefinition{}, errors.New("team publication requires a lowercase name and valid expected version")
 	}
-	if _, err := orderTeamStages(stages); err != nil {
+	if _, err := OrderTeamStages(stages); err != nil {
 		return TeamDefinition{}, err
 	}
 	body := Marshal(stages)
@@ -173,7 +207,10 @@ func (s *Store) CoordinatorPublishTeamDefinition(grant CoordinatorGrant, name st
 		return TeamDefinition{}, err
 	}
 	for _, stage := range stages {
-		if err := validateStageAgent(tx, mission.ProjectID, stage); err != nil {
+		if err := grant.authorizeOpenEndedGit(stage.Artifact); err != nil {
+			return TeamDefinition{}, fmt.Errorf("workflow stage %s: %w", stage.ID, err)
+		}
+		if _, err := stageAgentRequiresFreshRuntime(tx, mission.ProjectID, stage); err != nil {
 			return TeamDefinition{}, fmt.Errorf("workflow stage %s: %w", stage.ID, err)
 		}
 	}
@@ -320,14 +357,11 @@ func (s *Store) CoordinatorInstantiateTeam(grant CoordinatorGrant, requestID str
 	if err != nil {
 		return TeamInstance{}, err
 	}
-	ordered, err := orderTeamStages(definition.Stages)
+	ordered, err := OrderTeamStages(definition.Stages)
 	if err != nil {
 		return TeamInstance{}, err
 	}
 	for _, stage := range ordered {
-		if err := validateStageAgent(tx, mission.ProjectID, stage); err != nil {
-			return TeamInstance{}, fmt.Errorf("workflow stage %s: %w", stage.ID, err)
-		}
 		if stage.MaxReviewRepairs > 0 && !requiresDelegatedNativeTask(grant, stage.Role) {
 			return TeamInstance{}, fmt.Errorf("workflow stage %s requires delegated native reviewer dispatch for review repair", stage.ID)
 		}
@@ -337,6 +371,9 @@ func (s *Store) CoordinatorInstantiateTeam(grant CoordinatorGrant, requestID str
 		if stage.Gate == CommittedArtifactGate {
 			if !grant.AllowTeamArtifactAdmission {
 				return TeamInstance{}, errors.New("coordinator grant does not delegate team artifact admission")
+			}
+			if err := grant.authorizeOpenEndedGit(stage.Artifact); err != nil {
+				return TeamInstance{}, err
 			}
 			if err := validateArtifactGitExecutable(grant.ArtifactGitExecutable); err != nil {
 				return TeamInstance{}, err
@@ -354,6 +391,10 @@ func (s *Store) CoordinatorInstantiateTeam(grant CoordinatorGrant, requestID str
 	}
 	tasks := make(map[string]string, len(ordered))
 	for _, stage := range ordered {
+		requiresFresh, err := stageAgentRequiresFreshRuntime(tx, mission.ProjectID, stage)
+		if err != nil {
+			return TeamInstance{}, fmt.Errorf("workflow stage %s: %w", stage.ID, err)
+		}
 		deps := input.Prerequisites
 		if len(stage.Prerequisites) > 0 {
 			deps = make([]string, 0, len(stage.Prerequisites))
@@ -362,7 +403,7 @@ func (s *Store) CoordinatorInstantiateTeam(grant CoordinatorGrant, requestID str
 			}
 		}
 		task := core.Task{ID: core.NewID(), MissionID: mission.MissionID, Objective: input.Objective + ". " + stage.Objective,
-			Version: 1, RequiredGate: stage.Gate, RequiredRole: stage.Role, Dependencies: deps}
+			Version: 1, RequiredGate: stage.Gate, RequiredRole: stage.Role, Dependencies: deps, NativeRequired: requiresFresh}
 		if err := admitCoordinatorTask(tx, mission, grant, &task, input.WorkstreamID); err != nil {
 			return TeamInstance{}, fmt.Errorf("admit workflow stage %s: %w", stage.ID, err)
 		}

@@ -48,8 +48,9 @@ func runManagedRepairArchive(args []string) error {
 	f := flag.NewFlagSet("task archive-interrupted-writer", flag.ContinueOnError)
 	root := f.String("project-root", "", "installed project workspace")
 	outbox := f.String("outbox", "", "exact settled previous directive ID")
-	turn := f.String("turn", "", "exact observed interrupted native turn ID")
-	confirm := f.Bool("confirm-exclusive-runtime-custody", false, "confirm exclusive custody of the private runtime and retained worktree")
+	turn := f.String("turn", "", "exact observed terminal native turn ID")
+	terminalUnhanded := f.Bool("completed-unhanded-artifact", false, "verify and archive an exact completed fresh artifact writer with no recorded handoff")
+	confirm := f.Bool("confirm-exclusive-runtime-custody", false, "confirm exclusive custody of the private runtime and retained workspace")
 	abandon := f.String("abandon-after-runtime-restart", "", "exact reserved archive attempt ID; confirm that the original runtime exited and restarted on the same socket and profile")
 	if err := f.Parse(args); err != nil {
 		return err
@@ -64,13 +65,13 @@ func runManagedRepairArchive(args []string) error {
 		return errors.New("archive abandonment requires the exact nonempty attempt ID")
 	}
 	if *root == "" || *outbox == "" || *turn == "" || !*confirm || f.NArg() != 0 {
-		return errors.New("repair archive requires the installed project, exact directive and interrupted turn, and confirmed exclusive runtime custody")
+		return errors.New("repair archive requires the installed project, exact directive and terminal turn, and confirmed exclusive runtime custody")
 	}
 	binding, err := activation.BindCoordinator(*root)
 	if err != nil {
 		return err
 	}
-	result, err := activation.ArchiveManagedWriterForRepair(binding, *outbox, *turn, *abandon)
+	result, err := activation.ArchiveManagedWriterForRepair(binding, *outbox, *turn, *abandon, *terminalUnhanded)
 	if err != nil {
 		return err
 	}

@@ -12,6 +12,9 @@ import (
 	"agent-harness/internal/core"
 )
 
+const taskBlockerCauseBytes = 64
+const taskBlockerConditionBytes = 512
+
 // TaskBlocker is an operator-recorded hold on an unassigned task. The blocker
 // version is the task version at which the hold took effect.
 type TaskBlocker struct {
@@ -40,11 +43,21 @@ func (s *Store) BlockTask(projectID, taskID string, expectedVersion int, cause, 
 }
 
 func (s *Store) blockTask(projectID, taskID string, expectedVersion int, cause, detail, condition string, grant *CoordinatorGrant) (map[string]any, error) {
+	var result map[string]any
+	err := s.WithDispatchLock(func() error {
+		var err error
+		result, err = s.blockTaskWithLockHeld(projectID, taskID, expectedVersion, cause, detail, condition, grant)
+		return err
+	})
+	return result, err
+}
+
+func (s *Store) blockTaskWithLockHeld(projectID, taskID string, expectedVersion int, cause, detail, condition string, grant *CoordinatorGrant) (map[string]any, error) {
 	for _, field := range []struct {
 		name  string
 		value string
 		limit int
-	}{{"cause", cause, 64}, {"detail", detail, 512}, {"unblock condition", condition, 512}} {
+	}{{"cause", cause, taskBlockerCauseBytes}, {"detail", detail, 512}, {"unblock condition", condition, taskBlockerConditionBytes}} {
 		if err := validateBlockerText(field.name, field.value, field.limit); err != nil {
 			return nil, err
 		}
@@ -145,13 +158,15 @@ func (s *Store) unblockTask(projectID, taskID string, expectedVersion int, resol
 	return result, nil
 }
 
+const currentTaskBlocker = `b.task_id=t.id AND t.version=b.blocked_version AND b.resolved_at IS NULL AND t.state='BLOCKED'`
+
 func readTaskBlocker(db interface {
 	QueryRow(string, ...any) *sql.Row
 }, taskID string) (*TaskBlocker, error) {
 	var blocker TaskBlocker
 	err := db.QueryRow(`SELECT b.task_id,b.blocked_version,b.previous_state,b.cause,b.detail,b.unblock_condition,b.opened_at
-		FROM task_blockers b JOIN tasks t ON t.id=b.task_id AND t.version=b.blocked_version
-		WHERE b.task_id=? AND b.resolved_at IS NULL AND t.state='BLOCKED'`, taskID).
+		FROM task_blockers b JOIN tasks t ON `+currentTaskBlocker+`
+		WHERE b.task_id=?`, taskID).
 		Scan(&blocker.TaskID, &blocker.BlockedVersion, &blocker.PreviousState, &blocker.Cause, &blocker.Detail, &blocker.UnblockCondition, &blocker.OpenedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil

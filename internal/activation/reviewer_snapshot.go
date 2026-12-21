@@ -123,19 +123,30 @@ func ArchiveDelegatedSnapshotReviewer(binding CoordinatorBinding, grant store.Co
 					return db.ReserveSnapshotReviewerGoal(grant, reservation, worker.NativeSessionID)
 				}
 			}
-			observed, err := nativecontrol.ArchiveSnapshotReviewer(context.Background(), route.Socket, route.Workspace.Directory, route.Profile,
-				worker.NativeSessionID, func(archived bool) (bool, error) {
-					return db.ReserveSnapshotReviewerArchive(grant, reservation, archived)
-				}, reserveGoal, archiveOnly && route.GoalAttempted)
-			if err != nil {
+			var authorizeReload func() error
+			if !archiveOnly && !grant.WriterArchiveRecoveryOnly() {
+				authorizeReload = func() error {
+					return ValidateSnapshotReviewerRoute(current.Manifest, route.Workspace, route.Profile)
+				}
+			}
+			if err := nativecontrol.WithDirectoryIdentity(route.Workspace.Directory, route.Workspace.AdminID, func() error {
+				observed, err := nativecontrol.ArchiveSnapshotReviewer(context.Background(), route.Socket, route.Workspace.Directory, route.Profile,
+					worker.NativeSessionID, route.ArchiveTurnID, authorizeReload, func(archived bool) (bool, error) {
+						return db.ReserveSnapshotReviewerArchive(grant, reservation, archived)
+					}, reserveGoal, archiveOnly && route.GoalAttempted)
+				if err != nil {
+					return err
+				}
+				result.Observation, result.Execution = &observed, "ARCHIVE_UNCONFIRMED"
+				if observed.State != nativecontrol.Observed {
+					return nil
+				}
+				return db.FinishSnapshotReviewerArchive(grant, reservation)
+			}); err != nil {
 				return err
 			}
-			result.Observation, result.Execution = &observed, "ARCHIVE_UNCONFIRMED"
-			if observed.State != nativecontrol.Observed {
+			if result.Observation.State != nativecontrol.Observed {
 				return nil
-			}
-			if err := db.FinishSnapshotReviewerArchive(grant, reservation); err != nil {
-				return err
 			}
 			result.Provision, route, err = db.SnapshotReviewerForArchive(grant, reservation)
 			if err != nil || !route.Archived {

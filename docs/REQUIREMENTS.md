@@ -33,6 +33,25 @@ Normative terms MUST/MUST NOT are requirements; SHOULD is a default requiring a 
 | AH-025 | Version reusable agent and team definitions and bounded declarative workflows. Preserve active and historical obligations across definition edits and coordinator replacement. Validate capability, authority, role requirements, dependencies, evidence and repair bounds. Deliver executable development and technical writing reference teams with cross-team dependencies. |
 | AH-026 | Measure productive throughput, runtime-reported inference, idle and approval waits, verification/integration latency, workspace lifecycle and disk consumption, and operator interventions. Report uncovered metrics as unknown. Verify the complete workflow from one connected Desktop coordinator with compact Remote-compatible status. |
 
+## Profile-driven execution
+
+AH-027 through AH-030 govern new execution. AH-011 remains applicable to legacy delivery and to durable intent and observation of fresh launches. Held Goals and worker-pool availability are compatibility behavior.
+
+| ID | Requirement |
+|---|---|
+| AH-027 | The Director MUST manage outcomes, authority, standards and capacity through one native coordinator. Routine worker execution MUST be headless. The normal delivery path MUST NOT open a per-worker terminal or ask the Director to enroll, dispatch, approve routine handoffs for, or retire individual workers. The coordinator MUST handle these operations within its existing grant and surface only material decisions or authority exceptions. Native permission checks and independent acceptance remain mandatory. Replacement MUST preserve the mission, task graph, evidence and execution obligations. After the Desktop workspace is linked, the same enrolled coordinator MUST be able to adopt an approved replacement grant and reconcile prior work without linking another workspace. |
+| AH-028 | Fresh execution MUST reserve an eligible task, immutable profile, scope, context and capacity before native allocation. It MUST bind observed identities and MUST NOT require a pre-enrolled worker or held Goal. Ambiguous effects MUST retain fences. |
+| AH-029 | Live execution capacity MUST be accounted separately from custody and pending acceptance. Release MUST require observed quiescence and preserved output or a definitive no-effect disposition. Native permissions and protected acceptance gates MUST remain in force. |
+| AH-030 | Workflows MUST pin applicable versions. Repairs MUST reference the finding and exact candidate, use a bounded budget and receive applicable independent verification. Runtime preferences MUST be supported and within authority. |
+
+AH-031 extends AH-025 and AH-027. The coordinator MUST be able to read a bounded current task neighborhood from committed records in the granted mission. Task dependencies, exact profile pins, assignment generations, current blocker release conditions and evidence references MUST retain their source and scope. The read MUST NOT change execution or acceptance or expose raw payloads.
+
+AH-032 requires a domain-neutral Intent-Derived Adaptive Governance framework. It MUST separate interpreted intent, protected authority, comparison, revision and durable receipt. Constitutional changes MUST use symmetric protected review. Delegated adaptation MUST stay within a verified scope, lifetime, constraint and cumulative budget with cancellable notice. The coordinator MUST be able to recover bounded current references and explicit history from the granted mission. The framework MUST ship with zero operational bindings and no production decision provider. It MUST NOT change existing operating commands, worker context, protected acceptance or the AH-031 graph contract.
+
+AH-033 requires a bounded mission-scoped native approval observation inbox and isolated version-matched protocol fixtures. Status-only waits MUST preserve original assignment custody and MUST NOT establish an actionable request. The coordinator and passive operator view MUST expose no native response authority or raw native content. Durable qualification observations MUST distinguish fixture evidence and enforce current grant and restore bounds. Live attachment, exact protected human authorization and native responses remain separately qualified.
+
+AH-027 project conversation continuity uses the explicit peer read membership contract in ADR-023 for disposable qualification. Additional read membership MUST NOT authorize another mission's mutation, provisioning, protected acceptance or native approval. Installed scope expansion remains disabled until separately qualified. Under separately authorized disposable qualification, coordinator-managed grant rotation MUST use an explicit operator roster, preserve a single mission mutation grant, revalidate membership and epoch, and preserve shared execution and cumulative provision limits.
+
 ## Explicitly out of scope
 
 - Third-party orchestrator runtime, adapter, migration, fork or scheduling integration. No external orchestrator dependency.

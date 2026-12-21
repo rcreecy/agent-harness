@@ -22,8 +22,11 @@ All identifiers are opaque UUIDs or validated externally supplied stable IDs; ge
 | Workspace | Opaque ID, project/mission/workstream, strategy, canonical location, repository identity, pinned base, assignment/generation and runtime binding when issued, access and retention policy, timestamps, recovery and cleanup disposition |
 | Deliverable | Assignment/generation, immutable evidence reference or preserved content digest, retention and verification provenance |
 | Integration candidate | Originating assignment/deliverables, pinned base and candidate, intended target, combined revision, independent evidence and promotion outcome |
-| Agent definition and instance | An immutable, project-local definition gives worker guidance for a compatible role. A deployed team stage pins the exact revision it supplies to an assignment. The agent instance binds actual native identity to an authorized role. |
+| Specialist profile | An immutable, project-local agent definition gives instructions for a compatible role. A task pins an exact revision directly or through a workflow stage. The profile grants no authority. |
+| Execution | One task attempt. The reservation owns intent and custody before native binding. The assignment and outbox own generation and delivery after binding. Native session identity is observed and scoped to this attempt. |
 | Team definition and instance | Immutable workflow revision, role assignments, scoped capacity, workspace and evidence requirements. An instance pins the revision in a mission or workstream. |
+
+A profile is the immutable agent definition used for one execution. Team stages already pin an exact definition. Fresh execution pins the task version, next generation, profile, workspace and context before native allocation. The native thread is an observed resource of that execution. An assignment never transfers to a new thread implicitly.
 
 ### Workspace lifecycle
 
@@ -48,6 +51,8 @@ Reserve durable identity before mutating Git. A workspace can be ready without a
 
 All other transitions reject. Invalid or stale transition returns an error without mutation; a duplicate identical request returns original outcome. State may be blocked and assignment still quarantined: logical task status does not imply physical execution stopped. `VERIFYING` can include multiple sequential review/repair attempts; each is revision-bound and budgeted.
 
+Protected capture repair closeout MAY move exactly the rejected writer and failed reviewer from `VERIFYING` to `SUPERSEDED` after an attested exact review and verified acceptance of their repaired successor. Supersession MUST preserve the rejected assignment and evidence, MUST NOT imply its acceptance, and MUST count toward mission disposition only through a recorded accepted replacement. A pending prerequisite edge changes only with explicit authorization in the closeout transaction.
+
 ### Assignment and session state
 
 Assignment: `CLAIMED`, `ACTIVE`, `HANDOFF`, `RELEASED`, `QUARANTINED`. Only one current mutation owner per task and each declared workspace/branch; read-only review may coexist if its checkout is isolated and pinned. Unique constraints and transaction checks reject two simultaneous claims. Lease expiry triggers reconciliation, never automatic takeover; verify actual native thread/writer and Git state, or require explicit disposition with a safe independent workspace. A stale assignment cannot mutate task records even if external process still runs. A fencing token controls service operations, not arbitrary external shell commands. Session state is observed, not inferred: `REGISTERED`, `ACTIVE`, `IDLE_OBSERVED`, `UNAVAILABLE`, `UNKNOWN`, `RETIRED`; missing lifecycle event means unknown, not idle/dead. Child/subagent IDs may be scoped to a parent; do not assume independently queueable. Replacement enrolls a new session or generation after safe reconciliation; no synthetic identity.
@@ -59,6 +64,10 @@ Assignment: `CLAIMED`, `ACTIVE`, `HANDOFF`, `RELEASED`, `QUARANTINED`. Only one 
 ### Mission status and eligibility
 
 Derived mission projection: `ACTIVE` when runnable/active work exists; `WAITING` when expected triggers exist but no runnable work; `BLOCKED` when known prerequisite prevents progress; `PAUSED` when explicitly paused/usage unavailable; `ESCALATED` when decision/budget/uncertainty requires operator; `SATISFIED` only when every mandatory mission predicate passes and no blocking finding or unknown side effect remains; `UNKNOWN` when state coverage prevents determination. Keep deferred optional work separate. A merged PR or task accepted is not mission satisfied. Before reporting no eligible work, evaluate all authorized gaps, dependencies, budgets, active claims, stale receipts and unresolved deliveries; do not invent tasks. Dependencies form a DAG; reject cycles and cross-project references. Deterministic priority: safety/integrity reconciliation, active transaction convergence, prerequisite critical path, then explicit priority and stable ID tie-break. Human can change priority within authority by versioned decision.
+
+### Governance simulation
+
+AH-032 records intent, scoped proposal and preview, governance revision, current head and decision receipt. Rule identity, kind and plane are stable across revisions. Reasons support a named constraint independently. The mission governance sequence advances only on a simulated commitment. Decline preserves the head and a finalized receipt. A retry, expiry or retirement MUST NOT reactivate a predecessor. Existing task, policy, profile, grant and dispatch versions have separate meanings. [ADR-021](decisions/021-intent-derived-adaptive-governance.md)
 
 ### Findings
 

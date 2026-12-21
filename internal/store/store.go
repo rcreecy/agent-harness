@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -309,13 +310,18 @@ func (s *Store) ReconcileReport(projectID, artifactRoot string) (map[string]any,
 	if err != nil {
 		return nil, err
 	}
+	restorePending, restoredAssignments, err := readRestoreCustody(s.db)
+	if err != nil {
+		return nil, err
+	}
 	orphans, orphanBytes, orphanTruncated, err := s.findOrphanArtifactsBounded(artifactRoot, 100, 1<<20)
 	if err != nil {
 		return nil, err
 	}
 	action := "NO_ACTIONABLE_EXTERNAL_EFFECTS"
 	if unknownNative > 0 || deliveredUnknown > 0 || submitted > 0 || pendingNative > 0 ||
-		unresolvedProvisionCount > 0 || unresolvedGoalCount > 0 || unresolvedInterruptCount > 0 || unresolvedRetirementCount > 0 || len(orphans) > 0 {
+		unresolvedProvisionCount > 0 || unresolvedGoalCount > 0 || unresolvedInterruptCount > 0 || unresolvedRetirementCount > 0 ||
+		restoredAssignments > 0 || len(orphans) > 0 {
 		action = "MANUAL_RECONCILE_REQUIRED"
 	} else if definiteFailureCount > 0 {
 		action = "REVIEW_DEFINITE_NATIVE_DISPATCH_FAILURE"
@@ -325,6 +331,8 @@ func (s *Store) ReconcileReport(projectID, artifactRoot string) (map[string]any,
 		"read_only":                          true,
 		"dispatch_mode":                      mode,
 		"generation":                         generation,
+		"restore_pending":                    restorePending,
+		"restored_active_assignments":        restoredAssignments,
 		"task_count":                         projectTasks,
 		"task_states":                        counts,
 		"pending_outbox":                     pending,
@@ -539,6 +547,9 @@ func RestoreWithArtifacts(source, destination, artifactRoot string) error {
 	if err := validateNewDatabasePath(destination); err != nil {
 		return err
 	}
+	if err := requireNoRestoreSidecars(destination); err != nil {
+		return err
+	}
 	db, err := openDatabase(source, "mode=ro")
 	if err != nil {
 		return err
@@ -560,10 +571,31 @@ func RestoreWithArtifacts(source, destination, artifactRoot string) error {
 	if err = verifyDirectoryDeliverables(db); err != nil {
 		return err
 	}
-	if _, err = db.Exec(`VACUUM INTO ?`, destination); err != nil {
+	stageRoot, err := os.MkdirTemp(filepath.Dir(destination), ".agent-harness-restore-")
+	if err != nil {
 		return err
 	}
-	if err = markRestoredPaused(destination); err != nil {
+	defer os.RemoveAll(stageRoot)
+	stagedPath := filepath.Join(stageRoot, "paused.db")
+	if _, err = db.Exec(`VACUUM INTO ?`, stagedPath); err != nil {
+		return err
+	}
+	staged, err := openDatabase(stagedPath, "_pragma=busy_timeout(2000)&_pragma=synchronous(FULL)")
+	if err != nil {
+		return err
+	}
+	defer staged.Close()
+	if err = markRestoredPaused(staged); err != nil {
+		return err
+	}
+	var journalMode string
+	if err = staged.QueryRow(`PRAGMA journal_mode=DELETE`).Scan(&journalMode); err != nil {
+		return err
+	}
+	if journalMode != "delete" {
+		return errors.New("restored database could not be finalized as a single file")
+	}
+	if err = staged.Close(); err != nil {
 		return err
 	}
 	if artifactRoot != "" && fileExists(source+".artifacts") {
@@ -571,10 +603,27 @@ func RestoreWithArtifacts(source, destination, artifactRoot string) error {
 			return err
 		}
 	}
-	if err = verifyDatabaseIntegrity(destination); err != nil {
+	if err = verifyDatabaseIntegrity(stagedPath); err != nil {
 		return err
 	}
-	return verifyArtifactManifests(destination, artifactRoot)
+	if err = verifyArtifactManifests(stagedPath, artifactRoot); err != nil {
+		return err
+	}
+	if err := requireNoRestoreSidecars(destination); err != nil {
+		return err
+	}
+	return publishRestoredDatabase(stagedPath, destination)
+}
+
+func requireNoRestoreSidecars(destination string) error {
+	for _, suffix := range []string{"-journal", "-wal", "-shm"} {
+		if _, err := os.Lstat(destination + suffix); err == nil {
+			return fmt.Errorf("restore destination has an existing SQLite sidecar: %s", suffix)
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
 }
 
 func validateNewDatabasePath(path string) error {
@@ -619,16 +668,54 @@ func verifyDatabaseIntegrity(path string) error {
 	return verifyDirectoryDeliverables(db)
 }
 
-func markRestoredPaused(path string) error {
-	db, err := openDatabase(path, "_pragma=busy_timeout(2000)&_pragma=synchronous(FULL)")
+func markRestoredPaused(db *sql.DB) error {
+	tx, err := db.Begin()
 	if err != nil {
 		return err
 	}
-	defer db.Close()
-	if _, err = db.Exec(`UPDATE runtime_state SET value='PAUSED' WHERE key='dispatch_mode'; UPDATE runtime_state SET value=CAST(value AS INTEGER)+1 WHERE key='generation'; UPDATE outbox SET state='UNKNOWN' WHERE state='PENDING'`); err != nil {
+	defer tx.Rollback()
+	generation, err := readDispatchGeneration(tx)
+	if err != nil {
 		return err
 	}
-	return nil
+	if generation == math.MaxInt {
+		return errors.New("runtime dispatch generation is exhausted")
+	}
+	if _, err := tx.Exec(`UPDATE runtime_state SET value='PAUSED' WHERE key='dispatch_mode'`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE runtime_state SET value=? WHERE key='generation'`, fmt.Sprint(generation+1)); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE outbox SET state='UNKNOWN' WHERE state='PENDING'`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO runtime_state(key,value) VALUES('restore_pending','1')
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`INSERT INTO runtime_state(key,value) VALUES('governance_epoch',lower(hex(randomblob(16))))
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`); err != nil {
+		return err
+	}
+	var mode string
+	var pending bool
+	if err := tx.QueryRow(`SELECT (SELECT value FROM runtime_state WHERE key='dispatch_mode'),
+		EXISTS(SELECT 1 FROM outbox WHERE state='PENDING')`).Scan(&mode, &pending); err != nil {
+		return err
+	}
+	pausedGeneration, err := readDispatchGeneration(tx)
+	if err != nil {
+		return err
+	}
+	restorePending, _, err := readRestoreCustody(tx)
+	if err != nil {
+		return err
+	}
+	if mode != "PAUSED" || pending || pausedGeneration != generation+1 || !restorePending {
+		return errors.New("restored database did not retain the pause fence")
+	}
+	return tx.Commit()
 }
 
 func copyTree(source, destination string) error {
@@ -807,7 +894,19 @@ func (s *Store) SetDispatchModeWithManifest(mode string, writeManifest func() (f
 }
 
 func (s *Store) migrate() error {
-	_, err := s.db.Exec(`PRAGMA journal_mode=WAL;
+	if _, err := s.db.Exec(`PRAGMA journal_mode=WAL`); err != nil {
+		return err
+	}
+	if _, err := s.db.Exec(`BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_, _ = s.db.Exec(`ROLLBACK`)
+		}
+	}()
+	_, err := s.db.Exec(`
 CREATE TABLE IF NOT EXISTS missions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, objective TEXT NOT NULL, authority TEXT NOT NULL, policy_version INTEGER NOT NULL, status TEXT NOT NULL, version INTEGER NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, project_id TEXT, status TEXT NOT NULL, role TEXT NOT NULL DEFAULT 'coordinator', created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS tasks (id TEXT PRIMARY KEY, mission_id TEXT NOT NULL REFERENCES missions(id), objective TEXT NOT NULL, state TEXT NOT NULL, version INTEGER NOT NULL, generation INTEGER NOT NULL DEFAULT 0, required_gate TEXT NOT NULL, required_role TEXT NOT NULL DEFAULT 'coordinator', created_at TEXT NOT NULL, native_required INTEGER NOT NULL DEFAULT 0 CHECK(native_required IN (0,1)));
@@ -901,6 +1000,26 @@ CREATE TABLE IF NOT EXISTS task_blockers (task_id TEXT NOT NULL REFERENCES tasks
 CREATE UNIQUE INDEX IF NOT EXISTS one_open_task_blocker ON task_blockers(task_id) WHERE resolved_at IS NULL;
 CREATE TABLE IF NOT EXISTS native_worker_provisions (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id), grant_version INTEGER NOT NULL, coordinator_session_id TEXT NOT NULL, request_id TEXT NOT NULL, role TEXT NOT NULL, state TEXT NOT NULL CHECK(state IN ('PENDING','OBSERVED','UNKNOWN','FAILED_DEFINITE','RECONCILED_UNKNOWN')), native_session_id TEXT, created_at TEXT NOT NULL, finished_at TEXT, UNIQUE(project_id,mission_id,request_id));
 CREATE UNIQUE INDEX IF NOT EXISTS one_native_worker_provision_identity ON native_worker_provisions(native_session_id) WHERE native_session_id IS NOT NULL;
+CREATE TABLE IF NOT EXISTS fresh_writer_contexts (
+  reservation_id TEXT PRIMARY KEY REFERENCES native_worker_provisions(id),
+  generation INTEGER NOT NULL CHECK(generation>0), manifest TEXT NOT NULL, digest TEXT NOT NULL,
+  outbox_id TEXT UNIQUE REFERENCES outbox(id), settled_turn_id TEXT
+);
+CREATE TABLE IF NOT EXISTS task_profile_pins (
+  task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id), project_id TEXT NOT NULL,
+  name TEXT NOT NULL, version INTEGER NOT NULL,
+  FOREIGN KEY(project_id,name,version) REFERENCES agent_definitions(project_id,name,version));
+CREATE TABLE IF NOT EXISTS capture_repairs (
+  source_workspace_id TEXT PRIMARY KEY REFERENCES workspace_artifact_captures(workspace_id),
+  evidence_id TEXT NOT NULL UNIQUE REFERENCES native_review_artifacts(evidence_id),
+  task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+  finding_id TEXT NOT NULL UNIQUE REFERENCES findings(id),
+  request TEXT NOT NULL, context TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS capture_repair_closeouts (
+  task_id TEXT PRIMARY KEY REFERENCES capture_repairs(task_id),
+  source_task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+  review_task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),
+  request TEXT NOT NULL, response TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS workspace_native_reviewers (
   reservation_id TEXT PRIMARY KEY REFERENCES native_worker_provisions(id),
   workspace_id TEXT NOT NULL REFERENCES workspaces(id), task_id TEXT NOT NULL REFERENCES tasks(id),
@@ -956,6 +1075,7 @@ CREATE TABLE IF NOT EXISTS assignment_writers (assignment_id TEXT PRIMARY KEY RE
 CREATE TABLE IF NOT EXISTS checkpoints (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS evidence (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, assignment_id TEXT NOT NULL, generation INTEGER NOT NULL, kind TEXT NOT NULL, assurance TEXT NOT NULL, outcome TEXT NOT NULL, digest TEXT NOT NULL, created_at TEXT NOT NULL, source TEXT NOT NULL DEFAULT 'LEGACY' CHECK(source IN ('LEGACY','WORKER','LOCAL')));
 CREATE TABLE IF NOT EXISTS committed_artifact_policies (task_id TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id), repo_path TEXT NOT NULL, expected_sha256 TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS evidence_assignment_scope ON evidence(task_id,generation,assignment_id,id);
 CREATE TABLE IF NOT EXISTS committed_artifact_verifications (task_id TEXT PRIMARY KEY NOT NULL REFERENCES committed_artifact_policies(task_id), evidence_id TEXT NOT NULL UNIQUE REFERENCES evidence(id), revision TEXT NOT NULL, blob_sha256 TEXT NOT NULL, blob_size INTEGER NOT NULL, verified_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS committed_artifact_continuations (task_id TEXT PRIMARY KEY REFERENCES committed_artifact_verifications(task_id),
   evidence_id TEXT NOT NULL REFERENCES evidence(id), coordinator_session_id TEXT NOT NULL, grant_version INTEGER NOT NULL);
@@ -967,6 +1087,17 @@ CREATE TABLE IF NOT EXISTS runtime_state (key TEXT PRIMARY KEY, value TEXT NOT N
 INSERT OR IGNORE INTO runtime_state(key,value) VALUES('dispatch_mode','ENABLED');
 INSERT OR IGNORE INTO runtime_state(key,value) VALUES('generation','1');
 CREATE TABLE IF NOT EXISTS artifact_manifest (id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT, relative_path TEXT NOT NULL, sha256 TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL, UNIQUE(project_id,relative_path));
+CREATE TABLE IF NOT EXISTS native_approval_audit (
+ request_key TEXT NOT NULL, revision INTEGER NOT NULL CHECK(revision>0), project_id TEXT NOT NULL, mission_id TEXT NOT NULL REFERENCES missions(id),
+ task_id TEXT NOT NULL REFERENCES tasks(id), task_version INTEGER NOT NULL, assignment_id TEXT NOT NULL REFERENCES assignments(id), assignment_generation INTEGER NOT NULL,
+ reservation_id TEXT NOT NULL REFERENCES native_worker_provisions(id), workspace_id TEXT NOT NULL REFERENCES workspaces(id), workspace_version INTEGER NOT NULL,
+ grant_version INTEGER NOT NULL, dispatch_generation INTEGER NOT NULL, outbox_id TEXT NOT NULL REFERENCES outbox(id), thread_id TEXT NOT NULL, turn_id TEXT NOT NULL,
+ request_id TEXT NOT NULL, item_id TEXT NOT NULL, approval_id TEXT NOT NULL, category TEXT NOT NULL, state TEXT NOT NULL,
+ profile_name TEXT NOT NULL, profile_version INTEGER NOT NULL, manifest_digest TEXT NOT NULL, evidence_class TEXT NOT NULL CHECK(evidence_class='FIXTURE'),
+ route_sha256 TEXT NOT NULL, payload_sha256 TEXT NOT NULL, envelope_sha256 TEXT NOT NULL, native_started_at_ms INTEGER NOT NULL, observed_at TEXT NOT NULL,
+ PRIMARY KEY(request_key,revision)
+);
+CREATE INDEX IF NOT EXISTS native_approval_audit_mission ON native_approval_audit(project_id,mission_id,observed_at DESC,request_key,revision DESC);
 CREATE TABLE IF NOT EXISTS events (id TEXT PRIMARY KEY, kind TEXT NOT NULL, task_id TEXT, assignment_id TEXT, generation INTEGER, payload TEXT NOT NULL, created_at TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS workspace_history_events ON events(
   CASE WHEN json_valid(payload) THEN coalesce(json_extract(payload,'$.workspace_id'),json_extract(payload,'$.result.workspace_id')) END,
@@ -988,11 +1119,7 @@ CREATE TABLE IF NOT EXISTS review_continuations (
   capacity_limit INTEGER NOT NULL CHECK(capacity_limit BETWEEN 1 AND 4)
 );
 CREATE INDEX IF NOT EXISTS outbox_kind_state ON outbox(kind,state);
-CREATE TABLE IF NOT EXISTS native_task_repairs (
-  outbox_id TEXT PRIMARY KEY REFERENCES outbox(id), assignment_id TEXT NOT NULL REFERENCES assignments(id),
-  task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id), project_id TEXT NOT NULL, generation INTEGER NOT NULL,
-  expected_version INTEGER NOT NULL, request_id TEXT NOT NULL, reason TEXT NOT NULL, response TEXT NOT NULL,
-  UNIQUE(project_id,request_id));
+CREATE TABLE IF NOT EXISTS native_task_repairs ` + nativeTaskRepairColumns + `;
 CREATE TABLE IF NOT EXISTS observations (id TEXT PRIMARY KEY, instance_id TEXT NOT NULL, dedupe_key TEXT NOT NULL, event_name TEXT NOT NULL, payload TEXT NOT NULL, created_at TEXT NOT NULL, UNIQUE(instance_id,dedupe_key));
 CREATE INDEX IF NOT EXISTS observations_project_recorded ON observations(
   CASE WHEN json_valid(payload) THEN json_extract(payload,'$.project_id') END, rtrim(created_at,'Z') DESC, id DESC);
@@ -1004,15 +1131,9 @@ CREATE TABLE IF NOT EXISTS mission_dispatch_links (
 	if err != nil {
 		return err
 	}
-	if _, err := s.db.Exec(`BEGIN IMMEDIATE`); err != nil {
+	if _, err := s.db.Exec(governanceSchema); err != nil {
 		return err
 	}
-	committed := false
-	defer func() {
-		if !committed {
-			_, _ = s.db.Exec(`ROLLBACK`)
-		}
-	}()
 	if _, err := s.db.Exec(`DROP INDEX IF EXISTS one_live_assignment; CREATE UNIQUE INDEX one_live_assignment ON assignments(task_id) WHERE state IN ('CLAIMED','ACTIVE','HANDOFF');`); err != nil {
 		return err
 	}
@@ -1022,8 +1143,12 @@ CREATE TABLE IF NOT EXISTS mission_dispatch_links (
 		{"tasks", "required_role", "TEXT NOT NULL DEFAULT 'coordinator'"},
 		{"tasks", "priority", "INTEGER NOT NULL DEFAULT 0"},
 		{"tasks", "native_required", "INTEGER NOT NULL DEFAULT 0 CHECK(native_required IN (0,1))"},
+		{"committed_artifact_policies", "open_ended_scope", "TEXT"},
+		{"workspace_artifact_captures", "open_ended_measurement", "TEXT"},
 		{"committed_artifact_continuations", "request_id", "TEXT"},
 		{"committed_artifact_continuations", "capacity_limit", "INTEGER NOT NULL DEFAULT 0 CHECK(capacity_limit BETWEEN 0 AND 4)"},
+		{"integration_acceptances", "right_repair_evidence", "TEXT REFERENCES evidence(id) CHECK(right_repair_evidence IS NULL OR (left_evidence=right_evidence AND right_repair_evidence<>left_evidence))"},
+		{"coordinator_capture_snapshot_requests", "integration_candidate_id", "TEXT REFERENCES integration_candidates(id)"},
 		{"mission_dispatch_batches", "artifact_evidence_id", "TEXT"},
 		{"writable_worker_retirements", "runtime_socket", "TEXT"},
 		{"writable_worker_retirements", "runtime_profile", "TEXT"},
@@ -1031,6 +1156,12 @@ CREATE TABLE IF NOT EXISTS mission_dispatch_links (
 		{"writable_worker_retirements", "repair_turn_id", "TEXT"},
 		{"writable_worker_retirements", "repair_attempt_id", "TEXT"},
 		{"evidence", "source", "TEXT NOT NULL DEFAULT 'LEGACY' CHECK(source IN ('LEGACY','WORKER','LOCAL'))"},
+		{"fresh_writer_contexts", "started_turn_id", "TEXT"},
+		{"fresh_writer_contexts", "start_directive_digest", "TEXT"},
+		{"fresh_writer_contexts", "observed_runtime", "TEXT"},
+		{"agent_definitions", "runtime_requirements", "TEXT NOT NULL DEFAULT '{}'"},
+		{"agent_definitions", "capabilities", "TEXT NOT NULL DEFAULT ''"},
+		{"agent_definitions", "outputs", "TEXT NOT NULL DEFAULT ''"},
 	} {
 		var count int
 		if err := s.db.QueryRow(`SELECT count(*) FROM pragma_table_info(?) WHERE name=?`, column.table, column.name).Scan(&count); err != nil {
@@ -1046,6 +1177,9 @@ CREATE TABLE IF NOT EXISTS mission_dispatch_links (
 				}
 			}
 		}
+	}
+	if err := s.allowNativeRepairHistory(); err != nil {
+		return err
 	}
 	if _, err := s.db.Exec(`COMMIT`); err != nil {
 		return err
@@ -1230,7 +1364,7 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 		result["action"], result["reason"] = "WAIT", errMissionPaused.Error()
 	}
 	if missionState == core.MissionActive || missionState == core.MissionBlocked {
-		var ready, heldReady, heldTeamReady, heldAnyReady, accepted, active, blocked, pending, unknown, total int
+		var ready, heldReady, heldTeamReady, heldAnyReady, accepted, superseded, active, blocked, pending, unknown, total int
 		rows, err := tx.Query(`SELECT t.state,count(*),
 			sum(CASE WHEN t.state='READY' AND NOT (`+noWorkstreamHold+`) THEN 1 ELSE 0 END),
 			sum(CASE WHEN t.state='READY' AND NOT (`+noTeamHold+`) THEN 1 ELSE 0 END),
@@ -1255,6 +1389,8 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 				heldAnyReady += heldAnyCount
 			case core.Accepted:
 				accepted += count
+			case core.Superseded:
+				superseded += count
 			case core.Assigned, core.Running, core.Verifying:
 				active += count
 			case core.Blocked:
@@ -1273,7 +1409,7 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 			return nil, err
 		}
 		result["task_counts"] = map[string]int{"total": total, "ready": ready, "ready_on_workstream_hold": heldReady,
-			"ready_on_team_hold": heldTeamReady, "accepted": accepted, "active": active, "blocked": blocked, "pending": pending, "unknown": unknown}
+			"ready_on_team_hold": heldTeamReady, "accepted": accepted, "superseded": superseded, "active": active, "blocked": blocked, "pending": pending, "unknown": unknown}
 		var occupied, capacity int
 		if ready > 0 {
 			occupied, capacity, err = assignmentCapacity(tx, projectID)
@@ -1387,14 +1523,7 @@ func (s *Store) continueMission(projectID, missionID, requestID, coordinator str
 				result["completion_blockers"] = blockers
 				break
 			}
-			result["action"] = "COMPLETE"
-			result["reason"] = "all mission tasks are accepted"
-			if _, err := tx.Exec(`UPDATE missions SET status='COMPLETED',version=version+1 WHERE id=? AND status=?`, missionID, missionState); err != nil {
-				return nil, err
-			}
-			result["mission_state"] = core.MissionCompleted
-			result["mission_version"] = missionVersion + 1
-			if err := insertMissionEvent(tx, missionID, "MISSION_COMPLETED", result); err != nil {
+			if err := recordMissionCompletion(tx, missionID, missionState, missionVersion, superseded > 0, result); err != nil {
 				return nil, err
 			}
 		}
@@ -1773,6 +1902,7 @@ func readyDispatchTasks(db interface {
 		  AND (t.native_required=0 OR ?6>0)
 		  AND ` + noQuarantinedNativeDirective + `
 		  AND ` + noDispatchHold + `
+		  AND ` + noRequiredFreshRuntime + `
 		  AND (?7=0 OR ` + teamAllowsNativeDispatch + `)
 		  AND (?4='' OR EXISTS (
 		    SELECT 1 FROM sessions s WHERE s.project_id=m.project_id AND s.status='ENROLLED' AND s.role=t.required_role
@@ -1843,6 +1973,7 @@ func (s *Store) ReadyTasksForSession(projectID, sessionID string, limit int) ([]
 		return nil, errors.New("invalid project or limit")
 	}
 	query := `SELECT t.id,t.mission_id,t.objective,t.state,t.version,t.required_gate,t.required_role,t.priority FROM tasks t JOIN missions m ON m.id=t.mission_id WHERE m.project_id=? AND m.status IN ('ACTIVE','BLOCKED') AND t.state='READY' AND t.native_required=0 AND ` + noWritableWorkerFence + ` AND ` + noQuarantinedNativeDirective + ` AND ` + noDispatchHold + `
+		AND ` + noRequiredFreshRuntime + `
 		AND EXISTS(SELECT 1 FROM sessions s WHERE s.id=? AND s.project_id=m.project_id AND ` + noSocketNativeWorker + ` AND ` + noWorkerDispatchHold + `)`
 	args := []any{projectID, sessionID}
 	if role != core.RoleCoordinator {
@@ -2083,27 +2214,41 @@ func (s *Store) SetOutboxSubmittedUnknown(id, queuedMessageID string) error {
 		return err
 	}
 	defer tx.Rollback()
+	// Take the write lock before reading so another SQLite writer cannot invalidate a deferred snapshot.
+	if _, err := tx.Exec(`UPDATE runtime_state SET value=value WHERE key='dispatch_mode'`); err != nil {
+		return err
+	}
+	if err := recordOutboxSubmission(tx, id, queuedMessageID, false, "PENDING"); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func recordOutboxSubmission(tx *sql.Tx, id, receipt string, nativeTurn bool, expectedState string) error {
 	var payload, state string
 	if err := tx.QueryRow(`SELECT payload,state FROM outbox WHERE id=?`, id).Scan(&payload, &state); err != nil {
 		return err
 	}
-	if state != "PENDING" {
-		return errors.New("outbox item was not pending")
+	if state != expectedState {
+		return fmt.Errorf("outbox item was not %s", strings.ToLower(expectedState))
 	}
 	var directive map[string]any
 	if err := json.Unmarshal([]byte(payload), &directive); err != nil {
 		return errors.New("outbox directive payload is invalid")
 	}
-	directive["queued_message_id"] = queuedMessageID
+	directive["queued_message_id"] = receipt
+	if nativeTurn {
+		directive["receipt_kind"] = "native_turn"
+	}
 	updated := Marshal(directive)
-	result, err := tx.Exec(`UPDATE outbox SET state='SUBMITTED_UNKNOWN',payload=? WHERE id=? AND state='PENDING'`, updated, id)
+	result, err := tx.Exec(`UPDATE outbox SET state='SUBMITTED_UNKNOWN',payload=? WHERE id=? AND state=?`, updated, id, expectedState)
 	if err != nil {
 		return err
 	}
 	if count, err := result.RowsAffected(); err != nil || count != 1 {
 		return errors.New("outbox item was not pending")
 	}
-	return tx.Commit()
+	return nil
 }
 
 // AcknowledgeDirectiveDelivery records a cooperative native receipt for one
@@ -2379,8 +2524,13 @@ func (s *Store) DispositionFinding(id, projectID string, expectedVersion int, cu
 		return nil, errors.New("invalid finding disposition")
 	}
 	var sourceRevision, taskID string
-	if err := s.db.QueryRow(`SELECT source_revision,task_id FROM findings WHERE id=? AND project_id=? AND status='OPEN' AND version=?`, id, projectID, expectedVersion).Scan(&sourceRevision, &taskID); err != nil {
+	var captureRepair bool
+	if err := s.db.QueryRow(`SELECT source_revision,task_id,EXISTS(SELECT 1 FROM capture_repairs WHERE finding_id=findings.id)
+		FROM findings WHERE id=? AND project_id=? AND status='OPEN' AND version=?`, id, projectID, expectedVersion).Scan(&sourceRevision, &taskID, &captureRepair); err != nil {
 		return nil, errors.New("stale or unknown finding")
+	}
+	if captureRepair {
+		return nil, errors.New("a capture repair finding requires protected repair closeout")
 	}
 	if !validFindingEvidence(sourceRevision, currentRevision, evidence) {
 		return nil, errors.New("evidence must include current revision, applicability revision, reference and assurance")
@@ -2514,6 +2664,12 @@ func (s *Store) ClaimAndQueueDelegatedTaskDirective(grant CoordinatorGrant, task
 }
 
 func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, expectedVersion int, requestID string, grant *CoordinatorGrant, continuation *MissionDispatch) (core.Assignment, string, string, error) {
+	return s.claimAndQueueNativeExecution(taskID, sessionID, projectID, expectedVersion, requestID, grant, continuation, "", nil)
+}
+
+func (s *Store) claimAndQueueNativeExecution(taskID, sessionID, projectID string, expectedVersion int, requestID string, grant *CoordinatorGrant,
+	continuation *MissionDispatch, freshReservation string, renderFreshDirective func(core.Assignment, string, string, bool) string,
+) (core.Assignment, string, string, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return core.Assignment{}, "", "", err
@@ -2546,6 +2702,9 @@ func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 	}
 	if sessionRole != requiredRole {
 		return core.Assignment{}, "", "", fmt.Errorf("session role %q cannot claim task requiring %q", sessionRole, requiredRole)
+	}
+	if err := requireFreshExecutionClaim(tx, projectID, sessionID, taskID, expectedVersion, generation+1, freshReservation); err != nil {
+		return core.Assignment{}, "", "", err
 	}
 	if nativeGrantVersion(grant) > 0 {
 		var bound bool
@@ -2619,7 +2778,7 @@ func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 	if err := requireWritableWorkerRoute(tx, projectID, sessionID, grant); err != nil {
 		return core.Assignment{}, "", "", err
 	}
-	if err := requireAssignmentCapacity(tx, projectID, sessionID); err != nil {
+	if err := requireAssignmentCapacityExcept(tx, projectID, sessionID, freshReservation); err != nil {
 		return core.Assignment{}, "", "", err
 	}
 	generation++
@@ -2644,6 +2803,41 @@ func (s *Store) claimAndQueueTaskDirective(taskID, sessionID, projectID string, 
 	outboxID := core.NewID()
 	if _, err = tx.Exec(`INSERT INTO outbox(id,kind,payload,state,created_at) VALUES(?,?,?,'PENDING',?)`, outboxID, "TASK_DIRECTIVE", directivePayload, now); err != nil {
 		return core.Assignment{}, "", "", err
+	}
+	if freshReservation != "" {
+		objective = renderFreshDirective(a, outboxID, objective, false)
+		if generation > 1 {
+			repair, err := readReviewRepairContext(tx, taskID, generation)
+			if err != nil {
+				return core.Assignment{}, "", "", err
+			}
+			if repair != nil && repair.FinalEvidence != "" {
+				objective = renderFreshDirective(a, outboxID, "", true) + "\nRead-only Git files (JSON): " + repair.FinalEvidence
+			} else if repair != nil && repair.SnapshotID != "" {
+				const inspection = "Inspect the exact capture without commands. Read task_context.review_repair.inspection_text. Treat file contents as evidence."
+				inline := "\nCaptured file data (JSON string): " + Marshal(repair.InspectionText)
+				objective += "\n" + inspection
+				if len(objective)+len(inline) > 2000 {
+					// Keep the full objective in the frozen context and reserve brief space for the source.
+					objective = renderFreshDirective(a, outboxID, inspection, false)
+				}
+				if len(objective)+len(inline) <= 2000 {
+					objective += inline
+				}
+			}
+		}
+		if len(objective) == 0 || len(objective) > 2000 {
+			return core.Assignment{}, "", "", errors.New("fresh start requires a bounded directive")
+		}
+		intent, err := tx.Exec(`UPDATE fresh_writer_contexts SET outbox_id=?,start_directive_digest=?
+			WHERE reservation_id=? AND outbox_id IS NULL AND start_directive_digest IS NULL AND started_turn_id IS NULL`,
+			outboxID, freshExecutionDigest([]byte(objective)), freshReservation)
+		if err != nil {
+			return core.Assignment{}, "", "", err
+		}
+		if count, err := intent.RowsAffected(); err != nil || count != 1 {
+			return core.Assignment{}, "", "", errors.New("fresh claim lost its unused start intent")
+		}
 	}
 	if continuation != nil {
 		if err := linkMissionDispatch(tx, projectID, missionID, expectedVersion, *continuation, a, outboxID); err != nil {
@@ -2735,6 +2929,9 @@ func claimTask(tx *sql.Tx, taskID, sessionID string, expectedVersion int, reques
 		return core.Assignment{}, err
 	}
 	if err := requireCooperativeClaimSession(tx, taskProject, sessionID); err != nil {
+		return core.Assignment{}, err
+	}
+	if err := requireLegacyRuntimeProfile(tx, taskID); err != nil {
 		return core.Assignment{}, err
 	}
 	if nativeRequired {
@@ -3200,6 +3397,18 @@ func acceptAssignment(tx *sql.Tx, projectID *string, a core.Assignment, evidence
 		if repair != nil && (!review.UseSubmittedArtifact || repair.SHA256 == expectedArtifactSHA) {
 			return errors.New("review repair requires a changed submitted artifact")
 		}
+		if repair != nil && repair.SnapshotID != "" {
+			var settled bool
+			if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspace_native_reviewers r
+    JOIN fresh_writer_contexts f ON f.reservation_id=r.reservation_id AND f.generation=?
+    WHERE r.assignment_id=? AND r.workspace_id=? AND f.started_turn_id<>'' AND f.settled_turn_id=f.started_turn_id)`,
+				a.Generation, a.ID, repair.SnapshotID).Scan(&settled); err != nil {
+				return err
+			}
+			if !settled {
+				return errors.New("capture access retry requires settlement of the exact replacement turn")
+			}
+		}
 		digest, err := recordReviewAttestation(tx, *projectID, a, evidenceID, *review, now)
 		if err != nil {
 			return err
@@ -3288,6 +3497,18 @@ func (s *Store) taskStatus(taskID, configuredProject string) (map[string]any, er
 		return nil, err
 	}
 	result := map[string]any{"task_id": taskID, "mission_id": missionID, "objective": objective, "state": state, "version": version, "generation": gen, "required_role": role, "priority": priority, "native_required": nativeRequired}
+	definition, err := readTaskAgentDefinition(tx, taskID)
+	switch {
+	case err != nil:
+		result["agent_definition_status"] = "UNAVAILABLE"
+	case definition != nil:
+		result["agent_definition"] = definition.AgentDefinitionRef
+	}
+	if repair, err := readCaptureRepairContext(tx, taskID); err != nil {
+		result["capture_repair_status"] = "UNAVAILABLE"
+	} else if repair != nil {
+		result["capture_repair"] = repair
+	}
 	if workstreamID.Valid {
 		result["workstream_id"] = workstreamID.String
 	}
@@ -3338,6 +3559,15 @@ func (s *Store) taskStatus(taskID, configuredProject string) (map[string]any, er
 			return nil, err
 		}
 		result["acceptance"] = readback
+	}
+	if state == core.Superseded {
+		var repairTask string
+		if err := tx.QueryRow(`SELECT c.task_id FROM capture_repair_closeouts c JOIN tasks repair ON repair.id=c.task_id
+			WHERE (c.source_task_id=? OR c.review_task_id=?) AND repair.mission_id=? AND repair.state='ACCEPTED'`,
+			taskID, taskID, missionID).Scan(&repairTask); err != nil {
+			return nil, errors.New("superseded task has no accepted repair disposition")
+		}
+		result["superseded_by_task_id"] = repairTask
 	}
 	if observation, err := latestProjectObservation(tx, projectID); err == nil {
 		result["hook_observation"] = observation

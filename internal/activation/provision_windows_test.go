@@ -377,3 +377,50 @@ func probeReviewerPrelaunchRetry(t *testing.T, ctx context.Context, db *store.St
 	}
 	t.Logf("anonymous runtime acknowledged one retry for reviewer %s, outbox %s, queue %s; replay preserved the receipt", reviewer, outbox, queuedID)
 }
+
+func TestManagedWriterReloadChecksRegistrationAndLocalConfiguration(t *testing.T) {
+	root := t.TempDir()
+	project, worktree, profile := filepath.Join(root, "repo"), filepath.Join(root, "work"), filepath.Join(root, "profile")
+	admin := filepath.Join(project, ".git", "worktrees", "work")
+	for _, path := range []string{admin, worktree, profile} {
+		if err := os.MkdirAll(path, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m := Manifest{ProjectID: "test", ProjectRoot: project, StateRoot: filepath.Join(root, "state"), ArtifactRoot: filepath.Join(root, "artifacts")}
+	w := store.Workspace{ID: "work", AdminID: "work", State: "READY", ProjectID: "test", Directory: worktree, Repository: project,
+		Strategy: "GIT_WORKTREE", BaseRevision: strings.Repeat("a", 40)}
+	head := filepath.Join(admin, "HEAD")
+	advanced := strings.Repeat("b", 40)
+	write := func(path, body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for path, content := range map[string]string{
+		filepath.Join(worktree, ".git"):             "gitdir: " + filepath.ToSlash(admin),
+		filepath.Join(admin, "gitdir"):              filepath.ToSlash(filepath.Join(worktree, ".git")),
+		filepath.Join(admin, "commondir"):           "../..",
+		filepath.Join(admin, "locked"):              "AgentHarness workspace work",
+		filepath.Join(admin, "agent-harness-owner"): "AgentHarness workspace work",
+		head: advanced,
+	} {
+		write(path, content)
+	}
+	if err := ValidateManagedWriterReload(m, w, profile); err != nil {
+		t.Fatalf("reload rejected an advanced detached writer: %v", err)
+	}
+	if err := ValidateManagedWriterWorkspace(m, w, profile); err == nil {
+		t.Fatal("dispatch approved an unpinned base HEAD")
+	}
+	write(head, "ref: refs/heads/main")
+	if err := ValidateManagedWriterReload(m, w, profile); err == nil {
+		t.Fatal("reload approved a symbolic worktree HEAD")
+	}
+	write(head, advanced)
+	write(filepath.Join(worktree, ".mcp.json"), "{}")
+	if err := ValidateManagedWriterReload(m, w, profile); err == nil || !strings.Contains(err.Error(), "unreviewed local Codex configuration") {
+		t.Fatalf("reload approved unreviewed local configuration: %v", err)
+	}
+}

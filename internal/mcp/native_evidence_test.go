@@ -3,9 +3,11 @@ package mcp
 import (
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 
 	"agent-harness/internal/core"
+	"agent-harness/internal/store"
 )
 
 func TestNativeHandoffToolKeepsEvidenceAtClaim(t *testing.T) {
@@ -57,6 +59,13 @@ func TestNativeHandoffToolKeepsEvidenceAtClaim(t *testing.T) {
 		t.Fatal("handoff accepted caller-provided assurance")
 	}
 	delete(args, "assurance")
+	args["kind"], args["outcome"] = store.CommittedArtifactGate, "UNKNOWN"
+	delete(args, "digest")
+	if _, err := callCoordinatorTaskFixture(t, worker, tool, args); err == nil || !strings.Contains(err.Error(), "evidence digest") {
+		t.Fatalf("missing digest reached a handoff without an open-ended policy: %v", err)
+	}
+	args["kind"], args["outcome"], args["digest"] = "TEST", "PASS", "sha256:claim"
+
 	result, err := callCoordinatorTaskFixture(t, worker, tool, args)
 	if err != nil || result["state"] != "VERIFYING" || result["delivery_state"] != "DELIVERED" || result["assurance"] != "CLAIM" {
 		t.Fatalf("handoff result = %+v, %v", result, err)

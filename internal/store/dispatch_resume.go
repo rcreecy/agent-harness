@@ -79,6 +79,9 @@ func (s *Store) ResumeDispatchWithManifest(projectID, sessionID string, expected
 		if err := ensureResumeEffectsResolved(tx, projectID); err != nil {
 			return err
 		}
+		if _, err := tx.Exec(`DELETE FROM runtime_state WHERE key='restore_pending'`); err != nil {
+			return err
+		}
 		if _, err := tx.Exec(`UPDATE runtime_state SET value='ENABLED' WHERE key='dispatch_mode'`); err != nil {
 			return err
 		}
@@ -91,6 +94,19 @@ func (s *Store) ResumeDispatchWithManifest(projectID, sessionID string, expected
 		if _, err := tx.Exec(`INSERT INTO events(id,kind,generation,payload,created_at) VALUES(?,'DISPATCH_RESUMED',?,?,?)`,
 			core.NewID(), generation+1, payload, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
 			return err
+		}
+		var resumedMode string
+		var restorePending bool
+		if err := tx.QueryRow(`SELECT (SELECT value FROM runtime_state WHERE key='dispatch_mode'),
+			EXISTS(SELECT 1 FROM runtime_state WHERE key='restore_pending')`).Scan(&resumedMode, &restorePending); err != nil {
+			return err
+		}
+		resumedGeneration, err := readDispatchGeneration(tx)
+		if err != nil {
+			return err
+		}
+		if resumedMode != "ENABLED" || resumedGeneration != generation+1 || restorePending {
+			return errors.New("runtime did not retain the resumed dispatch state")
 		}
 		var restore func() error
 		if writeManifest != nil {
@@ -121,6 +137,13 @@ func ensureResumeEffectsResolved(tx *sql.Tx, projectID string) error {
 	if directives || provisions {
 		return errors.New("dispatch resume requires reconciliation of unresolved native directives or provisioning attempts")
 	}
+	_, restoredAssignments, err := readRestoreCustody(tx)
+	if err != nil {
+		return err
+	}
+	if restoredAssignments != 0 {
+		return errors.New("dispatch resume requires resolution of active assignments retained by restore")
+	}
 	goal, err := unresolvedNativeGoalEffect(tx, projectID, "", "")
 	if err != nil {
 		return err
@@ -143,6 +166,17 @@ func ensureResumeEffectsResolved(tx *sql.Tx, projectID string) error {
 		return errors.New("dispatch resume requires reconciliation of unresolved writer retirements")
 	}
 	return nil
+}
+
+func readRestoreCustody(db interface {
+	QueryRow(string, ...any) *sql.Row
+}) (bool, int, error) {
+	var pending bool
+	var live int
+	err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM runtime_state WHERE key='restore_pending'),
+		(SELECT count(*) FROM assignments WHERE state IN ('CLAIMED','ACTIVE')
+			AND EXISTS(SELECT 1 FROM runtime_state WHERE key='restore_pending'))`).Scan(&pending, &live)
+	return pending, live, err
 }
 
 func restoreDispatchResumeManifest(restore func() error, failure error) error {
