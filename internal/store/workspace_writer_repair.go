@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"path/filepath"
 	"time"
 
 	"agent-harness/internal/core"
@@ -101,9 +102,11 @@ func (s *Store) CoordinatorManagedWriterRepairs(grant CoordinatorGrant) ([]Manag
 	}
 	defer rows.Close()
 	var items []ManagedWriterRepairStatus
+	truncated := false
 	for rows.Next() {
 		if len(items) == limit {
-			return items, true, nil
+			truncated = true
+			break
 		}
 		var item ManagedWriterRepairStatus
 		var response sql.NullString
@@ -117,7 +120,21 @@ func (s *Store) CoordinatorManagedWriterRepairs(grant CoordinatorGrant) ([]Manag
 		}
 		items = append(items, item)
 	}
-	return items, false, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, false, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, false, err
+	}
+	for i := range items {
+		item := &items[i]
+		if item.State == "ORIGINAL_RUNTIME_GRANT_REQUIRED" && item.UnhandedArtifact {
+			if _, err := readManagedWriterRepair(tx, grant.ProjectID, item.OutboxID, item.TurnID, true); err == nil {
+				item.State = "WRITER_ARCHIVE_REQUIRED"
+			}
+		}
+	}
+	return items, truncated, nil
 }
 
 // ManagedWriterRepair identifies the exact stopped execution whose workspace
@@ -218,7 +235,9 @@ func readManagedWriterRepair(tx *sql.Tx, project, outbox, turn string, terminalU
 		return target, err
 	}
 	if err := requireOriginalRepairGrant(tx, target, grant); err != nil {
-		return target, err
+		if recoveredErr := requireRecoveredUnhandedRepairGrant(tx, target, grant); recoveredErr != nil {
+			return target, errors.Join(err, recoveredErr)
+		}
 	}
 	target.Socket, target.Profile = grant.NativeSocket, grant.WritableCodexProfile
 	return target, nil
@@ -321,6 +340,40 @@ func requireOriginalRepairGrant(tx *sql.Tx, target ManagedWriterRepair, grant Co
 	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil || !validWorkspaceWriterGrant(grant) ||
 		grant.MissionID != target.Worker.MissionID || grant.Version != target.Worker.GrantVersion || grant.SessionID != target.Worker.CoordinatorSessionID {
 		return errors.New("fresh repair archive requires the original managed writer runtime grant")
+	}
+	return nil
+}
+
+// A replacement grant can archive only a completed, unhanded Git writer whose
+// exact original fresh start was recovered under this grant. Interrupted writers
+// and abandonment of an earlier uncertain archive retain the original-grant fence.
+func requireRecoveredUnhandedRepairGrant(tx *sql.Tx, target ManagedWriterRepair, grant CoordinatorGrant) error {
+	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil || !target.TerminalUnhanded ||
+		target.Workspace.Strategy != "GIT_WORKTREE" || !validWorkspaceWriterGrant(grant) || !grant.AllowManagedRetirement ||
+		!grant.AllowWorkspaceCapture || grant.MissionID != target.Worker.MissionID || grant.Version <= target.Worker.GrantVersion ||
+		grant.WorkspacePrepareRoot == "" || filepath.Dir(target.Workspace.Directory) != grant.WorkspacePrepareRoot ||
+		target.Workspace.BaseRevision != grant.WorkspacePrepareBase || !validWorkspacePreparationGrant(grant) {
+		return errors.New("recovered unhanded archive requires the current exact managed workspace and retirement grant")
+	}
+	pending, _, err := readRestoreCustody(tx)
+	if err != nil || pending {
+		return errors.New("recovered unhanded archive requires reconciled restore custody")
+	}
+	var observed bool
+	err = tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspace_writer_runtime_routes r
+		JOIN fresh_writer_contexts f ON f.reservation_id=r.reservation_id
+		JOIN workspace_native_writers w ON w.reservation_id=r.reservation_id
+		JOIN events e ON e.kind='FRESH_EXECUTION_START_RECOVERED'
+		AND json_extract(e.payload,'$.mission_id')=? AND json_extract(e.payload,'$.result.project_id')=?
+		AND json_extract(e.payload,'$.result.grant_version')=? AND json_extract(e.payload,'$.result.reservation_id')=r.reservation_id
+		AND json_extract(e.payload,'$.result.assignment_id')=w.assignment_id AND json_extract(e.payload,'$.result.generation')=f.generation
+		AND json_extract(e.payload,'$.result.outbox_id')=f.outbox_id AND json_extract(e.payload,'$.result.native_turn_id')=f.started_turn_id
+		WHERE r.reservation_id=? AND r.socket_path=? AND r.profile_path=? AND r.provision_grant_version=?
+		AND r.provision_coordinator_session_id=? AND f.outbox_id=? AND f.started_turn_id=?)`,
+		grant.MissionID, grant.ProjectID, grant.Version, target.Worker.ID, grant.NativeSocket, grant.WritableCodexProfile,
+		target.Worker.GrantVersion, target.Worker.CoordinatorSessionID, target.OutboxID, target.TurnID).Scan(&observed)
+	if err != nil || !observed {
+		return errors.New("recovered unhanded archive requires the exact prior native receipt recovered by the current grant")
 	}
 	return nil
 }

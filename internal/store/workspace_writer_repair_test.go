@@ -12,15 +12,17 @@ import (
 
 func TestCompletedUnhandedArtifactWriterRepair(t *testing.T) {
 	for _, strategy := range []string{"ARTIFACT_DIRECTORY", "GIT_WORKTREE"} {
-		t.Run(strategy, func(t *testing.T) { testCompletedUnhandedArtifactWriterRepair(t, strategy) })
+		t.Run(strategy, func(t *testing.T) { testCompletedUnhandedArtifactWriterRepair(t, strategy, false) })
 	}
+	t.Run("recovered prior Git start", func(t *testing.T) { testCompletedUnhandedArtifactWriterRepair(t, "GIT_WORKTREE", true) })
 }
 
-func testCompletedUnhandedArtifactWriterRepair(t *testing.T, strategy string) {
+func testCompletedUnhandedArtifactWriterRepair(t *testing.T, strategy string, recoveredPrior bool) {
 	f := newWorkerHoldFixture(t)
 	grant := f.grant
 	grant.WorkspaceWriters, grant.AllowArtifactWorkspace = true, true
 	grant.AllowTeamArtifactAdmission, grant.AllowWorkspaceCapture = true, true
+	grant.AllowManagedRetirement = true
 	grant.WritableCodexProfile, grant.WorkspacePrepareRoot = t.TempDir(), t.TempDir()
 	grant.WorkspacePrepareBase, grant.ArtifactGitExecutable = strings.Repeat("a", 40), grant.CodexExecutable
 	grant = issueNativeWorkerFixture(t, f.db, grant)
@@ -83,8 +85,33 @@ func testCompletedUnhandedArtifactWriterRepair(t *testing.T, strategy string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := f.db.RecordFreshExecutionStart(worker.ID, outbox, fixtureInterruptTurn); err != nil {
-		t.Fatal(err)
+	if recoveredPrior {
+		if err := f.db.SetOutboxState(outbox, "UNKNOWN"); err != nil {
+			t.Fatal(err)
+		}
+		grant.Version++
+		tx, err := f.db.db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if err := writeCoordinatorGrant(tx, grant, "COORDINATOR_GRANT_ISSUED", "fixture same-route replacement"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		original, err := f.db.FreshRecoveryTarget(grant, worker.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.RecordRecoveredFreshStart(grant, original, fixtureInterruptTurn); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		if err := f.db.RecordFreshExecutionStart(worker.ID, outbox, fixtureInterruptTurn); err != nil {
+			t.Fatal(err)
+		}
 	}
 	items, more, err := f.db.CoordinatorNativeAssignmentInventory(context.Background(), grant)
 	if err != nil || more || len(items) != 1 || !items[0].ArtifactHandoffMissing || items[0].StartedTurnID != fixtureInterruptTurn {
@@ -120,6 +147,35 @@ func testCompletedUnhandedArtifactWriterRepair(t *testing.T, strategy string) {
 	}
 	if _, err := f.db.ReconcileUnknownOutbox(grant.ProjectID, outbox, "disposed", "fixture inspected completed turn without handoff"); err != nil {
 		t.Fatal(err)
+	}
+	if recoveredPrior {
+		if _, err := f.db.db.Exec(`UPDATE events SET kind='FIXTURE_HIDDEN_RECOVERY' WHERE kind='FRESH_EXECUTION_START_RECOVERED'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.ManagedWriterRepairForArchive(grant.ProjectID, outbox, fixtureInterruptTurn, true); err == nil {
+			t.Fatal("replacement archive without exact recovered receipt event was allowed")
+		}
+		if _, err := f.db.db.Exec(`UPDATE events SET kind='FRESH_EXECUTION_START_RECOVERED' WHERE kind='FIXTURE_HIDDEN_RECOVERY'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.db.Exec(`INSERT INTO runtime_state(key,value) VALUES('restore_pending','1')`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.ManagedWriterRepairForArchive(grant.ProjectID, outbox, fixtureInterruptTurn, true); err == nil {
+			t.Fatal("replacement archive was permitted under restore fence")
+		}
+		if _, err := f.db.db.Exec(`DELETE FROM runtime_state WHERE key='restore_pending'`); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.db.Exec(`UPDATE workspace_writer_runtime_routes SET socket_path='foreign' WHERE reservation_id=?`, worker.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.ManagedWriterRepairForArchive(grant.ProjectID, outbox, fixtureInterruptTurn, true); err == nil {
+			t.Fatal("replacement archive was permitted on a changed runtime route")
+		}
+		if _, err := f.db.db.Exec(`UPDATE workspace_writer_runtime_routes SET socket_path=? WHERE reservation_id=?`, grant.NativeSocket, worker.ID); err != nil {
+			t.Fatal(err)
+		}
 	}
 	checkRepairView("WRITER_ARCHIVE_REQUIRED", "")
 	repair := func() (map[string]any, error) {
