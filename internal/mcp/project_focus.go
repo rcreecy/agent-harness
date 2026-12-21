@@ -73,6 +73,11 @@ func resolveProjectFocus(p ProjectBriefing, f ProjectFocus, reference string, ch
 		}
 	}
 	if len(matches) != 1 {
+		// Explicit unresolved references must invalidate assent to the old topic.
+		if ref != "" {
+			r.Focus.Topic = ""
+			r.Focus.TopicRevision++
+		}
 		if len(matches) > 1 {
 			r.Status = "AMBIGUOUS"
 			r.Candidates = matches

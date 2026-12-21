@@ -131,6 +131,105 @@ func TestCompletedPinnedWorkspaceDoesNotConsumeNewMissionReservation(t *testing.
 	}
 }
 
+func TestProjectWorkspaceCapacityAfterHeldWorkerFinishes(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	s := f.db
+	b, err := s.IssueCoordinatorGrant(f.grant.ProjectID, f.grant.MissionID, f.grant.SessionID, f.grant.Version, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.SetProjectConcurrency(b.ProjectID, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	ws, err := s.CoordinatorCreateWorkstream(b, "guide", "Guide", "Guide fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	work, err := s.CoordinatorAdmitTaskInWorkstream(b, "guide-task", "Guide task", "TEST", core.RoleImplementation, nil, ws.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.EnrollSessionForProjectRole("guide-writer", b.ProjectID, core.RoleImplementation); err != nil {
+		t.Fatal(err)
+	}
+	ass, err := s.ClaimIdempotentForProject(work.ID, b.ProjectID, "guide-writer", work.Version, "guide-claim")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Operator fixture changes the preparation authority in sequence. The
+	// existing cooperative assignment remains owned and no worker is launched.
+	prepare := f.grant
+	prepare.Version = b.Version
+	prepare.WorkspaceWriters = true
+	prepare.WritableCodexProfile, prepare.WorkspacePrepareRoot = t.TempDir(), t.TempDir()
+	prepare.ArtifactGitExecutable, prepare.WorkspacePrepareBase = prepare.CodexExecutable, strings.Repeat("a", 40)
+	b = issueNativeWorkerFixture(t, s, prepare)
+	for i := 0; i < instanceConcurrencyLimit-1; i++ {
+		if _, err := s.CoordinatorReserveWorkspace(b, ws.ID, "repo", fmt.Sprintf("retained-%d", i), "GIT_WORKTREE"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start := make(chan struct{})
+	result := make(chan error, 2)
+	for _, name := range []string{"last-a", "last-b"} {
+		go func(name string) {
+			<-start
+			result <- s.WithDispatchLock(func() error {
+				_, err := s.CoordinatorReserveWorkspace(b, ws.ID, "repo", name, "GIT_WORKTREE")
+				return err
+			})
+		}(name)
+	}
+	close(start)
+	wins := 0
+	for range 2 {
+		if err := <-result; err == nil {
+			wins++
+		}
+	}
+	if wins != 1 {
+		t.Fatalf("X04: last workspace had %d successful contenders", wins)
+	}
+	if _, err := s.CoordinatorSetWorkstreamHold(b, ws.ID, 0, true); err != nil {
+		t.Fatal(err)
+	}
+	demand := CapacityDemand{OrdinaryWorkspaces: 1, ExecutionSlots: 1}
+	held, err := s.CoordinatorCapacityPlan(b, demand)
+	if err != nil || held.ExecutionSlots.Remaining != 0 || held.Ordinary.Remaining != 0 {
+		t.Fatalf("X05: hold released capacity: %+v %v", held, err)
+	}
+	if _, err := s.Checkpoint(ass, "fixture guide handoff"); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := s.SubmitEvidence(ass, "TEST", "OBSERVED", "sha256:fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Accept(ass, evidence); err != nil {
+		t.Fatal(err)
+	}
+	a, peer, err := s.AdmitProjectTaskForRole(b.ProjectID, "Parser", "TEST", core.RoleImplementation)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := s.IssueCoordinatorGrant(b.ProjectID, a.MissionID, b.SessionID, b.Version, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	plan, err := s.CoordinatorCapacityPlan(next, demand)
+	if err != nil || plan.ExecutionSlots.Remaining != 1 || plan.Ordinary.Remaining != 0 ||
+		plan.Ordinary.OtherReservations != instanceConcurrencyLimit || strings.Join(plan.Shortfalls, ",") != "ORDINARY_WORKSPACES" {
+		t.Fatalf("X05: slot release changed retained workspace charge: %+v %v", plan, err)
+	}
+	if err := s.EnrollSessionForProjectRole("parser-worker", b.ProjectID, core.RoleImplementation); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.ClaimIdempotentForProject(peer.ID, b.ProjectID, "parser-worker", peer.Version, "parser-no-workspace"); err != nil {
+		t.Fatal("workspace-free fixture claim blocked:", err)
+	}
+	t.Log("last workspace: one reservation; held guide finished; one slot became available, four other-mission reservations remained; workspace-free parser claimed.")
+}
+
 func TestCoordinatorWorktreeReservationIsScopedReplayableAndBounded(t *testing.T) {
 	f := newWorkerHoldFixture(t)
 	s, previous := f.db, f.grant

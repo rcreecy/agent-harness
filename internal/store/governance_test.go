@@ -227,6 +227,12 @@ func TestGovernanceLifecycleAndRestart(t *testing.T) {
 			if history.History.Receipt == nil || *history.History.Receipt != got || history.Head != 4 {
 				t.Fatal("historical explanation unavailable", history)
 			}
+			change := f.view(replacement, GovernanceReadInput{RequestID: "narrow"})
+			if change.History == nil || change.History.Receipt == nil || change.History.Receipt.Predecessor != got.Sequence ||
+				change.History.Preview.Proposal.Intent.Reason != "explicit test interpretation" ||
+				change.History.Preview.Proposal.Rule.ID != history.History.Preview.Proposal.Rule.ID || change.Head != 4 {
+				t.Fatal("X09: historical reason, predecessor or current head not preserved")
+			}
 			restore := retire
 			restore.Head, restore.Predecessor, restore.Action, restore.Rule.State = 4, 4, "RESTORE", idag.Active
 			_, digest = f.propose(replacement, "restore", restore)

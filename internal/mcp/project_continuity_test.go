@@ -64,6 +64,12 @@ func TestProjectContinuityOriginalReceipt(t *testing.T) {
 			t.Fatalf("%+v %v", receipt, err)
 		}
 	}
+	// A late duplicate observation cannot replace an already recorded receipt.
+	for _, receipt := range []string{"fixture-original-queue", "fixture-unrelated-queue"} {
+		if err := db.SetOutboxSubmittedUnknown(outbox, receipt); err == nil {
+			t.Fatal("X06: duplicate submission record was accepted")
+		}
+	}
 	// Exact original operator/worker-bound read from the disposable fixture,
 	// never a generic project coordinator read of a foreign assignment.
 	status, err := db.DirectiveStatus("lab", a, outbox)

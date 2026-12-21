@@ -2,6 +2,8 @@
 
 Existing authorized read vocabulary: project_status, coordinator_context, coordinator_project_briefing, coordinator_project_resolve, coordinator_director_briefing, coordinator_director_plan, coordinator_capacity_plan, coordinator_teams, coordinator_team_definition, coordinator_agent_definitions, coordinator_agent_definition, coordinator_native_assignments, coordinator_approval_inbox, coordinator_task_neighborhood, coordinator_integration_candidates.
 
+Recorded decision history: coordinator_project_history for the current mission's objective amendments; coordinator_governance for synthetic policy history. Do not infer a reason from a changed objective. Keep the current authoritative version and historical source distinct.
+
 - “Could the parser support ARM64?” Discuss feasibility and tradeoffs. Zero admission.
 - “Plan it with three workers.” Draft pinned engineering team, dependencies, peak and cumulative provisions, independent review, exclusions and success criteria. No reservation.
 - “Add a migration guide.” Ask whether to amend the current engineering mission or draft a separate objective when scope is unclear.

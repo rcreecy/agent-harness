@@ -36,6 +36,7 @@ type ProjectMissionView struct {
 	Accepted         *int                 `json:"accepted_with_evidence"`
 	AcceptedPartial  bool                 `json:"accepted_partial"`
 	Active           *int                 `json:"observed_active"`
+	ActiveRole       string               `json:"single_observed_active_role,omitempty"`
 	ActivityPartial  bool                 `json:"activity_partial"`
 	DecisionCoverage string               `json:"decision_coverage"`
 	Outlook          string               `json:"unattended_outlook"`
@@ -45,9 +46,10 @@ type ProjectMissionView struct {
 }
 
 type ProjectAttention struct {
-	Mission     string       `json:"mission_id"`
-	Item        DirectorItem `json:"item"`
-	Explanation string       `json:"explanation"`
+	Mission      string       `json:"mission_id"`
+	MissionLabel string       `json:"mission_label"`
+	Item         DirectorItem `json:"item"`
+	Explanation  string       `json:"explanation"`
 }
 type ProjectAdvice struct {
 	Mission  string           `json:"mission_id"`
@@ -132,15 +134,15 @@ func composeProjectBriefing(scope projectScope, observations []DirectorBriefing,
 		}
 		v.Decisions = current
 		rankDirector(&v)
-		p.Missions = append(p.Missions, ProjectMissionView{ID: id, Version: v.MissionVersion, TaskStates: v.TaskStates, Objective: directorText(v.Objective), State: v.State, ObservedAt: v.ObservedAt, Accepted: v.Accepted, AcceptedPartial: v.AcceptedPartial, Active: v.Active, ActivityPartial: v.ActivityPartial, DecisionCoverage: v.DecisionCoverage, Outlook: directorText(v.UnattendedOutlook), NewStarts: v.Outlook.NewStarts, Recovery: v.Recovery, Workstreams: v.Workstreams})
+		p.Missions = append(p.Missions, ProjectMissionView{ID: id, Version: v.MissionVersion, TaskStates: v.TaskStates, Objective: directorText(v.Objective), State: v.State, ObservedAt: v.ObservedAt, Accepted: v.Accepted, AcceptedPartial: v.AcceptedPartial, Active: v.Active, ActiveRole: directorSingleActiveRole(v), ActivityPartial: v.ActivityPartial, DecisionCoverage: v.DecisionCoverage, Outlook: directorText(v.UnattendedOutlook), NewStarts: v.Outlook.NewStarts, Recovery: v.Recovery, Workstreams: v.Workstreams})
 		if v.ActivityPartial || v.AcceptedPartial || v.WorkstreamsPartial || v.EligiblePartial || v.Active == nil || v.DecisionCoverage != "OBSERVED_NATIVE_WAITS_AND_PENDING_REVIEWS" {
 			p.Partial = true
 		}
 		for _, i := range v.Decisions {
-			items = append(items, ranked{ProjectAttention{id, i, directorItemExplanation(v, i)}, true})
+			items = append(items, ranked{ProjectAttention{Mission: id, Item: i, Explanation: directorItemExplanation(v, i)}, true})
 		}
 		for _, i := range v.Blockers {
-			items = append(items, ranked{ProjectAttention{id, i, directorItemExplanation(v, i)}, false})
+			items = append(items, ranked{ProjectAttention{Mission: id, Item: i, Explanation: directorItemExplanation(v, i)}, false})
 		}
 		for _, a := range v.Proposals {
 			p.Advisory = append(p.Advisory, ProjectAdvice{id, a})
@@ -170,6 +172,7 @@ func composeProjectBriefing(scope projectScope, observations []DirectorBriefing,
 		return directorLess(a.entry.Item, b.entry.Item, a.action, b.action, now)
 	})
 	for _, entry := range items {
+		entry.entry.MissionLabel = projectMissionName(p, entry.entry.Mission)
 		p.Attention = append(p.Attention, entry.entry)
 		if entry.action {
 			if entry.entry.Item.Kind == "NATIVE_INTERACTION" {
@@ -195,7 +198,7 @@ func composeProjectBriefing(scope projectScope, observations []DirectorBriefing,
 		fmt.Fprintf(&report, "\n    %s | %s | %s\n", directorText(m.ID), directorText(m.Objective), directorText(m.Outlook))
 	}
 	for _, item := range p.Attention {
-		fmt.Fprintf(&report, "    %s | %s\n", directorText(item.Mission), directorText(item.Explanation))
+		fmt.Fprintf(&report, "    %s | %s | %s\n", directorText(item.MissionLabel), directorText(item.Explanation), directorText(item.Item.Surface))
 	}
 	for _, route := range p.NativeInspection {
 		fmt.Fprintf(&report, "    %s | %s | %s\n", directorText(route.Mission), directorText(route.Surface), directorText(route.Next))
@@ -253,6 +256,9 @@ func projectBriefText(p ProjectBriefing) string {
 				prefix = "at least "
 			}
 			active = fmt.Sprintf("%s%d active %s", prefix, *m.Active, plural(*m.Active, "turn", "turns"))
+			if m.ActiveRole != "" {
+				active = "one " + m.ActiveRole + " active"
+			}
 		}
 		lines = append(lines, projectMissionName(p, m.ID)+" · "+accepted+"; "+active+".")
 	}

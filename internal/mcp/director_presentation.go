@@ -14,6 +14,30 @@ func plural(n int, singular, plural string) string {
 	return plural
 }
 
+func directorSingleActiveRole(v DirectorBriefing) string {
+	if v.ActivityPartial || v.Active == nil || *v.Active != 1 {
+		return ""
+	}
+	role := ""
+	for _, a := range v.Activity {
+		if a.Execution != "OBSERVED_ACTIVE" {
+			continue
+		}
+		if role != "" {
+			return ""
+		}
+		switch a.Role {
+		case "implementation":
+			role = "writer"
+		case "reviewer":
+			role = "reviewer"
+		default:
+			return ""
+		}
+	}
+	return role
+}
+
 func directorItemLabel(v DirectorBriefing, i DirectorItem) string {
 	if i.Label != "" {
 		return directorClip(directorText(i.Label), 48)
@@ -112,6 +136,9 @@ func directorBriefText(v DirectorBriefing) string {
 			prefix = "at least "
 		}
 		activity = fmt.Sprintf("Observed %s%d active %s.", prefix, *v.Active, plural(*v.Active, "turn", "turns"))
+		if role := directorSingleActiveRole(v); role != "" {
+			activity = "One " + role + " is active."
+		}
 		for _, s := range v.Outlook.Streams {
 			if s.ObservedActive > 0 && s.Name != "" {
 				activity += " " + directorClip(s.Name, 36) + " may continue."

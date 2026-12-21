@@ -81,6 +81,9 @@ func previewProjectIntent(p projectIntent, c projectIntentContext) projectIntent
 		c.Focus.ScopeRevision != p.GrantVersion || c.Focus.Epoch != p.Epoch {
 		v.Status = "REFRESH_REQUIRED"
 		v.Reason = "Mission, policy, scope or topic changed; preview current intent."
+		if p.MissionVersion != c.Mission.Version {
+			v.Reason = fmt.Sprintf("Mission version changed from %d to %d; preview current intent.", p.MissionVersion, c.Mission.Version)
+		}
 		return v
 	}
 	if c.Epoch.Status == "RESTORE_PENDING" {

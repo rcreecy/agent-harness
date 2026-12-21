@@ -89,6 +89,16 @@ func TestProjectVersionedAmendmentPreview(t *testing.T) {
 	if confirmProjectIntent([]projectIntent{p}, v.Fingerprint, changed).Status != "REFRESH_REQUIRED" {
 		t.Fatal("stale topic accepted")
 	}
+	visible := ProjectBriefing{Project: g.ProjectID, ScopeRevision: g.Version, Epoch: c.Epoch.Generation, Missions: []ProjectMissionView{{ID: g.MissionID, Objective: "Parser", Version: c.Mission.Version}, {ID: "synthetic-guide", Objective: "Guide", Version: 4}}}
+	changed.Focus = resolveProjectFocus(visible, c.Focus, "guide", false).Focus
+	changed.Focus = resolveProjectFocus(visible, changed.Focus, "parser", false).Focus
+	if confirmProjectIntent([]projectIntent{p}, v.Fingerprint, changed).Status != "REFRESH_REQUIRED" {
+		t.Fatal("X03: returning to old topic reactivated prior assent")
+	}
+	changed.Focus = resolveProjectFocus(visible, c.Focus, "unavailable topic", false).Focus
+	if confirmProjectIntent([]projectIntent{p}, v.Fingerprint, changed).Status != "REFRESH_REQUIRED" {
+		t.Fatal("unresolved topic accepted prior assent")
+	}
 	if confirmProjectIntent([]projectIntent{p, p}, v.Fingerprint, c).Status != "REFRESH_REQUIRED" {
 		t.Fatal("ambiguous proposal accepted")
 	}
@@ -106,7 +116,7 @@ func TestProjectVersionedAmendmentPreview(t *testing.T) {
 	}
 	current := fixtureIntentContext(t, db, g, 1)
 	after := directorFixtureRows(t, db)
-	if confirmProjectIntent([]projectIntent{p}, v.Fingerprint, current).Status != "REFRESH_REQUIRED" {
+	if result := confirmProjectIntent([]projectIntent{p}, v.Fingerprint, current); result.Status != "REFRESH_REQUIRED" || !strings.Contains(result.Reason, "version changed from") {
 		t.Fatal("stale mission proposal accepted")
 	}
 	if _, err := db.CoordinatorAmendObjective(g, "different-request", p.ExpectedVersion, p.Objective); err == nil {
@@ -212,7 +222,7 @@ func TestProjectCandidateSkillStatic(t *testing.T) {
 		}
 	}
 	for _, name := range regexp.MustCompile("coordinator_[a-z_]+").FindAllString(body, -1) {
-		allowed := []string{"coordinator_context", "coordinator_project_briefing", "coordinator_project_resolve", "coordinator_director_briefing", "coordinator_director_plan", "coordinator_capacity_plan", "coordinator_teams", "coordinator_team_definition", "coordinator_agent_definitions", "coordinator_agent_definition", "coordinator_native_assignments", "coordinator_approval_inbox", "coordinator_task_neighborhood", "coordinator_integration_candidates"}
+		allowed := []string{"coordinator_context", "coordinator_project_briefing", "coordinator_project_resolve", "coordinator_project_history", "coordinator_governance", "coordinator_director_briefing", "coordinator_director_plan", "coordinator_capacity_plan", "coordinator_teams", "coordinator_team_definition", "coordinator_agent_definitions", "coordinator_agent_definition", "coordinator_native_assignments", "coordinator_approval_inbox", "coordinator_task_neighborhood", "coordinator_integration_candidates"}
 		if !slices.Contains(allowed, name) {
 			t.Fatalf("candidate skill names non-read tool %s", name)
 		}
