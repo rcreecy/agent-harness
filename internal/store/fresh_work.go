@@ -37,6 +37,7 @@ type FreshWorkSnapshot struct {
 type FreshWorkBlock struct {
 	TaskID               string `json:"task_id"`
 	Cause                string `json:"cause"`
+	ConflictPath         string `json:"conflict_path,omitempty"`
 	RepairTaskID         string `json:"repair_task_id,omitempty"`
 	IntegrationTargetRef string `json:"integration_target_ref,omitempty"`
 }
@@ -196,6 +197,9 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 			return FreshWork{}, err
 		}
 	}
+	var peerPaths []string
+	var peerScopeErr error
+	peerScopeRead := false
 	for _, item := range candidates {
 		if len(result.Tasks) == pageSize {
 			result.Truncated = true
@@ -230,6 +234,21 @@ func (s *Store) CoordinatorFreshWork(grant CoordinatorGrant, writers, reviewers 
 			}
 			if context.Artifact.OpenEnded != nil && grant.authorizeOpenEndedGit(context.Artifact) != nil {
 				block(FreshWorkBlock{TaskID: item.TaskID, Cause: "OPEN_ENDED_SCOPE_UNAVAILABLE"})
+				continue
+			}
+			if !peerScopeRead {
+				peerPaths, peerScopeErr = crossMissionGitPaths(tx, grant)
+				peerScopeRead = true
+			}
+			if errors.Is(peerScopeErr, errSharedGitScopeUnconfirmed) {
+				block(FreshWorkBlock{TaskID: item.TaskID, Cause: "SHARED_GIT_SCOPE_UNCONFIRMED"})
+				continue
+			}
+			if peerScopeErr != nil {
+				return FreshWork{}, peerScopeErr
+			}
+			if path := conflictingGitPath(*context.Artifact, peerPaths); path != "" {
+				block(FreshWorkBlock{TaskID: item.TaskID, Cause: "SHARED_GIT_PATH_HELD", ConflictPath: path})
 				continue
 			}
 			item.BaseRevision = grant.WorkspacePrepareBase

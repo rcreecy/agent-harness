@@ -306,11 +306,12 @@ func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
 }
 
 func TestFreshWriterCrossMissionRotationPreservesSharedCapacity(t *testing.T) {
-	t.Run("shared slots", func(t *testing.T) { testFreshWriterManagedRotation(t, 4) })
-	t.Run("aggregate attempts", func(t *testing.T) { testFreshWriterManagedRotation(t, 3) })
+	t.Run("shared slots", func(t *testing.T) { testFreshWriterManagedRotation(t, 4, false) })
+	t.Run("aggregate attempts", func(t *testing.T) { testFreshWriterManagedRotation(t, 3, false) })
+	t.Run("unknown legacy scope", func(t *testing.T) { testFreshWriterManagedRotation(t, 4, true) })
 }
 
-func testFreshWriterManagedRotation(t *testing.T, total int) {
+func testFreshWriterManagedRotation(t *testing.T, total int, legacyFirst bool) {
 	f := newWorkerHoldFixture(t)
 	grant := f.grant
 	grant.WorkspaceWriters, grant.AllowWorkspaceCapture, grant.AllowTeamArtifactAdmission = true, true, true
@@ -337,7 +338,7 @@ func testFreshWriterManagedRotation(t *testing.T, total int) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		w, err := f.db.ReserveWorktree(g.ProjectID, g.MissionID, "", "repo", "pool", strings.Repeat("a", 40), request)
+		w, err := f.db.ReserveWorktree(g.ProjectID, g.MissionID, "", "repo", g.WorkspacePrepareRoot, strings.Repeat("a", 40), request)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -351,9 +352,8 @@ func testFreshWriterManagedRotation(t *testing.T, total int) {
 		}
 		return w, task
 	}
-	start := func(g CoordinatorGrant, request, session, turn string) (NativeWorkerReservation, core.Assignment, string) {
+	launchPrepared := func(g CoordinatorGrant, request, session, turn string, w Workspace, task core.Task) (NativeWorkerReservation, core.Assignment, string) {
 		t.Helper()
-		w, task := prepare(g, request)
 		reservation, err := f.db.ReserveFreshWriter(g, request, w.ID, task.ID, task.Version)
 		if err != nil {
 			t.Fatal(err)
@@ -370,6 +370,11 @@ func testFreshWriterManagedRotation(t *testing.T, total int) {
 			t.Fatal(err)
 		}
 		return reservation, a, outbox
+	}
+	start := func(g CoordinatorGrant, request, session, turn string) (NativeWorkerReservation, core.Assignment, string) {
+		t.Helper()
+		w, task := prepare(g, request)
+		return launchPrepared(g, request, session, turn, w, task)
 	}
 	peer, _, err := f.db.AdmitProjectTask(grant.ProjectID, "Independent peer", "TEST")
 	if err != nil {
@@ -412,6 +417,26 @@ func testFreshWriterManagedRotation(t *testing.T, total int) {
 	if _, err = f.db.FinishNativeWorker(grant, failed.ID, NativeWorkerFailedDefinite, ""); err != nil {
 		t.Fatal(err)
 	}
+	if legacyFirst {
+		w, _ := prepare(grant, "legacy-first")
+		legacy, err := f.db.CoordinatorAdmitTask(grant, "legacy-task", "Legacy unbounded edit", "TEST", core.RoleImplementation, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.db.ReserveWorkspaceWriter(grant, "legacy-first", w.ID, legacy.ID, legacy.Version); err != nil {
+			t.Fatal(err)
+		}
+		next := rotate(grant, peer.MissionID, "legacy-peer")
+		w, task := prepare(next, "peer-bounded")
+		work, err := f.db.CoordinatorFreshWork(next, true, false)
+		if err != nil || len(work.Tasks) != 0 || len(work.Blocked) != 1 || work.Blocked[0].Cause != "SHARED_GIT_SCOPE_UNCONFIRMED" {
+			t.Fatalf("legacy scope not fenced: %+v %v", work, err)
+		}
+		if _, err := f.db.ReserveFreshWriter(next, "peer-bounded", w.ID, task.ID, task.Version); !errors.Is(err, errSharedGitScopeUnconfirmed) {
+			t.Fatalf("legacy scope bypass: %v", err)
+		}
+		return
+	}
 	firstWorker, first, firstOutbox := start(grant, "first", workerFixtureUUID, fixtureInterruptTurn)
 	if _, err := f.db.db.Exec(`CREATE TRIGGER fail_rotation BEFORE INSERT ON events WHEN NEW.kind='COORDINATOR_PROJECT_READ_MEMBERSHIP_CHANGED' BEGIN SELECT RAISE(ABORT,'fixture rollback'); END`); err != nil {
 		t.Fatal(err)
@@ -434,7 +459,51 @@ func testFreshWriterManagedRotation(t *testing.T, total int) {
 	}
 	const peerSession = "b0000000-0000-4000-8000-000000000001"
 	const peerTurn = "b0000000-0000-4000-8000-000000000002"
-	peerWorker, _, _ := start(next, "second", peerSession, peerTurn)
+	conflict, err := f.db.CoordinatorAdmitTaskWithArtifact(next, "overlap", "Competing path", CommittedArtifactGate, core.RoleImplementation, nil, "", &profile.AgentDefinitionRef,
+		&TeamStageArtifact{Path: "FIRST.go", ExpectedSHA256: strings.Repeat("b", 64)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prefixConflict, err := f.db.CoordinatorAdmitTaskWithArtifact(next, "prefix-overlap", "Competing directory path", CommittedArtifactGate, core.RoleImplementation, nil, "", &profile.AgentDefinitionRef,
+		&TeamStageArtifact{Path: "first.go/child.go", ExpectedSHA256: strings.Repeat("c", 64)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	peerWorkspace, peerTask := prepare(next, "second")
+	work, err := f.db.CoordinatorFreshWork(next, true, false)
+	if err != nil || work.State != "READY" || len(work.Tasks) != 1 || work.Tasks[0].TaskID != peerTask.ID || len(work.Blocked) != 2 {
+		t.Fatalf("shared path fence did not preserve independent work: %+v %v", work, err)
+	}
+	blockedPaths := map[string]string{}
+	for _, block := range work.Blocked {
+		if block.Cause != "SHARED_GIT_PATH_HELD" {
+			t.Fatalf("unexpected conflict cause: %+v", block)
+		}
+		blockedPaths[block.TaskID] = block.ConflictPath
+	}
+	if blockedPaths[conflict.ID] != "FIRST.go" || blockedPaths[prefixConflict.ID] != "first.go/child.go" {
+		t.Fatalf("conflict projection failed to report exact current paths: %+v", blockedPaths)
+	}
+	legacy, err := f.db.CoordinatorAdmitTask(next, "legacy-peer-task", "Legacy unbounded edit", "TEST", core.RoleImplementation, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ReserveWorkspaceWriter(next, "legacy-peer", peerWorkspace.ID, legacy.ID, legacy.Version); !errors.Is(err, errSharedGitScopeUnconfirmed) {
+		t.Fatalf("legacy candidate bypass: %v", err)
+	}
+	beforeConflict, err := f.db.CoordinatorNativeWorkerProvisionBudget(next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, task := range []core.Task{conflict, prefixConflict} {
+		if _, err := f.db.ReserveFreshWriter(next, "denied-"+task.ID, peerWorkspace.ID, task.ID, task.Version); err == nil || !strings.Contains(err.Error(), "shared Git path") {
+			t.Fatalf("overlapping cross-mission reservation was permitted: %v", err)
+		}
+	}
+	if after, err := f.db.CoordinatorNativeWorkerProvisionBudget(next); err != nil || after != beforeConflict {
+		t.Fatalf("refused conflict changed provisioning budget: %+v -> %+v, %v", beforeConflict, after, err)
+	}
+	peerWorker, _, _ := launchPrepared(next, "second", peerSession, peerTurn, peerWorkspace, peerTask)
 	view, err := f.db.ProjectSnapshot(grant.ProjectID)
 	if err != nil || view.AssignmentCapacity["live_assignments"] != 2 {
 		t.Fatal("cross-mission live capacity was not shared", err)
@@ -481,6 +550,60 @@ func testFreshWriterManagedRotation(t *testing.T, total int) {
 	defer restoredStore.Close()
 	if _, err := restoredStore.RotateMission(back, peer.MissionID, "restored", 1); err == nil {
 		t.Fatal("restore-pending grant rotated")
+	}
+	if total == 4 {
+		// A settled native turn with a still-unaccepted capture must keep the
+		// peer conflict fenced until exact acceptance closes that obligation.
+		if _, err := f.db.CompleteNativeHandoff(NativeHandoff{ProjectID: back.ProjectID, Assignment: first, OutboxID: firstOutbox,
+			QueueID: fixtureInterruptTurn, Payload: "fixture completed", Kind: CommittedArtifactGate, Outcome: "PASS", Digest: "sha256:" + strings.Repeat("a", 64)}); err != nil {
+			t.Fatal(err)
+		}
+		target, err := f.db.CommittedArtifactTarget(back.ProjectID, first.TaskID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		source, err := f.db.CoordinatorWorkspaceCaptureSource(back, firstWorker.WorkspaceID, first.TaskID, target.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		capture, err := f.db.ReserveCoordinatorWorkspaceArtifactCapture(back, source, strings.Repeat("b", 40))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.ConfirmCoordinatorWorkspaceArtifactCapture(back, source.Workspace, capture, &WorkspaceCaptureObservation{Worker: source.Worker, TurnID: fixtureInterruptTurn}); err != nil {
+			t.Fatal(err)
+		}
+		next = rotate(back, peer.MissionID, "observe-unaccepted-scope")
+		work, err := f.db.CoordinatorFreshWork(next, true, false)
+		held := map[string]bool{}
+		for _, block := range work.Blocked {
+			if block.Cause == "SHARED_GIT_PATH_HELD" {
+				held[block.TaskID] = true
+			}
+		}
+		if err != nil || !held[conflict.ID] || len(held) != 2 {
+			t.Fatalf("unaccepted capture released peer Git scope: %+v %v", work, err)
+		}
+		back = rotate(next, firstWorker.MissionID, "accept-first")
+		observation := CommittedArtifactObservation{Revision: capture.Revision, Path: capture.Path, SHA256: capture.SHA256, Size: 1}
+		if _, err := f.db.CoordinatorAcceptCommittedArtifact(back, target, observation, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		next = rotate(back, peer.MissionID, "observe-released-scope")
+		work, err = f.db.CoordinatorFreshWork(next, true, false)
+		released := false
+		for _, item := range work.Tasks {
+			released = released || item.TaskID == conflict.ID
+		}
+		if err != nil || !released {
+			t.Fatalf("accepted settled capture did not release peer scope: %+v %v", work, err)
+		}
+		for _, block := range work.Blocked {
+			if block.Cause == "SHARED_GIT_PATH_HELD" {
+				t.Fatalf("settled and accepted prior scope remained held: %+v", block)
+			}
+		}
+		back = rotate(next, firstWorker.MissionID, "finish-scope-fixture")
 	}
 	if _, err := f.db.SetCoordinatorProjectReadMembership(back, 1, nil); err != nil {
 		t.Fatal(err)

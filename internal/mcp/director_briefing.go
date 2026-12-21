@@ -287,7 +287,14 @@ func projectDirectorScope(project, missionID string, grantVersion, concurrency i
 			v.Eligible = append(v.Eligible, DirectorEligible{Task: task.TaskID, Objective: directorText(task.Objective), Version: task.ExpectedVersion, Workstream: task.WorkstreamID, Profile: task.Profile, WorkspaceStrategy: task.WorkspaceStrategy})
 		}
 		for _, b := range fresh.Blocked {
-			v.Blockers = append(v.Blockers, DirectorItem{Kind: "FRESH_WORK_BLOCKED", Scope: "TASK", Reference: b.TaskID, State: directorText(b.Cause), Condition: "Check recorded eligibility and prerequisites.", Owner: "COORDINATOR", Surface: "coordinator_context"})
+			condition := "Check recorded eligibility and prerequisites."
+			switch b.Cause {
+			case "SHARED_GIT_PATH_HELD":
+				condition = "Another mission holds an unresolved Git scope overlapping " + directorText(b.ConflictPath) + ". Wait for its recorded settlement or archive."
+			case "SHARED_GIT_SCOPE_UNCONFIRMED":
+				condition = "Reconcile the other mission's managed Git scope before starting this edit."
+			}
+			v.Blockers = append(v.Blockers, DirectorItem{Kind: "FRESH_WORK_BLOCKED", Scope: "TASK", Reference: b.TaskID, State: directorText(b.Cause), Condition: condition, Owner: "COORDINATOR", Surface: "coordinator_context"})
 		}
 		if fresh.Truncated {
 			v.Limitations = append(v.Limitations, "Fresh work inventory partial.")
