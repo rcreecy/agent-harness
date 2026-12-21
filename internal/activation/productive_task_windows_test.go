@@ -1393,6 +1393,7 @@ type productiveTaskRPCFrame struct {
 }
 
 type productiveTaskObserver struct {
+	afterRequestSend         func()
 	conn                     *websocket.Conn
 	request, frames          int
 	threadID, turnID         string
@@ -1581,6 +1582,9 @@ func (o *productiveTaskObserver) requestFrame(ctx context.Context, method string
 	}
 	if err := o.conn.Write(ctx, websocket.MessageText, data); err != nil {
 		return productiveTaskRPCFrame{}, fmt.Errorf("native %s send unconfirmed", method)
+	}
+	if o.afterRequestSend != nil {
+		o.afterRequestSend()
 	}
 	for {
 		frame, err := o.receive(ctx)

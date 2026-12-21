@@ -2637,6 +2637,53 @@ func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git
 		rewindFreshReceiptFixture(t, binding.Database, reservation, outbox, turn)
 	}
 	checkMixedNativeRestore(t, ctx, db, grant, control, snapshot.ID, reservation, outbox)
+	type receiptWaitResult struct {
+		status map[string]any
+		err    error
+	}
+	var waiting chan receiptWaitResult
+	// Only the genuine anonymous acknowledgement-loss fixture exercises the
+	// installed worker MCP request while the original durable receipt is absent.
+	if !rewind {
+		original, err := db.FreshRecoveryTarget(grant, reservation)
+		if err != nil || original.StartedTurnID != "" || original.OutboxID != outbox {
+			t.Fatalf("original pending receipt unavailable: %+v, %v", original, err)
+		}
+		worker, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, grant.SnapshotReviewerProfile, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer worker.conn.CloseNow()
+		worker.threadID = original.Assignment.SessionID
+		args := map[string]string{"project_id": grant.ProjectID, "task_id": original.Assignment.TaskID,
+			"assignment_id": original.Assignment.ID, "generation": fmt.Sprint(original.Assignment.Generation),
+			"session_id": original.Assignment.SessionID, "outbox_id": outbox}
+		var initial map[string]any
+		if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", args, &initial); err != nil || initial["state"] != "UNKNOWN" || initial["receipt_digest"] != nil {
+			t.Fatalf("original worker receipt was not UNKNOWN: %+v, %v", initial, err)
+		}
+		args["wait_for_receipt"] = "true"
+		waiting = make(chan receiptWaitResult, 1)
+		sent := make(chan struct{})
+		worker.afterRequestSend = func() { close(sent) }
+		go func() {
+			var status map[string]any
+			err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", args, &status)
+			waiting <- receiptWaitResult{status: status, err: err}
+		}()
+		select {
+		case <-sent:
+		case early := <-waiting:
+			t.Fatalf("receipt wait request did not send: %+v", early)
+		case <-ctx.Done():
+			t.Fatal("receipt wait request send remained unconfirmed")
+		}
+		select {
+		case early := <-waiting:
+			t.Fatalf("receipt wait completed before recovery: %+v", early)
+		case <-time.After(300 * time.Millisecond):
+		}
+	}
 	replacement := replaceManagedCoordinatorFixture(t, ctx, harness, git, binding, grant, "", "",
 		"--snapshot-reviewer-profile", grant.SnapshotReviewerProfile)
 	current := connectProductiveArtifactCoordinator(t, ctx, grant.NativeSocket, grant.SnapshotReviewerProfile,
@@ -2678,7 +2725,26 @@ func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git
 		t.Fatalf("conflicting snapshot handle did not preserve the unresolved receipt: %+v, %v", blocked, err)
 	}
 	t.Logf("snapshot custody conflict held original receipt %s in UNKNOWN until handle release", outbox)
+	if waiting != nil {
+		select {
+		case early := <-waiting:
+			t.Fatalf("receipt wait completed before replacement recovered the receipt: %+v", early)
+		default:
+		}
+	}
 	confirmNativeFreshReceiptRecovery(t, ctx, control, current, replacement.Version, reservation, outbox, turn)
+	if waiting != nil {
+		select {
+		case observed := <-waiting:
+			if observed.err != nil || observed.status["state"] != "SUBMITTED_UNKNOWN" || observed.status["receipt_wait"] != "OBSERVED" ||
+				observed.status["native_turn_id"] != turn || observed.status["queued_message_id"] != turn || observed.status["receipt_digest"] == nil || observed.status["task_context"] == nil {
+				t.Fatalf("installed worker MCP wait did not return the exact original recovered receipt: %+v", observed)
+			}
+			t.Logf("installed anonymous worker wait returned original turn %s and outbox %s after replacement recovery; no new native turn or provision", turn, outbox)
+		case <-ctx.Done():
+			t.Fatal("original worker receipt wait did not return before fixture deadline")
+		}
+	}
 	checkCounts(1, 1)
 	// A pre-digest receipt survives migration with its original typed turn.
 	fixture, err := sql.Open("sqlite", binding.Database)
