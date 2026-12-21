@@ -185,7 +185,7 @@ func (status *NativeAssignmentStatus) applyObservation(worker WorkerStatus) {
 			worker.Enrollment == core.SessionEnrolled && nativequeue.ValidThreadID(worker.Provision.NativeSessionID) &&
 			(status.CurrentGrant || status.PriorNativeSession == worker.Provision.NativeSessionID) {
 			status.Execution = "COMPLETED_WITHOUT_HANDOFF"
-			status.OperatorAction = "Retain the draft and request the protected disposition of this completed artifact writer before replacement."
+			status.OperatorAction = "Retain the workspace and request the protected disposition of this completed artifact writer before replacement."
 		}
 	}
 	if status.Execution != "WAITING_ON_APPROVAL" && status.Execution != "WAITING_ON_USER_INPUT" {

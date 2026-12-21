@@ -243,7 +243,19 @@ func ArchiveManagedWriterForRepair(binding CoordinatorBinding, outbox, turn, aba
 		}
 		var observed nativecontrol.Inspection
 		if terminalUnhanded {
-			err = nativecontrol.WithDirectoryIdentity(target.Workspace.Directory, target.Workspace.AdminID, func() error {
+			identity := target.Workspace.AdminID
+			if target.Workspace.Strategy == "GIT_WORKTREE" {
+				identity, err = nativecontrol.SnapshotDirectoryIdentity(target.Workspace.Directory)
+				if err != nil {
+					return err
+				}
+			}
+			err = nativecontrol.WithDirectoryIdentity(target.Workspace.Directory, identity, func() error {
+				if target.Workspace.Strategy == "GIT_WORKTREE" {
+					if err := ValidateManagedWriterReload(current.Manifest, target.Workspace, target.Profile); err != nil {
+						return err
+					}
+				}
 				var archiveErr error
 				observed, archiveErr = nativecontrol.ArchiveUnhandedArtifactWriter(context.Background(), target.Socket,
 					target.Workspace.Directory, target.Profile, worker.NativeSessionID, turn, authorizeReload, reserve)

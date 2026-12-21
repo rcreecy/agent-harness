@@ -32,7 +32,8 @@ const managedRepairTurnBinding = `(f.reservation_id IS NULL OR (f.generation=a.g
 	AND json_extract(receipt.payload,'$.queued_message_id')=i.turn_id))`
 
 // The receipt establishes the original turn identity. Native completion is observed separately.
-const unhandedArtifactTurnBinding = `(w.strategy='ARTIFACT_DIRECTORY'
+const unhandedArtifactTurnBinding = `((w.strategy='ARTIFACT_DIRECTORY' OR (w.strategy='GIT_WORKTREE'
+	AND t.required_gate='COMMITTED_ARTIFACT' AND NOT EXISTS(SELECT 1 FROM workspace_candidates candidate WHERE candidate.workspace_id=w.id)))
 	AND f.generation=a.generation AND f.outbox_id=d.id AND f.started_turn_id<>'' AND f.settled_turn_id IS NULL
 	AND json_extract(receipt.payload,'$.receipt_kind')='native_turn' AND json_extract(receipt.payload,'$.queued_message_id')=f.started_turn_id
 	AND NOT EXISTS(SELECT 1 FROM native_turn_interrupts observed WHERE observed.project_id=d.project_id AND observed.mission_id=d.mission_id

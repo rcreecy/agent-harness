@@ -6,6 +6,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1218,6 +1219,59 @@ func checkAuthorizedCaptureRepair(t *testing.T, ctx context.Context, db *store.S
 	}
 	t.Logf("protected repair task %s finding %s rejected %s and started fresh session %s turn %s",
 		repair.TaskID, repair.Rejected.FindingID, capture.Revision, a.SessionID, launch.Turn)
+	worker, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, grant.WritableCodexProfile, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = worker.conn.CloseNow() })
+	worker.threadID = a.SessionID
+	readArgs := map[string]string{"project_id": grant.ProjectID, "task_id": a.TaskID, "assignment_id": a.ID,
+		"session_id": a.SessionID, "generation": fmt.Sprint(a.Generation), "outbox_id": launch.Delivery["outbox_id"],
+		"prerequisite_git_evidence_id": report.EvidenceID, "prerequisite_git_path": path}
+	var rejected store.CommittedPrerequisite
+	if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", readArgs, &rejected); err != nil {
+		t.Fatalf("fresh repair could not read its frozen rejected capture: %v", err)
+	}
+	body, err := base64.StdEncoding.DecodeString(rejected.Base64)
+	if err != nil || rejected.EvidenceID != report.EvidenceID || rejected.TaskID != capture.TaskID ||
+		rejected.Revision != capture.Revision || rejected.Path != path || fmt.Sprintf("%x", sha256.Sum256(body)) != rejected.SHA256 {
+		t.Fatalf("repair read returned incorrect rejected source: %+v, %v", rejected, err)
+	}
+	readArgs["prerequisite_git_path"] = "unrelated.go"
+	if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", readArgs, &rejected); err == nil {
+		t.Fatal("repair read released a path outside its rejected capture")
+	}
+	readArgs["prerequisite_git_path"] = path
+	readArgs["prerequisite_git_evidence_id"] = core.NewID()
+	if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", readArgs, &rejected); err == nil {
+		t.Fatal("repair read released unrelated evidence")
+	}
+	readArgs["prerequisite_git_evidence_id"] = report.EvidenceID
+	readArgs["outbox_id"] = core.NewID()
+	if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", readArgs, &rejected); err == nil {
+		t.Fatal("repair read released rejected evidence outside its exact native delivery")
+	}
+	readArgs["outbox_id"] = launch.Delivery["outbox_id"]
+	if _, err := fixture.Exec(`INSERT INTO runtime_state(key,value) VALUES('restore_pending','fixture')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", readArgs, &rejected); err == nil {
+		t.Fatal("repair read bypassed restore custody")
+	}
+	if _, err := fixture.Exec(`DELETE FROM runtime_state WHERE key='restore_pending'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ReadCommittedPrerequisite(grant.ProjectID, a, launch.Delivery["outbox_id"], report.EvidenceID, path,
+		func(store.CommittedPrerequisiteTarget) ([]byte, error) { return []byte("wrong digest"), nil }); err == nil {
+		t.Fatal("repair read released bytes with a changed digest")
+	}
+	if _, err := db.ReadCommittedPrerequisite(grant.ProjectID, a, launch.Delivery["outbox_id"], report.EvidenceID, path,
+		func(store.CommittedPrerequisiteTarget) ([]byte, error) {
+			return make([]byte, store.MaxCommittedPrerequisiteBytes+1), nil
+		}); err == nil {
+		t.Fatal("repair read released oversized bytes")
+	}
+	t.Log("repair writer read the exact rejected Git blob; foreign path, evidence and delivery denied")
 	stopCaptureFixtureTurn(t, ctx, grant, control, w, launch.Reservation.ID, a.SessionID, launch.Turn, "coordinator_interrupt_writer")
 	if err := os.WriteFile(filepath.Join(w.Directory, path), []byte(corrected), 0600); err != nil {
 		t.Fatal(err)

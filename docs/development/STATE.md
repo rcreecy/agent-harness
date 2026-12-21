@@ -4,6 +4,10 @@
 
 The [autonomous control plane acceptance ledger](CONTROL-PLANE-ACCEPTANCE.md) tracks the current completion goal and scenarios A–M. Earlier milestone entries below apply only to their recorded scope.
 
+## Private-alpha source and connected rehearsal
+
+2026-12-21. The integration candidate and both hosted Windows gates passed. The previous signed-in transport-loss mission completed through protected acceptance, local promotion, original worker retirement and one controlled interrupted cleanup response reconciled without resend. The new multi-module rehearsal verified three original writers overlapping 16 seconds and three reviewers overlapping 19 seconds, a real planted pricing defect and two exact approved reviews. Its bounded repair completed without handoff because rejected Git input was not available through the worker's existing scoped read. The original turn, held slot, clean worktree, seven of nine M1 provisions and all capture/evidence custody remain. Source-only fixes AH-ESC-023 and AH-ESC-024 passed independent review and focused verification; current installed runtime unchanged. Four ordinary reservations are occupied. Exact recovery and protected clean-worktree release are the next scope decision. [Rehearsal evidence](PRIVATE-ALPHA-REHEARSAL.md) · [Alpha acceptance](PRIVATE-ALPHA-ACCEPTANCE.md).
+
 ## Governance framework checkpoint
 
 2026-12-15. AH-032 adds scoped simulated governance and a read-only coordinator projection. Both synthetic effect models and the zero-binding lifecycle run in disposable SQLite fixtures. Model interpretation, a live protected decision interface and operational enforcement remain unobserved. The Director retains use-case selection. [IDAG evidence](CONTROL-PLANE-ACCEPTANCE.md#idag-framework-readiness)

@@ -11,9 +11,16 @@ import (
 )
 
 func TestCompletedUnhandedArtifactWriterRepair(t *testing.T) {
+	for _, strategy := range []string{"ARTIFACT_DIRECTORY", "GIT_WORKTREE"} {
+		t.Run(strategy, func(t *testing.T) { testCompletedUnhandedArtifactWriterRepair(t, strategy) })
+	}
+}
+
+func testCompletedUnhandedArtifactWriterRepair(t *testing.T, strategy string) {
 	f := newWorkerHoldFixture(t)
 	grant := f.grant
 	grant.WorkspaceWriters, grant.AllowArtifactWorkspace = true, true
+	grant.AllowTeamArtifactAdmission, grant.AllowWorkspaceCapture = true, true
 	grant.WritableCodexProfile, grant.WorkspacePrepareRoot = t.TempDir(), t.TempDir()
 	grant.WorkspacePrepareBase, grant.ArtifactGitExecutable = strings.Repeat("a", 40), grant.CodexExecutable
 	grant = issueNativeWorkerFixture(t, f.db, grant)
@@ -22,9 +29,14 @@ func TestCompletedUnhandedArtifactWriterRepair(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	flow, err := f.db.CoordinatorPublishTeamDefinition(grant, "draft", 0, []TeamStage{{
+	stage := TeamStage{
 		ID: "draft", Role: core.RoleImplementation, Objective: "Draft the guide", Gate: IndependentReviewGate,
-		AgentDefinition: &profile.AgentDefinitionRef, FreshWorkspace: "ARTIFACT_DIRECTORY", RequiredShare: "DELIVERABLE"}})
+		AgentDefinition: &profile.AgentDefinitionRef, FreshWorkspace: "ARTIFACT_DIRECTORY", RequiredShare: "DELIVERABLE"}
+	if strategy == "GIT_WORKTREE" {
+		stage.Gate, stage.FreshWorkspace, stage.RequiredShare = CommittedArtifactGate, "", ""
+		stage.Artifact = &TeamStageArtifact{Path: "fixture.go", ExpectedSHA256: strings.Repeat("a", 64)}
+	}
+	flow, err := f.db.CoordinatorPublishTeamDefinition(grant, "draft", 0, []TeamStage{stage})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -35,7 +47,7 @@ func TestCompletedUnhandedArtifactWriterRepair(t *testing.T) {
 	task := team.Stages[0]
 	prepare := func(request string) Workspace {
 		t.Helper()
-		w, err := f.db.CoordinatorReserveWorkspace(grant, "", "repo", request, "ARTIFACT_DIRECTORY")
+		w, err := f.db.CoordinatorReserveWorkspace(grant, "", "repo", request, strategy)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -43,11 +55,15 @@ func TestCompletedUnhandedArtifactWriterRepair(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		w, err = f.db.RecordWorkspaceDirectory(w, "fixture-identity-"+request)
-		if err != nil {
-			t.Fatal(err)
+		adminID := w.ID
+		if strategy == "ARTIFACT_DIRECTORY" {
+			w, err = f.db.RecordWorkspaceDirectory(w, "fixture-identity-"+request)
+			if err != nil {
+				t.Fatal(err)
+			}
+			adminID = w.AdminID
 		}
-		w, err = f.db.TransitionWorkspace(w, "READY", w.AdminID, "")
+		w, err = f.db.TransitionWorkspace(w, "READY", adminID, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -121,6 +137,18 @@ func TestCompletedUnhandedArtifactWriterRepair(t *testing.T) {
 	target, err := read()
 	if err != nil || target.Workspace.ID != w.ID || !target.TerminalUnhanded {
 		t.Fatalf("terminal target: %+v %v", target, err)
+	}
+	if strategy == "GIT_WORKTREE" {
+		if _, err := f.db.db.Exec(`INSERT INTO workspace_candidates(workspace_id,revision,git_ref,state,created_at)
+			VALUES(?,?,?,'PENDING','fixture')`, w.ID, strings.Repeat("b", 40), "refs/agent-harness/candidates/"+w.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := read(); err == nil {
+			t.Fatal("unhanded repair ignored a pending Git candidate")
+		}
+		if _, err := f.db.db.Exec(`DELETE FROM workspace_candidates WHERE workspace_id=?`, w.ID); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if _, err := f.db.db.Exec(`INSERT INTO checkpoints(id,task_id,assignment_id,generation,payload,created_at) VALUES('fixture',?,?,?,'{}','fixture')`, a.TaskID, a.ID, a.Generation); err != nil {
 		t.Fatal(err)

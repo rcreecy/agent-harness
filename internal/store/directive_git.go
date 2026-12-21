@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 
 	"agent-harness/internal/core"
@@ -30,10 +31,12 @@ type CommittedPrerequisiteTarget struct {
 	Size          int64
 	Mode          string
 	CaptureSHA256 string
+	RepairSource  string
+	SizeLimitOnly bool
 }
 
-// ReadCommittedPrerequisite releases one bounded Git blob already accepted
-// for a direct prerequisite in the delivered fresh writer's task context.
+// ReadCommittedPrerequisite releases one bounded Git blob from an accepted
+// direct prerequisite or the exact rejected capture of an authorized repair.
 func (s *Store) ReadCommittedPrerequisite(project string, assignment core.Assignment, outbox, evidence, path string,
 	read func(CommittedPrerequisiteTarget) ([]byte, error),
 ) (CommittedPrerequisite, error) {
@@ -49,8 +52,8 @@ func (s *Store) ReadCommittedPrerequisite(project string, assignment core.Assign
 		return CommittedPrerequisite{}, err
 	}
 	digest := sha256.Sum256(body)
-	if int64(len(body)) != proof.Size || hex.EncodeToString(digest[:]) != proof.SHA256 {
-		return CommittedPrerequisite{}, errors.New("committed prerequisite bytes differ from the accepted artifact")
+	if int64(len(body)) > proof.Size || (!proof.SizeLimitOnly && int64(len(body)) != proof.Size) || hex.EncodeToString(digest[:]) != proof.SHA256 {
+		return CommittedPrerequisite{}, errors.New("committed prerequisite bytes differ from the pinned artifact")
 	}
 	current, err := s.committedPrerequisiteTarget(project, assignment, outbox, evidence, path)
 	if err != nil || current != proof {
@@ -80,6 +83,9 @@ func (s *Store) committedPrerequisiteTarget(project string, assignment core.Assi
 	task, err := readWorkerDirectiveContext(tx, assignment, outbox)
 	if err != nil || task.Execution == nil || task.WorkspaceStrategy != "GIT_WORKTREE" {
 		return proof, errors.New("committed prerequisite read requires a fresh Git writer")
+	}
+	if task.CaptureRepair != nil && task.CaptureRepair.EvidenceID == evidence {
+		return rejectedCaptureReadTarget(tx, project, assignment, outbox, directive.QueuedMessageID, *task.CaptureRepair, path)
 	}
 	var frozenScope string
 	for _, input := range task.Prerequisites {
@@ -150,6 +156,75 @@ func (s *Store) committedPrerequisiteTarget(project string, assignment core.Assi
 	}
 	proof.GitExecutable, proof.GrantVersion = grant.ArtifactGitExecutable, grant.Version
 	return proof, nil
+}
+
+// rejectedCaptureReadTarget releases only the rejected input of the authorized
+// repair, without treating that input as accepted prerequisite evidence.
+func rejectedCaptureReadTarget(tx *sql.Tx, project string, assignment core.Assignment, outbox, turn string, frozen CaptureRepairContext, path string) (CommittedPrerequisiteTarget, error) {
+	var proof CommittedPrerequisiteTarget
+	if pending, _, err := readRestoreCustody(tx); err != nil || pending {
+		return proof, errors.New("repair input read requires resolved restore custody")
+	}
+	grant, err := readCoordinatorGrant(tx, project)
+	if err != nil || !grant.FreshWriterDelegated() || !grant.AllowWorkspaceCapture || grant.ArtifactGitExecutable == "" {
+		return proof, errors.New("repair input read requires the current managed Git delegation")
+	}
+	if err := requireCoordinatorDispatch(tx, grant, assignment.TaskID); err != nil {
+		return proof, err
+	}
+	current, err := readCaptureRepairContext(tx, assignment.TaskID)
+	if err != nil || current == nil || *current != frozen {
+		return proof, errors.New("repair input differs from the delivered capture context")
+	}
+	var authorization string
+	var prior CaptureRepairInput
+	if err := tx.QueryRow(`SELECT request FROM capture_repairs r JOIN findings f ON f.id=r.finding_id
+		WHERE r.task_id=? AND r.source_workspace_id=? AND r.evidence_id=? AND r.finding_id=?
+		AND f.project_id=? AND f.task_id=? AND f.source_revision=? AND f.status='OPEN'`,
+		assignment.TaskID, frozen.SourceWorkspaceID, frozen.EvidenceID, frozen.FindingID, project, frozen.SourceTaskID, frozen.Revision).Scan(&authorization); err != nil || json.Unmarshal([]byte(authorization), &prior) != nil ||
+		prior.EvidenceID != frozen.EvidenceID || prior.Revision != frozen.Revision || prior.ReportSHA256 != frozen.ReportSHA256 || prior.Reason != frozen.Reason {
+		return proof, errors.New("repair input lacks an exact open finding and authorization")
+	}
+	review, err := readFailedCaptureReviewSettlement(tx, grant, prior.ReservationID, frozen.EvidenceID)
+	if err != nil || review.SettledTurnID == "" || review.Capture != frozen.DirectiveSnapshotCapture || review.ReportSHA256 != frozen.ReportSHA256 {
+		return proof, errors.New("repair input lacks the original settled failed review")
+	}
+	source, capture, err := captureRepairSource(tx, grant, frozen)
+	if err != nil {
+		return proof, err
+	}
+	if err := tx.QueryRow(`SELECT w.repository FROM fresh_writer_contexts f
+		JOIN workspace_native_writers ww ON ww.reservation_id=f.reservation_id AND ww.assignment_id=? AND ww.task_id=?
+		JOIN workspaces w ON w.id=ww.workspace_id AND w.strategy='GIT_WORKTREE' AND w.state='READY'
+		WHERE f.outbox_id=? AND f.started_turn_id=? AND f.generation=? AND w.project_id=? AND w.mission_id=?`,
+		assignment.ID, assignment.TaskID, outbox, turn, assignment.Generation, project, grant.MissionID).Scan(&proof.Repository); err != nil || proof.Repository != source.Repository {
+		return proof, errors.New("repair input lacks the exact fresh writer workspace")
+	}
+	proof.CommittedPrerequisite = CommittedPrerequisite{TaskID: capture.TaskID, EvidenceID: frozen.EvidenceID,
+		Revision: capture.Revision, Path: capture.Path, SHA256: capture.SHA256}
+	proof.GitExecutable, proof.GrantVersion, proof.RepairSource = grant.ArtifactGitExecutable, grant.Version, source.ID
+	proof.CaptureSHA256 = capture.SHA256
+	if capture.ScopeJSON == "" {
+		if path != "" && path != capture.Path {
+			return CommittedPrerequisiteTarget{}, errors.New("path does not match the rejected known-answer artifact")
+		}
+		proof.Size, proof.SizeLimitOnly = MaxCommittedPrerequisiteBytes, true
+		return proof, nil
+	}
+	if !grant.AllowOpenEndedGit {
+		return CommittedPrerequisiteTarget{}, errors.New("repair input requires the current open-ended Git delegation")
+	}
+	manifest, err := capture.OpenEndedMeasurement()
+	if err != nil {
+		return CommittedPrerequisiteTarget{}, err
+	}
+	for _, file := range manifest.Files {
+		if file.Path == path && file.Size <= MaxCommittedPrerequisiteBytes {
+			proof.Path, proof.Mode, proof.SHA256, proof.Size = file.Path, file.Mode, file.SHA256, file.Size
+			return proof, nil
+		}
+	}
+	return CommittedPrerequisiteTarget{}, errors.New("path does not identify a bounded measured file in the rejected capture")
 }
 
 type openEndedArtifactRead struct {
