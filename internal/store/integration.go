@@ -362,6 +362,19 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 		if !found || current != c {
 			return IntegrationCandidate{}, errors.New("integration candidate changed before promotion")
 		}
+		var priorPending bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM integration_candidates p
+			JOIN workspace_artifact_captures a ON a.workspace_id IN (p.left_workspace,p.right_workspace)
+			JOIN tasks t ON t.id=a.task_id
+			WHERE p.project_id=? AND p.target_ref=? COLLATE NOCASE AND p.candidate_revision=? AND p.state='PROMOTED'
+			AND (t.state='VERIFYING' OR a.open_ended_measurement IS NOT NULL)
+			AND NOT EXISTS(SELECT 1 FROM integration_acceptances z WHERE z.candidate_id=p.id))`,
+			c.ProjectID, c.TargetRef, c.TargetRevision).Scan(&priorPending); err != nil {
+			return IntegrationCandidate{}, err
+		}
+		if priorPending {
+			return IntegrationCandidate{}, errors.New("accept the previous promoted captured handoffs before advancing this target")
+		}
 		openEnded := false
 		for _, input := range [][2]string{{current.LeftWorkspace, current.LeftRevision}, {current.RightWorkspace, current.RightRevision}} {
 			workspace := input[0]

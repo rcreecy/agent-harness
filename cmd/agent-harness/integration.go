@@ -32,6 +32,9 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 	base := f.String("base", "", "expected full target commit")
 	id := f.String("id", "", "integration candidate UUID")
 	revision := f.String("revision", "", "exact combined revision tested")
+	successorID := f.String("successor-id", "", "exact accepted successor candidate for protected recovery")
+	successorRevision := f.String("successor-revision", "", "exact accepted successor revision")
+	expectedGrant := f.Int("expected-grant", 0, "current grant version for protected recovery")
 	evidence := f.String("evidence", "", "independent verification evidence reference")
 	pass := f.Bool("pass", false, "record a passing combined check")
 	fail := f.Bool("fail", false, "record a failing combined check")
@@ -54,6 +57,9 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 	if len(passedGitChecks) > 8 || (len(passedGitChecks) > 0 && operation != "promote") {
 		return errors.New("named Git checks apply only to protected open-ended promotion")
 	}
+	if operation != "recover-acceptance" && (*successorID != "" || *successorRevision != "" || *expectedGrant != 0) {
+		return errors.New("successor and grant arguments apply only to protected acceptance recovery")
+	}
 	if f.NArg() != 0 || *root == "" {
 		return errors.New("integration operation requires the installed project root")
 	}
@@ -74,6 +80,21 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 	project := binding.Manifest.ProjectID
 	var record store.IntegrationCandidate
 	switch operation {
+	case "recover-acceptance":
+		if !*confirm || !*custody || !workspaceIDPattern.MatchString(*id) || !workspaceIDPattern.MatchString(*successorID) ||
+			!artifactGitOID.MatchString(*revision) || !artifactGitOID.MatchString(*successorRevision) || *expectedGrant < 1 {
+			return errors.New("protected recovery requires exclusive custody, both exact candidate IDs and revisions, and the current grant")
+		}
+		grant, err := db.CoordinatorGrant(project)
+		if err != nil || grant.Version != *expectedGrant || grant.ArtifactGitExecutable != *git {
+			return errors.New("protected recovery requires the current exact Git delegation")
+		}
+		result, err := recoverPromotedAcceptance(db, binding, grant, *id, *revision, *successorID, *successorRevision)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(output, store.Marshal(result))
+		return err
 	case "prepare":
 		if !*confirm || *mission == "" || *request == "" || len(*request) > 256 || !workspaceIDPattern.MatchString(*left) ||
 			strings.IndexFunc(*request, unicode.IsControl) >= 0 || (*right != "" && !workspaceIDPattern.MatchString(*right)) || *left == *right || !integrationTargetRef.MatchString(*target) || !artifactGitOID.MatchString(*base) {

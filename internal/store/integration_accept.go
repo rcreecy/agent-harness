@@ -240,6 +240,18 @@ func (s *Store) CoordinatorIntegratedArtifactInputs(grant CoordinatorGrant, c In
 // durable linkage to the verified, operator-promoted revision.
 func (s *Store) AcceptCoordinatorIntegratedArtifacts(grant CoordinatorGrant, c IntegrationCandidate,
 	observations [2]CommittedArtifactObservation, confirmTarget func() error, continueAfter bool) (IntegrationAcceptance, error) {
+	return s.acceptCoordinatorIntegratedArtifacts(grant, c, observations, confirmTarget, continueAfter, nil)
+}
+
+// RecoverPromotedArtifactAcceptance is a protected operator recovery. The caller
+// holds the promotion, target and original capture refs and verifies unchanged Git entries.
+func (s *Store) RecoverPromotedArtifactAcceptance(grant CoordinatorGrant, c, successor IntegrationCandidate,
+	observations [2]CommittedArtifactObservation, confirmTarget func() error) (IntegrationAcceptance, error) {
+	return s.acceptCoordinatorIntegratedArtifacts(grant, c, observations, confirmTarget, false, &successor)
+}
+
+func (s *Store) acceptCoordinatorIntegratedArtifacts(grant CoordinatorGrant, c IntegrationCandidate,
+	observations [2]CommittedArtifactObservation, confirmTarget func() error, continueAfter bool, successor *IntegrationCandidate) (IntegrationAcceptance, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -250,6 +262,15 @@ func (s *Store) AcceptCoordinatorIntegratedArtifacts(grant CoordinatorGrant, c I
 	current, err := integrationAcceptanceCandidate(tx, grant, c.ID, c.Revision)
 	if err != nil || current != c {
 		return IntegrationAcceptance{}, errors.New("integration candidate changed before artifact acceptance")
+	}
+	if successor != nil {
+		pending, _, err := readRestoreCustody(tx)
+		if err != nil || pending {
+			return IntegrationAcceptance{}, errors.New("recovery requires reconciled restore custody")
+		}
+		if err := requireAcceptedIntegrationSuccessor(tx, grant, c, *successor); err != nil {
+			return IntegrationAcceptance{}, err
+		}
 	}
 	if result, err := readIntegrationAcceptance(tx, c); !errors.Is(err, sql.ErrNoRows) {
 		return result, err
@@ -275,6 +296,9 @@ func (s *Store) AcceptCoordinatorIntegratedArtifacts(grant CoordinatorGrant, c I
 	var evidence [2]string
 	latest := -1
 	for i, input := range inputs {
+		if successor != nil && input.ScopeJSON != "" {
+			return IntegrationAcceptance{}, errors.New("late promotion recovery is limited to known-answer captures")
+		}
 		observation := observations[i]
 		if observation.Revision != c.Revision || observation.Path != input.Path || observation.SHA256 != input.SHA256 {
 			return IntegrationAcceptance{}, errors.New("combined revision does not contain the exact preserved artifact bytes")
@@ -339,8 +363,53 @@ func (s *Store) AcceptCoordinatorIntegratedArtifacts(grant CoordinatorGrant, c I
 	}); err != nil {
 		return IntegrationAcceptance{}, err
 	}
+	if successor != nil {
+		if err := insertMissionEvent(tx, c.MissionID, "INTEGRATION_ACCEPTANCE_RECOVERED", map[string]any{
+			"project_id": c.ProjectID, "candidate_id": c.ID, "candidate_revision": c.Revision,
+			"successor_candidate_id": successor.ID, "successor_revision": successor.Revision, "grant_version": grant.Version,
+			"authority_source": "operator_cli", "successor_verification_evidence": successor.Evidence,
+		}); err != nil {
+			return IntegrationAcceptance{}, err
+		}
+	}
 	if err := confirmTarget(); err != nil {
 		return IntegrationAcceptance{}, err
 	}
 	return result, tx.Commit()
+}
+
+func requireAcceptedIntegrationSuccessor(tx *sql.Tx, grant CoordinatorGrant, c, successor IntegrationCandidate) error {
+	if successor.ID == c.ID || successor.TargetRevision != c.Revision || successor.Revision == c.Revision {
+		return errors.New("recovery requires the exact direct successor promotion")
+	}
+	current, err := integrationAcceptanceCandidate(tx, grant, successor.ID, successor.Revision)
+	if err != nil || current != successor {
+		return errors.New("successor promotion is outside the current grant or changed")
+	}
+	accepted, err := readIntegrationAcceptance(tx, successor)
+	if err != nil || accepted.VerificationEvidence != successor.Evidence {
+		return errors.New("successor promotion lacks exact accepted verification evidence")
+	}
+	inputs, err := integrationArtifactInputs(tx, successor)
+	if err != nil {
+		return err
+	}
+	for i, input := range inputs {
+		evidence := [2]string{accepted.LeftEvidence, accepted.RightEvidence}[i]
+		var found bool
+		if input.ScopeJSON != "" || evidence == "" {
+			return errors.New("successor recovery requires known-answer acceptance evidence")
+		}
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM committed_artifact_verifications v
+			JOIN tasks t ON t.id=v.task_id AND t.state='ACCEPTED' AND t.mission_id=?
+			WHERE v.task_id=? AND v.evidence_id=? AND v.revision=? AND v.blob_sha256=?)`,
+			successor.MissionID, input.TaskID, evidence, successor.Revision, input.SHA256).Scan(&found); err != nil || !found {
+			return errors.New("successor task acceptance is missing or differs from the exact revision")
+		}
+		record, err := readTaskAcceptance(tx, input.TaskID, input.Generation, CommittedArtifactGate)
+		if err != nil || record.Status != "RECORDED" || record.EvidenceID != evidence || record.Revision != successor.Revision {
+			return errors.New("successor protected task acceptance changed")
+		}
+	}
+	return nil
 }
