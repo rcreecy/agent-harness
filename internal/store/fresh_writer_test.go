@@ -273,3 +273,114 @@ func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
 		t.Fatalf("historical accepted capture replay: %+v, %v, %v", recorded, found, err)
 	}
 }
+
+func TestFreshWriterCrossMissionRotationPreservesSharedCapacity(t *testing.T) {
+	f := newWorkerHoldFixture(t)
+	grant := f.grant
+	grant.WorkspaceWriters, grant.AllowWorkspaceCapture, grant.AllowTeamArtifactAdmission = true, true, true
+	grant.WritableCodexProfile = filepath.Join(t.TempDir(), "private-profile")
+	grant.ArtifactGitExecutable = grant.CodexExecutable
+	grant = issueNativeWorkerFixture(t, f.db, grant)
+	if _, err := f.db.SetProjectConcurrency(grant.ProjectID, 1, 2); err != nil {
+		t.Fatal(err)
+	}
+	profile, err := f.db.CoordinatorPublishAgentDefinition(grant, "concurrent-fixture", 0,
+		AgentDefinitionInput{Role: core.RoleImplementation, Description: "Implement fixture", Instructions: "Write scoped fixture."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	prepare := func(g CoordinatorGrant, request string) (Workspace, core.Task) {
+		t.Helper()
+		task, err := f.db.CoordinatorAdmitTaskWithArtifact(g, request, "Implement scoped fixture", CommittedArtifactGate, core.RoleImplementation, nil, "", &profile.AgentDefinitionRef,
+			&TeamStageArtifact{Path: request + ".go", ExpectedSHA256: strings.Repeat("a", 64)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err := f.db.ReserveWorktree(g.ProjectID, g.MissionID, "", "repo", "pool", strings.Repeat("a", 40), request)
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err = f.db.TransitionWorkspace(w, "PROVISIONING", "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		w, err = f.db.TransitionWorkspace(w, "READY", w.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return w, task
+	}
+	start := func(g CoordinatorGrant, request, session, turn string) (NativeWorkerReservation, core.Assignment, string) {
+		t.Helper()
+		w, task := prepare(g, request)
+		reservation, err := f.db.ReserveFreshWriter(g, request, w.ID, task.ID, task.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		reservation, err = f.db.FinishNativeWorker(g, reservation.ID, NativeWorkerObserved, session)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a, outbox, _, err := f.db.ClaimFreshExecution(g, reservation, task.ID, task.Version, func(core.Assignment, string, string, bool) string { return "fixture directive" })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.db.RecordFreshExecutionStart(reservation.ID, outbox, turn); err != nil {
+			t.Fatal(err)
+		}
+		return reservation, a, outbox
+	}
+	rotate := func(g CoordinatorGrant, mission string) CoordinatorGrant {
+		t.Helper()
+		// Synthetic operator issuance retains the same fixture socket and profile.
+		g.MissionID, g.Version = mission, g.Version+1
+		tx, err := f.db.db.Begin()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.Rollback()
+		if err := writeCoordinatorGrant(tx, g, "COORDINATOR_GRANT_ISSUED", "fixture rotation"); err != nil {
+			t.Fatal(err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Fatal(err)
+		}
+		return g
+	}
+	firstWorker, first, firstOutbox := start(grant, "first", workerFixtureUUID, fixtureInterruptTurn)
+	peer, _, err := f.db.AdmitProjectTask(grant.ProjectID, "Independent peer", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := rotate(grant, peer.MissionID)
+	if _, err := f.db.FreshRecoveryTarget(next, firstWorker.ID); err == nil {
+		t.Fatal("peer grant acquired original recovery authority")
+	}
+	if err := f.db.ValidateCoordinatorGrant(grant); err == nil {
+		t.Fatal("old grant remained current")
+	}
+	const peerSession = "b0000000-0000-4000-8000-000000000001"
+	const peerTurn = "b0000000-0000-4000-8000-000000000002"
+	peerWorker, _, _ := start(next, "second", peerSession, peerTurn)
+	view, err := f.db.ProjectSnapshot(grant.ProjectID)
+	if err != nil || view.AssignmentCapacity["live_assignments"] != 2 {
+		t.Fatal("cross-mission live capacity was not shared", err)
+	}
+	w, task := prepare(next, "third")
+	if _, err := f.db.ReserveFreshWriter(next, "third", w.ID, task.ID, task.Version); !errors.Is(err, errAssignmentCapacity) {
+		t.Fatal("third fresh reservation bypassed shared capacity", err)
+	}
+	back := rotate(next, grant.MissionID)
+	f.reopen(t)
+	if _, err := f.db.FreshRecoveryTarget(back, peerWorker.ID); err == nil {
+		t.Fatal("rotated grant acquired peer recovery authority")
+	}
+	target, err := f.db.FreshRecoveryTarget(back, firstWorker.ID)
+	if err != nil || target.Assignment.ID != first.ID || target.OutboxID != firstOutbox || target.StartedTurnID != fixtureInterruptTurn {
+		t.Fatal("original receipt was not recoverable after rotation", err)
+	}
+	view, err = f.db.ProjectSnapshot(grant.ProjectID)
+	if err != nil || view.AssignmentCapacity["live_assignments"] != 2 {
+		t.Fatal("rotation changed occupied slots", err)
+	}
+}
