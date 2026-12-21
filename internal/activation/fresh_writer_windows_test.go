@@ -2418,7 +2418,7 @@ func loseNativeFreshAcknowledgement(t *testing.T, ctx context.Context, db *store
 	_, outbox, directive, err := db.ClaimFreshExecution(grant, reservation, task, version, func(assignment core.Assignment, outbox, objective string, _ bool) string {
 		directive := taskDirective(grant.ProjectID, assignment, outbox, objective)
 		if !anonymous {
-			directive += ". If the first delivery read is pending without a receipt, repeat that exact read once. If still pending, report the missing receipt. Do not invent one."
+			directive += ". " + freshReceiptInstruction
 		}
 		return directive
 	})

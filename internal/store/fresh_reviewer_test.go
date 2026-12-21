@@ -185,6 +185,21 @@ func TestFreshSnapshotReviewerPinAndCapacity(t *testing.T) {
 	if err := f.db.RecordRecoveredFreshStart(grant, pending, fixtureInterruptTurn); err == nil {
 		t.Fatal("stale pre-observation recovery target changed delivery state")
 	}
+	type receiptResult struct {
+		status map[string]any
+		err    error
+	}
+	workerReceipt := make(chan receiptResult, 1)
+	project := grant.ProjectID
+	go func() {
+		status, err := f.db.AwaitFreshDirectiveReceipt(project, assignment, outbox, 3*time.Second)
+		workerReceipt <- receiptResult{status, err}
+	}()
+	select {
+	case result := <-workerReceipt:
+		t.Fatalf("worker wait returned before the original receipt: %+v", result)
+	case <-time.After(50 * time.Millisecond):
+	}
 	previousGrant := grant
 	grant.Version++
 	tx, err := f.db.db.Begin()
@@ -212,6 +227,23 @@ func TestFreshSnapshotReviewerPinAndCapacity(t *testing.T) {
 	}
 	if err := f.db.RecordRecoveredFreshStart(grant, target, fixtureInterruptTurn); err != nil {
 		t.Fatalf("could not recover the exact migrated submission: %v", err)
+	}
+	result := <-workerReceipt
+	if result.err != nil || result.status["receipt_wait"] != "OBSERVED" || result.status["native_turn_id"] != fixtureInterruptTurn ||
+		result.status["queued_message_id"] != fixtureInterruptTurn || result.status["receipt_digest"] == nil {
+		t.Fatalf("waiting fresh worker did not observe the recovered original receipt: %+v", result)
+	}
+	waitContext, ok := result.status["task_context"].(DirectiveTaskContext)
+	if !ok || waitContext.AgentDefinition == nil || *waitContext.AgentDefinition != profile || waitContext.SnapshotRevision != snapshot.BaseRevision {
+		t.Fatalf("waiting fresh worker lost its original manifest: %+v", result)
+	}
+	foreignAssignment := assignment
+	foreignAssignment.Generation++
+	if _, err := f.db.AwaitFreshDirectiveReceipt(grant.ProjectID, foreignAssignment, outbox, 150*time.Millisecond); err == nil {
+		t.Fatal("receipt wait exposed another assignment generation")
+	}
+	if _, err := f.db.AwaitFreshDirectiveReceipt("foreign", assignment, outbox, 150*time.Millisecond); err == nil {
+		t.Fatal("receipt wait exposed another project")
 	}
 	if err := f.db.RecordRecoveredFreshStart(grant, target, workerFixtureUUID); err == nil {
 		t.Fatal("recovery overwrote the acknowledged turn")

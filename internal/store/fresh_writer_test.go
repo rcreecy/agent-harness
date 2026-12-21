@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"agent-harness/internal/core"
 )
@@ -168,8 +169,38 @@ func TestFreshWriterReservationTransfersCapacityAndPinsContext(t *testing.T) {
 	if _, err := f.db.db.Exec(`UPDATE fresh_writer_contexts SET generation=1 WHERE reservation_id=?`, pending.ID); err != nil {
 		t.Fatal(err)
 	}
+	expired, err := f.db.AwaitFreshDirectiveReceipt(grant.ProjectID, assignment, outbox, 150*time.Millisecond)
+	if err != nil || expired["receipt_wait"] != "EXPIRED" || expired["state"] != "PENDING" || expired["queued_message_id"] != nil {
+		t.Fatalf("pending writer receipt wait changed the original delivery: %+v, %v", expired, err)
+	}
+	if _, err := f.db.AwaitFreshDirectiveReceipt(grant.ProjectID, assignment, outbox, MaxFreshReceiptWait+time.Second); err == nil {
+		t.Fatal("unbounded fresh receipt wait permitted")
+	}
+	waiting := make(chan error, 1)
+	go func() {
+		_, err := f.db.AwaitFreshDirectiveReceipt(grant.ProjectID, assignment, outbox, 3*time.Second)
+		waiting <- err
+	}()
+	select {
+	case err := <-waiting:
+		t.Fatalf("writer receipt wait ended before restore fence: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	if _, err := f.db.db.Exec(`INSERT INTO runtime_state(key,value) VALUES('restore_pending','1')`); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-waiting; err == nil || !strings.Contains(err.Error(), "restore custody") {
+		t.Fatalf("pending fresh receipt wait bypassed new restore fence: %v", err)
+	}
+	if _, err := f.db.db.Exec(`DELETE FROM runtime_state WHERE key='restore_pending'`); err != nil {
+		t.Fatal(err)
+	}
 	if err := f.db.RecordFreshExecutionStart(observed.ID, outbox, fixtureInterruptTurn); err != nil {
 		t.Fatal(err)
+	}
+	delivery, err := f.db.AwaitFreshDirectiveReceipt(grant.ProjectID, assignment, outbox, 150*time.Millisecond)
+	if err != nil || delivery["receipt_wait"] != "OBSERVED" || delivery["native_turn_id"] != fixtureInterruptTurn || delivery["receipt_digest"] == nil {
+		t.Fatalf("fresh writer wait lost its exact receipt: %+v, %v", delivery, err)
 	}
 	checkApprovalFixtureAudit(t, f, grant, observed.ID, workerFixtureUUID, fixtureInterruptTurn)
 	if _, err := f.db.CompleteNativeHandoff(NativeHandoff{
