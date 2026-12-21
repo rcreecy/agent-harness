@@ -2483,8 +2483,18 @@ func checkSignedInReceiptRecovery(t *testing.T, ctx context.Context, harness, gi
 		t.Fatalf("recovered reviewer retirement: %+v, %v", retired, err)
 	}
 	var removed store.Workspace
-	if err := callProductiveCoordinator(ctx, current, "coordinator_workspace_cleanup", map[string]any{"workspace_id": snapshot.ID, "expected_version": snapshot.Version}, &removed); err != nil || removed.State != "REMOVED" {
-		t.Fatalf("recovered snapshot cleanup: %+v, %v", removed, err)
+	if err := callProductiveCoordinator(ctx, current, "coordinator_workspace_cleanup", map[string]any{"workspace_id": snapshot.ID, "expected_version": snapshot.Version}, &removed); err != nil {
+		// A lost cleanup acknowledgement is not authority to repeat removal.
+		// Read back the exact disposable store record and physical absence.
+		recovered, readErr := readRecoveredSnapshotCleanup(db, replacement, snapshot)
+		if readErr != nil {
+			t.Fatalf("recovered snapshot cleanup response unconfirmed: %v; exact readback: %v; no resend", err, readErr)
+		}
+		removed = recovered
+		t.Log("cleanup response unconfirmed; scoped durable REMOVED and physical absence independently recovered without resend")
+	}
+	if removed.State != "REMOVED" {
+		t.Fatalf("recovered snapshot cleanup did not reach REMOVED: %s", removed.State)
 	}
 	if _, err := os.Stat(snapshot.Directory); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("recovered snapshot directory remains: %v", err)
@@ -2507,6 +2517,28 @@ func checkSignedInReceiptRecovery(t *testing.T, ctx context.Context, harness, gi
 		t.Fatalf("recovered review lost its retained acceptance: %+v, %v", retained, err)
 	}
 	t.Logf("signed-in recovery fixture mission %s completed after one actual handoff, scripted protected attestation, archive and cleanup; exact retained review %s", replacement.MissionID, artifact.EvidenceID)
+}
+
+func readRecoveredSnapshotCleanup(db *store.Store, grant store.CoordinatorGrant, snapshot store.Workspace) (store.Workspace, error) {
+	w, obligation, _, err := db.CoordinatorWorkspaceCleanup(grant, snapshot.ID)
+	if err != nil {
+		return store.Workspace{}, errors.New("current scoped workspace read unavailable")
+	}
+	if snapshot.State != "READY" || snapshot.Strategy != "READ_ONLY_SNAPSHOT" || snapshot.Pinned ||
+		w.ID != snapshot.ID || w.ProjectID != snapshot.ProjectID || w.MissionID != snapshot.MissionID ||
+		w.Strategy != snapshot.Strategy || w.Repository != snapshot.Repository || w.WorkstreamID != snapshot.WorkstreamID ||
+		w.Directory != snapshot.Directory || w.BaseRevision != snapshot.BaseRevision || w.CreatedAt != snapshot.CreatedAt ||
+		w.AdminID != snapshot.AdminID || w.Pinned || w.State != "REMOVED" || w.Version <= snapshot.Version || w.Version-snapshot.Version != 2 ||
+		w.Attempts != snapshot.Attempts+1 || obligation != "" {
+		return store.Workspace{}, fmt.Errorf("exact cleanup unavailable (state=%s, version=%d, attempts=%d)", w.State, w.Version, w.Attempts)
+	}
+	if _, err := os.Lstat(snapshot.Directory); !errors.Is(err, os.ErrNotExist) {
+		return store.Workspace{}, errors.New("exact snapshot absence unconfirmed")
+	}
+	if err := db.ValidateCoordinatorGrant(grant); err != nil {
+		return store.Workspace{}, errors.New("cleanup observation grant changed")
+	}
+	return w, nil
 }
 
 func checkNativeLostFreshReceipt(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, db *store.Store, grant store.CoordinatorGrant,
