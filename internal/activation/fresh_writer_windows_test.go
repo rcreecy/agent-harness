@@ -812,6 +812,40 @@ func checkFreshCapturedReview(t *testing.T, ctx context.Context, db *store.Store
 	}
 	if anonymous {
 		readNativeFreshTaskProfile(t, ctx, grant.NativeSocket, grant.SnapshotReviewerProfile, grant.ProjectID, assignment, review.Delivery["outbox_id"], profile)
+		worker, err := connectProductiveTaskObserver(ctx, grant.NativeSocket, grant.SnapshotReviewerProfile, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer worker.conn.CloseNow()
+		worker.threadID = assignment.SessionID
+		path := capture.Path
+		if capture.ScopeJSON != "" {
+			path = "calculator.go"
+		}
+		args := map[string]string{"project_id": grant.ProjectID, "task_id": assignment.TaskID, "assignment_id": assignment.ID,
+			"session_id": assignment.SessionID, "generation": fmt.Sprint(assignment.Generation), "outbox_id": review.Delivery["outbox_id"], "review_capture_path": path}
+		var file store.ReviewCaptureFile
+		if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", args, &file); err != nil {
+			t.Fatalf("fresh reviewer could not read the exact capture without shell: %v", err)
+		}
+		body, err := base64.StdEncoding.DecodeString(file.Base64)
+		if err != nil || string(body) != content || file.Text != content || file.SourceTaskID != capture.TaskID || file.Revision != capture.Revision || file.Path != path ||
+			file.SHA256 != fmt.Sprintf("%x", sha256.Sum256(body)) || file.ReadSource != "PRESERVED_GIT_CAPTURE" {
+			t.Fatalf("review capture read returned incorrect identity or bytes: %+v %v", file, err)
+		}
+		args["review_capture_path"] = "unrelated.go"
+		if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", args, &file); err == nil {
+			t.Fatal("review capture read exposed an unpinned path")
+		}
+		args["review_capture_path"], args["outbox_id"] = path, core.NewID()
+		if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", args, &file); err == nil {
+			t.Fatal("review capture read accepted unrelated outbox")
+		}
+		args["outbox_id"], args["prerequisite_git_evidence_id"] = review.Delivery["outbox_id"], core.NewID()
+		if err := callProductiveMCP(ctx, worker, "agent_harness", "task_delivery_status", args, &file); err == nil {
+			t.Fatal("review capture read accepted mixed selectors")
+		}
+		t.Log("fresh reviewer read bounded exact captured Git bytes without shell; other path, outbox and mixed selectors denied")
 	}
 	if failedFixture {
 		checkFailedCaptureReviewReadback(t, ctx, db, grant, control, assignment, review.Reservation.ID,

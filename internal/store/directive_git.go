@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"unicode/utf8"
 
 	"agent-harness/internal/core"
 )
@@ -25,14 +26,118 @@ type CommittedPrerequisite struct {
 
 type CommittedPrerequisiteTarget struct {
 	CommittedPrerequisite
-	Repository    string
-	GitExecutable string
-	GrantVersion  int
-	Size          int64
-	Mode          string
-	CaptureSHA256 string
-	RepairSource  string
-	SizeLimitOnly bool
+	Repository         string
+	GitExecutable      string
+	GrantVersion       int
+	Size               int64
+	Mode               string
+	CaptureSHA256      string
+	CaptureWorkspaceID string
+	SnapshotID         string
+	SizeLimitOnly      bool
+}
+
+type ReviewCaptureFile struct {
+	SourceTaskID string `json:"source_task_id"`
+	Revision     string `json:"snapshot_revision"`
+	Path         string `json:"relative_path"`
+	SHA256       string `json:"sha256"`
+	Base64       string `json:"base64"`
+	Text         string `json:"text,omitempty"`
+	ReadSource   string `json:"read_source"`
+}
+
+// ReadReviewCapture reads only a bounded Git blob in the fresh reviewer's
+// exact frozen capture. The read does not attest a review or accept the blob.
+func (s *Store) ReadReviewCapture(project string, assignment core.Assignment, outbox, path string, read func(CommittedPrerequisiteTarget) ([]byte, error)) (ReviewCaptureFile, error) {
+	if read == nil || validateBoundedIdentifier("outbox", outbox) != nil || path == "" {
+		return ReviewCaptureFile{}, errors.New("review capture read requires the exact outbox and path")
+	}
+	proof, err := s.reviewCaptureTarget(project, assignment, outbox, path)
+	if err != nil {
+		return ReviewCaptureFile{}, err
+	}
+	body, err := read(proof)
+	if err != nil {
+		return ReviewCaptureFile{}, err
+	}
+	digest := sha256.Sum256(body)
+	if int64(len(body)) > proof.Size || (!proof.SizeLimitOnly && int64(len(body)) != proof.Size) || hex.EncodeToString(digest[:]) != proof.SHA256 {
+		return ReviewCaptureFile{}, errors.New("review capture bytes differ from the pinned artifact")
+	}
+	current, err := s.reviewCaptureTarget(project, assignment, outbox, path)
+	if err != nil || current != proof {
+		return ReviewCaptureFile{}, errors.New("review capture binding changed during read")
+	}
+	result := ReviewCaptureFile{SourceTaskID: proof.TaskID, Revision: proof.Revision, Path: proof.Path, SHA256: proof.SHA256,
+		Base64: base64.StdEncoding.EncodeToString(body), ReadSource: "PRESERVED_GIT_CAPTURE"}
+	if utf8.Valid(body) {
+		result.Text = string(body)
+	}
+	return result, nil
+}
+
+func (s *Store) reviewCaptureTarget(project string, assignment core.Assignment, outbox, path string) (CommittedPrerequisiteTarget, error) {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return CommittedPrerequisiteTarget{}, err
+	}
+	defer tx.Rollback()
+	var proof CommittedPrerequisiteTarget
+	if pending, _, err := readRestoreCustody(tx); err != nil || pending {
+		return proof, errors.New("review capture read requires resolved restore custody")
+	}
+	grant, err := readCoordinatorGrant(tx, project)
+	if err != nil || grant.SnapshotReviewerProfile == "" || !grant.AllowWorkspaceCapture || grant.ArtifactGitExecutable == "" {
+		return proof, errors.New("review capture read requires current snapshot delegation")
+	}
+	if _, err := assignmentTaskState(tx, project, assignment); err != nil {
+		return proof, err
+	}
+	var reservation string
+	if err := tx.QueryRow(`SELECT reservation_id FROM fresh_writer_contexts WHERE outbox_id=? AND generation=?`, outbox, assignment.Generation).Scan(&reservation); err != nil {
+		return proof, errors.New("review capture read requires an exact fresh delivery")
+	}
+	target, err := readFreshRecoveryTarget(tx, grant, reservation)
+	if err != nil || target.Role != core.RoleReviewer || target.Assignment.ID != assignment.ID || target.OutboxID != outbox || target.StartedTurnID == "" || target.Workspace.State != "READY" {
+		return proof, errors.New("review capture read requires the original active snapshot assignment and start receipt")
+	}
+	task, err := readWorkerDirectiveContext(tx, assignment, outbox)
+	if err != nil || task.Execution == nil || task.SnapshotCapture == nil || task.SnapshotRevision != target.Workspace.BaseRevision {
+		return proof, errors.New("review capture read requires a frozen snapshot capture")
+	}
+	current, err := readDirectiveSnapshotCapture(tx, target.Workspace.ID, assignment.TaskID)
+	if err != nil || current == nil || *current != *task.SnapshotCapture {
+		return proof, errors.New("review capture differs from the delivered snapshot")
+	}
+	source, capture, err := captureSnapshotSource(tx, grant, current.SourceWorkspaceID)
+	if err != nil || capture.Revision != task.SnapshotRevision || source.Repository != target.Workspace.Repository {
+		return proof, errors.New("review capture read requires the exact direct preserved revision")
+	}
+	proof.CommittedPrerequisite = CommittedPrerequisite{TaskID: capture.TaskID, Revision: capture.Revision, Path: capture.Path, SHA256: capture.SHA256}
+	proof.Repository, proof.GitExecutable, proof.GrantVersion = source.Repository, grant.ArtifactGitExecutable, grant.Version
+	proof.SnapshotID, proof.CaptureWorkspaceID, proof.CaptureSHA256 = target.Workspace.ID, source.ID, capture.SHA256
+	if capture.ScopeJSON == "" {
+		if path != capture.Path || (committedArtifactPolicy{Path: capture.Path, ExpectedSHA256: capture.SHA256}).validate() != nil {
+			return CommittedPrerequisiteTarget{}, errors.New("path does not match the pinned review artifact")
+		}
+		proof.Size, proof.SizeLimitOnly = MaxCommittedPrerequisiteBytes, true
+		return proof, nil
+	}
+	if !grant.AllowOpenEndedGit {
+		return CommittedPrerequisiteTarget{}, errors.New("review capture requires current open-ended Git delegation")
+	}
+	manifest, err := capture.OpenEndedMeasurement()
+	if err != nil {
+		return CommittedPrerequisiteTarget{}, err
+	}
+	for _, file := range manifest.Files {
+		if file.Path == path && file.Size <= MaxCommittedPrerequisiteBytes {
+			proof.Path, proof.Mode, proof.SHA256, proof.Size = file.Path, file.Mode, file.SHA256, file.Size
+			return proof, nil
+		}
+	}
+	return CommittedPrerequisiteTarget{}, errors.New("path does not identify a bounded measured file in this capture")
 }
 
 // ReadCommittedPrerequisite releases one bounded Git blob from an accepted
@@ -202,7 +307,7 @@ func rejectedCaptureReadTarget(tx *sql.Tx, project string, assignment core.Assig
 	}
 	proof.CommittedPrerequisite = CommittedPrerequisite{TaskID: capture.TaskID, EvidenceID: frozen.EvidenceID,
 		Revision: capture.Revision, Path: capture.Path, SHA256: capture.SHA256}
-	proof.GitExecutable, proof.GrantVersion, proof.RepairSource = grant.ArtifactGitExecutable, grant.Version, source.ID
+	proof.GitExecutable, proof.GrantVersion, proof.CaptureWorkspaceID = grant.ArtifactGitExecutable, grant.Version, source.ID
 	proof.CaptureSHA256 = capture.SHA256
 	if capture.ScopeJSON == "" {
 		if path != "" && path != capture.Path {

@@ -201,7 +201,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			map[string]interface{}{"name": "reconcile_get", "description": "List bounded READY work for the registered session role.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "limit": "string"}, "project_id", "session_id", "limit")},
 			map[string]interface{}{"name": "task_claim", "description": "Claim one READY task for an explicitly registered session with version and role fencing. Apply any returned agent definition only within the task and authorized policies.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "session_id": "string", "expected_version": "string", "request_id": "string"}, "project_id", "task_id", "session_id", "expected_version", "request_id")},
 			map[string]interface{}{"name": "task_writer_heartbeat", "description": "Record a bounded heartbeat for the exact local MCP runtime that claimed an assignment; this never authorizes takeover.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id")},
-			map[string]interface{}{"name": "task_delivery_status", "description": "Read exact live delivery, required gate and prerequisite references. A submitted queue includes a cooperative receipt_digest for the exact binding. Set measure_deliverable to the string true to read your fresh artifact directory's deliverable SHA-256 and size before handoff, with no prerequisite selector. Otherwise request one direct prerequisite by prerequisite_artifact_id for an approved shared report, prerequisite_deliverable_id for an approved shared file, or prerequisite_git_evidence_id for an exact accepted Git blob or the frozen rejected capture of this authorized fresh repair. For open-ended Git, also provide prerequisite_git_path to select one measured file. Reading a rejected capture does not accept it.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "measure_deliverable": "string", "prerequisite_artifact_id": "string", "prerequisite_deliverable_id": "string", "prerequisite_git_evidence_id": "string", "prerequisite_git_path": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id"), "annotations": map[string]bool{"readOnlyHint": true, "openWorldHint": false}},
+			map[string]interface{}{"name": "task_delivery_status", "description": "Read exact live delivery, required gate and prerequisite references. A submitted queue includes a cooperative receipt_digest for the exact binding. Set measure_deliverable to the string true to read your fresh artifact directory's deliverable SHA-256 and size before handoff, with no prerequisite selector. Otherwise request one direct prerequisite by prerequisite_artifact_id for an approved shared report, prerequisite_deliverable_id for an approved shared file, or prerequisite_git_evidence_id for an exact accepted Git blob or the frozen rejected capture of this authorized fresh repair. For open-ended Git, also provide prerequisite_git_path to select one measured file. Reading a rejected capture does not accept it. A fresh direct capture reviewer can select its exact pinned file with review_capture_path to read bounded measured Git bytes without shell commands. This read does not attest a review.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "measure_deliverable": "string", "prerequisite_artifact_id": "string", "prerequisite_deliverable_id": "string", "prerequisite_git_evidence_id": "string", "prerequisite_git_path": "string", "review_capture_path": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id"), "annotations": map[string]bool{"readOnlyHint": true, "openWorldHint": false}},
 			map[string]interface{}{"name": "task_delivery_ack", "description": "Record a bounded observed native receipt for a submitted task directive; this is cooperative same-user evidence, not authentication.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "queued_message_id": "string", "receipt_digest": "string", "request_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id", "queued_message_id", "receipt_digest", "request_id")},
 			map[string]interface{}{"name": "task_complete_native_handoff", "description": "Record the exact delivery receipt, checkpoint and worker claim atomically. Omit receipt_digest to derive the cooperative receipt from the exact queue binding. For an INDEPENDENT_REVIEW PASS or FAIL claim with review_text up to 16 KiB, omit digest to have Harness compute SHA-256. For a fresh open-ended Git task, submit COMMITTED_ARTIFACT with UNKNOWN and omit digest. Harness measures candidate files separately. Directory workspaces require review_text on PASS. For ARTIFACT_DIRECTORY, add one line 'deliverable-sha256: ' and the lowercase SHA-256 of the fixed deliverable file. Repeat the same inputs after a lost response. Independent acceptance is separate.", "inputSchema": nativeHandoffSchema(), "annotations": map[string]bool{"readOnlyHint": false, "idempotentHint": true, "openWorldHint": false}},
 			map[string]interface{}{"name": "status_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
@@ -424,7 +424,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			if p.Name == "task_delivery_status" {
 				assignment := core.Assignment{TaskID: taskID, ID: assignmentID, Generation: generation, SessionID: sessionID}
 				if choice, supplied := p.Arguments["measure_deliverable"]; supplied {
-					for _, selector := range []string{"prerequisite_git_evidence_id", "prerequisite_artifact_id", "prerequisite_deliverable_id"} {
+					for _, selector := range []string{"prerequisite_git_evidence_id", "prerequisite_artifact_id", "prerequisite_deliverable_id", "review_capture_path"} {
 						if _, together := p.Arguments[selector]; together {
 							return nil, errors.New("deliverable measurement cannot select a prerequisite")
 						}
@@ -433,6 +433,18 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 						return nil, errors.New("measure_deliverable must be the string true")
 					}
 					result, err := s.Store.MeasureWorkerDirectoryDeliverable(project, assignment, outboxID, s.MeasureWorkerDeliverable)
+					if err != nil {
+						return nil, err
+					}
+					return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(result)}}, "isError": false}, nil
+				}
+				if path, supplied := p.Arguments["review_capture_path"].(string); supplied {
+					for _, selector := range []string{"prerequisite_git_evidence_id", "prerequisite_git_path", "prerequisite_artifact_id", "prerequisite_deliverable_id"} {
+						if _, together := p.Arguments[selector]; together {
+							return nil, errors.New("choose exactly one review capture or prerequisite input")
+						}
+					}
+					result, err := s.Store.ReadReviewCapture(project, assignment, outboxID, path, s.ReadCommittedPrerequisite)
 					if err != nil {
 						return nil, err
 					}
@@ -644,6 +656,7 @@ func validateArguments(tool string, args map[string]interface{}) error {
 			allowed["prerequisite_deliverable_id"] = true
 			allowed["prerequisite_git_evidence_id"] = true
 			allowed["prerequisite_git_path"] = true
+			allowed["review_capture_path"] = true
 			if _, selectsPath := args["prerequisite_git_path"]; selectsPath {
 				required["prerequisite_git_evidence_id"] = true
 			}
