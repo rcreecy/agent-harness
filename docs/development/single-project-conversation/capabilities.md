@@ -22,3 +22,7 @@ Existing cooperative ready order is priority descending, creation time, then tas
 ## Continuity fixture
 
 An admitted task and its original cooperative directive were recorded in a disposable SQLite database. The fixture recorded a manufactured queue receipt as SUBMITTED_UNKNOWN, closed and reopened the database, replaced coordinator grant 1 with 2, denied the displaced grant, returned the same admission receipt twice through its existing idempotent handler, and inspected the exact original assignment/outbox. The assignment remained ASSIGNED, the outcome remained uncertain, and all logical rows were unchanged by replacement readback. No actual native turn, handoff or duplicate send was observed. Focus preference revalidates against the current visible membership and clears any revoked topic. The prior signed-in recovery gate remains separate.
+
+## Explicit persisted membership qualification
+
+ADR-023 adds a separate grant-bound read membership for disposable qualification. Its store operation makes no mutation grant for the peer. The package-only fixture adapter reads each authorized peer in a bounded snapshot, rechecks the actual current grant, membership revision and dispatch epoch, and exposes only scoped durable progress, workstreams and protected review references. The installed adapter remains limited to one mission. See [current verification](read-membership.md).

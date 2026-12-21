@@ -50,6 +50,8 @@ AH-032 requires a domain-neutral Intent-Derived Adaptive Governance framework. I
 
 AH-033 requires a bounded mission-scoped native approval observation inbox and isolated version-matched protocol fixtures. Status-only waits MUST preserve original assignment custody and MUST NOT establish an actionable request. The coordinator and passive operator view MUST expose no native response authority or raw native content. Durable qualification observations MUST distinguish fixture evidence and enforce current grant and restore bounds. Live attachment, exact protected human authorization and native responses remain separately qualified.
 
+AH-027 project conversation continuity uses the explicit peer read membership contract in ADR-023 for disposable qualification. Additional read membership MUST NOT authorize another mission's mutation, provisioning, protected acceptance or native approval. Installed scope expansion remains disabled until separately qualified.
+
 ## Explicitly out of scope
 
 - Third-party orchestrator runtime, adapter, migration, fork or scheduling integration. No external orchestrator dependency.

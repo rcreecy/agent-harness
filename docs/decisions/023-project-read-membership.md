@@ -1,0 +1,13 @@
+# ADR-023 — Explicit project read membership
+
+Accepted for source implementation and disposable qualification on 2026-12-21. AH-023, AH-027 and AH-031 remain in force. Installed activation, connected use, and broader mutation delegation require separate decisions.
+
+One current coordinator grant remains the sole mission mutation authority. A separate bounded project read membership MAY name up to seven initialized peer missions in the same project. The exact current project, coordinator session, grant version, dispatch epoch and membership revision bind the record. The fixture-only trusted operator store operation MUST validate every peer and compare the expected revision before atomically writing the record and audit event. An empty peer list revokes additional access. A replacement grant MUST NOT inherit peer membership. A restored or changed dispatch epoch invalidates the membership until explicitly reissued within current authority.
+
+Peer reads MUST use the existing scoped mission progress, workstream and pending review predicates in one read-only SQLite snapshot. A grant or membership change during observation MUST discard the result. Return only explicitly listed peer records and the existing current grant. A peer's acceptance references and protected review references are observable metadata. Peer native activity, pending native approval content, eligibility and future dispatch remain unconfirmed. Exact report access and every mutation MUST retain their existing mission grant and independent protection checks.
+
+The project briefing distinguishes the mutation grant mission from read-only peers. Focus and proposal previews carry the additional membership revision, so a changed read scope invalidates old assent without granting another action. Shared slot and custody records are unchanged. The store record uses the existing runtime-state and audit tables. No migration or new service is needed.
+
+The production MCP adapter MUST remain disabled for expanded membership in this increment. There is no normal operator CLI, MCP mutation, environment setting or installed activation route for issuing peer membership. The Go store writer is exercised only by disposable fixtures under the existing trusted-local operator model. It does not establish independent human authentication. A later live authority issuance and activation interface needs separate qualification. Native approvals, protected acceptance, scheduling, repair, integration and cleanup remain under their original controls.
+
+See [disposable verification](../development/single-project-conversation/read-membership.md).

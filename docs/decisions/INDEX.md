@@ -25,6 +25,7 @@ Status: accepted **design baseline**, subject to the user's authority and the ex
 | ADR-019 | [Task-first native execution](019-task-first-execution.md) | Reserve exact profile, task and workspace before native creation. Reuse assignment, outbox, preservation and acceptance. | Native or migration evidence disproves a required gate |
 | ADR-020 | [Capture-time identity for open-ended Git work](020-open-ended-git-artifacts.md) | Accepted for implementation and disposable validation with explicit selection and independent verification | Production activation needs separate authorization |
 | ADR-021 | [Intent-Derived Adaptive Governance](021-intent-derived-adaptive-governance.md) | Framework-only lifecycle and coordinator readback with test-only authority, notices and effects | Director selects any future use case after the protected interface and enforcement route are verified |
+| ADR-023 | [Explicit project read membership](023-project-read-membership.md) | Disposable scoped peer readback with exact primary mutation grant preserved | Live authority issuance and activation require separate qualification |
 
 ## Decision evidence
 
