@@ -157,6 +157,8 @@ The prior signed-in transport-loss qualification recovered original native revie
 
 The next decision is a separately authorized bounded new signed-in transport-loss qualification with direct human native disposition, followed by independent verification of the original productive handoff and closeout if eligible. Do not restart the disposed trial. No new authorization was inferred or requested in this local track. Harness approval responses remain disabled.
 
-## U14 — DEFERRED
+## U14 — DEFERRED at local handoff
 
 No scheduling, installation, enrollment, session creation, approval or connected testing. U14 and the distinct signed-in transport-loss qualification require separate future authorizations. Director availability alone conveys neither authority. Stop after this local handoff.
+
+Subsequent Director authorization and connected Desktop/mobile observations are recorded separately in [U14 qualification](06-U14-QUALIFICATION.md).
