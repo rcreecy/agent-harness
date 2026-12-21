@@ -12,29 +12,33 @@ import (
 )
 
 // Membership is supplied only by a validated binding, never by tool arguments.
-// The production adapter currently has exactly one member. Multi-member
-// projections are exercised with explicit synthetic membership in fixtures.
+// The installed adapter has exactly one member. The opt-in disposable
+// adapter reads explicit persisted membership in the same store.
 type projectMembership struct {
 	GrantVersion   int
 	MissionVersion int
 }
 type projectScope struct {
-	Project  string
-	Revision int
-	Epoch    int
-	Members  map[string]projectMembership
-	Complete bool
+	Project            string
+	Revision           int
+	MembershipRevision int
+	PrimaryMission     string
+	Epoch              int
+	Members            map[string]projectMembership
+	Complete           bool
 }
 
 type ProjectMissionView struct {
 	TaskStates       map[string]int       `json:"task_states,omitempty"`
 	ID               string               `json:"mission_id"`
+	Authority        string               `json:"authority,omitempty"`
 	Version          int                  `json:"mission_version"`
 	Objective        string               `json:"objective"`
 	State            string               `json:"state"`
 	ObservedAt       string               `json:"observed_at,omitempty"`
 	Accepted         *int                 `json:"accepted_with_evidence"`
 	AcceptedPartial  bool                 `json:"accepted_partial"`
+	Evidence         []DirectorEvidence   `json:"accepted_evidence,omitempty"`
 	Active           *int                 `json:"observed_active"`
 	ActiveRole       string               `json:"single_observed_active_role,omitempty"`
 	ActivityPartial  bool                 `json:"activity_partial"`
@@ -56,24 +60,26 @@ type ProjectAdvice struct {
 	Proposal DirectorProposal `json:"proposal"`
 }
 type ProjectBriefing struct {
-	NativeInspection  []ProjectNativeInspection `json:"native_inspection,omitempty"`
-	SchemaVersion     int                       `json:"schema_version"`
-	Project           string                    `json:"project_id"`
-	ScopeRevision     int                       `json:"scope_revision"`
-	Epoch             int                       `json:"dispatch_epoch"`
-	Coverage          string                    `json:"coverage"`
-	Partial           bool                      `json:"partial"`
-	Missions          []ProjectMissionView      `json:"missions"`
-	DirectorDecisions []ProjectAttention        `json:"director_decisions"`
-	NativeActions     []ProjectAttention        `json:"native_actions"`
-	Advisory          []ProjectAdvice           `json:"advisory"`
-	Attention         []ProjectAttention        `json:"attention"`
-	Brief             string                    `json:"brief"`
-	Report            string                    `json:"report_markdown"`
+	NativeInspection   []ProjectNativeInspection `json:"native_inspection,omitempty"`
+	SchemaVersion      int                       `json:"schema_version"`
+	Project            string                    `json:"project_id"`
+	ScopeRevision      int                       `json:"scope_revision"`
+	MembershipRevision int                       `json:"membership_revision,omitempty"`
+	MutationMission    string                    `json:"mutation_grant_mission_id,omitempty"`
+	Epoch              int                       `json:"dispatch_epoch"`
+	Coverage           string                    `json:"coverage"`
+	Partial            bool                      `json:"partial"`
+	Missions           []ProjectMissionView      `json:"missions"`
+	DirectorDecisions  []ProjectAttention        `json:"director_decisions"`
+	NativeActions      []ProjectAttention        `json:"native_actions"`
+	Advisory           []ProjectAdvice           `json:"advisory"`
+	Attention          []ProjectAttention        `json:"attention"`
+	Brief              string                    `json:"brief"`
+	Report             string                    `json:"report_markdown"`
 }
 
 func composeProjectBriefing(scope projectScope, observations []DirectorBriefing, now time.Time) ProjectBriefing {
-	p := ProjectBriefing{SchemaVersion: 1, Project: scope.Project, ScopeRevision: scope.Revision, Epoch: scope.Epoch, Coverage: "CURRENT_GRANT_ONLY", Partial: !scope.Complete, Missions: []ProjectMissionView{}}
+	p := ProjectBriefing{SchemaVersion: 1, Project: scope.Project, ScopeRevision: scope.Revision, MembershipRevision: scope.MembershipRevision, MutationMission: scope.PrimaryMission, Epoch: scope.Epoch, Coverage: "CURRENT_GRANT_ONLY", Partial: !scope.Complete, Missions: []ProjectMissionView{}}
 	if scope.Complete {
 		p.Coverage = "AUTHORIZED_MEMBERSHIP"
 	}
@@ -134,7 +140,16 @@ func composeProjectBriefing(scope projectScope, observations []DirectorBriefing,
 		}
 		v.Decisions = current
 		rankDirector(&v)
-		p.Missions = append(p.Missions, ProjectMissionView{ID: id, Version: v.MissionVersion, TaskStates: v.TaskStates, Objective: directorText(v.Objective), State: v.State, ObservedAt: v.ObservedAt, Accepted: v.Accepted, AcceptedPartial: v.AcceptedPartial, Active: v.Active, ActiveRole: directorSingleActiveRole(v), ActivityPartial: v.ActivityPartial, DecisionCoverage: v.DecisionCoverage, Outlook: directorText(v.UnattendedOutlook), NewStarts: v.Outlook.NewStarts, Recovery: v.Recovery, Workstreams: v.Workstreams})
+		authority := ""
+		var evidence []DirectorEvidence
+		if scope.PrimaryMission != "" {
+			evidence = v.Evidence
+			authority = "READ_ONLY"
+			if scope.PrimaryMission == id {
+				authority = "CURRENT_MISSION_GRANT"
+			}
+		}
+		p.Missions = append(p.Missions, ProjectMissionView{ID: id, Authority: authority, Version: v.MissionVersion, TaskStates: v.TaskStates, Objective: directorText(v.Objective), State: v.State, ObservedAt: v.ObservedAt, Accepted: v.Accepted, AcceptedPartial: v.AcceptedPartial, Evidence: evidence, Active: v.Active, ActiveRole: directorSingleActiveRole(v), ActivityPartial: v.ActivityPartial, DecisionCoverage: v.DecisionCoverage, Outlook: directorText(v.UnattendedOutlook), NewStarts: v.Outlook.NewStarts, Recovery: v.Recovery, Workstreams: v.Workstreams})
 		if v.ActivityPartial || v.AcceptedPartial || v.WorkstreamsPartial || v.EligiblePartial || v.Active == nil || v.DecisionCoverage != "OBSERVED_NATIVE_WAITS_AND_PENDING_REVIEWS" {
 			p.Partial = true
 		}
@@ -260,7 +275,11 @@ func projectBriefText(p ProjectBriefing) string {
 				active = "one " + m.ActiveRole + " active"
 			}
 		}
-		lines = append(lines, projectMissionName(p, m.ID)+" · "+accepted+"; "+active+".")
+		label := projectMissionName(p, m.ID)
+		if m.Authority == "READ_ONLY" {
+			label += " (read only)"
+		}
+		lines = append(lines, label+" · "+accepted+"; "+active+".")
 	}
 	if p.Coverage == "CURRENT_GRANT_ONLY" {
 		lines = append(lines, "Project coverage limited to the current grant.")
@@ -282,6 +301,14 @@ func projectBriefText(p ProjectBriefing) string {
 }
 
 func (s *Server) readProjectBriefing(grant store.CoordinatorGrant) (ProjectBriefing, error) {
+	var membersBefore store.ProjectReadSnapshot
+	if s.projectReadMembershipEnabled {
+		var err error
+		membersBefore, err = s.Store.CoordinatorProjectReadSnapshot(grant)
+		if err != nil {
+			return ProjectBriefing{}, errors.New("project membership unavailable")
+		}
+	}
 	before, err := s.Store.CoordinatorMissionAvailability(grant)
 	if err != nil {
 		return ProjectBriefing{}, errors.New("project coordinator context unavailable")
@@ -303,8 +330,54 @@ func (s *Server) readProjectBriefing(grant store.CoordinatorGrant) (ProjectBrief
 		return ProjectBriefing{}, errors.New("project coordinator context unavailable")
 	}
 	scope := projectScope{Project: grant.ProjectID, Revision: grant.Version, Epoch: end.Generation, Members: map[string]projectMembership{grant.MissionID: {GrantVersion: grant.Version, MissionVersion: after.Version}}}
+	observations := []DirectorBriefing{v}
+	if s.projectReadMembershipEnabled {
+		membersAfter, err := s.Store.CoordinatorProjectReadSnapshot(grant)
+		if err != nil || store.Marshal(membersBefore.Membership) != store.Marshal(membersAfter.Membership) {
+			return ProjectBriefing{}, errors.New("project membership changed during observation")
+		}
+		scope.MembershipRevision = membersAfter.Membership.Revision
+		if scope.MembershipRevision > 0 {
+			scope.PrimaryMission = grant.MissionID
+		}
+		scope.Complete = len(membersAfter.Missions) > 0
+		for _, member := range membersAfter.Missions {
+			scope.Members[member.MissionID] = projectMembership{GrantVersion: grant.Version, MissionVersion: member.Availability.Version}
+			observations = append(observations, projectReadPeer(grant, member, time.Now()))
+		}
+	}
 	if before != after || epoch != end || v.State == "PARTIAL" {
 		return composeProjectBriefing(scope, nil, time.Now()), nil
 	}
-	return composeProjectBriefing(scope, []DirectorBriefing{v}, time.Now()), nil
+	return composeProjectBriefing(scope, observations, time.Now()), nil
+}
+
+func projectReadPeer(grant store.CoordinatorGrant, member store.ProjectReadMission, now time.Time) DirectorBriefing {
+	v := projectDirectorScope(grant.ProjectID, member.MissionID, grant.Version, 0, member.Availability, &member.Progress, nil, nil, nil, now)
+	addDirectorDecisions(&v, nil, member.Reviews, !member.ReviewsTruncated)
+	v.DecisionCoverage = "DURABLE_READ_ONLY"
+	if member.ReviewsTruncated {
+		v.DecisionCoverage = "PARTIAL"
+	}
+	for i := range v.Decisions {
+		v.Decisions[i].Surface = "Existing mission-specific protected operator review procedure"
+		v.Decisions[i].Recommendation = "Ask the grant owner to route the exact review through the protected procedure."
+		v.Decisions[i].Options = []string{"Request scoped review inspection", "Defer"}
+	}
+	v.WorkstreamsPartial = member.Workstreams.Truncated
+	for _, w := range member.Workstreams.Items {
+		v.Workstreams = append(v.Workstreams, DirectorWorkstream{ID: w.ID, Name: directorText(w.Name), Held: w.Held, HoldVersion: w.HoldVersion, TaskCounts: w.TaskCounts})
+		if w.Held {
+			v.Blockers = append(v.Blockers, DirectorItem{Kind: "WORKSTREAM_HOLD", Scope: "WORKSTREAM", Reference: w.ID, Workstream: w.ID, Label: directorText(w.Name), Version: w.HoldVersion})
+		}
+	}
+	for i := range v.Blockers {
+		if v.Blockers[i].Kind == "CHOICE_UNCONFIRMED" {
+			v.DecisionCoverage = "PARTIAL"
+		}
+		v.Blockers[i].Owner = "GRANT_OWNER"
+		v.Blockers[i].Surface = "Existing mission-specific authority required"
+	}
+	v.finish()
+	return v
 }

@@ -156,6 +156,11 @@ func TestProjectNativeReturnContinuity(t *testing.T) {
 	if v.Disposition != "FIXTURE_CONFIRMED" || v.Handoff != "UNCONFIRMED" || v.Acceptance != "UNCONFIRMED" || v.ResponseEnabled {
 		t.Fatal(v)
 	}
+	changed := p
+	changed.MembershipRevision++
+	if v := observeNativeFixtureReturn(changed, original, &nativeFixtureReturn{Identity: original, ExactDispositionObserved: true, Disposition: "resolved"}, false); v.Disposition != "UNCONFIRMED" || v.ResponseEnabled {
+		t.Fatal("changed project membership carried a prior fixture disposition")
+	}
 	if v := observeNativeFixtureReturn(p, original, nil, true); v.Disposition != "UNCONFIRMED" || !strings.Contains(v.Next, "separate authorization") {
 		t.Fatal(v)
 	}

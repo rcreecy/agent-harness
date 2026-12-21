@@ -216,9 +216,14 @@ func (v *DirectorBriefing) finish() {
 
 func projectDirector(grant store.CoordinatorGrant, mission store.CoordinatorMissionAvailability, progress *store.MissionProgress,
 	inventory *activation.NativeAssignmentInventory, fresh *store.FreshWork, budget *store.NativeWorkerProvisionBudget, now time.Time) DirectorBriefing {
-	v := DirectorBriefing{SchemaVersion: 1, ProjectID: grant.ProjectID, MissionID: grant.MissionID, GrantVersion: grant.Version,
+	return projectDirectorScope(grant.ProjectID, grant.MissionID, grant.Version, grant.MaxConcurrency, mission, progress, inventory, fresh, budget, now)
+}
+
+func projectDirectorScope(project, missionID string, grantVersion, concurrency int, mission store.CoordinatorMissionAvailability, progress *store.MissionProgress,
+	inventory *activation.NativeAssignmentInventory, fresh *store.FreshWork, budget *store.NativeWorkerProvisionBudget, now time.Time) DirectorBriefing {
+	v := DirectorBriefing{SchemaVersion: 1, ProjectID: project, MissionID: missionID, GrantVersion: grantVersion,
 		MissionVersion: mission.Version, State: mission.State, Objective: directorText(mission.Objective),
-		ConcurrencyCeiling: grant.MaxConcurrency, Provisions: budget, NextWork: "Unknown; inspect current context.",
+		ConcurrencyCeiling: concurrency, Provisions: budget, NextWork: "Unknown; inspect current context.",
 		UnattendedOutlook: "Unattended starts and future progress are unconfirmed.",
 		Limitations: []string{"Source reads are separately observed; collection time is not worker activity time.",
 			"Usage, ETA and comparable prior baseline unavailable."}, Blockers: []DirectorItem{}}

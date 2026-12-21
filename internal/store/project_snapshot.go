@@ -427,8 +427,13 @@ func (s *Store) CoordinatorMissionProgress(grant CoordinatorGrant) (MissionProgr
 	if err != nil {
 		return MissionProgress{}, err
 	}
+	return readMissionProgress(ctx, tx, grant.ProjectID, grant.MissionID, mission.status, grant.AllowArtifactWorkspace, grant.WorkspacePrepareRoot)
+}
+
+func readMissionProgress(ctx context.Context, tx *sql.Tx, project, missionID, status string, allowArtifactWorkspace bool, workspacePrepareRoot string) (MissionProgress, error) {
+	var err error
 	var view MissionProgress
-	view.TaskStates, _, err = snapshotTaskStates(ctx, tx, grant.ProjectID, grant.MissionID)
+	view.TaskStates, _, err = snapshotTaskStates(ctx, tx, project, missionID)
 	if err != nil {
 		return MissionProgress{}, err
 	}
@@ -445,7 +450,7 @@ func (s *Store) CoordinatorMissionProgress(grant CoordinatorGrant) (MissionProgr
 			item.DetailsOmitted = omitLongSnapshotFields(&item.TaskID, &item.WorkstreamID)
 			item.blockerSnapshot.validateText()
 			return err
-		}, grant.ProjectID, grant.MissionID, projectSnapshotFieldBytes+1, taskBlockerCauseBytes+1, taskBlockerConditionBytes+1, projectSnapshotLimit+1)
+		}, project, missionID, projectSnapshotFieldBytes+1, taskBlockerCauseBytes+1, taskBlockerConditionBytes+1, projectSnapshotLimit+1)
 	if err != nil {
 		return MissionProgress{}, err
 	}
@@ -464,11 +469,11 @@ func (s *Store) CoordinatorMissionProgress(grant CoordinatorGrant) (MissionProgr
 			AND d.generation=f.generation
 		LEFT JOIN assignments a ON a.id=d.assignment_id AND a.session_id=p.native_session_id
 		LEFT JOIN directives receipt ON receipt.id=d.id AND a.id IS NOT NULL
-		WHERE p.project_id=? AND p.mission_id=?`, grant.ProjectID, grant.MissionID).
+		WHERE p.project_id=? AND p.mission_id=?`, project, missionID).
 		Scan(&counts.ProvisionAttempts, &counts.FreshProvisionAttempts, &counts.FreshStartIntents, &counts.FreshStartReceipts); err != nil {
 		return MissionProgress{}, err
 	}
-	view.CompletionState, view.CompletionBlockers = missionCompletionReadback(tx, grant, mission.status, view.TaskStates)
+	view.CompletionState, view.CompletionBlockers = missionCompletionReadback(tx, project, missionID, status, view.TaskStates)
 	view.BlockingFindings, err = readSnapshotPage(ctx, tx, `SELECT substr(CAST(f.id AS BLOB),1,?3),
 		COALESCE(substr(CAST(f.task_id AS BLOB),1,?3),''),substr(CAST(f.source_revision AS BLOB),1,?3),f.impact,
 		substr(CAST(f.invariant AS BLOB),1,?3),count(*) OVER () FROM findings f WHERE `+missionBlockingFindings+
@@ -477,7 +482,7 @@ func (s *Store) CoordinatorMissionProgress(grant CoordinatorGrant) (MissionProgr
 			err := rows.Scan(&item.ID, &item.TaskID, &item.Revision, &item.Impact, &item.Invariant, &view.BlockingFindingCount)
 			item.DetailsOmitted = omitLongSnapshotFields(&item.ID, &item.TaskID, &item.Revision, &item.Invariant)
 			return err
-		}, grant.ProjectID, grant.MissionID, projectSnapshotFieldBytes+1, projectSnapshotLimit+1)
+		}, project, missionID, projectSnapshotFieldBytes+1, projectSnapshotLimit+1)
 	if err != nil {
 		return MissionProgress{}, err
 	}
@@ -493,7 +498,7 @@ func (s *Store) CoordinatorMissionProgress(grant CoordinatorGrant) (MissionProgr
 				&item.RequiredGate, &item.WorkstreamID, &item.admittedAt)
 			item.DetailsOmitted = omitLongSnapshotFields(&item.ID, &item.RequiredGate, &item.WorkstreamID)
 			return err
-		}, grant.MissionID, projectSnapshotFieldBytes+1, 160, projectSnapshotLimit+1)
+		}, missionID, projectSnapshotFieldBytes+1, 160, projectSnapshotLimit+1)
 	if err != nil {
 		return MissionProgress{}, err
 	}
@@ -513,7 +518,7 @@ func (s *Store) CoordinatorMissionProgress(grant CoordinatorGrant) (MissionProgr
 				item.AdmissionToAcceptanceMs = &ms
 			}
 		}
-		if !grant.AllowArtifactWorkspace || acceptance.EvidenceID == "" {
+		if !allowArtifactWorkspace || acceptance.EvidenceID == "" {
 			continue
 		}
 		err = tx.QueryRowContext(ctx, `SELECT substr(CAST(w.id AS BLOB),1,?6) FROM workspace_directory_deliverables d
@@ -521,7 +526,7 @@ func (s *Store) CoordinatorMissionProgress(grant CoordinatorGrant) (MissionProgr
 			JOIN workspace_native_writers ww ON ww.workspace_id=w.id AND ww.assignment_id=e.assignment_id AND ww.task_id=e.task_id
 			WHERE d.evidence_id=?1 AND e.task_id=?2 AND w.project_id=?3 AND w.mission_id=?4
 			AND w.strategy='ARTIFACT_DIRECTORY' AND w.directory=?5||w.id`,
-			acceptance.EvidenceID, item.ID, grant.ProjectID, grant.MissionID, grant.WorkspacePrepareRoot+string(filepath.Separator), projectSnapshotFieldBytes+1).
+			acceptance.EvidenceID, item.ID, project, missionID, workspacePrepareRoot+string(filepath.Separator), projectSnapshotFieldBytes+1).
 			Scan(&item.DirectoryWorkspaceID)
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return MissionProgress{}, err
@@ -531,7 +536,7 @@ func (s *Store) CoordinatorMissionProgress(grant CoordinatorGrant) (MissionProgr
 	return view, nil
 }
 
-func missionCompletionReadback(tx *sql.Tx, grant CoordinatorGrant, state string, tasks map[string]int) (string, map[string]int) {
+func missionCompletionReadback(tx *sql.Tx, project, missionID, state string, tasks map[string]int) (string, map[string]int) {
 	switch state {
 	case core.MissionCompleted:
 		return "COMPLETED", nil
@@ -549,7 +554,7 @@ func missionCompletionReadback(tx *sql.Tx, grant CoordinatorGrant, state string,
 			return "WORK_REMAINS", nil
 		}
 	}
-	blockers, err := missionCompletionBlockers(tx, grant.ProjectID, grant.MissionID)
+	blockers, err := missionCompletionBlockers(tx, project, missionID)
 	if err != nil {
 		return "UNCONFIRMED", nil
 	}

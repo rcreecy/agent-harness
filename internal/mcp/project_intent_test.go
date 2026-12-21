@@ -36,7 +36,7 @@ func fixtureIntentContext(t *testing.T, db *store.Store, g store.CoordinatorGran
 	return projectIntentContext{Workstreams: visible, Grant: g, Mission: m, Epoch: epoch, Focus: ProjectFocus{Project: g.ProjectID, Mission: g.MissionID, Topic: g.MissionID, ScopeRevision: g.Version, Epoch: epoch.Generation, TopicRevision: topic}, ConcurrencyLimit: cap["limit"], ConcurrencyVersion: cap["version"]}
 }
 func fixtureIntent(c projectIntentContext, operation, request string) projectIntent {
-	return projectIntent{Project: c.Grant.ProjectID, Mission: c.Grant.MissionID, GrantVersion: c.Grant.Version, MissionVersion: c.Mission.Version, PolicyVersion: c.Mission.PolicyVersion, Epoch: c.Epoch.Generation, TopicRevision: c.Focus.TopicRevision, ExpectedVersion: c.Mission.Version, Operation: operation, Request: request}
+	return projectIntent{Project: c.Grant.ProjectID, Mission: c.Grant.MissionID, GrantVersion: c.Grant.Version, MembershipRevision: c.Focus.MembershipRevision, MissionVersion: c.Mission.Version, PolicyVersion: c.Mission.PolicyVersion, Epoch: c.Epoch.Generation, TopicRevision: c.Focus.TopicRevision, ExpectedVersion: c.Mission.Version, Operation: operation, Request: request}
 }
 
 func TestProjectIdeaAndDraft(t *testing.T) {

@@ -5,12 +5,13 @@ import "strings"
 // Conversation-local preference. It conveys no delegation and may be
 // reconstructed only from current visible membership.
 type ProjectFocus struct {
-	Project       string `json:"project_id"`
-	Mission       string `json:"mission_id,omitempty"`
-	Topic         string `json:"topic_mission_id,omitempty"`
-	ScopeRevision int    `json:"scope_revision"`
-	Epoch         int    `json:"dispatch_epoch"`
-	TopicRevision int    `json:"topic_revision"`
+	Project            string `json:"project_id"`
+	Mission            string `json:"mission_id,omitempty"`
+	Topic              string `json:"topic_mission_id,omitempty"`
+	ScopeRevision      int    `json:"scope_revision"`
+	MembershipRevision int    `json:"membership_revision,omitempty"`
+	Epoch              int    `json:"dispatch_epoch"`
+	TopicRevision      int    `json:"topic_revision"`
 }
 type ProjectResolution struct {
 	Status     string               `json:"status"`
@@ -29,9 +30,9 @@ func visibleProjectMission(p ProjectBriefing, id string) bool {
 }
 func revalidateProjectFocus(p ProjectBriefing, f ProjectFocus) ProjectFocus {
 	if f.Project != p.Project {
-		return ProjectFocus{Project: p.Project, ScopeRevision: p.ScopeRevision, Epoch: p.Epoch}
+		return ProjectFocus{Project: p.Project, ScopeRevision: p.ScopeRevision, MembershipRevision: p.MembershipRevision, Epoch: p.Epoch}
 	}
-	changed := f.ScopeRevision != p.ScopeRevision || f.Epoch != p.Epoch
+	changed := f.ScopeRevision != p.ScopeRevision || f.MembershipRevision != p.MembershipRevision || f.Epoch != p.Epoch
 	if !visibleProjectMission(p, f.Mission) {
 		changed = changed || f.Mission != ""
 		f.Mission = ""
@@ -44,6 +45,7 @@ func revalidateProjectFocus(p ProjectBriefing, f ProjectFocus) ProjectFocus {
 		f.TopicRevision++
 	}
 	f.ScopeRevision = p.ScopeRevision
+	f.MembershipRevision = p.MembershipRevision
 	f.Epoch = p.Epoch
 	return f
 }

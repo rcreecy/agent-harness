@@ -19,8 +19,10 @@ import (
 const MaxMessageBytes = 256 * 1024
 
 type Server struct {
-	RefreshCoordinator  func(method, tool string) (*Server, func() error, error)
-	RequireGrantVersion bool
+	// Only disposable package fixtures enable this read membership adapter.
+	projectReadMembershipEnabled bool
+	RefreshCoordinator           func(method, tool string) (*Server, func() error, error)
+	RequireGrantVersion          bool
 
 	ConfirmPendingWorkspaceCleanup func() (string, error)
 

@@ -220,7 +220,7 @@ func (s *Store) completeMissionLocked(grant CoordinatorGrant, expectedVersion in
 	if err != nil {
 		return nil, err
 	}
-	state, blockers := missionCompletionReadback(tx, grant, mission.status, tasks)
+	state, blockers := missionCompletionReadback(tx, grant.ProjectID, grant.MissionID, mission.status, tasks)
 	if state != "READY" {
 		result["completion_state"] = state
 		if len(blockers) > 0 {

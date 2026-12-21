@@ -8,8 +8,8 @@ import (
 	"agent-harness/internal/store"
 )
 
-// One logical disposable project; operator fixture grants are explicitly
-// sequenced because simultaneous production membership does not exist.
+// One logical disposable project; mutation grants remain sequenced while the
+// disposable read membership can span explicitly authorized missions.
 func TestProjectJourneyJ01(t *testing.T) {
 	db := newTestStore(t)
 	defer db.Close()
@@ -117,6 +117,15 @@ func TestProjectJourneyJ01(t *testing.T) {
 		t.Fatal("discussion changed work or widened scope")
 	}
 	t.Log("07 Scoped status returned while original directive pending. Governance discussion only; barrier qualification is a separate fixture.")
+	readMembership, err := db.SetCoordinatorProjectReadMembership(engineering, 0, []string{dm.MissionID, researchGrant.MissionID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server.projectReadMembershipEnabled = true
+	persisted, err := server.readProjectBriefing(engineering)
+	if err != nil || len(persisted.Missions) != 3 || persisted.MembershipRevision != readMembership.Revision {
+		t.Fatal("explicit durable membership unavailable", err)
+	}
 	scope := projectScope{Project: project, Revision: engineering.Version, Epoch: 1, Complete: true, Members: map[string]projectMembership{engineering.MissionID: {engineering.Version, 1}, dm.MissionID: {engineering.Version, 1}}}
 	one := 1
 	observations := []DirectorBriefing{
@@ -127,7 +136,7 @@ func TestProjectJourneyJ01(t *testing.T) {
 	if len(view.NativeActions) != 1 || len(view.Missions) != 2 || !strings.Contains(view.Brief, "unconfirmed") {
 		t.Fatal(view)
 	}
-	t.Log("08 Synthetic membership and native wait identify official interaction; guide active; unattended starts unknown.")
+	t.Log("08 Durable read membership shows engineering, guide and accepted research. Separate synthetic native wait identifies official interaction; unattended starts unknown.")
 	before = directorFixtureRows(t, db)
 	if _, err := db.CoordinatorSetTaskPriority(engineering, dt.ID, dt.Version, 5); err == nil || before != directorFixtureRows(t, db) {
 		t.Fatal("foreign mission control permitted")
@@ -147,11 +156,23 @@ func TestProjectJourneyJ01(t *testing.T) {
 	if err := db.ValidateCoordinatorGrant(old); err == nil {
 		t.Fatal("displaced authority retained")
 	}
+	server = &Server{Store: db, Project: project, Coordinator: &engineering, projectReadMembershipEnabled: true}
+	persisted, err = server.readProjectBriefing(engineering)
+	if err != nil || len(persisted.Missions) != 1 {
+		t.Fatal("replacement inherited read membership", err)
+	}
+	if _, err := db.SetCoordinatorProjectReadMembership(engineering, 0, []string{dm.MissionID, researchGrant.MissionID}); err != nil {
+		t.Fatal(err)
+	}
+	persisted, err = server.readProjectBriefing(engineering)
+	if err != nil || len(persisted.Missions) != 3 {
+		t.Fatal("replacement failed explicit read membership", err)
+	}
 	status, err := db.DirectiveStatus(project, ea, outbox)
 	if err != nil || status["state"] != "SUBMITTED_UNKNOWN" {
 		t.Fatal("original receipt not retained")
 	}
-	t.Log("10 Replacement grant verified; exact original manufactured queue receipt remains SUBMITTED_UNKNOWN, no resend.")
+	t.Log("10 Replacement grant verified; old membership fenced, explicit reissue recovered all three visible missions. Original manufactured queue receipt remains SUBMITTED_UNKNOWN, no resend.")
 	scope.Revision = engineering.Version
 	scope.Members[engineering.MissionID] = projectMembership{engineering.Version, 1}
 	observations[0].GrantVersion = engineering.Version
@@ -185,5 +206,17 @@ func TestProjectJourneyJ01(t *testing.T) {
 	if projectDraftKind(false, "", "new", true) != "CLARIFY_OUTCOME" {
 		t.Fatal("next objective inferred")
 	}
-	t.Log("14 Same project and accepted research preserved, guide owned, next objective requires draft. No new admission.")
+	persisted, err = server.readProjectBriefing(engineering)
+	if err != nil || len(persisted.Missions) != 3 {
+		t.Fatal("next objective lost scoped project history", err)
+	}
+	for _, member := range persisted.Missions {
+		if member.ID == researchGrant.MissionID && (member.Accepted == nil || *member.Accepted != 1 || len(member.Evidence) != 1) {
+			t.Fatal("prior accepted research absent from project read")
+		}
+		if member.ID == dm.MissionID && member.TaskStates[core.Assigned] != 1 {
+			t.Fatal("guide assignment absent from project read")
+		}
+	}
+	t.Log("14 Same read membership, accepted research evidence and guide ownership visible; next objective requires draft. No new admission.")
 }

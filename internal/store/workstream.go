@@ -217,6 +217,10 @@ func (s *Store) CoordinatorWorkstreams(grant CoordinatorGrant) (WorkstreamListin
 	if err != nil {
 		return WorkstreamListing{}, err
 	}
+	return readMissionWorkstreams(ctx, tx, mission.ProjectID, mission.MissionID)
+}
+
+func readMissionWorkstreams(ctx context.Context, tx *sql.Tx, project, missionID string) (WorkstreamListing, error) {
 	rows, err := tx.QueryContext(ctx, `WITH recent AS (
 		SELECT id,mission_id,name,objective,created_at FROM workstreams WHERE mission_id=?1
 		ORDER BY rtrim(created_at,'Z') DESC,id DESC LIMIT ?2
@@ -233,7 +237,7 @@ func (s *Store) CoordinatorWorkstreams(grant CoordinatorGrant) (WorkstreamListin
 			WHERE tw.workstream_id=w.id AND tw.mission_id=w.mission_id GROUP BY task_state
 		))
 	FROM recent w LEFT JOIN workstream_holds h ON h.workstream_id=w.id
-	ORDER BY rtrim(w.created_at,'Z') DESC,w.id DESC`, mission.MissionID, coordinatorWorkstreamLimit+1)
+	ORDER BY rtrim(w.created_at,'Z') DESC,w.id DESC`, missionID, coordinatorWorkstreamLimit+1)
 	if err != nil {
 		return WorkstreamListing{}, err
 	}
@@ -249,7 +253,7 @@ func (s *Store) CoordinatorWorkstreams(grant CoordinatorGrant) (WorkstreamListin
 		if err := rows.Scan(&item.ID, &item.Name, &item.Objective, &item.CreatedAt, &item.Held, &item.HoldVersion, &counts); err != nil {
 			return WorkstreamListing{}, err
 		}
-		item.ProjectID, item.MissionID = mission.ProjectID, mission.MissionID
+		item.ProjectID, item.MissionID = project, missionID
 		if err := json.Unmarshal([]byte(counts), &item.TaskCounts); err != nil {
 			return WorkstreamListing{}, errors.New("workstream task state counts are invalid")
 		}

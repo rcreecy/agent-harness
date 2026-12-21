@@ -33,20 +33,21 @@ func projectDraftKind(exploring bool, outcome, scopeChoice string, hasExisting b
 }
 
 type projectIntent struct {
-	Project         string
-	Mission         string
-	GrantVersion    int
-	MissionVersion  int
-	PolicyVersion   int
-	Epoch           int
-	TopicRevision   int
-	Operation       string
-	Request         string
-	ExpectedVersion int
-	Objective       string
-	Workstream      string
-	Held            bool
-	Concurrency     int
+	Project            string
+	Mission            string
+	GrantVersion       int
+	MembershipRevision int
+	MissionVersion     int
+	PolicyVersion      int
+	Epoch              int
+	TopicRevision      int
+	Operation          string
+	Request            string
+	ExpectedVersion    int
+	Objective          string
+	Workstream         string
+	Held               bool
+	Concurrency        int
 }
 
 type projectIntentContext struct {
@@ -77,7 +78,7 @@ func previewProjectIntent(p projectIntent, c projectIntentContext) projectIntent
 		return v
 	}
 	if p.MissionVersion != c.Mission.Version || p.PolicyVersion != c.Mission.PolicyVersion || p.Epoch != c.Epoch.Generation ||
-		p.TopicRevision != c.Focus.TopicRevision || c.Focus.Project != p.Project || c.Focus.Topic != p.Mission ||
+		p.MembershipRevision != c.Focus.MembershipRevision || p.TopicRevision != c.Focus.TopicRevision || c.Focus.Project != p.Project || c.Focus.Topic != p.Mission ||
 		c.Focus.ScopeRevision != p.GrantVersion || c.Focus.Epoch != p.Epoch {
 		v.Status = "REFRESH_REQUIRED"
 		v.Reason = "Mission, policy, scope or topic changed; preview current intent."

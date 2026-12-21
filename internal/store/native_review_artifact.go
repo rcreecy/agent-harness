@@ -77,7 +77,6 @@ func (s *Store) CoordinatorPendingNativeReviews(grant CoordinatorGrant) ([]Pendi
 	if grant.WorkspaceCleanupOnly() || grant.WriterArchiveRecoveryOnly() || grant.MissionID == "" {
 		return nil, false, errors.New("pending review read requires a mission coordinator grant")
 	}
-	const limit = 16
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
@@ -88,6 +87,11 @@ func (s *Store) CoordinatorPendingNativeReviews(grant CoordinatorGrant) ([]Pendi
 	if _, err := requireCoordinatorGrantBinding(tx, grant); err != nil {
 		return nil, false, err
 	}
+	return readPendingMissionReviews(ctx, tx, grant.ProjectID, grant.MissionID)
+}
+
+func readPendingMissionReviews(ctx context.Context, tx *sql.Tx, project, mission string) ([]PendingNativeReview, bool, error) {
+	const limit = 16
 	if installed, err := hasNativeReviewArtifacts(tx); err != nil || !installed {
 		return nil, false, err
 	}
@@ -100,7 +104,7 @@ func (s *Store) CoordinatorPendingNativeReviews(grant CoordinatorGrant) ([]Pendi
 		AND e.kind=t.required_gate AND e.assurance='CLAIM' AND e.source='WORKER' AND e.outcome IN ('PASS','FAIL')
 		AND length(CAST(t.id AS BLOB)) BETWEEN 1 AND 256 AND length(CAST(e.id AS BLOB)) BETWEEN 1 AND 256
 		AND typeof(ar.sha256)='text' AND length(CAST(ar.sha256 AS BLOB))=64 AND ar.sha256 NOT GLOB '*[^0-9a-f]*'
-		ORDER BY t.priority DESC,t.created_at,t.id,e.id LIMIT ?`, grant.ProjectID, grant.MissionID, limit+1)
+		ORDER BY t.priority DESC,t.created_at,t.id,e.id LIMIT ?`, project, mission, limit+1)
 	if err != nil {
 		return nil, false, err
 	}

@@ -43,6 +43,7 @@ func projectNativeInspections(p ProjectBriefing) []ProjectNativeInspection {
 
 type nativeReturnIdentity struct {
 	GrantVersion                                              int
+	MembershipRevision                                        int
 	Epoch                                                     int
 	Project, Mission, Task, Assignment, Outbox, Turn, Request string
 	Generation                                                int
@@ -68,7 +69,7 @@ func observeNativeFixtureReturn(p ProjectBriefing, original nativeReturnIdentity
 		v.Next = "Historical runtime unavailable. A fresh attended trial requires separate authorization."
 		return v
 	}
-	if original.GrantVersion != p.ScopeRevision || original.Epoch != p.Epoch || original.Project != p.Project || !visibleProjectMission(p, original.Mission) || original.Task == "" || original.Assignment == "" || original.Generation < 1 || original.Outbox == "" || original.Turn == "" || original.Request == "" {
+	if original.GrantVersion != p.ScopeRevision || original.MembershipRevision != p.MembershipRevision || original.Epoch != p.Epoch || original.Project != p.Project || !visibleProjectMission(p, original.Mission) || original.Task == "" || original.Assignment == "" || original.Generation < 1 || original.Outbox == "" || original.Turn == "" || original.Request == "" {
 		return v
 	}
 	matched := false
