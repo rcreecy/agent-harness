@@ -31,11 +31,15 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 	id := f.String("id", "", "durable workspace identity")
 	request := f.String("request-id", "", "stable operator request for repeatable preparation")
 	confirm := f.Bool("confirm", false, "authorize the exact workspace operation")
+	unhandedOutbox := f.String("archived-unhanded-outbox", "", "exact archived unhanded Git directive for protected clean-worktree release")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if f.NArg() != 0 || *root == "" {
 		return errors.New("workspace operation requires the installed project root")
+	}
+	if *unhandedOutbox != "" && (operation != "retire" && operation != "reconcile" && operation != "preview") {
+		return errors.New("archived unhanded worktree release requires preview, retire, or reconcile")
 	}
 	binding, err := activation.BindCoordinator(*root)
 	if err != nil {
@@ -111,7 +115,15 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 		if err := read(); err != nil {
 			return err
 		}
-		disposition, err := previewWorkspaceCleanup(db, g, w)
+		var disposition string
+		if *unhandedOutbox != "" {
+			if err := db.ArchivedUnhandedWorkspaceCleanup(w, *unhandedOutbox); err != nil {
+				return err
+			}
+			disposition, err = inspectWorkspaceCleanup(g, w)
+		} else {
+			disposition, err = previewWorkspaceCleanup(db, g, w)
+		}
 		if err != nil {
 			return err
 		}
@@ -120,6 +132,18 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 	}
 	var candidate store.WorkspaceCandidate
 	err = db.WithWorkspaceLock(*id, func() error {
+		if *unhandedOutbox != "" {
+			return db.WithDispatchLock(func() error {
+				if err := read(); err != nil {
+					return err
+				}
+				if err := db.ArchivedUnhandedWorkspaceCleanup(w, *unhandedOutbox); err != nil {
+					return err
+				}
+				w, err = retireWorktree(db, g, w, operation == "retire" && *confirm, nil, *unhandedOutbox)
+				return err
+			})
+		}
 		if err := read(); err != nil {
 			return err
 		}
@@ -139,7 +163,7 @@ func runWorkspace(operation string, args []string, output io.Writer) error {
 		case (operation == "reconcile" || operation == "prepare") && w.State == "PROVISIONING":
 			w, err = reconcileWorktreeProvision(db, g, w)
 		case operation == "retire" || operation == "reconcile" && (w.State == "CLEANUP_PENDING" || w.State == "CLEANUP_RETRY"):
-			w, err = retireWorktree(db, g, w, *confirm, nil)
+			w, err = retireWorktree(db, g, w, *confirm, nil, "")
 		}
 		return err
 	})
@@ -453,7 +477,7 @@ func inspectWorkspaceCleanupAgainst(g committedArtifactGit, w store.Workspace, p
 	return compareWorkspaceFiles(g, w, w.BaseRevision, true)
 }
 
-func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, destructiveAuthorized bool, withEffect func(store.Workspace, func() error) error) (store.Workspace, error) {
+func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, destructiveAuthorized bool, withEffect func(store.Workspace, func() error) error, unhandedOutbox string) (store.Workspace, error) {
 	if w.State == "REMOVED" || w.State == "QUARANTINED" {
 		return w, nil
 	}
@@ -468,7 +492,11 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 	case "NATIVE_WRITER_RETIREMENT_REQUIRED":
 		return w, errors.New("settle the native workspace writer before retirement")
 	case "RETAINED_USED_WRITER_WORKSPACE":
-		capture, err = db.PreservedWorkspaceCleanup(w)
+		if unhandedOutbox != "" {
+			err = db.ArchivedUnhandedWorkspaceCleanup(w, unhandedOutbox)
+		} else {
+			capture, err = db.PreservedWorkspaceCleanup(w)
+		}
 		if err != nil {
 			return w, err
 		}
@@ -482,6 +510,11 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 		return inspectPreservedWorkspaceCleanup(g, w, capture)
 	}
 	perform := func(action func() error) error {
+		if unhandedOutbox != "" {
+			if err := db.ArchivedUnhandedWorkspaceCleanup(w, unhandedOutbox); err != nil {
+				return err
+			}
+		}
 		if withEffect != nil {
 			return withEffect(w, action)
 		}
@@ -502,6 +535,10 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 		result := w
 		err := perform(func() error {
 			var err error
+			if unhandedOutbox != "" {
+				result, err = db.TransitionArchivedUnhandedWorkspaceCleanup(w, state, reason, unhandedOutbox)
+				return err
+			}
 			if state == "REMOVED" && capture.Revision != "" {
 				return withPreservedRef(func() error {
 					result, err = db.TransitionPreservedWorkspaceCleanup(w, state, reason, capture)
@@ -544,6 +581,9 @@ func retireWorktree(db *store.Store, g committedArtifactGit, w store.Workspace, 
 		return w, errors.New("reconcile provisioning before retirement")
 	case "ELIGIBLE":
 	default:
+		if unhandedOutbox != "" {
+			return w, errors.New("unhanded worktree release requires unchanged base: " + disposition)
+		}
 		if withEffect != nil && !destructiveAuthorized {
 			return w, nil
 		}

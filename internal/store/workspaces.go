@@ -677,7 +677,7 @@ func listWorkspaces(db interface {
 }
 
 func (s *Store) TransitionWorkspace(w Workspace, state, admin, reason string) (Workspace, error) {
-	return s.transitionWorkspace(w, state, admin, reason, nil)
+	return s.transitionWorkspace(w, state, admin, reason, nil, "")
 }
 
 func (s *Store) RecordRevisionSnapshotDirectory(w Workspace, identity string) (Workspace, error) {
@@ -707,10 +707,50 @@ func (s *Store) TransitionPreservedWorkspaceCleanup(w Workspace, state, reason s
 	if state != "CLEANUP_PENDING" && state != "REMOVED" {
 		return Workspace{}, errors.New("unsupported preserved cleanup transition")
 	}
-	return s.transitionWorkspace(w, state, w.AdminID, reason, &capture)
+	return s.transitionWorkspace(w, state, w.AdminID, reason, &capture, "")
 }
 
-func (s *Store) transitionWorkspace(w Workspace, state, admin, reason string, capture *WorkspaceArtifactCapture) (Workspace, error) {
+// ArchivedUnhandedWorkspaceCleanup identifies the specific protected archive
+// that permits inspection of an unchanged worktree for operator-only removal.
+func (s *Store) ArchivedUnhandedWorkspaceCleanup(w Workspace, outbox string) error {
+	tx, err := s.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	return archivedUnhandedWorkspaceCleanup(tx, w, outbox)
+}
+
+func archivedUnhandedWorkspaceCleanup(tx *sql.Tx, w Workspace, outbox string) error {
+	if w.Strategy != "GIT_WORKTREE" || w.Pinned || validateBoundedIdentifier("repair directive", outbox) != nil {
+		return errors.New("unhanded cleanup requires an unpinned Git worktree and exact directive")
+	}
+	if pending, _, err := readRestoreCustody(tx); err != nil || pending {
+		return errors.New("unhanded cleanup requires resolved restore custody")
+	}
+	var turn string
+	if err := tx.QueryRow(`SELECT r.repair_turn_id FROM writable_worker_retirements r
+		JOIN workspace_native_writers ww ON ww.reservation_id=r.reservation_id
+		JOIN assignments a ON a.id=ww.assignment_id JOIN tasks t ON t.id=a.task_id AND t.generation=a.generation
+		WHERE ww.workspace_id=? AND r.repair_outbox_id=? AND r.finished_at IS NOT NULL
+		AND (SELECT value FROM runtime_state WHERE key='dispatch_mode')='PAUSED'`, w.ID, outbox).Scan(&turn); err != nil {
+		return errors.New("unhanded cleanup requires the exact completed archive and paused dispatch before replacement")
+	}
+	target, err := readManagedWriterRepair(tx, w.ProjectID, outbox, turn, true)
+	if err != nil || !target.Archived || target.Workspace != w {
+		return errors.New("unhanded cleanup archive or workspace identity changed")
+	}
+	return nil
+}
+
+func (s *Store) TransitionArchivedUnhandedWorkspaceCleanup(w Workspace, state, reason, outbox string) (Workspace, error) {
+	if validateBoundedIdentifier("repair directive", outbox) != nil || (state != "CLEANUP_PENDING" && state != "REMOVED" && state != "CLEANUP_RETRY" && state != "QUARANTINED") {
+		return Workspace{}, errors.New("unsupported unhanded cleanup transition")
+	}
+	return s.transitionWorkspace(w, state, w.AdminID, reason, nil, outbox)
+}
+
+func (s *Store) transitionWorkspace(w Workspace, state, admin, reason string, capture *WorkspaceArtifactCapture, unhandedOutbox string) (Workspace, error) {
 	allowed := map[string]map[string]bool{
 		"RESERVED":        {"PROVISIONING": true, "QUARANTINED": true},
 		"PROVISIONING":    {"READY": true, "QUARANTINED": true},
@@ -743,6 +783,11 @@ func (s *Store) transitionWorkspace(w Workspace, state, admin, reason string, ca
 			return Workspace{}, errors.New("preserved worktree cleanup proof changed")
 		}
 	}
+	if unhandedOutbox != "" {
+		if err := archivedUnhandedWorkspaceCleanup(tx, w, unhandedOutbox); err != nil {
+			return Workspace{}, err
+		}
+	}
 	if IsDirectoryWorkspace(w.Strategy) && (state == "CLEANUP_PENDING" || state == "REMOVED") {
 		if err := verifyRetainedScratchReport(tx, w); err != nil {
 			return Workspace{}, err
@@ -762,16 +807,19 @@ func (s *Store) transitionWorkspace(w Workspace, state, admin, reason string, ca
 			AND (NOT EXISTS(SELECT 1 FROM workspace_native_writers ww JOIN native_worker_provisions p ON p.id=ww.reservation_id
 				WHERE ww.workspace_id=workspaces.id AND p.state<>'FAILED_DEFINITE')
 				OR (strategy IN ('SCRATCH_DIRECTORY','ARTIFACT_DIRECTORY') AND EXISTS(SELECT 1 FROM workspaces w WHERE w.id=workspaces.id AND `+acceptedScratchRetirement+`)))))`,
-		state, admin, reason, now, attempts, retry, w.ID, w.ProjectID, w.Version, w.State, w.Strategy, state, state, state, state, capture != nil, state)
+		state, admin, reason, now, attempts, retry, w.ID, w.ProjectID, w.Version, w.State, w.Strategy, state, state, state, state, capture != nil || unhandedOutbox != "", state)
 	if err != nil {
 		return Workspace{}, err
 	}
 	if n, err := result.RowsAffected(); err != nil || n != 1 {
 		return Workspace{}, core.ErrStaleVersion
 	}
-	if _, err := tx.Exec(`INSERT INTO events(id,kind,payload,created_at) VALUES(?,'WORKSPACE_TRANSITION',?,?)`, core.NewID(),
-		Marshal(map[string]any{"project_id": w.ProjectID, "workspace_id": w.ID, "from": w.State, "to": state, "reason": reason,
-			"version": w.Version + 1, "cleanup_attempts": attempts, "retry_at": retry}), now); err != nil {
+	event := map[string]any{"project_id": w.ProjectID, "workspace_id": w.ID, "from": w.State, "to": state, "reason": reason,
+		"version": w.Version + 1, "cleanup_attempts": attempts, "retry_at": retry}
+	if unhandedOutbox != "" {
+		event["archived_unhanded_outbox"] = unhandedOutbox
+	}
+	if _, err := tx.Exec(`INSERT INTO events(id,kind,payload,created_at) VALUES(?,'WORKSPACE_TRANSITION',?,?)`, core.NewID(), Marshal(event), now); err != nil {
 		return Workspace{}, err
 	}
 	if err := tx.Commit(); err != nil {

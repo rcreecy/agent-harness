@@ -113,6 +113,11 @@ func testCompletedUnhandedArtifactWriterRepair(t *testing.T, strategy string) {
 	if _, err := f.db.ManagedWriterRepairForArchive(grant.ProjectID, outbox, fixtureInterruptTurn, true); err == nil {
 		t.Fatal("unsettled directive allowed archival")
 	}
+	if strategy == "GIT_WORKTREE" {
+		if err := f.db.ArchivedUnhandedWorkspaceCleanup(w, outbox); err == nil {
+			t.Fatal("unhanded clean release allowed before verified archive")
+		}
+	}
 	if _, err := f.db.ReconcileUnknownOutbox(grant.ProjectID, outbox, "disposed", "fixture inspected completed turn without handoff"); err != nil {
 		t.Fatal(err)
 	}
@@ -192,6 +197,29 @@ func testCompletedUnhandedArtifactWriterRepair(t *testing.T, strategy string) {
 	}
 	if _, err := f.db.TransitionWorkspace(w, "CLEANUP_PENDING", w.AdminID, ""); err == nil {
 		t.Fatal("unaccepted draft cleanup was allowed")
+	}
+	if strategy == "GIT_WORKTREE" {
+		if err := f.db.ArchivedUnhandedWorkspaceCleanup(w, core.NewID()); err == nil {
+			t.Fatal("unhanded release accepted a foreign directive")
+		}
+		if err := f.db.ArchivedUnhandedWorkspaceCleanup(w, outbox); err != nil {
+			t.Fatal(err)
+		}
+		pending, err := f.db.TransitionArchivedUnhandedWorkspaceCleanup(w, "CLEANUP_PENDING", "fixture clean base", outbox)
+		if err != nil || pending.Attempts != 1 {
+			t.Fatalf("protected cleanup intent not recorded: %+v %v", pending, err)
+		}
+		if _, err := f.db.TransitionWorkspace(pending, "REMOVED", pending.AdminID, ""); err == nil {
+			t.Fatal("generic path finalized protected unhanded cleanup")
+		}
+		f.reopen(t)
+		removed, err := f.db.TransitionArchivedUnhandedWorkspaceCleanup(pending, "REMOVED", "fixture independently observed absence", outbox)
+		if err != nil || removed.State != "REMOVED" || removed.Attempts != 1 {
+			t.Fatalf("cleanup did not preserve exact attempt after reopen: %+v %v", removed, err)
+		}
+		if historical, err := read(); err != nil || !historical.Archived || historical.Workspace.ID != w.ID {
+			t.Fatalf("clean release lost original archive: %+v %v", historical, err)
+		}
 	}
 	if repaired, err := repair(); err != nil || repaired["state"] != core.Ready {
 		t.Fatalf("repair: %+v %v", repaired, err)

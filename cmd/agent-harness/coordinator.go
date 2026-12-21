@@ -1063,7 +1063,7 @@ func cleanupCoordinatorWorkspace(db *store.Store, binding activation.Coordinator
 		git := committedArtifactGit{executable: grant.ArtifactGitExecutable, root: m.ProjectRoot}
 		// The standing delegation permits the first removal. A later call may
 		// settle observed absence, but another removal needs renewed custody.
-		result, err = retireWorktree(db, git, w, !confirmOnly && w.State == "READY", withEffect)
+		result, err = retireWorktree(db, git, w, !confirmOnly && w.State == "READY", withEffect, "")
 		return err
 	})
 	return result, err
