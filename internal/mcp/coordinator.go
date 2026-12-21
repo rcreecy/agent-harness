@@ -338,7 +338,7 @@ func (s *Server) coordinatorTools() []interface{} {
 			}, "task_id", "expected_version"),
 		})
 	}
-	if s.Coordinator.AllowObjectiveAmendment {
+	if stableDelivery || s.Coordinator.AllowObjectiveAmendment {
 		available = append(available, map[string]interface{}{
 			"name":        "coordinator_amend_objective",
 			"description": "Update the delegated mission objective at its current version. Existing task scope and ownership are preserved.",

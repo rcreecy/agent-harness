@@ -511,7 +511,7 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 	defer first.Store.Close()
 	startupCatalog := coordinatorArtifactMCP(t, first, "tools/list", nil)
 	for _, name := range []string{
-		"coordinator_initialize", "coordinator_task_admit", "coordinator_agent_publish",
+		"coordinator_initialize", "coordinator_amend_objective", "coordinator_task_admit", "coordinator_agent_publish",
 		"coordinator_workspace_prepare", "coordinator_launch_fresh_writer", "coordinator_workspace_capture_artifact",
 		"coordinator_prepare_capture_snapshot", "coordinator_launch_fresh_reviewer", "coordinator_native_assignments",
 		"coordinator_recover_fresh_execution", "coordinator_settle_capture_review", "coordinator_review_artifact",
@@ -535,6 +535,16 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 	}
 	if out := prepare(initial.Version); !strings.Contains(out, "worktree preparation is unavailable") {
 		t.Fatalf("cached worktree tool gained authority: %s", out)
+	}
+	objective, err := db.CoordinatorObjectiveHistory(initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	amend := func(version int) string {
+		return callStamped("coordinator_amend_objective", version, map[string]any{"request_id": "cached-amendment", "expected_version": objective.MissionVersion, "objective": "Amended fixture objective"})
+	}
+	if out := amend(initial.Version); !strings.Contains(out, "does not authorize objective amendment") {
+		t.Fatalf("cached objective amendment gained initial authority: %s", out)
 	}
 	if out := callStamped("coordinator_approval_inbox", initial.Version, map[string]any{}); !strings.Contains(out, "approval inbox requires") {
 		t.Fatalf("cached approval inbox gained runtime authority: %s", out)
@@ -575,7 +585,7 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 	if out := call("coordinator_context"); !strings.Contains(out, `"available":true`) {
 		t.Fatalf("initial coordinator context: %s", out)
 	}
-	next := enable(initial.Version, "--artifact-git", git)
+	next := enable(initial.Version, "--artifact-git", git, "--allow-objective-amendment")
 	if binding.Workspace(next.Version) != workspace {
 		t.Fatal("replacement changed the stable workspace")
 	}
@@ -598,6 +608,12 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 	}
 	if out := call("coordinator_context"); !strings.Contains(out, `"available":true`) || !strings.Contains(out, fmt.Sprintf(`"grant_version":%d`, next.Version)) {
 		t.Fatalf("stable coordinator did not rebind: %s", out)
+	}
+	if out := amend(initial.Version); !strings.Contains(out, "grant version is required") {
+		t.Fatalf("cached objective amendment accepted displaced grant: %s", out)
+	}
+	if out := amend(next.Version); strings.Contains(out, `"error":`) || !strings.Contains(out, "Amended fixture objective") {
+		t.Fatalf("cached objective amendment failed under explicit current delegation: %s", out)
 	}
 	if out := coordinatorArtifactMCP(t, first, "tools/list", nil); !strings.Contains(out, "coordinator_verify_artifact") {
 		t.Fatalf("grant-specific tools did not refresh: %s", out)
