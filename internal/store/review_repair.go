@@ -250,10 +250,12 @@ func readReviewRepair(tx *sql.Tx, grant CoordinatorGrant, input ReviewRepairInpu
 	if artifact.SHA256 != input.SHA256 {
 		return result, worker, false, errors.New("review repair artifact differs from the confirmed SHA-256")
 	}
+	// A settled snapshot access retry can recover a prior grant on the same exact route.
 	worker, err = readNativeWorker(tx.QueryRow(`SELECT `+nativeWorkerColumns+` FROM native_worker_provisions
-		WHERE id=? AND project_id=? AND mission_id=? AND grant_version=? AND coordinator_session_id=?
+		WHERE id=? AND project_id=? AND mission_id=? AND coordinator_session_id=?
+		AND (grant_version=? OR (? AND grant_version<?))
 		AND role='reviewer' AND state='OBSERVED'`,
-		input.ReservationID, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID))
+		input.ReservationID, grant.ProjectID, grant.MissionID, grant.SessionID, grant.Version, accessRetry, grant.Version))
 	if err != nil {
 		return result, worker, false, err
 	}

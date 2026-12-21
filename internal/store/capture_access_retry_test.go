@@ -95,6 +95,18 @@ func TestCaptureAccessRetry(t *testing.T) {
 		t.Fatal("accepted unsettled turn")
 	}
 	check(db.RecordCaptureReviewSettlement(g, state, fixtureInterruptTurn))
+	prior := g
+	g.Version++
+	tx, e := db.db.Begin()
+	check(e)
+	check(writeCoordinatorGrant(tx, g, "COORDINATOR_GRANT_ISSUED", "fixture replacement on the exact same runtime"))
+	check(tx.Commit())
+	if _, e := db.AuthorizeReviewRepairWithLockHeld(prior, in, func(NativeWorkerReservation) (string, error) {
+		t.Fatal("displaced grant reached native observation")
+		return "", nil
+	}, func() error { return nil }); e == nil {
+		t.Fatal("displaced grant authorized access retry")
+	}
 	wrong := in
 	wrong.InspectionText += "changed"
 	if _, e := apply(wrong, fixtureInterruptTurn); e == nil {
