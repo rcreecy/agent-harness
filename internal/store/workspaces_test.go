@@ -185,6 +185,8 @@ func TestProjectWorkspaceCapacityAfterHeldWorkerFinishes(t *testing.T) {
 	for range 2 {
 		if err := <-result; err == nil {
 			wins++
+		} else if !strings.Contains(err.Error(), "delegated worktree reservation limit reached") {
+			t.Fatal("X04: unexpected contender refusal", err)
 		}
 	}
 	if wins != 1 {
