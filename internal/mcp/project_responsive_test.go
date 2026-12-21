@@ -127,7 +127,7 @@ func TestProjectResponsiveWorkerBarrier(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	observing, cancelled := make(chan struct{}), make(chan error, 1)
-	cancelServer := &Server{Store: db, Project: "lab", Coordinator: &grant, InspectNativeAssignments: func() (activation.NativeAssignmentInventory, error) {
+	cancelServer := &Server{Store: db, Project: "lab", Coordinator: &grant, InspectNativeAssignments: func(context.Context) (activation.NativeAssignmentInventory, error) {
 		close(observing)
 		<-ctx.Done()
 		return activation.NativeAssignmentInventory{}, ctx.Err()

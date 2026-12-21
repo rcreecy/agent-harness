@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -734,7 +735,9 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		if s.InspectNativeAssignments == nil || decoder.Decode(&args) != nil {
 			return nil, errors.New("approval inbox requires a current mission runtime grant and no arguments")
 		}
-		view, err := activation.ReadApprovalInbox(s.Store, grant, s.InspectNativeAssignments)
+		view, err := activation.ReadApprovalInbox(s.Store, grant, func() (activation.NativeAssignmentInventory, error) {
+			return s.InspectNativeAssignments(context.Background())
+		})
 		if err != nil {
 			return nil, err
 		}
@@ -744,7 +747,7 @@ func (s *Server) callCoordinatorTool(name string, raw json.RawMessage) (interfac
 		if s.InspectNativeAssignments == nil || decoder.Decode(&args) != nil {
 			return nil, errors.New("native assignment inventory takes no arguments and requires a mission runtime grant")
 		}
-		inventory, err := s.InspectNativeAssignments()
+		inventory, err := s.InspectNativeAssignments(context.Background())
 		if err != nil {
 			return nil, err
 		}

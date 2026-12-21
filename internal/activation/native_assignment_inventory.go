@@ -30,11 +30,11 @@ type NativeAssignmentInventory struct {
 	Truncated   bool                     `json:"truncated"`
 }
 
-func InspectNativeAssignmentInventory(binding CoordinatorBinding, grant store.CoordinatorGrant) (NativeAssignmentInventory, error) {
-	return inspectNativeAssignmentInventory(binding, grant, nativecontrol.InspectWithTurn)
+func InspectNativeAssignmentInventory(ctx context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant) (NativeAssignmentInventory, error) {
+	return inspectNativeAssignmentInventory(ctx, binding, grant, nativecontrol.InspectWithTurn)
 }
 
-func inspectNativeAssignmentInventory(binding CoordinatorBinding, grant store.CoordinatorGrant,
+func inspectNativeAssignmentInventory(parent context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant,
 	inspect func(context.Context, string, string, string) (nativecontrol.Inspection, error),
 ) (NativeAssignmentInventory, error) {
 	session, err := binding.ApprovedSession()
@@ -46,7 +46,7 @@ func inspectNativeAssignmentInventory(binding CoordinatorBinding, grant store.Co
 		return NativeAssignmentInventory{}, err
 	}
 	defer db.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	items, more, err := db.CoordinatorNativeAssignmentInventory(ctx, grant)
 	if err != nil {
@@ -103,7 +103,10 @@ collect:
 			break collect
 		}
 	}
-	validateCtx, cancelValidation := context.WithTimeout(context.Background(), 2*time.Second)
+	if err := parent.Err(); err != nil {
+		return NativeAssignmentInventory{}, err
+	}
+	validateCtx, cancelValidation := context.WithTimeout(parent, 2*time.Second)
 	defer cancelValidation()
 	current, truncated, err := db.CoordinatorNativeAssignmentInventory(validateCtx, grant)
 	if err != nil || truncated != more || !slices.Equal(current, items) {

@@ -314,10 +314,17 @@ func (s *Server) readDirectorBriefing(grant store.CoordinatorGrant) (DirectorBri
 	return s.readDirectorBriefingWithMetadata(grant, true)
 }
 func (s *Server) readDirectorBriefingWithMetadata(grant store.CoordinatorGrant, includeProjectMetadata bool) (DirectorBriefing, error) {
+	ctx := s.observationContext
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if grant.WorkspaceCleanupOnly() || grant.WriterArchiveRecoveryOnly() {
 		return DirectorBriefing{}, errors.New("director briefing requires mission management authority")
 	}
 	for attempt := 0; attempt < 2; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return DirectorBriefing{}, err
+		}
 		mission, err := s.Store.CoordinatorMissionAvailability(grant)
 		if err != nil {
 			return DirectorBriefing{}, errors.New("director briefing context unavailable")
@@ -329,12 +336,15 @@ func (s *Server) readDirectorBriefingWithMetadata(grant store.CoordinatorGrant, 
 		var inventory *activation.NativeAssignmentInventory
 		state, stateErr := s.Store.CoordinatorApprovalReadState(grant)
 		if s.InspectNativeAssignments != nil && stateErr == nil && state.Available {
-			if p, err := s.InspectNativeAssignments(); err == nil {
+			if p, err := s.InspectNativeAssignments(ctx); err == nil {
 				inventory = &p
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return DirectorBriefing{}, err
+		}
 		if inventory == nil {
-			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 			items, _, err := s.Store.CoordinatorNativeAssignmentInventory(ctx, grant)
 			cancel()
 			if err == nil {

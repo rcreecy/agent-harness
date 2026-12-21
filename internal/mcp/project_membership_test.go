@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -189,7 +190,7 @@ func TestProjectPersistedMembershipFixture(t *testing.T) {
 		t.Fatal("shared slot accounting changed", err)
 	}
 	f := focus["focus"].(map[string]any)
-	s.InspectNativeAssignments = func() (activation.NativeAssignmentInventory, error) {
+	s.InspectNativeAssignments = func(context.Context) (activation.NativeAssignmentInventory, error) {
 		_, err := db.SetCoordinatorProjectReadMembership(g, 1, nil)
 		return activation.NativeAssignmentInventory{}, err
 	}

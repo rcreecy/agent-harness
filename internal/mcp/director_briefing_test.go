@@ -176,7 +176,7 @@ func TestDirectorBriefingRevocationDuringObservation(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
-	s := &Server{Project: "lab", Store: db, Coordinator: &grant, InspectNativeAssignments: func() (activation.NativeAssignmentInventory, error) {
+	s := &Server{Project: "lab", Store: db, Coordinator: &grant, InspectNativeAssignments: func(context.Context) (activation.NativeAssignmentInventory, error) {
 		calls++
 		if _, err := db.RevokeCoordinatorGrant("lab", grant.Version); err != nil {
 			t.Fatal(err)
@@ -418,7 +418,7 @@ func TestDirectorBriefingFencedAndCancelledRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
-	s := &Server{Store: db, Project: "lab", Coordinator: &g, InspectNativeAssignments: func() (activation.NativeAssignmentInventory, error) {
+	s := &Server{Store: db, Project: "lab", Coordinator: &g, InspectNativeAssignments: func(context.Context) (activation.NativeAssignmentInventory, error) {
 		calls++
 		return activation.NativeAssignmentInventory{}, context.Canceled
 	}}
@@ -428,7 +428,7 @@ func TestDirectorBriefingFencedAndCancelledRead(t *testing.T) {
 		t.Fatalf("canceled read %+v %v", v, err)
 	}
 	// An external test-only change after observation invalidates its data.
-	s.InspectNativeAssignments = func() (activation.NativeAssignmentInventory, error) {
+	s.InspectNativeAssignments = func(context.Context) (activation.NativeAssignmentInventory, error) {
 		calls++
 		if err := db.SetDispatchModeWithManifest("PAUSED", nil); err != nil {
 			t.Fatal(err)

@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -189,7 +190,7 @@ func TestProjectScopeRevokedDuringRead(t *testing.T) {
 		t.Fatal(err)
 	}
 	calls := 0
-	s := &Server{Store: db, Project: "lab", Coordinator: &g, InspectNativeAssignments: func() (activation.NativeAssignmentInventory, error) {
+	s := &Server{Store: db, Project: "lab", Coordinator: &g, InspectNativeAssignments: func(context.Context) (activation.NativeAssignmentInventory, error) {
 		calls++
 		if _, err := db.RevokeCoordinatorGrant("lab", g.Version); err != nil {
 			t.Fatal(err)

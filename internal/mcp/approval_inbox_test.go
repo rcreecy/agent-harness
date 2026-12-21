@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"context"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -24,7 +25,7 @@ func TestApprovalInboxReadOnlyCoordinatorSurface(t *testing.T) {
 		t.Fatal(err)
 	}
 	reads := 0
-	server := &Server{Project: "lab", Store: db, Coordinator: &grant, InspectNativeAssignments: func() (activation.NativeAssignmentInventory, error) {
+	server := &Server{Project: "lab", Store: db, Coordinator: &grant, InspectNativeAssignments: func(context.Context) (activation.NativeAssignmentInventory, error) {
 		reads++
 		return activation.NativeAssignmentInventory{}, nil
 	}}
@@ -62,7 +63,7 @@ func TestApprovalInboxReadOnlyCoordinatorSurface(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer restored.Close()
-	copy := &Server{Project: "lab", Store: restored, Coordinator: &grant, InspectNativeAssignments: func() (activation.NativeAssignmentInventory, error) {
+	copy := &Server{Project: "lab", Store: restored, Coordinator: &grant, InspectNativeAssignments: func(context.Context) (activation.NativeAssignmentInventory, error) {
 		t.Fatal("restored inbox attempted native observation")
 		return activation.NativeAssignmentInventory{}, nil
 	}}

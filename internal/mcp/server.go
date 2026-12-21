@@ -1,8 +1,7 @@
 package mcp
 
 import (
-	"bufio"
-	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -19,6 +18,7 @@ import (
 const MaxMessageBytes = 256 * 1024
 
 type Server struct {
+	observationContext context.Context
 	// Only approved disposable manual planning connections and fixtures enable this adapter.
 	ProjectReadMembershipEnabled bool
 	ConfirmProjectReadMembership func() error
@@ -54,7 +54,7 @@ type Server struct {
 	AdoptUnassignedWriter         func(reservationID string) (store.NativeWorkerReservation, error)
 	PrepareWorkspace              func(request, workstreamID, strategy string) (store.Workspace, error)
 	InspectWorker                 func(reservationID string) (any, error)
-	InspectNativeAssignments      func() (activation.NativeAssignmentInventory, error)
+	InspectNativeAssignments      func(context.Context) (activation.NativeAssignmentInventory, error)
 	RetireReviewer                func(reservationID string) (any, error)
 	RetireUnusedWriter            func(reservationID string) (any, error)
 	InterruptReviewer             func(reservationID, turnID, requestID string) (store.NativeInterruptAttempt, error)
@@ -101,51 +101,49 @@ type response struct {
 	Error   interface{} `json:"error,omitempty"`
 }
 
-func (s *Server) Serve(in io.Reader, out io.Writer) error {
-	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 4096), MaxMessageBytes)
-	enc := json.NewEncoder(out)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
+func (s *Server) Serve(in io.Reader, out io.Writer) (serveErr error) {
+	reader := newRPCReader(in, s.Coordinator != nil || s.RefreshCoordinator != nil)
+	defer func() {
+		reader.close()
+		if serveErr != nil {
+			if closer, ok := in.(io.Closer); ok {
+				_ = closer.Close()
+			}
 		}
-		var req request
-		decoder := json.NewDecoder(bytes.NewReader(line))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&req); err != nil {
-			if err := enc.Encode(response{JSONRPC: "2.0", Error: rpcError(-32700, "invalid JSON")}); err != nil {
+	}()
+	enc := json.NewEncoder(out)
+	// Requests, including all mutations and grant adoption, still execute serially.
+	for frame := range reader.frames {
+		if reader.overloaded() {
+			return errRPCQueueFull
+		}
+		if frame.invalid != nil {
+			if err := enc.Encode(frame.invalid); err != nil {
 				return err
 			}
 			continue
 		}
-		var trailing interface{}
-		if err := decoder.Decode(&trailing); err != io.EOF || !validID(req.ID) {
-			if len(req.ID) > 0 {
-				if err := enc.Encode(response{JSONRPC: "2.0", ID: nil, Error: rpcError(-32600, "invalid request framing or id")}); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		if req.JSONRPC != "2.0" || req.Method == "" {
-			if len(req.ID) > 0 {
-				if err := enc.Encode(response{JSONRPC: "2.0", ID: rawID(req.ID), Error: rpcError(-32600, "invalid request")}); err != nil {
-					return err
-				}
-			}
-			continue
-		}
-		if strings.HasPrefix(req.Method, "notifications/") || len(req.ID) == 0 {
+		req := frame.req
+		if frame.ctx != nil && frame.ctx.Err() != nil {
+			reader.finish(frame)
 			continue
 		}
 		server, adopt, err := s.requestServer(req.Method, req.Params)
 		var result interface{}
 		if err == nil {
-			result, err = server.dispatch(req.Method, req.Params)
-			if err == nil && adopt != nil {
-				err = adopt()
+			if frame.ctx != nil {
+				scoped := *server
+				scoped.observationContext = frame.ctx
+				server = &scoped
 			}
+			result, err = server.dispatch(req.Method, req.Params)
+		}
+		if frame.ctx != nil && frame.ctx.Err() != nil {
+			reader.finish(frame)
+			continue
+		}
+		if err == nil && adopt != nil {
+			err = adopt()
 		}
 		resp := response{JSONRPC: "2.0", ID: rawID(req.ID)}
 		if err != nil {
@@ -156,13 +154,14 @@ func (s *Server) Serve(in io.Reader, out io.Writer) error {
 		if err := enc.Encode(resp); err != nil {
 			return err
 		}
+		reader.finish(frame)
 		if err == nil && adopt != nil {
 			if err := enc.Encode(map[string]string{"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}); err != nil {
 				return err
 			}
 		}
 	}
-	return scanner.Err()
+	return <-reader.err
 }
 
 func (s *Server) requestServer(method string, raw json.RawMessage) (*Server, func() error, error) {
@@ -754,11 +753,10 @@ func objectSchemaRequired(properties map[string]string, required ...string) map[
 }
 
 func rawID(raw json.RawMessage) interface{} {
-	var v interface{}
-	if json.Unmarshal(raw, &v) == nil {
-		return v
+	if len(raw) == 0 {
+		return nil
 	}
-	return nil
+	return raw
 }
 
 func validID(raw json.RawMessage) bool {
@@ -766,12 +764,16 @@ func validID(raw json.RawMessage) bool {
 		return true
 	}
 	var value interface{}
-	if json.Unmarshal(raw, &value) != nil {
+	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder.UseNumber()
+	if decoder.Decode(&value) != nil {
 		return false
 	}
-	switch value.(type) {
-	case string, float64:
+	switch v := value.(type) {
+	case string:
 		return true
+	case json.Number:
+		return !strings.ContainsAny(string(v), ".eE")
 	default:
 		return false
 	}

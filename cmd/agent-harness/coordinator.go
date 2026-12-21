@@ -333,7 +333,7 @@ func runCoordinator() error {
 		current, err = db.RevokeCoordinatorGrant(project, *expected)
 	case "approval-panel":
 		view, err := activation.ReadApprovalInbox(db, current, func() (activation.NativeAssignmentInventory, error) {
-			return activation.InspectNativeAssignmentInventory(binding, current)
+			return activation.InspectNativeAssignmentInventory(context.Background(), binding, current)
 		})
 		if err != nil {
 			return err
@@ -855,11 +855,11 @@ func bindCoordinatorTools(root string, binding activation.CoordinatorBinding, db
 			return activation.InspectDelegatedWorker(current, grant, reservationID)
 		}
 		if !grant.WorkspaceCleanupOnly() && !grant.WriterArchiveRecoveryOnly() {
-			server.InspectNativeAssignments = func() (activation.NativeAssignmentInventory, error) {
+			server.InspectNativeAssignments = func(ctx context.Context) (activation.NativeAssignmentInventory, error) {
 				if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
 					return activation.NativeAssignmentInventory{}, err
 				}
-				return activation.InspectNativeAssignmentInventory(binding, grant)
+				return activation.InspectNativeAssignmentInventory(ctx, binding, grant)
 			}
 		}
 	}
