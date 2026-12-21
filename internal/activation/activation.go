@@ -361,7 +361,10 @@ func approveEnrollment(m Manifest, code string, preserve bool, inspectWake func(
 				return errors.New("stable workspace transfer requires a disposable stable workspace and a newly approved native coordinator")
 			}
 			if nativequeue.ValidThreadID(prev) {
-				if err := db.RequireCompletedCoordinatorTransfer(current.ProjectID, prev, e.SessionID); err != nil {
+				unstartedPlanning := current.DispatchMode == "MANUAL" && !current.Autostart && !current.CanaryVerified &&
+					!current.TaskCanaryVerified && current.CanaryScheduleID == "" && !current.CanaryNamespacePinned &&
+					current.TaskCanaryOutboxID == "" && !current.hasOutstandingMissionWake()
+				if err := db.RequireStableCoordinatorTransfer(current.ProjectID, prev, e.SessionID, unstartedPlanning); err != nil {
 					return err
 				}
 				if err := checkNativeStableTransfer(binding, e.SessionID, inspectNative); err != nil {

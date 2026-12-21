@@ -864,6 +864,22 @@ func TestDisposableStableProjectReadMembership(t *testing.T) {
 	if disposableProjectReadMembership(binding, withNative) {
 		t.Fatal("native grant enabled disposable qualification")
 	}
+	activeBinding := binding
+	activeBinding.Manifest.DispatchMode = "ACTIVE"
+	activeBinding.Manifest.CanaryVerified = true
+	activeBinding.Manifest.TaskCanaryVerified = true
+	activeBinding.Manifest.NativeDelivery = "PASS"
+	activeBinding.Manifest.Scheduler = "PASS"
+	withNative.WorkspaceWriters = true
+	withNative.CodexExecutable = filepath.Join(repo, "codex.exe")
+	withNative.WorkspacePrepareRoot = repo
+	if !disposableProjectReadMembership(activeBinding, withNative) {
+		t.Fatal("verified active managed qualification denied read membership")
+	}
+	activeBinding.Manifest.TaskCanaryVerified = false
+	if disposableProjectReadMembership(activeBinding, withNative) {
+		t.Fatal("unverified active managed qualification enabled read membership")
+	}
 	next, err := db.IssueCoordinatorGrant(manifest.ProjectID, peer.MissionID, "fixture-coordinator", grant.Version, 1)
 	if err != nil {
 		t.Fatal(err)

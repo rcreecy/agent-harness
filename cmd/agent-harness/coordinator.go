@@ -350,15 +350,23 @@ func runCoordinator() error {
 	return nil
 }
 
-// The connected qualification is limited to manual disposable planning grants.
+// Read membership is limited to explicitly scoped disposable qualification grants.
 func disposableProjectReadMembership(binding activation.CoordinatorBinding, grant store.CoordinatorGrant) bool {
 	m := binding.Manifest
-	return m.Profile == "disposable" && m.DispatchMode == "MANUAL" && !m.Autostart &&
-		m.LoopScheduleID == "" && !m.LoopRegistrationPending && binding.HasStableWorkspace() &&
-		grant.Active && grant.MissionID != "" && grant == (store.CoordinatorGrant{
-		ProjectID: grant.ProjectID, MissionID: grant.MissionID, SessionID: grant.SessionID,
-		Version: grant.Version, MaxConcurrency: grant.MaxConcurrency, Active: true,
-	})
+	if m.Profile != "disposable" || m.Autostart || m.LoopScheduleID != "" || m.LoopRegistrationPending ||
+		!binding.HasStableWorkspace() || !grant.Active || grant.MissionID == "" {
+		return false
+	}
+	if m.DispatchMode == "MANUAL" {
+		return grant == (store.CoordinatorGrant{
+			ProjectID: grant.ProjectID, MissionID: grant.MissionID, SessionID: grant.SessionID,
+			Version: grant.Version, MaxConcurrency: grant.MaxConcurrency, Active: true,
+		})
+	}
+	return m.DispatchMode == "ACTIVE" && m.CanaryVerified && m.TaskCanaryVerified &&
+		m.NativeDelivery == "PASS" && m.Scheduler == "PASS" && grant.WorkspaceWriters &&
+		grant.CodexExecutable != "" && grant.NativeSocket != "" && grant.WorkspacePrepareRoot != "" &&
+		!grant.InitializeMission && !grant.WorkspaceCleanupOnly() && !grant.WriterArchiveRecoveryOnly()
 }
 
 func runCoordinatorProjectReadMembership(args []string) error {
@@ -393,7 +401,7 @@ func runCoordinatorProjectReadMembership(args []string) error {
 		return err
 	}
 	if grant.Version != *version || grant.SessionID != session || !disposableProjectReadMembership(binding, grant) {
-		return errors.New("project read membership requires the current stable disposable manual planning grant")
+		return errors.New("project read membership requires a current eligible stable disposable grant")
 	}
 	membership, err := db.SetCoordinatorProjectReadMembership(grant, *revision, peers)
 	if err != nil {

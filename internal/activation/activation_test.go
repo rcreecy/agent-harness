@@ -1652,6 +1652,96 @@ func TestNativeStableTransferRequiresCompletedMissionAndRecoversProjection(t *te
 	}
 }
 
+func TestNativeStableTransferOfUnstartedBlockedPlanningProject(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("CODEX_HOME", "")
+	m, err := Setup(t.TempDir(), "disposable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := SelfEnroll(m, "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa", core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _, err = Approve(m, old.Code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := BindCoordinator(m.ProjectRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := binding.PrepareStableWorkspace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	first, task, err := db.AdmitProjectTask(m.ProjectID, "Parser planning", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, peer, err := db.AdmitProjectTask(m.ProjectID, "Guide planning", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorGrant(m.ProjectID, first.MissionID, old.SessionID, 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BlockTask(m.ProjectID, task.ID, task.Version, "DEPENDENCY", "inert fixture", "future verification"); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := SelfEnroll(m, "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb", core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inspect := func(_ context.Context, _, expected, session string) (nativecontrol.Inspection, error) {
+		if expected != workspace {
+			t.Fatal("wrong workspace")
+		}
+		switch session {
+		case old.SessionID:
+			return nativecontrol.Inspection{State: nativecontrol.Mismatch, Reason: "thread_workspace_mismatch"}, nil
+		case replacement.SessionID:
+			return nativecontrol.Inspection{State: nativecontrol.Observed, Thread: &nativecontrol.ThreadState{Status: "idle"}}, nil
+		default:
+			t.Fatal("unrelated session")
+			return nativecontrol.Inspection{}, nil
+		}
+	}
+	if _, _, err := approveEnrollment(m, replacement.Code, true, nil, inspect); err == nil {
+		t.Fatal("ready peer permitted transfer")
+	}
+	if _, err := db.BlockTask(m.ProjectID, peer.ID, peer.Version, "DEPENDENCY", "inert fixture", "future verification"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RequireStableCoordinatorTransfer(m.ProjectID, old.SessionID, replacement.SessionID, false); err == nil {
+		t.Fatal("unstarted transfer bypassed explicit planning guard")
+	}
+	updated, _, err := approveEnrollment(m, replacement.Code, true, nil, inspect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.CoordinatorSession != replacement.SessionID || updated.DispatchMode != "MANUAL" {
+		t.Fatal("unexpected transfer scope")
+	}
+	newBinding, err := BindCoordinator(m.ProjectRoot)
+	if err != nil || newBinding.Workspace(grant.Version) != workspace {
+		t.Fatal("stable workspace lost", err)
+	}
+	if err := db.ValidateCoordinatorGrant(grant); err == nil {
+		t.Fatal("displaced planning grant retained authority")
+	}
+	view, err := db.ProjectSnapshot(m.ProjectID)
+	if err != nil || view.AssignmentCapacity["live_assignments"] != 0 || view.TaskStates["BLOCKED"] != 2 {
+		t.Fatal("transfer changed blocked tasks or assignment capacity", err)
+	}
+}
+
 func TestCanaryEvidenceRequiresExactBinding(t *testing.T) {
 	m := Manifest{CoordinatorSession: "session", CanaryScheduleID: "schedule"}
 	if validCanaryEvidence(m, "native-session:;marker=AGENT_HARNESS_CANARY_OK;schedule:schedule") {
