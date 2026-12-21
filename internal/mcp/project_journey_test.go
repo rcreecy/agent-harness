@@ -121,7 +121,7 @@ func TestProjectJourneyJ01(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	server.projectReadMembershipEnabled = true
+	server.ProjectReadMembershipEnabled = true
 	persisted, err := server.readProjectBriefing(engineering)
 	if err != nil || len(persisted.Missions) != 3 || persisted.MembershipRevision != readMembership.Revision {
 		t.Fatal("explicit durable membership unavailable", err)
@@ -156,7 +156,7 @@ func TestProjectJourneyJ01(t *testing.T) {
 	if err := db.ValidateCoordinatorGrant(old); err == nil {
 		t.Fatal("displaced authority retained")
 	}
-	server = &Server{Store: db, Project: project, Coordinator: &engineering, projectReadMembershipEnabled: true}
+	server = &Server{Store: db, Project: project, Coordinator: &engineering, ProjectReadMembershipEnabled: true}
 	persisted, err = server.readProjectBriefing(engineering)
 	if err != nil || len(persisted.Missions) != 1 {
 		t.Fatal("replacement inherited read membership", err)

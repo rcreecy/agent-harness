@@ -19,8 +19,9 @@ import (
 const MaxMessageBytes = 256 * 1024
 
 type Server struct {
-	// Only disposable package fixtures enable this read membership adapter.
-	projectReadMembershipEnabled bool
+	// Only approved disposable manual planning connections and fixtures enable this adapter.
+	ProjectReadMembershipEnabled bool
+	ConfirmProjectReadMembership func() error
 	RefreshCoordinator           func(method, tool string) (*Server, func() error, error)
 	RequireGrantVersion          bool
 

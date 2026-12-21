@@ -90,7 +90,7 @@ func readProjectMember(ctx context.Context, tx *sql.Tx, project, mission string)
 }
 
 // SetCoordinatorProjectReadMembership is an operator-side store operation.
-// No CLI, MCP or installed adapter exposes it in this qualification increment.
+// Only the scoped disposable operator CLI and fixtures may issue membership. No MCP mutation exposes it.
 // Empty peers revoke additional access. Replacement grants never inherit it.
 func (s *Store) SetCoordinatorProjectReadMembership(grant CoordinatorGrant, expectedRevision int, peers []string) (ProjectReadMembership, error) {
 	if len(peers) > maxProjectReadPeers || expectedRevision < 0 || expectedRevision == math.MaxInt {

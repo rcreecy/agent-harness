@@ -766,3 +766,128 @@ func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
 		t.Fatalf("stable workspace crossed an enrollment change: %s", out)
 	}
 }
+
+func TestDisposableStableProjectReadMembership(t *testing.T) {
+	_, repo, _ := committedArtifactTestRepository(t)
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	bootstrap, err := activation.Bootstrap(repo, "disposable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := activation.SelfEnroll(bootstrap.Manifest, "fixture-coordinator", core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, _, err := activation.Approve(bootstrap.Manifest, pending.Code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := activation.BindCoordinator(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	primary, _, err := db.AdmitProjectTask(manifest.ProjectID, "Parser qualification", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, peerTask, err := db.AdmitProjectTask(manifest.ProjectID, "Guide qualification", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hidden, _, err := db.AdmitProjectTask(manifest.ProjectID, "Hidden qualification", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorGrant(manifest.ProjectID, primary.MissionID, "fixture-coordinator", 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := binding.PrepareStableWorkspace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(workspace)
+	server, err := openFollowingCoordinatorMCP(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Store.Close()
+	call := func(name string, version int, args map[string]any) string {
+		t.Helper()
+		if version > 0 {
+			args["grant_version"] = version
+		}
+		return coordinatorArtifactMCP(t, server, "tools/call", map[string]any{"name": name, "arguments": args})
+	}
+	brief := func(version int) string { return call("coordinator_project_briefing", version, map[string]any{}) }
+	if got := brief(grant.Version); !strings.Contains(got, primary.MissionID) || strings.Contains(got, peer.MissionID) {
+		t.Fatal("unissued membership changed default scope", got)
+	}
+	issue := func(version, revision int, peers ...string) error {
+		args := []string{"--project-root", repo, "--expected-version", fmt.Sprint(version), "--expected-membership-revision", fmt.Sprint(revision), "--confirm"}
+		for _, id := range peers {
+			args = append(args, "--peer-mission", id)
+		}
+		return runCoordinatorProjectReadMembership(args)
+	}
+	if err := issue(grant.Version, 0, peer.MissionID); err != nil {
+		t.Fatal(err)
+	}
+	if err := issue(grant.Version, 0, hidden.MissionID); err == nil {
+		t.Fatal("stale operator membership accepted")
+	}
+	if got := brief(grant.Version); !strings.Contains(got, "AUTHORIZED_MEMBERSHIP") || !strings.Contains(got, primary.MissionID) || !strings.Contains(got, peer.MissionID) || strings.Contains(got, hidden.MissionID) {
+		t.Fatal("connected read membership wrong", got)
+	}
+	if got := call("coordinator_task_set_priority", grant.Version, map[string]any{"task_id": peerTask.ID, "expected_version": peerTask.Version, "priority": 10}); !strings.Contains(got, `"error"`) {
+		t.Fatal("peer mutation did not fail", got)
+	}
+	if got := call("coordinator_project_read_membership", grant.Version, map[string]any{}); !strings.Contains(got, `"error"`) {
+		t.Fatal("membership writer exposed by MCP", got)
+	}
+	for _, invalid := range []activation.Manifest{
+		{Profile: "active", DispatchMode: "MANUAL"},
+		{Profile: "disposable", DispatchMode: "ACTIVE"},
+		{Profile: "disposable", DispatchMode: "MANUAL", LoopScheduleID: "wake"},
+	} {
+		if disposableProjectReadMembership(activation.CoordinatorBinding{Manifest: invalid, Database: binding.Database}, grant) {
+			t.Fatal("nonqualification scope enabled")
+		}
+	}
+	withNative := grant
+	withNative.NativeSocket = filepath.Join(repo, "native.sock")
+	if disposableProjectReadMembership(binding, withNative) {
+		t.Fatal("native grant enabled disposable qualification")
+	}
+	next, err := db.IssueCoordinatorGrant(manifest.ProjectID, peer.MissionID, "fixture-coordinator", grant.Version, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := brief(grant.Version); !strings.Contains(got, `"error"`) {
+		t.Fatal("displaced coordinator stamp read succeeded", got)
+	}
+	call("coordinator_context", 0, map[string]any{})
+	if got := brief(next.Version); !strings.Contains(got, peer.MissionID) || strings.Contains(got, primary.MissionID) {
+		t.Fatal("replacement inherited membership", got)
+	}
+	if err := issue(grant.Version, 1, peer.MissionID); err == nil {
+		t.Fatal("displaced operator grant issued membership")
+	}
+	if err := issue(next.Version, 0, primary.MissionID); err != nil {
+		t.Fatal(err)
+	}
+	if got := brief(next.Version); !strings.Contains(got, "AUTHORIZED_MEMBERSHIP") || !strings.Contains(got, primary.MissionID) || !strings.Contains(got, peer.MissionID) {
+		t.Fatal("replacement membership unavailable", got)
+	}
+	if err := issue(next.Version, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := brief(next.Version); strings.Contains(got, primary.MissionID) || !strings.Contains(got, peer.MissionID) {
+		t.Fatal("revoked membership remained visible", got)
+	}
+}

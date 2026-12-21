@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"errors"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -97,7 +98,7 @@ func TestProjectPersistedMembershipFixture(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{Store: db, Project: "lab", Coordinator: &g, projectReadMembershipEnabled: true}
+	s := &Server{Store: db, Project: "lab", Coordinator: &g, ProjectReadMembershipEnabled: true}
 	normal := &Server{Store: db, Project: "lab", Coordinator: &g}
 	view, err := normal.readProjectBriefing(g)
 	if err != nil || len(view.Missions) != 1 || view.MembershipRevision != 0 || strings.Contains(store.Marshal(view), b.MissionID) {
@@ -112,6 +113,11 @@ func TestProjectPersistedMembershipFixture(t *testing.T) {
 	if len(missions) != 2 {
 		t.Fatal("wrong authorized mission count")
 	}
+	s.ConfirmProjectReadMembership = func() error { return errors.New("disposable qualification ended") }
+	if view, err := callCoordinatorTaskFixture(t, s, "coordinator_project_briefing", map[string]any{}); err == nil || view != nil {
+		t.Fatal("late loss of qualification disclosed peer data")
+	}
+	s.ConfirmProjectReadMembership = nil
 	var peer map[string]any
 	for _, row := range missions {
 		member := row.(map[string]any)
@@ -218,7 +224,7 @@ func TestProjectPersistedMembershipFixture(t *testing.T) {
 	if _, err := db.SetCoordinatorProjectReadMembership(g, 2, []string{b.MissionID}); err == nil {
 		t.Fatal("displaced coordinator changed membership")
 	}
-	replacement := &Server{Store: db, Project: "lab", Coordinator: &next, projectReadMembershipEnabled: true}
+	replacement := &Server{Store: db, Project: "lab", Coordinator: &next, ProjectReadMembershipEnabled: true}
 	p, err := replacement.readProjectBriefing(next)
 	if err != nil || len(p.Missions) != 1 || p.MembershipRevision != 0 {
 		t.Fatal("replacement inherited membership", err)
@@ -278,7 +284,7 @@ func TestProjectMembershipPeerReviewReadOnly(t *testing.T) {
 	if _, err := db.SetCoordinatorProjectReadMembership(g, 0, []string{b.MissionID}); err != nil {
 		t.Fatal(err)
 	}
-	s := &Server{Store: db, Project: "lab", Coordinator: &g, projectReadMembershipEnabled: true}
+	s := &Server{Store: db, Project: "lab", Coordinator: &g, ProjectReadMembershipEnabled: true}
 	before := directorFixtureRows(t, db)
 	v, err := s.readProjectBriefing(g)
 	if err != nil || len(v.DirectorDecisions) != 1 || v.DirectorDecisions[0].Mission != b.MissionID ||

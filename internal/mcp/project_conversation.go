@@ -302,7 +302,7 @@ func projectBriefText(p ProjectBriefing) string {
 
 func (s *Server) readProjectBriefing(grant store.CoordinatorGrant) (ProjectBriefing, error) {
 	var membersBefore store.ProjectReadSnapshot
-	if s.projectReadMembershipEnabled {
+	if s.ProjectReadMembershipEnabled {
 		var err error
 		membersBefore, err = s.Store.CoordinatorProjectReadSnapshot(grant)
 		if err != nil {
@@ -331,10 +331,15 @@ func (s *Server) readProjectBriefing(grant store.CoordinatorGrant) (ProjectBrief
 	}
 	scope := projectScope{Project: grant.ProjectID, Revision: grant.Version, Epoch: end.Generation, Members: map[string]projectMembership{grant.MissionID: {GrantVersion: grant.Version, MissionVersion: after.Version}}}
 	observations := []DirectorBriefing{v}
-	if s.projectReadMembershipEnabled {
+	if s.ProjectReadMembershipEnabled {
 		membersAfter, err := s.Store.CoordinatorProjectReadSnapshot(grant)
 		if err != nil || store.Marshal(membersBefore.Membership) != store.Marshal(membersAfter.Membership) {
 			return ProjectBriefing{}, errors.New("project membership changed during observation")
+		}
+		if s.ConfirmProjectReadMembership != nil {
+			if err := s.ConfirmProjectReadMembership(); err != nil {
+				return ProjectBriefing{}, err
+			}
 		}
 		scope.MembershipRevision = membersAfter.Membership.Revision
 		if scope.MembershipRevision > 0 {

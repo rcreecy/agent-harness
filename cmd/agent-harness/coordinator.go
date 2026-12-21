@@ -19,9 +19,12 @@ import (
 
 func runCoordinator() error {
 	if len(os.Args) < 3 {
-		return errors.New("usage: agent-harness coordinator status|enable|revoke|approval-panel --project-root <path>")
+		return errors.New("usage: agent-harness coordinator status|enable|revoke|approval-panel|project-read-membership --project-root <path>")
 	}
 	operation := os.Args[2]
+	if operation == "project-read-membership" {
+		return runCoordinatorProjectReadMembership(os.Args[3:])
+	}
 	if operation != "status" && operation != "enable" && operation != "revoke" && operation != "approval-panel" {
 		return errors.New("unsupported coordinator operation")
 	}
@@ -344,6 +347,59 @@ func runCoordinator() error {
 		return err
 	}
 	fmt.Println(store.Marshal(map[string]any{"ok": true, "grant": current, "coordinator_workspace": workspace}))
+	return nil
+}
+
+// The connected qualification is limited to manual disposable planning grants.
+func disposableProjectReadMembership(binding activation.CoordinatorBinding, grant store.CoordinatorGrant) bool {
+	m := binding.Manifest
+	return m.Profile == "disposable" && m.DispatchMode == "MANUAL" && !m.Autostart &&
+		m.LoopScheduleID == "" && !m.LoopRegistrationPending && binding.HasStableWorkspace() &&
+		grant.Active && grant.MissionID != "" && grant == (store.CoordinatorGrant{
+		ProjectID: grant.ProjectID, MissionID: grant.MissionID, SessionID: grant.SessionID,
+		Version: grant.Version, MaxConcurrency: grant.MaxConcurrency, Active: true,
+	})
+}
+
+func runCoordinatorProjectReadMembership(args []string) error {
+	f := flag.NewFlagSet("coordinator project-read-membership", flag.ContinueOnError)
+	root := f.String("project-root", "", "approved disposable project root")
+	version := f.Int("expected-version", -1, "current coordinator grant version")
+	revision := f.Int("expected-membership-revision", -1, "current read membership revision, zero for initial issue")
+	confirm := f.Bool("confirm", false, "explicitly authorize this read membership change")
+	var peers repeatedStrings
+	f.Var(&peers, "peer-mission", "exact authorized peer mission; repeat for each peer; omit to revoke")
+	if err := f.Parse(args); err != nil {
+		return err
+	}
+	if f.NArg() != 0 || !*confirm || *version < 1 || *revision < 0 {
+		return errors.New("project read membership requires confirmation and exact grant and membership versions")
+	}
+	binding, err := activation.BindCoordinator(*root)
+	if err != nil {
+		return err
+	}
+	session, err := binding.ApprovedSession()
+	if err != nil {
+		return err
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	grant, err := db.CoordinatorGrant(binding.Manifest.ProjectID)
+	if err != nil {
+		return err
+	}
+	if grant.Version != *version || grant.SessionID != session || !disposableProjectReadMembership(binding, grant) {
+		return errors.New("project read membership requires the current stable disposable manual planning grant")
+	}
+	membership, err := db.SetCoordinatorProjectReadMembership(grant, *revision, peers)
+	if err != nil {
+		return err
+	}
+	fmt.Println(store.Marshal(membership))
 	return nil
 }
 
@@ -1016,6 +1072,14 @@ func openFollowingCoordinatorMCP(root string) (*mcp.Server, error) {
 	bind := func(current activation.CoordinatorBinding, grant store.CoordinatorGrant) *mcp.Server {
 		server := bindCoordinatorTools(root, current, db, grant)
 		server.RequireGrantVersion = true
+		server.ProjectReadMembershipEnabled = disposableProjectReadMembership(current, grant)
+		server.ConfirmProjectReadMembership = func() error {
+			binding, latest, err := read()
+			if err != nil || latest != grant || !disposableProjectReadMembership(binding, latest) {
+				return errors.New("disposable project read membership no longer available")
+			}
+			return nil
+		}
 		return server
 	}
 	active := bind(current, grant)
@@ -1026,6 +1090,7 @@ func openFollowingCoordinatorMCP(root string) (*mcp.Server, error) {
 			return nil, nil, err
 		}
 		if next == grant {
+			active.ProjectReadMembershipEnabled = disposableProjectReadMembership(current, next)
 			return active, nil, nil
 		}
 		if next.Version <= grant.Version {
