@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "project": "agent-harness",
+  "references": [
+    "README.md",
+    "docs/development/STATE.md",
+    "docs/REQUIREMENTS.md",
+    "docs/CONTRACTS.md",
+    "https://creecy.me/projects/agent-harness/"
+  ]
+}
