@@ -34,3 +34,7 @@ Implement the smallest complete vertical slice that meets mandatory acceptance. 
 ## Completion and reporting
 
 Report `milestone | status | evidence | blocker | next`. Record tested runtime versions, commands and observed results, revisions, budgets and cleanup. Distinguish verified, partial, unsupported and unknown. Do not claim the full mission complete merely because one task or turn ends. Use connected Codex Desktop for native operator-workflow acceptance. Preserve recorded iPhone evidence as historical coverage. Update STATE and the research/escape ledger at meaningful boundaries. Commit checkpoints when permitted, stop if further work requires new authority; provide the smallest actionable operator request. Do not invent a remote repository, initiate publication or silently install anything.
+
+## Documentation impact
+
+Apply [documentation maintenance v1](docs/DOCUMENTATION.md) before work and at each handoff. Include a Docs: disposition in PRs and checkpoint reports. Preserve all project-specific gates and role boundaries.
