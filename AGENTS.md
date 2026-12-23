@@ -38,3 +38,11 @@ Report `milestone | status | evidence | blocker | next`. Record tested runtime v
 ## Documentation impact
 
 Apply [documentation maintenance v1](docs/DOCUMENTATION.md) before work and at each handoff. Include a Docs: disposition in PRs and checkpoint reports. Preserve all project-specific gates and role boundaries.
+
+## Engineering sufficiency v1
+
+Implement the simplest correct solution for the primary workflow. Verify required failures, affected regressions and all project gates. Use existing patterns and deterministic checks.
+
+Expand investigation only when available evidence connects a concern to the change and the result could affect acceptance. Do not enumerate hypothetical failures or search for reasons to investigate them. A gap in required evidence remains open.
+
+Support blockers with a reachable trigger and consequence or an unmet obligation. Reuse current evidence within its verified scope. Check repairs and affected dependencies. Stop discretionary review when obligations are met. Preserve project review, reporting and escalation rules.

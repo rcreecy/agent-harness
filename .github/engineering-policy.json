@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "review": {
+    "initialPasses": 1,
+    "repairReassessment": 2,
+    "maximumRepairRounds": 3,
+    "requireNewHypothesis": true,
+    "allowEmptyFindings": true
+  },
+  "investigation": {
+    "default": "bounded",
+    "requireExistingAnchor": true,
+    "requireDecisionRelevance": true,
+    "recursiveExpansion": false
+  },
+  "verification": {
+    "reuseValidEvidence": true,
+    "preferAffectedScope": true,
+    "preserveMandatoryGates": true
+  }
+}
