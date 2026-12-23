@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"math"
 
@@ -15,15 +16,37 @@ type AgentDefinitionRef struct {
 }
 
 type AgentDefinitionInput struct {
-	Description  string `json:"description"`
-	Instructions string `json:"instructions"`
-	Role         string `json:"role"`
+	Description  string              `json:"description"`
+	Instructions string              `json:"instructions"`
+	Role         string              `json:"role"`
+	Runtime      core.ProfileRuntime `json:"runtime,omitzero"`
+	Capabilities string              `json:"capabilities,omitempty"`
+	Outputs      string              `json:"outputs,omitempty"`
 }
 
 type AgentDefinition struct {
 	AgentDefinitionRef
 	AgentDefinitionInput
 }
+
+// Filter fresh-only work before ranking legacy routes so it cannot mask a peer.
+const noRequiredFreshRuntime = `NOT EXISTS(
+	SELECT 1 FROM capture_repairs repair WHERE repair.task_id=t.id
+) AND NOT EXISTS(
+	SELECT 1 FROM task_profile_pins p JOIN agent_definitions a
+		ON a.project_id=p.project_id AND a.name=p.name AND a.version=p.version
+	WHERE p.task_id=t.id AND p.project_id=m.project_id
+	AND (a.runtime_requirements<>'{}' OR t.required_gate='COMMITTED_ARTIFACT')
+) AND NOT EXISTS(
+	SELECT 1 FROM team_stage_tasks st JOIN team_instances i ON i.id=st.team_id
+	JOIN team_definitions d ON d.project_id=i.project_id AND d.name=i.definition_name AND d.version=i.definition_version
+	JOIN json_each(d.definition) stage ON json_extract(stage.value,'$.id')=st.stage_id
+	JOIN agent_definitions a ON a.project_id=i.project_id
+		AND a.name=json_extract(stage.value,'$.agent_definition.name')
+		AND a.version=json_extract(stage.value,'$.agent_definition.version')
+	WHERE st.task_id=t.id AND i.project_id=m.project_id AND i.mission_id=m.id
+	AND (a.runtime_requirements<>'{}' OR json_extract(stage.value,'$.fresh_workspace') IN ('GIT_WORKTREE','ARTIFACT_DIRECTORY','READ_ONLY_SNAPSHOT'))
+)`
 
 func (input AgentDefinitionInput) validate() error {
 	if input.Role != core.RoleImplementation && input.Role != core.RoleReviewer {
@@ -32,7 +55,29 @@ func (input AgentDefinitionInput) validate() error {
 	if err := validateBlockerText("agent description", input.Description, 240); err != nil {
 		return err
 	}
+	if !input.Runtime.Valid() {
+		return errors.New("agent runtime requirements must be bounded provider, model, or reasoning identifiers")
+	}
+	if input.Capabilities != "" {
+		if err := validateBlockerText("agent capabilities", input.Capabilities, 240); err != nil {
+			return err
+		}
+	}
+	if input.Outputs != "" {
+		if err := validateBlockerText("agent outputs", input.Outputs, 640); err != nil {
+			return err
+		}
+	}
 	return validateBlockerText("agent instructions", input.Instructions, 1600)
+}
+
+func (input AgentDefinitionInput) validateExecutionGate(gate string) error {
+	if input.Runtime == (core.ProfileRuntime{}) ||
+		(input.Role == core.RoleReviewer && gate == IndependentReviewGate) ||
+		(input.Role == core.RoleImplementation && (gate == CommittedArtifactGate || gate == IndependentReviewGate)) {
+		return nil
+	}
+	return errors.New("agent runtime requirements need a supported fresh execution gate")
 }
 
 func readAgentDefinition(tx *sql.Tx, projectID string, ref AgentDefinitionRef) (AgentDefinition, error) {
@@ -40,14 +85,18 @@ func readAgentDefinition(tx *sql.Tx, projectID string, ref AgentDefinitionRef) (
 		return AgentDefinition{}, errors.New("agent definition requires a lowercase name and exact version")
 	}
 	definition := AgentDefinition{AgentDefinitionRef: ref}
+	var runtime string
 	err := tx.QueryRow(`SELECT role,CASE WHEN length(CAST(description AS BLOB))<=240 THEN description END,
-		CASE WHEN length(CAST(instructions AS BLOB))<=1600 THEN instructions END
+		CASE WHEN length(CAST(instructions AS BLOB))<=1600 THEN instructions END,
+		CASE WHEN length(CAST(runtime_requirements AS BLOB))<=512 THEN runtime_requirements END,
+		CASE WHEN length(CAST(capabilities AS BLOB))<=240 THEN capabilities END,
+		CASE WHEN length(CAST(outputs AS BLOB))<=640 THEN outputs END
 		FROM agent_definitions WHERE project_id=? AND name=? AND version=?`, projectID, ref.Name, ref.Version).
-		Scan(&definition.Role, &definition.Description, &definition.Instructions)
+		Scan(&definition.Role, &definition.Description, &definition.Instructions, &runtime, &definition.Capabilities, &definition.Outputs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return AgentDefinition{}, errors.New("agent definition version is not registered in this project")
 	}
-	if err != nil || definition.AgentDefinitionInput.validate() != nil {
+	if err != nil || json.Unmarshal([]byte(runtime), &definition.Runtime) != nil || definition.AgentDefinitionInput.validate() != nil {
 		return AgentDefinition{}, errors.New("stored agent definition is invalid or unavailable")
 	}
 	return definition, nil
@@ -89,8 +138,9 @@ func (s *Store) CoordinatorPublishAgentDefinition(grant CoordinatorGrant, name s
 	if latest != expectedVersion {
 		return AgentDefinition{}, core.ErrStaleVersion
 	}
-	if _, err := tx.Exec(`INSERT INTO agent_definitions(project_id,name,version,description,instructions,role) VALUES(?,?,?,?,?,?)`,
-		mission.ProjectID, ref.Name, ref.Version, input.Description, input.Instructions, input.Role); err != nil {
+	if _, err := tx.Exec(`INSERT INTO agent_definitions(project_id,name,version,description,instructions,role,runtime_requirements,capabilities,outputs)
+		VALUES(?,?,?,?,?,?,?,?,?)`, mission.ProjectID, ref.Name, ref.Version, input.Description, input.Instructions, input.Role,
+		Marshal(input.Runtime), input.Capabilities, input.Outputs); err != nil {
 		return AgentDefinition{}, err
 	}
 	if err := insertMissionEvent(tx, mission.MissionID, "AGENT_DEFINITION_PUBLISHED", map[string]any{
@@ -161,30 +211,54 @@ func (s *Store) CoordinatorAgentDefinitions(grant CoordinatorGrant, after string
 	return result, rows.Err()
 }
 
-func validateStageAgent(tx *sql.Tx, projectID string, stage TeamStage) error {
+func stageAgentRequiresFreshRuntime(tx *sql.Tx, projectID string, stage TeamStage) (bool, error) {
 	if stage.AgentDefinition == nil {
-		return nil
+		return false, nil
 	}
 	definition, err := readAgentDefinition(tx, projectID, *stage.AgentDefinition)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if definition.Role != stage.Role {
-		return errors.New("agent definition is incompatible with the workflow stage role")
+		return false, errors.New("agent definition is incompatible with the workflow stage role")
 	}
-	return nil
+	requiresFresh := stage.FreshWorkspace != "" || definition.Runtime != (core.ProfileRuntime{})
+	if requiresFresh && stage.MaxReviewRepairs != 0 {
+		return false, errors.New("agent runtime requirements are unavailable with snapshot review repair")
+	}
+	return requiresFresh, definition.validateExecutionGate(stage.Gate)
 }
 
 func readTaskAgentDefinition(tx *sql.Tx, taskID string) (*AgentDefinition, error) {
 	stage, projectID, err := readTaskTeamStage(tx, taskID)
-	if err != nil || stage == nil || stage.AgentDefinition == nil {
-		return nil, err
-	}
-	definition, err := readAgentDefinition(tx, projectID, *stage.AgentDefinition)
 	if err != nil {
 		return nil, err
 	}
-	if definition.Role != stage.Role {
+	var ref *AgentDefinitionRef
+	var role string
+	if stage != nil {
+		ref, role = stage.AgentDefinition, stage.Role
+	} else {
+		var pin AgentDefinitionRef
+		err := tx.QueryRow(`SELECT p.name,p.version,m.project_id,t.required_role FROM task_profile_pins p
+			JOIN tasks t ON t.id=p.task_id JOIN missions m ON m.id=t.mission_id AND m.project_id=p.project_id
+			WHERE p.task_id=?`, taskID).Scan(&pin.Name, &pin.Version, &projectID, &role)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		ref = &pin
+	}
+	if ref == nil {
+		return nil, nil
+	}
+	definition, err := readAgentDefinition(tx, projectID, *ref)
+	if err != nil {
+		return nil, err
+	}
+	if definition.Role != role {
 		return nil, errors.New("assignment agent definition does not match the task role")
 	}
 	return &definition, nil

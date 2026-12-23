@@ -111,16 +111,29 @@ func (g committedArtifactGit) buildArtifactCandidate(target store.CommittedArtif
 	if mode == "" {
 		mode = "100644"
 	}
-	dir, err := os.MkdirTemp(stateRoot, "artifact-index-")
+	candidate, err := g.buildGitCandidate(base, stateRoot, []artifactCandidateFile{{Path: target.Path, Mode: mode, Content: content}})
 	if err != nil {
 		return store.CommittedArtifactObservation{}, err
+	}
+	return g.verifyArtifactCandidate(target, base, candidate)
+}
+
+type artifactCandidateFile struct {
+	Path, Mode string
+	Content    []byte
+}
+
+func (g committedArtifactGit) buildGitCandidate(base, stateRoot string, files []artifactCandidateFile) (string, error) {
+	dir, err := os.MkdirTemp(stateRoot, "artifact-index-")
+	if err != nil {
+		return "", err
 	}
 	defer os.Remove(dir)
 	index := filepath.Join(dir, "index")
 	defer os.Remove(index)
 	defer os.Remove(index + ".lock")
 	if _, err := g.plumbing(index, nil, 0, "read-tree", base); err != nil {
-		return store.CommittedArtifactObservation{}, err
+		return "", err
 	}
 	object := func(input io.Reader, args ...string) (string, error) {
 		data, err := g.plumbing(index, input, 66, args...)
@@ -133,23 +146,22 @@ func (g committedArtifactGit) buildArtifactCandidate(target store.CommittedArtif
 		}
 		return oid, nil
 	}
-	blob, err := object(bytes.NewReader(content), "hash-object", "-w", "--no-filters", "--stdin")
-	if err != nil {
-		return store.CommittedArtifactObservation{}, err
+	var entries strings.Builder
+	for _, file := range files {
+		blob, err := object(bytes.NewReader(file.Content), "hash-object", "-w", "--no-filters", "--stdin")
+		if err != nil {
+			return "", err
+		}
+		entries.WriteString(file.Mode + " " + blob + "\t" + file.Path + "\x00")
 	}
-	entry := strings.NewReader(mode + " " + blob + "\t" + target.Path + "\x00")
-	if _, err := g.plumbing(index, entry, 0, "update-index", "-z", "--index-info"); err != nil {
-		return store.CommittedArtifactObservation{}, err
+	if _, err := g.plumbing(index, strings.NewReader(entries.String()), 0, "update-index", "-z", "--index-info"); err != nil {
+		return "", err
 	}
 	tree, err := object(nil, "write-tree")
 	if err != nil {
-		return store.CommittedArtifactObservation{}, err
+		return "", err
 	}
-	candidate, err := object(nil, "commit-tree", tree, "-p", base, "-m", "Prepare Agent Harness artifact candidate")
-	if err != nil {
-		return store.CommittedArtifactObservation{}, err
-	}
-	return g.verifyArtifactCandidate(target, base, candidate)
+	return object(nil, "commit-tree", tree, "-p", base, "-m", "Prepare Agent Harness artifact candidate")
 }
 
 func (g committedArtifactGit) artifactFileMode(revision, path string) (string, error) {

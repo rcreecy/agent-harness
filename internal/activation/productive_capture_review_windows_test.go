@@ -92,7 +92,7 @@ func checkProductiveCaptureReview(t *testing.T, ctx context.Context, binding Coo
 		}, &interrupted); err != nil || interrupted.State != "OBSERVED" || interrupted.Observation == nil || interrupted.Observation.TurnStatus != "interrupted" {
 			t.Fatalf("writer interruption unavailable: %+v, %v", interrupted, err)
 		}
-		if quiet, err := nativecontrol.InspectQuiescentManagedWriter(ctx, grant.NativeSocket, w.Directory, grant.WritableCodexProfile, writer.NativeSessionID); err != nil ||
+		if quiet, err := nativecontrol.InspectQuiescentManagedWorker(ctx, grant.NativeSocket, w.Directory, grant.WritableCodexProfile, writer.NativeSessionID); err != nil ||
 			quiet.State != nativecontrol.Observed || quiet.Turn == nil || quiet.Turn.ID != observer.started.ID || quiet.Turn.Status != "interrupted" {
 			t.Fatalf("exact managed writer did not become quiescent: %+v, %v", quiet, err)
 		}

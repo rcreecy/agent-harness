@@ -306,6 +306,23 @@ func TestCoordinatorRunsPinnedIntegrationCheckThroughMCP(t *testing.T) {
 	if out := call(replacement, tool, args); strings.Contains(out, `"error":`) || !strings.Contains(out, check.ID) {
 		t.Fatalf("replacement could not recover the exact recorded check: %s", out)
 	}
+	// Replace the grant again without recipe execution authority and leave
+	// the recipe unavailable. Historical inventory only needs mission read access.
+	if err := enable(3); err != nil {
+		t.Fatal(err)
+	}
+	const inventory = "coordinator_integration_candidates"
+	if out := call(replacement, inventory, nil); !strings.Contains(out, `"error":`) || !strings.Contains(out, "stale") {
+		t.Fatalf("displaced workspace could still read integration evidence: %s", out)
+	}
+	reader := open(4)
+	if out := coordinatorArtifactMCP(t, reader, "tools/list", nil); strings.Contains(out, tool) {
+		t.Fatal("history reader received execution authority")
+	}
+	if out := call(reader, inventory, nil); strings.Contains(out, `"error":`) || !strings.Contains(out, "observed_check") ||
+		!strings.Contains(out, check.ID) || !strings.Contains(out, check.ExecutableSHA256) || !strings.Contains(out, "UNOBSERVED") {
+		t.Fatalf("replacement could not recover independent evidence through inventory: %s", out)
+	}
 	if got := fixtureGitRun(t, f.git, f.repo, "rev-parse", target); got != f.base {
 		t.Fatal("delegated verification advanced the target")
 	}

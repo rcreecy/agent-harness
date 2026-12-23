@@ -48,6 +48,8 @@ type Inspection struct {
 	Turn            *TurnState   `json:"latest_turn,omitempty"`
 	TurnUnavailable bool         `json:"latest_turn_unavailable,omitempty"`
 	WaitConfirmed   bool         `json:"native_wait_confirmed,omitempty"`
+
+	archiveThreadNotLoaded bool
 }
 
 type ThreadState struct {
@@ -102,22 +104,31 @@ func IsDirectLocalDirectory(path string) bool {
 // Input errors are returned separately from unavailable or mismatched native
 // observations. Callers must establish authority to use this endpoint first.
 func Inspect(ctx context.Context, socketPath, expectedWorkspace, knownThreadID string) (Inspection, error) {
-	return inspect(ctx, socketPath, expectedWorkspace, knownThreadID, false, false)
+	return inspect(ctx, socketPath, expectedWorkspace, knownThreadID, "", false, false)
 }
 
 // InspectWithTurn also attempts a bounded metadata-only read of the latest
 // turn on a persistent thread. A failure leaves the prior observations intact.
 func InspectWithTurn(ctx context.Context, socketPath, expectedWorkspace, knownThreadID string) (Inspection, error) {
-	return inspect(ctx, socketPath, expectedWorkspace, knownThreadID, true, false)
+	return inspect(ctx, socketPath, expectedWorkspace, knownThreadID, "", true, false)
+}
+
+// InspectProfileTurn verifies the private profile before reading thread or
+// turn metadata from an existing native assignment.
+func InspectProfileTurn(ctx context.Context, socketPath, expectedWorkspace, profile, knownThreadID string) (Inspection, error) {
+	if !cleanLocalPath(profile) || !directDirectory(profile) {
+		return Inspection{}, errors.New("native inspection requires a direct local private profile")
+	}
+	return inspect(ctx, socketPath, expectedWorkspace, knownThreadID, filepath.Clean(profile), true, false)
 }
 
 // InspectQuiescentWorker checks the terminal turn, queue, terminals and related
 // threads. The caller must separately establish authority and fence dispatch.
 func InspectQuiescentWorker(ctx context.Context, socketPath, expectedWorkspace, knownThreadID string) (Inspection, error) {
-	return inspect(ctx, socketPath, expectedWorkspace, knownThreadID, false, true)
+	return inspect(ctx, socketPath, expectedWorkspace, knownThreadID, "", false, true)
 }
 
-func inspect(ctx context.Context, socketPath, expectedWorkspace, knownThreadID string, includeTurn, quiescent bool) (Inspection, error) {
+func inspect(ctx context.Context, socketPath, expectedWorkspace, knownThreadID, profile string, includeTurn, quiescent bool) (Inspection, error) {
 	if !uuidPattern.MatchString(knownThreadID) {
 		return Inspection{}, errors.New("native inspection requires a thread UUID")
 	}
@@ -143,7 +154,7 @@ func inspect(ctx context.Context, socketPath, expectedWorkspace, knownThreadID s
 
 	ctx, cancel := context.WithTimeout(ctx, inspectLimit)
 	defer cancel()
-	result := inspectSocket(ctx, socketPath, expectedWorkspace, knownThreadID, includeTurn, quiescent)
+	result := inspectSocket(ctx, socketPath, expectedWorkspace, knownThreadID, profile, includeTurn, quiescent)
 	if result.State == Unknown && ctx.Err() != nil {
 		result.Reason = "inspection_deadline_or_cancellation"
 	}
@@ -185,15 +196,22 @@ func directDirectory(path string) bool {
 	return err == nil && info.IsDir()
 }
 
-func inspectSocket(ctx context.Context, socketPath, workspace, threadID string, includeTurn, quiescent bool) Inspection {
+func inspectSocket(ctx context.Context, socketPath, workspace, threadID, profile string, includeTurn, quiescent bool) Inspection {
 	conn, err := dialControlSocket(ctx, socketPath)
 	if err != nil {
 		return Inspection{State: Unknown, Reason: "control_socket_upgrade_unavailable"}
 	}
 	defer conn.CloseNow()
-	client := newSocketRPC(ctx, conn)
-	if _, err := client.initializeWithExperimental(quiescent); err != nil {
+	return inspectConnected(newSocketRPC(ctx, conn), workspace, threadID, profile, includeTurn, quiescent)
+}
+
+func inspectConnected(client *rpcClient, workspace, threadID, profile string, includeTurn, quiescent bool) Inspection {
+	home, err := client.initializeWithExperimental(quiescent)
+	if err != nil {
 		return Inspection{State: Unknown, Reason: "initialization_unavailable"}
+	}
+	if profile != "" && (!cleanLocalPath(home) || !sameLocalPath(filepath.Clean(home), profile)) {
+		return Inspection{State: Mismatch, Reason: "native_profile_unconfirmed"}
 	}
 	if quiescent {
 		return inspectQuiescentWorker(client, workspace, threadID)
@@ -337,11 +355,18 @@ func (c *rpcClient) call(method string, params any, dst any) error {
 			return errors.New("uncorrelated native RPC reply")
 		}
 		if envelope.Error != nil {
-			// Recognize only the installed runtime's explicit first-message
-			// history boundary. Other server errors remain opaque.
-			if envelope.Result == nil && method == "thread/turns/list" {
-				if args, ok := params.(map[string]any); ok {
-					if threadID, ok := args["threadId"].(string); ok && isUnmaterializedTurnList(envelope.Error, threadID) {
+			// Recognize only the installed runtime boundaries used for
+			// recovery. Other server errors remain opaque.
+			if envelope.Result == nil {
+				args, _ := params.(map[string]any)
+				threadID, _ := args["threadId"].(string)
+				switch method {
+				case "thread/backgroundTerminals/list":
+					if isArchiveThreadNotLoaded(envelope.Error, threadID) {
+						return errArchiveThreadNotLoaded
+					}
+				case "thread/turns/list":
+					if isUnmaterializedTurnList(envelope.Error, threadID) {
 						return errUnmaterializedTurnList
 					}
 				}

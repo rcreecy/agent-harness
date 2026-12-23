@@ -111,6 +111,17 @@ func TestCoordinatorToolsRequireLiveGrantOnDedicatedConnection(t *testing.T) {
 		strings.Contains(store.Marshal(coordinatorTools), `"name":"mission_continue"`) {
 		t.Fatal("authorized connection did not discover delegated tools")
 	}
+	var referenceSchema string
+	for _, tool := range coordinatorTools.(map[string]interface{})["tools"].([]interface{}) {
+		if tool.(map[string]interface{})["name"] == "coordinator_team_publish_reference" {
+			referenceSchema = store.Marshal(tool)
+		}
+	}
+	if !strings.Contains(referenceSchema, "Software-development v1/v2: implement, validate.") ||
+		!strings.Contains(referenceSchema, "Technical-writing v3: draft, edit, revise, validate.") || !strings.Contains(referenceSchema, `"maxProperties":4`) ||
+		!strings.Contains(referenceSchema, "profile pins for implement and validate") || !strings.Contains(referenceSchema, "profile pins for draft, edit, revise and validate") {
+		t.Fatal("reference workflow catalog did not describe its exact stage mappings")
+	}
 	legacy := json.RawMessage(`{"name":"mission_continue","arguments":{"project_id":"lab","mission_id":"` + mission.MissionID + `","session_id":"coordinator-native-binding","request_id":"outside-grant"}}`)
 	if _, err := coordinator.dispatch("tools/call", legacy); err == nil {
 		t.Fatal("delegated connection fell through to a cooperative mutation")
@@ -190,5 +201,173 @@ func TestCoordinatorInitializesObjectiveBeforeAdmittingWork(t *testing.T) {
 	}
 	if _, err := server.dispatch("tools/call", concurrency); err != nil {
 		t.Fatalf("startup catalog's concurrency tool remained unavailable: %v", err)
+	}
+}
+func TestCoordinatorTaskNeighborhoodIsReadOnlyAndScoped(t *testing.T) {
+	db := newTestStore(t)
+	defer db.Close()
+	mission, task, err := db.AdmitProjectTask("lab", "graph anchor", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnrollSessionForProject("graph-coordinator", "lab"); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorGrant("lab", mission.MissionID, "graph-coordinator", 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "coordinator_task_neighborhood"
+	args := map[string]any{"task_id": task.ID, "direction": "both", "relations": []string{"DEPENDS_ON", "PINS"}}
+	coordinator := &Server{Store: db, Project: "lab", Coordinator: &grant}
+	worker := &Server{Store: db, Project: "lab"}
+	for server, want := range map[*Server]bool{coordinator: true, worker: false} {
+		catalog, err := server.dispatch("tools/list", nil)
+		if err != nil || strings.Contains(store.Marshal(catalog), name) != want {
+			t.Fatalf("graph catalog registration: %v", err)
+		}
+	}
+	if _, err := callCoordinatorTaskFixture(t, worker, name, args); err == nil {
+		t.Fatal("worker used coordinator graph")
+	}
+	body, err := callCoordinatorTaskFixture(t, coordinator, name, args)
+	if err != nil || body["anchor"] != "task:"+task.ID || body["enrichment"] != "disabled" {
+		t.Fatalf("graph MCP envelope: %+v, %v", body, err)
+	}
+	args["mission_id"] = "foreign"
+	if _, err := callCoordinatorTaskFixture(t, coordinator, name, args); err == nil {
+		t.Fatal("graph accepted client scope")
+	}
+	delete(args, "mission_id")
+	if _, err := db.RevokeCoordinatorGrant(grant.ProjectID, grant.Version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callCoordinatorTaskFixture(t, coordinator, name, args); err == nil {
+		t.Fatal("revoked coordinator read graph")
+	}
+}
+
+func TestCoordinatorCapacityPlanIsReadOnlyAndScoped(t *testing.T) {
+	db := newTestStore(t)
+	defer db.Close()
+	mission, _, err := db.AdmitProjectTask("lab", "plan delivery", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnrollSessionForProject("capacity-coordinator", "lab"); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorGrant("lab", mission.MissionID, "capacity-coordinator", 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "coordinator_capacity_plan"
+	args := map[string]any{"ordinary_workspaces": 3, "repair_workspaces": 2, "capture_snapshots": 3, "execution_slots": 3, "provisions": 11}
+	coordinator := &Server{Store: db, Project: "lab", Coordinator: &grant}
+	worker := &Server{Store: db, Project: "lab"}
+	for server, want := range map[*Server]bool{coordinator: true, worker: false} {
+		catalog, err := server.dispatch("tools/list", nil)
+		if err != nil || strings.Contains(store.Marshal(catalog), name) != want {
+			t.Fatalf("capacity plan catalog registration: %v", err)
+		}
+	}
+	if _, err := callCoordinatorTaskFixture(t, worker, name, args); err == nil {
+		t.Fatal("worker used coordinator planning")
+	}
+	body, err := callCoordinatorTaskFixture(t, coordinator, name, args)
+	if err != nil || !strings.Contains(store.Marshal(body), "ORDINARY_WORKSPACES") || !strings.Contains(store.Marshal(body), "EXECUTION_SLOTS") {
+		t.Fatalf("capacity MCP envelope: %+v, %v", body, err)
+	}
+	delete(args, "repair_workspaces")
+	if _, err := callCoordinatorTaskFixture(t, coordinator, name, args); err == nil {
+		t.Fatal("capacity plan accepted missing demand")
+	}
+	args["repair_workspaces"] = nil
+	if _, err := callCoordinatorTaskFixture(t, coordinator, name, args); err == nil {
+		t.Fatal("capacity plan accepted null demand")
+	}
+	args["repair_workspaces"] = 2
+	args["mission_id"] = "foreign"
+	if _, err := callCoordinatorTaskFixture(t, coordinator, name, args); err == nil {
+		t.Fatal("capacity plan accepted client scope")
+	}
+	delete(args, "mission_id")
+	if _, err := db.RevokeCoordinatorGrant(grant.ProjectID, grant.Version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callCoordinatorTaskFixture(t, coordinator, name, args); err == nil {
+		t.Fatal("revoked coordinator read planning")
+	}
+}
+
+func TestCoordinatorGovernanceIsReadOnlyAndScoped(t *testing.T) {
+	db := newTestStore(t)
+	defer db.Close()
+	mission, _, err := db.AdmitProjectTask("lab", "inert governance readback", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.EnrollSessionForProject("lab-coordinator", "lab"); err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorGrant("lab", mission.MissionID, "lab-coordinator", 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "coordinator_governance"
+	const mutation = "coordinator_governance_decide"
+	coordinator := &Server{Store: db, Project: "lab", Coordinator: &grant}
+	worker := &Server{Store: db, Project: "lab"}
+	foreign := &Server{Store: db, Project: "foreign", Coordinator: &grant}
+	body, err := callCoordinatorTaskFixture(t, coordinator, name, map[string]any{})
+	if err != nil || body["state"] != "UNENROLLED" || body["operational_impact"] != "UNAVAILABLE" || body["mission_id"] != mission.MissionID {
+		t.Fatalf("unexpected governance MCP projection %+v %v", body, err)
+	}
+	catalog, err := coordinator.dispatch("tools/list", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var shapes struct {
+		Tools []struct {
+			Name        string
+			Annotations map[string]bool
+		}
+	}
+	if err := json.Unmarshal([]byte(store.Marshal(catalog)), &shapes); err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, tool := range shapes.Tools {
+		if tool.Name == name {
+			found = tool.Annotations["readOnlyHint"]
+		}
+	}
+	if !found || strings.Contains(store.Marshal(catalog), mutation) {
+		t.Fatal("governance tool is not exclusively read-only")
+	}
+	for _, server := range []*Server{worker, foreign} {
+		if _, err := callCoordinatorTaskFixture(t, server, name, map[string]any{}); err == nil {
+			t.Fatal("unscoped connection read governance")
+		}
+	}
+	if _, err := callCoordinatorTaskFixture(t, coordinator, mutation, map[string]any{}); err == nil {
+		t.Fatal("production governance mutation is callable")
+	}
+	for _, args := range []map[string]any{{"mission_id": "foreign"}, {"receipt": "forged"}, {"limit": 17}, {"request_id": "absent"}} {
+		if _, err := callCoordinatorTaskFixture(t, coordinator, name, args); err == nil {
+			t.Fatal("invalid or unavailable governance request accepted", args)
+		}
+	}
+	maintenance := grant
+	maintenance.AllowWorkspaceCleanup = true
+	server := &Server{Store: db, Project: "lab", Coordinator: &maintenance}
+	if _, err := callCoordinatorTaskFixture(t, server, name, map[string]any{}); err == nil {
+		t.Fatal("maintenance grant read governance")
+	}
+	if _, err := db.RevokeCoordinatorGrant(grant.ProjectID, grant.Version); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := callCoordinatorTaskFixture(t, coordinator, name, map[string]any{}); err == nil {
+		t.Fatal("displaced grant read governance")
 	}
 }

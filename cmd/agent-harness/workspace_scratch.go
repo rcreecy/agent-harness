@@ -15,6 +15,22 @@ import (
 	"agent-harness/internal/store"
 )
 
+func checkDirectoryWriterProvisioningSource(m activation.Manifest, grant store.CoordinatorGrant, w store.Workspace) error {
+	if filepath.Dir(w.Directory) != grant.WorkspacePrepareRoot ||
+		checkCoordinatorWorktreePool(m, grant.WorkspacePrepareRoot, grant.WritableCodexProfile, grant.NativeSocket) != nil {
+		return errors.New("directory writer requires the current approved workspace pool")
+	}
+	root, err := os.OpenRoot(grant.WorkspacePrepareRoot)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if state, err := inspectScratchDirectory(w, root); err != nil || state != "ELIGIBLE" {
+		return errors.New("directory writer provisioning requires its empty owned directory")
+	}
+	return nil
+}
+
 func inspectScratchDirectory(w store.Workspace, root *os.Root) (string, error) {
 	if _, err := root.Lstat(w.ID); errors.Is(err, os.ErrNotExist) {
 		return "ABSENT_CONFIRMED", nil
@@ -211,7 +227,7 @@ func inspectDirectoryForCleanup(db *store.Store, w store.Workspace, root *os.Roo
 	if err != nil {
 		return "UNPRESERVED_FILES", nil
 	}
-	err = inspectDirectoryDeliverable(w, func(bytes []byte, remove func() error) error {
+	err = inspectDirectoryDeliverable(w, true, func(bytes []byte, remove func() error) error {
 		if fmt.Sprintf("%x", sha256.Sum256(bytes)) != retained.SHA256 {
 			return errors.New("artifact directory file differs from the preserved deliverable")
 		}

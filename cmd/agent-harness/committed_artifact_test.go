@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -341,8 +342,27 @@ func TestCoordinatorVerifiesCommittedArtifactThroughMCP(t *testing.T) {
 	if state, err := db.StatusForProject(next.ID, project); err != nil || state["state"] != core.Ready {
 		t.Fatalf("dependent state = %+v, %v", state, err)
 	}
-	if output := readContext(server); !strings.Contains(output, `\"artifact_handoffs_status\":\"NONE\"`) || strings.Contains(output, task.ID) || strings.Contains(output, foreignTask.ID) {
-		t.Fatalf("accepted or foreign handoff remained in coordinator context: %s", output)
+	output := readContext(server)
+	var response struct {
+		Result struct {
+			Content []struct{ Text string }
+		}
+	}
+	var progress struct {
+		HandoffStatus string                `json:"artifact_handoffs_status"`
+		Handoffs      []json.RawMessage     `json:"artifact_handoffs"`
+		Mission       store.MissionProgress `json:"mission_progress"`
+	}
+	if err := json.Unmarshal([]byte(output), &response); err != nil || len(response.Result.Content) != 1 {
+		t.Fatalf("invalid coordinator context response: %s, %v", output, err)
+	}
+	if err := json.Unmarshal([]byte(response.Result.Content[0].Text), &progress); err != nil ||
+		progress.HandoffStatus != "NONE" || len(progress.Handoffs) != 0 || strings.Contains(output, foreignTask.ID) {
+		t.Fatalf("pending handoffs included accepted or foreign work: %+v, %v", progress, err)
+	}
+	accepted := progress.Mission.AcceptedTasks.Items
+	if len(accepted) != 1 || accepted[0].ID != task.ID || accepted[0].Acceptance.Status != "RECORDED" || accepted[0].Acceptance.Revision != revision {
+		t.Fatalf("mission progress omitted the exact accepted revision: %+v", accepted)
 	}
 	if _, err := db.RevokeCoordinatorGrant(project, grant.Version); err != nil {
 		t.Fatal(err)
@@ -431,4 +451,478 @@ func fixtureGitRun(t *testing.T, git, repo string, args ...string) string {
 		t.Fatalf("Git fixture %s: %v\n%s", args[0], err, output)
 	}
 	return strings.TrimSpace(string(output))
+}
+
+func TestStableCoordinatorFollowsApprovedGrantWithoutRelinking(t *testing.T) {
+	git, repo, revision := committedArtifactTestRepository(t)
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	bootstrap, err := activation.Bootstrap(repo, "disposable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	approve := func(m activation.Manifest, session string) activation.Manifest {
+		t.Helper()
+		pending, err := activation.SelfEnroll(m, session, core.RoleCoordinator)
+		if err != nil {
+			t.Fatal(err)
+		}
+		approved, _, err := activation.Approve(m, pending.Code)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return approved
+	}
+	const session = "fixture-coordinator"
+	manifest := approve(bootstrap.Manifest, session)
+	binding, err := activation.BindCoordinator(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mission, task, err := db.AdmitProjectTask(manifest.ProjectID, "Recover connected work", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	enable := func(version int, options ...string) store.CoordinatorGrant {
+		t.Helper()
+		original := os.Args
+		defer func() { os.Args = original }()
+		os.Args = append([]string{"agent-harness", "coordinator", "enable", "--project-root", repo, "--mission", mission.MissionID, "--expected-version", fmt.Sprint(version), "--max-concurrency", "1", "--confirm"}, options...)
+		if err := runCoordinator(); err != nil {
+			t.Fatal(err)
+		}
+		grant, err := db.CoordinatorGrant(manifest.ProjectID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return grant
+	}
+	initial := enable(0, "--stable-workspace")
+	workspace := binding.Workspace(initial.Version)
+	t.Chdir(workspace)
+	first, err := openFollowingCoordinatorMCP(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer first.Store.Close()
+	startupCatalog := coordinatorArtifactMCP(t, first, "tools/list", nil)
+	for _, name := range []string{
+		"coordinator_initialize", "coordinator_amend_objective", "coordinator_task_admit", "coordinator_agent_publish",
+		"coordinator_workspace_prepare", "coordinator_launch_fresh_writer", "coordinator_workspace_capture_artifact",
+		"coordinator_prepare_capture_snapshot", "coordinator_launch_fresh_reviewer", "coordinator_native_assignments",
+		"coordinator_recover_fresh_execution", "coordinator_settle_capture_review", "coordinator_review_artifact",
+		"coordinator_worker_status", "coordinator_interrupt_writer", "coordinator_interrupt_reviewer", "coordinator_approval_inbox",
+		"coordinator_integration_prepare", "coordinator_integration_check", "coordinator_integration_accept",
+		"coordinator_capture_directory_deliverable", "coordinator_read_directory_deliverable",
+		"coordinator_retire_completed_managed_writer", "coordinator_retire_reviewer",
+		"coordinator_workspace_cleanup", "coordinator_mission_complete",
+	} {
+		if !strings.Contains(startupCatalog, `"name":"`+name+`"`) {
+			t.Errorf("startup catalog missing %s", name)
+		}
+	}
+	callStamped := func(name string, version int, args map[string]any) string {
+		t.Helper()
+		args["grant_version"] = version
+		return coordinatorArtifactMCP(t, first, "tools/call", map[string]any{"name": name, "arguments": args})
+	}
+	prepare := func(version int) string {
+		return callStamped("coordinator_workspace_prepare", version, map[string]any{"request_id": "not-delegated"})
+	}
+	if out := prepare(initial.Version); !strings.Contains(out, "worktree preparation is unavailable") {
+		t.Fatalf("cached worktree tool gained authority: %s", out)
+	}
+	objective, err := db.CoordinatorObjectiveHistory(initial)
+	if err != nil {
+		t.Fatal(err)
+	}
+	amend := func(version int) string {
+		return callStamped("coordinator_amend_objective", version, map[string]any{"request_id": "cached-amendment", "expected_version": objective.MissionVersion, "objective": "Amended fixture objective"})
+	}
+	if out := amend(initial.Version); !strings.Contains(out, "does not authorize objective amendment") {
+		t.Fatalf("cached objective amendment gained initial authority: %s", out)
+	}
+	if out := callStamped("coordinator_approval_inbox", initial.Version, map[string]any{}); !strings.Contains(out, "approval inbox requires") {
+		t.Fatalf("cached approval inbox gained runtime authority: %s", out)
+	}
+	for _, tool := range []string{"coordinator_interrupt_writer", "coordinator_interrupt_reviewer"} {
+		out := callStamped(tool, initial.Version, map[string]any{"reservation_id": "unbound", "turn_id": "unbound", "request_id": "not-delegated"})
+		if !strings.Contains(out, "worker interruption is unavailable") {
+			t.Fatalf("cached interruption tool gained authority: %s", out)
+		}
+	}
+	if out := callStamped("coordinator_worker_status", initial.Version, map[string]any{"reservation_id": "unbound"}); !strings.Contains(out, "native worker operation is unavailable") {
+		t.Fatalf("cached worker status tool gained authority: %s", out)
+	}
+	readDocument := func(version int, workspace string) string {
+		return callStamped("coordinator_read_directory_deliverable", version, map[string]any{"workspace_id": workspace})
+	}
+	captureDocument := func(version int, workspace string, workspaceVersion int) string {
+		return callStamped("coordinator_capture_directory_deliverable", version, map[string]any{
+			"workspace_id": workspace, "expected_version": workspaceVersion, "sha256": strings.Repeat("a", 64),
+		})
+	}
+	if out := readDocument(initial.Version, "no-document"); !strings.Contains(out, "deliverable read requires an artifact workspace grant") {
+		t.Fatalf("cached document tool gained authority: %s", out)
+	}
+	if out := captureDocument(initial.Version, "no-document", 1); !strings.Contains(out, "directory capture requires a delegated workspace") {
+		t.Fatalf("cached capture tool gained authority: %s", out)
+	}
+	call := func(name string) string {
+		out := coordinatorArtifactMCP(t, first, "tools/call", map[string]any{"name": name, "arguments": map[string]any{}})
+		var reply struct {
+			Result struct{ Content []struct{ Text string } }
+		}
+		if err := json.NewDecoder(strings.NewReader(out)).Decode(&reply); err == nil && len(reply.Result.Content) == 1 {
+			return reply.Result.Content[0].Text
+		}
+		return out
+	}
+	if out := call("coordinator_context"); !strings.Contains(out, `"available":true`) {
+		t.Fatalf("initial coordinator context: %s", out)
+	}
+	next := enable(initial.Version, "--artifact-git", git, "--allow-objective-amendment")
+	if binding.Workspace(next.Version) != workspace {
+		t.Fatal("replacement changed the stable workspace")
+	}
+	if _, err := os.Stat(filepath.Join(binding.Manifest.StateRoot, fmt.Sprintf("coordinator-%d", next.Version))); !os.IsNotExist(err) {
+		t.Fatalf("replacement required a versioned directory: %v", err)
+	}
+	if out := call("coordinator_verify_artifact"); !strings.Contains(out, "read coordinator_context before continuing") {
+		t.Fatalf("request crossed an unacknowledged grant replacement: %s", out)
+	}
+	invalid := coordinatorArtifactMCP(t, first, "tools/call", map[string]any{"name": "coordinator_context", "arguments": map[string]any{"unexpected": true}})
+	if strings.Contains(invalid, "notifications/tools/list_changed") {
+		t.Fatalf("invalid context adopted the replacement: %s", invalid)
+	}
+	if out := call("coordinator_verify_artifact"); !strings.Contains(out, "read coordinator_context before continuing") {
+		t.Fatalf("invalid context cleared the rebind fence: %s", out)
+	}
+	raw := coordinatorArtifactMCP(t, first, "tools/call", map[string]any{"name": "coordinator_context", "arguments": map[string]any{}})
+	if !strings.Contains(raw, `"method":"notifications/tools/list_changed"`) {
+		t.Fatalf("grant change did not notify the connected client: %s", raw)
+	}
+	if out := call("coordinator_context"); !strings.Contains(out, `"available":true`) || !strings.Contains(out, fmt.Sprintf(`"grant_version":%d`, next.Version)) {
+		t.Fatalf("stable coordinator did not rebind: %s", out)
+	}
+	if out := amend(initial.Version); !strings.Contains(out, "grant version is required") {
+		t.Fatalf("cached objective amendment accepted displaced grant: %s", out)
+	}
+	if out := amend(next.Version); strings.Contains(out, `"error":`) || !strings.Contains(out, "Amended fixture objective") {
+		t.Fatalf("cached objective amendment failed under explicit current delegation: %s", out)
+	}
+	if out := coordinatorArtifactMCP(t, first, "tools/list", nil); !strings.Contains(out, "coordinator_verify_artifact") {
+		t.Fatalf("grant-specific tools did not refresh: %s", out)
+	}
+	setPriority := func(s *mcp.Server, version int) string {
+		return coordinatorArtifactMCP(t, s, "tools/call", map[string]any{"name": "coordinator_task_set_priority", "arguments": map[string]any{"grant_version": version, "task_id": task.ID, "expected_version": task.Version, "priority": 9}})
+	}
+	stale := setPriority(first, initial.Version)
+	if !strings.Contains(stale, "grant version is required") {
+		t.Fatalf("old request ran under replacement grant: %s", stale)
+	}
+	current := setPriority(first, next.Version)
+	if strings.Contains(current, `"error":`) {
+		t.Fatalf("current grant request failed: %s", current)
+	}
+	reopenedServer, err := openFollowingCoordinatorMCP(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer reopenedServer.Store.Close()
+	staleAfterRestart := setPriority(reopenedServer, initial.Version)
+	if !strings.Contains(staleAfterRestart, "grant version is required") {
+		t.Fatalf("reconnect accepted an old stamped request: %s", staleAfterRestart)
+	}
+	revoked, err := db.RevokeCoordinatorGrant(manifest.ProjectID, next.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := call("coordinator_context"); strings.Contains(out, `"available":true`) {
+		t.Fatalf("revoked grant remained active: %s", out)
+	}
+	reopened, err := db.IssueCoordinatorGrant(manifest.ProjectID, mission.MissionID, session, revoked.Version, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := call("coordinator_context"); !strings.Contains(out, fmt.Sprintf(`"grant_version":%d`, reopened.Version)) {
+		t.Fatalf("stable coordinator did not recover an approved grant: %s", out)
+	}
+	initialization := enable(reopened.Version, "--mission", "")
+	initialize := func(version int) string {
+		return callStamped("coordinator_initialize", version, map[string]any{
+			"request_id": "cached-initialize", "objective": "Initialize from the cached Desktop catalog",
+		})
+	}
+	if out := initialize(initialization.Version); !strings.Contains(out, "read coordinator_context before continuing") {
+		t.Fatalf("cached initialization bypassed grant adoption: %s", out)
+	}
+	if out := call("coordinator_context"); !strings.Contains(out, `"initialization_pending":true`) {
+		t.Fatalf("initialization grant unavailable: %s", out)
+	}
+	if out := initialize(reopened.Version); !strings.Contains(out, "grant version is required") {
+		t.Fatalf("cached initialization accepted stale authority: %s", out)
+	}
+	if out := initialize(initialization.Version); strings.Contains(out, `"error":`) || !strings.Contains(out, "Initialize from the cached Desktop catalog") {
+		t.Fatalf("cached initialization could not use the current grant without listing tools again: %s", out)
+	}
+	if out := prepare(initialization.Version); !strings.Contains(out, "worktree preparation is unavailable") {
+		t.Fatalf("initialization grant gained workspace authority: %s", out)
+	}
+	activeGrant := initialization
+	if runtime.GOOS == "windows" {
+		pool, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		socketDir, err := os.MkdirTemp("", "ahc-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer os.Remove(socketDir)
+		socket := filepath.Join(socketDir, "a.sock")
+		listener, err := net.Listen("unix", socket)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer listener.Close()
+		delivery, err := db.IssueCoordinatorWritableWorkerGrant(store.CoordinatorGrant{
+			ProjectID: manifest.ProjectID, MissionID: initialization.MissionID, SessionID: session, MaxConcurrency: 1,
+			CodexExecutable: git, NativeSocket: socket,
+			WritableCodexProfile: t.TempDir(), ArtifactGitExecutable: git, WorkspaceWriters: true,
+			WorkspacePrepareRoot: pool, WorkspacePrepareBase: revision,
+			AllowArtifactWorkspace: true,
+		}, activeGrant.Version)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out := call("coordinator_context"); !strings.Contains(out, `"workspace_preparation_delegated":true`) || !strings.Contains(out, `"artifact_workspace_delegated":true`) {
+			t.Fatalf("delivery grant unavailable: %s", out)
+		}
+		if out := callStamped("coordinator_workspace_prepare", delivery.Version, map[string]any{"request_id": "cached-worktree"}); strings.Contains(out, `"error":`) || !strings.Contains(out, `\"state\":\"READY\"`) {
+			t.Fatalf("cached worktree tool could not prepare a workspace under the delivery grant: %s", out)
+		}
+		if out := fixtureGitRun(t, git, repo, "worktree", "list", "--porcelain"); strings.Count(out, "worktree ") != 2 {
+			t.Fatalf("expected exactly one prepared worktree: %s", out)
+		}
+		const prepareDocument = "cached-artifact-directory"
+		if out := callStamped("coordinator_workspace_prepare", delivery.Version, map[string]any{
+			"request_id": prepareDocument, "strategy": "ARTIFACT_DIRECTORY",
+		}); strings.Contains(out, `"error":`) || !strings.Contains(out, `\"state\":\"READY\"`) {
+			t.Fatalf("cached preparation tool could not prepare the document workspace: %s", out)
+		}
+		entries, err := os.ReadDir(pool)
+		if err != nil || len(entries) != 2 {
+			t.Fatalf("expected a worktree and one artifact directory: %v, %v", entries, err)
+		}
+		for _, entry := range entries {
+			workspace, err := db.Workspace(manifest.ProjectID, entry.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			if workspace.Strategy == "ARTIFACT_DIRECTORY" {
+				if out := readDocument(delivery.Version, workspace.ID); !strings.Contains(out, `"error":`) || strings.Contains(out, "requires an artifact workspace grant") {
+					t.Fatalf("granted document read must reach custody checks and reject unpreserved bytes: %s", out)
+				}
+			}
+		}
+		activeGrant, err = db.IssueCoordinatorWorkspaceCleanupGrant(manifest.ProjectID, delivery.MissionID, session, delivery.Version, git)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if out := call("coordinator_context"); !strings.Contains(out, `"workspace_preparation_delegated":false`) {
+			t.Fatalf("narrowed grant still delegates workspace preparation: %s", out)
+		}
+		if out := prepare(activeGrant.Version); !strings.Contains(out, "worktree preparation is unavailable") {
+			t.Fatalf("cached worktree tool retained authority under cleanup-only grant: %s", out)
+		}
+		if out := readDocument(activeGrant.Version, "no-document"); !strings.Contains(out, "deliverable read requires an artifact workspace grant") {
+			t.Fatalf("cached document tool retained authority under cleanup-only grant: %s", out)
+		}
+		if out := captureDocument(activeGrant.Version, "no-document", 1); !strings.Contains(out, "directory capture requires a delegated workspace") {
+			t.Fatalf("cached capture tool retained authority under cleanup-only grant: %s", out)
+		}
+	}
+	retained, err := activation.SelfEnroll(manifest, "12345678-abcd-7abc-8abc-123456789abc", core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transferred, _, err := activation.ApproveWithStableWorkspace(manifest, retained.Code, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	freshBinding, err := activation.BindCoordinator(repo)
+	if err != nil || freshBinding.Workspace(reopened.Version) != workspace {
+		t.Fatalf("transfer changed workspace: %v", err)
+	}
+	if err := db.ValidateCoordinatorGrant(activeGrant); err == nil {
+		t.Fatal("previous enrollment still has a live grant")
+	}
+	rotated, err := db.CoordinatorGrant(manifest.ProjectID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.IssueCoordinatorGrant(manifest.ProjectID, mission.MissionID, retained.SessionID, rotated.Version, 1); err != nil {
+		t.Fatal(err)
+	}
+	newServer, err := openFollowingCoordinatorMCP(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer newServer.Store.Close()
+	if out := coordinatorArtifactMCP(t, newServer, "tools/call", map[string]any{"name": "coordinator_context", "arguments": map[string]any{}}); !strings.Contains(out, `\"available\":true`) {
+		t.Fatalf("transferred chat cannot read its grant: %s", out)
+	}
+	approve(transferred, "replacement-coordinator")
+	if out := call("coordinator_context"); !strings.Contains(out, "stable coordinator enrollment changed") {
+		t.Fatalf("stable workspace crossed an enrollment change: %s", out)
+	}
+}
+
+func TestDisposableStableProjectReadMembership(t *testing.T) {
+	_, repo, _ := committedArtifactTestRepository(t)
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	bootstrap, err := activation.Bootstrap(repo, "disposable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := activation.SelfEnroll(bootstrap.Manifest, "fixture-coordinator", core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manifest, _, err := activation.Approve(bootstrap.Manifest, pending.Code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := activation.BindCoordinator(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	primary, _, err := db.AdmitProjectTask(manifest.ProjectID, "Parser qualification", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	peer, peerTask, err := db.AdmitProjectTask(manifest.ProjectID, "Guide qualification", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	hidden, _, err := db.AdmitProjectTask(manifest.ProjectID, "Hidden qualification", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorGrant(manifest.ProjectID, primary.MissionID, "fixture-coordinator", 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := binding.PrepareStableWorkspace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(workspace)
+	server, err := openFollowingCoordinatorMCP(repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Store.Close()
+	call := func(name string, version int, args map[string]any) string {
+		t.Helper()
+		if version > 0 {
+			args["grant_version"] = version
+		}
+		return coordinatorArtifactMCP(t, server, "tools/call", map[string]any{"name": name, "arguments": args})
+	}
+	brief := func(version int) string { return call("coordinator_project_briefing", version, map[string]any{}) }
+	if got := brief(grant.Version); !strings.Contains(got, primary.MissionID) || strings.Contains(got, peer.MissionID) {
+		t.Fatal("unissued membership changed default scope", got)
+	}
+	issue := func(version, revision int, peers ...string) error {
+		args := []string{"--project-root", repo, "--expected-version", fmt.Sprint(version), "--expected-membership-revision", fmt.Sprint(revision), "--confirm"}
+		for _, id := range peers {
+			args = append(args, "--peer-mission", id)
+		}
+		return runCoordinatorProjectReadMembership(args)
+	}
+	if err := issue(grant.Version, 0, peer.MissionID); err != nil {
+		t.Fatal(err)
+	}
+	if err := issue(grant.Version, 0, hidden.MissionID); err == nil {
+		t.Fatal("stale operator membership accepted")
+	}
+	if got := brief(grant.Version); !strings.Contains(got, "AUTHORIZED_MEMBERSHIP") || !strings.Contains(got, primary.MissionID) || !strings.Contains(got, peer.MissionID) || strings.Contains(got, hidden.MissionID) {
+		t.Fatal("connected read membership wrong", got)
+	}
+	if got := call("coordinator_task_set_priority", grant.Version, map[string]any{"task_id": peerTask.ID, "expected_version": peerTask.Version, "priority": 10}); !strings.Contains(got, `"error"`) {
+		t.Fatal("peer mutation did not fail", got)
+	}
+	if got := call("coordinator_rotate_mission", grant.Version, map[string]any{"mission_id": peer.MissionID, "request_id": "unapproved", "membership_revision": 1}); !strings.Contains(got, `"error"`) {
+		t.Fatal("read membership alone authorized rotation", got)
+	}
+	if got := call("coordinator_project_read_membership", grant.Version, map[string]any{}); !strings.Contains(got, `"error"`) {
+		t.Fatal("membership writer exposed by MCP", got)
+	}
+	for _, invalid := range []activation.Manifest{
+		{Profile: "active", DispatchMode: "MANUAL"},
+		{Profile: "disposable", DispatchMode: "ACTIVE"},
+		{Profile: "disposable", DispatchMode: "MANUAL", LoopScheduleID: "wake"},
+	} {
+		if disposableProjectReadMembership(activation.CoordinatorBinding{Manifest: invalid, Database: binding.Database}, grant) {
+			t.Fatal("nonqualification scope enabled")
+		}
+	}
+	withNative := grant
+	withNative.NativeSocket = filepath.Join(repo, "native.sock")
+	if disposableProjectReadMembership(binding, withNative) {
+		t.Fatal("native grant enabled disposable qualification")
+	}
+	activeBinding := binding
+	activeBinding.Manifest.DispatchMode = "ACTIVE"
+	activeBinding.Manifest.CanaryVerified = true
+	activeBinding.Manifest.TaskCanaryVerified = true
+	activeBinding.Manifest.NativeDelivery = "PASS"
+	activeBinding.Manifest.Scheduler = "PASS"
+	withNative.WorkspaceWriters = true
+	withNative.CodexExecutable = filepath.Join(repo, "codex.exe")
+	withNative.WorkspacePrepareRoot = repo
+	if !disposableProjectReadMembership(activeBinding, withNative) {
+		t.Fatal("verified active managed qualification denied read membership")
+	}
+	activeBinding.Manifest.TaskCanaryVerified = false
+	if disposableProjectReadMembership(activeBinding, withNative) {
+		t.Fatal("unverified active managed qualification enabled read membership")
+	}
+	next, err := db.IssueCoordinatorGrant(manifest.ProjectID, peer.MissionID, "fixture-coordinator", grant.Version, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := brief(grant.Version); !strings.Contains(got, `"error"`) {
+		t.Fatal("displaced coordinator stamp read succeeded", got)
+	}
+	call("coordinator_context", 0, map[string]any{})
+	if got := brief(next.Version); !strings.Contains(got, peer.MissionID) || strings.Contains(got, primary.MissionID) {
+		t.Fatal("replacement inherited membership", got)
+	}
+	if err := issue(grant.Version, 1, peer.MissionID); err == nil {
+		t.Fatal("displaced operator grant issued membership")
+	}
+	if err := issue(next.Version, 0, primary.MissionID); err != nil {
+		t.Fatal(err)
+	}
+	if got := brief(next.Version); !strings.Contains(got, "AUTHORIZED_MEMBERSHIP") || !strings.Contains(got, primary.MissionID) || !strings.Contains(got, peer.MissionID) {
+		t.Fatal("replacement membership unavailable", got)
+	}
+	if err := issue(next.Version, 1); err != nil {
+		t.Fatal(err)
+	}
+	if got := brief(next.Version); strings.Contains(got, primary.MissionID) || !strings.Contains(got, peer.MissionID) {
+		t.Fatal("revoked membership remained visible", got)
+	}
 }

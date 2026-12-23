@@ -33,6 +33,14 @@ func runReviewApproval() error {
 	share := f.Bool("share-with-dependents", false, "release this exact accepted text artifact to direct dependent assignments in this mission")
 	shareDeliverable := f.Bool("share-deliverable-with-dependents", false, "release the exact preserved directory file to direct dependent assignments in this mission")
 	continueWork := f.Bool("continue", false, "fill capacity through the current managed native dispatch grant after recording approval")
+	var passedGitChecks []string
+	f.Func("passed-git-check", "attest one independently verified behavioral check for an open-ended capture, repeatable", func(id string) error {
+		if len(passedGitChecks) >= 8 {
+			return errors.New("too many behavioral check attestations")
+		}
+		passedGitChecks = append(passedGitChecks, id)
+		return nil
+	})
 	if err := f.Parse(os.Args[3:]); err != nil {
 		return err
 	}
@@ -74,7 +82,7 @@ func runReviewApproval() error {
 		artifactID, _ = artifact["artifact_id"].(string)
 	}
 	review := store.ReviewAttestation{Revision: *revision, ArtifactID: artifactID, ReviewerSessionID: *reviewer, Explanation: *explanation,
-		ShareWithDependents: *share, ShareDeliverable: *shareDeliverable, UseSubmittedArtifact: *submitted}
+		ShareWithDependents: *share, ShareDeliverable: *shareDeliverable, UseSubmittedArtifact: *submitted, PassedGitChecks: passedGitChecks}
 	snapshot, pinned, err := db.ReviewHandoffSnapshot(project, *task, *version)
 	if err != nil {
 		return err

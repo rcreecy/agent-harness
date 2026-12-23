@@ -31,7 +31,14 @@ func TestCoordinatorTaskControlsFenceGrantScopeAndTaskVersion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	coordinator := &Server{Store: db, Project: "lab", Coordinator: &grant}
+	coordinator := &Server{Store: db, Project: "lab", Coordinator: &grant, RetireCompletedManagedWriter: func(string, bool) (any, error) {
+		t.Fatal("context must never invoke writer retirement")
+		return nil, nil
+	}}
+	view, err := callCoordinatorTaskFixture(t, coordinator, "coordinator_context", map[string]any{})
+	if err != nil || view["available"] != true || view["managed_writer_retirement_delegated"] != false {
+		t.Fatalf("planning grant incorrectly advertised writer retirement: %+v, %v", view, err)
+	}
 	worker := &Server{Store: db, Project: "lab"}
 	coordinatorTools, err := coordinator.dispatch("tools/list", nil)
 	if err != nil {

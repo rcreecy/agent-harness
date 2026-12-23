@@ -32,6 +32,9 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 	base := f.String("base", "", "expected full target commit")
 	id := f.String("id", "", "integration candidate UUID")
 	revision := f.String("revision", "", "exact combined revision tested")
+	successorID := f.String("successor-id", "", "exact accepted successor candidate for protected recovery")
+	successorRevision := f.String("successor-revision", "", "exact accepted successor revision")
+	expectedGrant := f.Int("expected-grant", 0, "current grant version for protected recovery")
 	evidence := f.String("evidence", "", "independent verification evidence reference")
 	pass := f.Bool("pass", false, "record a passing combined check")
 	fail := f.Bool("fail", false, "record a failing combined check")
@@ -39,7 +42,8 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 	verifyCodex := f.String("codex", "", "approved direct Codex executable for isolated MXC verification")
 	recipeExe := f.String("recipe-exe", "", "approved absolute local verification executable")
 	recipeSHA := f.String("recipe-exe-sha256", "", "expected exact SHA-256 of the approved executable")
-	var recipeArgs repeatedStrings
+	var recipeArgs, passedGitChecks repeatedStrings
+	f.Var(&passedGitChecks, "passed-git-check", "attest an independently verified open-ended behavioral check on the exact combined revision, repeatable")
 	f.Var(&recipeArgs, "recipe-arg", "one literal operator-approved argument, repeat in order")
 	checkTimeout := f.Duration("timeout", 15*time.Second, "bounded native verification time limit")
 	checkFailure := f.Int("failure-exit-code", 1, "recipe exit code meaning a completed failing check")
@@ -49,6 +53,12 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 	checkQuiesced := f.Bool("confirm-check-quiescence", false, "attest that the exact previous verification runtime has fully stopped")
 	if err := f.Parse(args); err != nil {
 		return err
+	}
+	if len(passedGitChecks) > 8 || (len(passedGitChecks) > 0 && operation != "promote") {
+		return errors.New("named Git checks apply only to protected open-ended promotion")
+	}
+	if operation != "recover-acceptance" && (*successorID != "" || *successorRevision != "" || *expectedGrant != 0) {
+		return errors.New("successor and grant arguments apply only to protected acceptance recovery")
 	}
 	if f.NArg() != 0 || *root == "" {
 		return errors.New("integration operation requires the installed project root")
@@ -70,6 +80,21 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 	project := binding.Manifest.ProjectID
 	var record store.IntegrationCandidate
 	switch operation {
+	case "recover-acceptance":
+		if !*confirm || !*custody || !workspaceIDPattern.MatchString(*id) || !workspaceIDPattern.MatchString(*successorID) ||
+			!artifactGitOID.MatchString(*revision) || !artifactGitOID.MatchString(*successorRevision) || *expectedGrant < 1 {
+			return errors.New("protected recovery requires exclusive custody, both exact candidate IDs and revisions, and the current grant")
+		}
+		grant, err := db.CoordinatorGrant(project)
+		if err != nil || grant.Version != *expectedGrant || grant.ArtifactGitExecutable != *git {
+			return errors.New("protected recovery requires the current exact Git delegation")
+		}
+		result, err := recoverPromotedAcceptance(db, binding, grant, *id, *revision, *successorID, *successorRevision)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(output, store.Marshal(result))
+		return err
 	case "prepare":
 		if !*confirm || *mission == "" || *request == "" || len(*request) > 256 || !workspaceIDPattern.MatchString(*left) ||
 			strings.IndexFunc(*request, unicode.IsControl) >= 0 || (*right != "" && !workspaceIDPattern.MatchString(*right)) || *left == *right || !integrationTargetRef.MatchString(*target) || !artifactGitOID.MatchString(*base) {
@@ -116,7 +141,11 @@ func runIntegration(operation string, args []string, output io.Writer) error {
 				!store.IsIntegrationPreparationRef(*target) || !artifactGitOID.MatchString(*base) || !artifactGitOID.MatchString(*revision) {
 				return errors.New("promotion requires operator confirmation of exclusive Git custody, the dedicated Harness local branch and exact recorded base and revision")
 			}
-			record, err = promoteIntegration(db, g, record)
+			if len(passedGitChecks) == 0 {
+				record, err = promoteIntegration(db, g, record)
+			} else {
+				record, err = promoteIntegrationWithChecks(db, g, record, binding, passedGitChecks)
+			}
 		}
 		if operation == "abandon-promotion" {
 			if !*confirm || !*custody || strings.TrimSpace(*evidence) == "" || len(*evidence) > 256 || strings.IndexFunc(*evidence, unicode.IsControl) >= 0 ||
@@ -559,6 +588,12 @@ func verifyIntegration(db *store.Store, g committedArtifactGit, c store.Integrat
 }
 
 func promoteIntegration(db *store.Store, g committedArtifactGit, c store.IntegrationCandidate) (store.IntegrationCandidate, error) {
+	return promoteIntegrationWithChecks(db, g, c, activation.CoordinatorBinding{}, nil)
+}
+
+func promoteIntegrationWithChecks(db *store.Store, g committedArtifactGit, c store.IntegrationCandidate,
+	binding activation.CoordinatorBinding, passedGitChecks []string,
+) (store.IntegrationCandidate, error) {
 	var result store.IntegrationCandidate
 	err := db.WithIntegrationTargetLock(c.ProjectID, c.TargetRef, func() error {
 		return db.WithIntegrationRequestLock(c.ProjectID, c.RequestID, func() error {
@@ -595,7 +630,11 @@ func promoteIntegration(db *store.Store, g committedArtifactGit, c store.Integra
 				return err
 			}
 			if current.State == "VERIFIED" {
-				current, err = db.TransitionIntegrationCandidate(current, "PROMOTING", current.Evidence)
+				if len(passedGitChecks) == 0 {
+					current, err = db.TransitionIntegrationCandidate(current, "PROMOTING", current.Evidence)
+				} else {
+					current, err = beginOpenEndedGitPromotion(db, g, current, binding, passedGitChecks)
+				}
 				if err != nil {
 					return err
 				}
@@ -603,7 +642,12 @@ func promoteIntegration(db *store.Store, g committedArtifactGit, c store.Integra
 			if err := checkIntegrationTargetUnattached(g, current.TargetRef); err != nil {
 				return err
 			}
-			_, updateErr := g.workspaceGit(4096, "update-ref", "--no-deref", current.TargetRef, current.Revision, current.TargetRevision)
+			var updateErr error
+			if len(passedGitChecks) > 0 {
+				updateErr = updateOpenEndedIntegrationTarget(g, current)
+			} else {
+				_, updateErr = g.workspaceGit(4096, "update-ref", "--no-deref", current.TargetRef, current.Revision, current.TargetRevision)
+			}
 			observed, err = workspaceCandidateRef(g, current.TargetRef)
 			if err != nil {
 				return err
@@ -683,14 +727,26 @@ func acceptCoordinatorIntegration(db *store.Store, binding activation.Coordinato
 			if err != nil {
 				return err
 			}
-			var observations [2]store.CommittedArtifactObservation
-			for i, capture := range inputs {
-				observations[i], err = g.observe(c.Revision, capture.Path)
+			for _, capture := range inputs {
+				if capture.ScopeJSON == "" {
+					continue
+				}
+				scope, err := store.ParseOpenEndedGitScope(capture.ScopeJSON)
 				if err != nil {
+					return err
+				}
+				if err := g.verifyCapturedWorkspaceCandidate(scope.BaseRevision, capture); err != nil {
 					return err
 				}
 			}
 			return holdIntegrationRefs(g, c, func(stillHeld func() error) error {
+				var observations [2]store.CommittedArtifactObservation
+				for i, capture := range inputs {
+					observations[i], err = g.observeIntegratedCapture(c.Revision, capture)
+					if err != nil {
+						return err
+					}
+				}
 				result, err = db.AcceptCoordinatorIntegratedArtifacts(grant, c, observations, func() error {
 					if err := checkCoordinatorEffectBinding(binding, grant); err != nil {
 						return err
@@ -698,7 +754,7 @@ func acceptCoordinatorIntegration(db *store.Store, binding activation.Coordinato
 					return stillHeld()
 				}, continueAfter)
 				return err
-			})
+			}, inputs...)
 		})
 	})
 	if err == nil {
@@ -709,15 +765,43 @@ func acceptCoordinatorIntegration(db *store.Store, binding activation.Coordinato
 
 // Hold a verify-only Git transaction open during the bounded SQLite write.
 // The input lock covers both exact refs and never requests a ref update.
-func holdIntegrationRefs(g committedArtifactGit, c store.IntegrationCandidate, run func(func() error) error) error {
+func holdIntegrationRefs(g committedArtifactGit, c store.IntegrationCandidate, run func(func() error) error, inputs ...store.WorkspaceArtifactCapture) error {
 	if !store.IsIntegrationPreparationRef(c.TargetRef) || !workspaceIDPattern.MatchString(c.ID) || !artifactGitOID.MatchString(c.Revision) {
 		return errors.New("invalid integration ref verification identity")
 	}
-	return holdVerifiedGitRefs(g, []string{c.TargetRef, c.Ref()}, c.Revision, run)
+	refs := []gitRefExpectation{{ref: c.TargetRef, revision: c.Revision}, {ref: c.Ref(), revision: c.Revision}}
+	for _, capture := range inputs {
+		if capture.ScopeJSON == "" {
+			continue
+		}
+		if !workspaceIDPattern.MatchString(capture.WorkspaceID) || capture.Ref != "refs/agent-harness/candidates/"+capture.WorkspaceID ||
+			!artifactGitOID.MatchString(capture.Revision) {
+			return errors.New("invalid open-ended integration source capture identity")
+		}
+		refs = append(refs, gitRefExpectation{ref: capture.Ref, revision: capture.Revision})
+	}
+	return holdGitRefExpectations(g, refs, run)
 }
 
 // Callers validate the exact ref names and revision before preparing the transaction.
 func holdVerifiedGitRefs(g committedArtifactGit, refs []string, revision string, run func(func() error) error) error {
+	expectations := make([]gitRefExpectation, 0, len(refs))
+	for _, ref := range refs {
+		expectations = append(expectations, gitRefExpectation{ref: ref, revision: revision})
+	}
+	return holdGitRefExpectations(g, expectations, run)
+}
+
+type gitRefExpectation struct {
+	ref      string
+	revision string
+}
+
+func holdGitRefExpectations(g committedArtifactGit, refs []gitRefExpectation, run func(func() error) error) error {
+	return runGitRefTransaction(g, refs, "", run)
+}
+
+func runGitRefTransaction(g committedArtifactGit, refs []gitRefExpectation, update string, run func(func() error) error) error {
 	args, err := g.scopedGitArgs(g.root, "", "-")
 	if err != nil {
 		return err
@@ -749,27 +833,35 @@ func holdVerifiedGitRefs(g committedArtifactGit, refs []string, revision string,
 	readback.Buffer(make([]byte, 256), 1024)
 	commands := "start\n"
 	for _, ref := range refs {
-		commands += "option no-deref\nverify " + ref + " " + revision + "\n"
+		commands += "option no-deref\nverify " + ref.ref + " " + ref.revision + "\n"
 	}
-	commands += "prepare\n"
+	commands += update + "prepare\n"
 	if _, err := io.WriteString(in, commands); err != nil || !readback.Scan() || readback.Text() != "start: ok" ||
 		!readback.Scan() || readback.Text() != "prepare: ok" {
 		return errors.New("could not lock the exact Git refs for verification")
 	}
 	prepared := time.Now()
-	runErr := run(func() error {
+	confirm := func() error {
 		if ctx.Err() != nil || time.Since(prepared) >= 5*time.Second {
 			return errors.New("Git ref verification exceeded its bounded window")
 		}
 		return nil
-	})
-	_, writeErr := io.WriteString(in, "abort\n")
+	}
+	runErr := run(confirm)
+	finish := "abort"
+	if update != "" && runErr == nil {
+		runErr = confirm()
+		if runErr == nil {
+			finish = "commit"
+		}
+	}
+	_, writeErr := io.WriteString(in, finish+"\n")
 	_ = in.Close()
-	aborted := readback.Scan() && readback.Text() == "abort: ok"
+	acknowledged := readback.Scan() && readback.Text() == finish+": ok"
 	waitErr := cmd.Wait()
 	finished = true
-	if writeErr != nil || waitErr != nil || !aborted {
-		return errors.Join(runErr, errors.New("Git ref verification lock release was unconfirmed; reconcile before retry"))
+	if writeErr != nil || waitErr != nil || !acknowledged {
+		return errors.Join(runErr, fmt.Errorf("Git ref transaction %s was unconfirmed; reconcile before retry", finish))
 	}
 	return runErr
 }

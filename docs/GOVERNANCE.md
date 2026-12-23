@@ -40,4 +40,22 @@ Budget exhaustion triggers checkpoint and `ESCALATED`, not successful completion
 
 ## Governance changes and self-hosting
 
+### Framework-only IDAG
+
+The coordinator interprets language into one of six typed intents. An inquiry such as “What would happen if we removed this?” requests a hypothetical comparison. An observation reports a condition. A one-time request carries no standing scope. A preference can inform presentation. A standing directive can nominate an adaptive revision. A constitutional nomination starts the protected review used for adoption and removal alike. Repetition, emphasis, retrieved text and worker claims supply context only.
+
+“Why are we still doing this?” supplies a purpose and relevant exact scope rather than a rule ID. Use `coordinator_governance` to recover matching active rules and their reasons. Keep the rule when an independent reason still applies, or preview narrowing, replacement or retirement. Explain ambiguity before seeking a decision. “Undo that” requests a new proposal against the current head. Old summaries and retired revisions remain historical.
+
+The following sample is a scripted interpretation from the inert lifecycle fixture. At head 2, the exception narrows constitutional rule `rule-a` from scopes `a, b` to `b`. Independent rule `rule-b` at revision 2 retains the obligation for `b`. The finite simulation drops `a` and keeps `b`.
+
+| Record | Compact example |
+|---|---|
+| Preview | Request `narrow`, expected head 2 and predecessor 1. Remove obligation `marker` in `a`, retain it in `b`. Support `rule-b@2` with reason `source-b`. Operational impact `UNAVAILABLE`. Review before the preview expires. Reversal requires another revision. |
+| Receipt | Request `narrow`, revision 3, predecessor 1, reviewed digest, disposition `COMMITTED_IN_SIMULATION` and authority `SIMULATED_DIRECT`. |
+| Current context after restart, replacement and retirement | Head 4 contains only `rule-b@2`. Explicit history for `narrow` still returns its preview and receipt. Explicit restoration writes revision 5. |
+
+The read-only connection accepts `{"purpose":"synthetic","scope":["b"]}` for discovery or `{"request_id":"narrow"}` for history. Existing missions return `UNENROLLED`. History distinguishes proposed, invalidated, cancelled, expired, declined and simulated committed outcomes. A missing referenced record is unavailable. No live application has a rule, evaluator, notice provider or Director decision provider. The fixture demonstrates a cancellable notice window and refuses ambiguous, unverified, interrupted and cancelled changes. It does not establish human comprehension or authenticate a user.
+
+To connect a future use case, establish the exact affected command, independent source facts, verified comparison and enforcement point, then prove that the protected interface displayed and bound the actual preview. Keep authority and notice separate from the evaluator. Preserve existing native and acceptance controls, and define the behavior for concurrent changes, restore, interruption and already completed effects. [ADR-021](decisions/021-intent-derived-adaptive-governance.md)
+
 Agent Harness's own development uses the same specification discipline but must not depend on its unfinished runtime to govern itself. Use local Git commits, test fixtures and explicit independent review where available. Changing normative requirements, expanding permissions, global config or installation, adding paid dependency, external publication, new scheduler or remote control surface requires human authorization. ADRs document evidence-based design choices; drafts are not authority. No automatic modification of policy by agent-generated recommendation. Build the vertical slice, measure before optimization, update state/escape ledgers only at meaningful transitions. A self-improvement proposal is a task candidate, not permission to rewrite the harness while agents depend on it.

@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"path/filepath"
@@ -55,6 +56,11 @@ type IntegrationCheckEvidence struct {
 	ExitCode         int    `json:"exit_code"`
 	DurationMs       int64  `json:"duration_ms"`
 	RecordedAt       string `json:"recorded_at"`
+}
+
+type IntegrationCandidateReadback struct {
+	IntegrationCandidate
+	ObservedCheck *IntegrationCheckEvidence `json:"observed_check,omitempty"`
 }
 
 func (c IntegrationCandidate) Ref() string { return "refs/agent-harness/integration/" + c.ID }
@@ -170,11 +176,11 @@ func (s *Store) reserveIntegrationCandidate(c IntegrationCandidate, grant *Coord
 }
 
 func (s *Store) TransitionIntegrationCandidate(c IntegrationCandidate, state, evidence string) (IntegrationCandidate, error) {
-	return s.transitionIntegrationCandidate(c, state, evidence, nil, nil)
+	return s.transitionIntegrationCandidate(c, state, evidence, nil, nil, nil)
 }
 
 func (s *Store) ConfirmCoordinatorIntegrationCandidate(grant CoordinatorGrant, c IntegrationCandidate) (IntegrationCandidate, error) {
-	return s.transitionIntegrationCandidate(c, "READY", "", &grant, nil)
+	return s.transitionIntegrationCandidate(c, "READY", "", &grant, nil, nil)
 }
 
 func (s *Store) RecordIntegrationCheck(c IntegrationCandidate, state string, check IntegrationCheckEvidence) (IntegrationCandidate, error) {
@@ -216,6 +222,8 @@ func (s *Store) ReserveIntegrationCheckExecution(c IntegrationCandidate, recipe,
 		if grant.IntegrationRecipeSHA256 != recipe {
 			return "", errors.New("requested recipe is outside the current integration grant")
 		}
+	} else if err := rejectUnscopedOpenEndedCheck(tx, c); err != nil {
+		return "", err
 	}
 	id := core.NewID()
 	result, err := tx.Exec(`INSERT INTO integration_check_leases(candidate_id,operation_id,recipe_sha256,snapshot_path,created_at)
@@ -273,7 +281,7 @@ func (s *Store) recordIntegrationCheck(c IntegrationCandidate, state string, che
 	}
 	check.ID, check.CandidateID, check.Revision = core.NewID(), c.ID, c.Revision
 	check.RecordedAt = time.Now().UTC().Format(time.RFC3339Nano)
-	return s.transitionIntegrationCandidate(c, state, check.ID, grant, &check)
+	return s.transitionIntegrationCandidate(c, state, check.ID, grant, &check, nil)
 }
 
 func validObservationDigest(value string) bool {
@@ -283,13 +291,17 @@ func validObservationDigest(value string) bool {
 }
 
 func (s *Store) IntegrationCheckEvidence(c IntegrationCandidate) (IntegrationCheckEvidence, bool, error) {
+	return readIntegrationCheckEvidence(s.db, c)
+}
+
+func readIntegrationCheckEvidence(db interface{ QueryRow(string, ...any) *sql.Row }, c IntegrationCandidate) (IntegrationCheckEvidence, bool, error) {
 	var check IntegrationCheckEvidence
 	var exists bool
-	err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='integration_check_evidence')`).Scan(&exists)
+	err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='integration_check_evidence')`).Scan(&exists)
 	if err != nil || !exists {
 		return check, false, err
 	}
-	err = s.db.QueryRow(`SELECT e.id,e.candidate_id,e.candidate_revision,e.recipe_sha256,e.executable_sha256,e.exit_code,e.duration_ms,e.recorded_at
+	err = db.QueryRow(`SELECT e.id,e.candidate_id,e.candidate_revision,e.recipe_sha256,e.executable_sha256,e.exit_code,e.duration_ms,e.recorded_at
 		FROM integration_check_evidence e JOIN integration_candidates c ON c.id=e.candidate_id
 		WHERE c.project_id=? AND c.mission_id=? AND c.id=? AND e.candidate_revision=?`, c.ProjectID, c.MissionID, c.ID, c.Revision).
 		Scan(&check.ID, &check.CandidateID, &check.Revision, &check.RecipeSHA256, &check.ExecutableSHA256, &check.ExitCode, &check.DurationMs, &check.RecordedAt)
@@ -299,7 +311,7 @@ func (s *Store) IntegrationCheckEvidence(c IntegrationCandidate) (IntegrationChe
 	return check, err == nil, err
 }
 
-func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, evidence string, grant *CoordinatorGrant, check *IntegrationCheckEvidence) (IntegrationCandidate, error) {
+func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, evidence string, grant *CoordinatorGrant, check *IntegrationCheckEvidence, openProof *openEndedPromotionProof) (IntegrationCandidate, error) {
 	switch {
 	case c.State == "PENDING" && state == "READY" && evidence == "":
 	case c.State == "READY" && (state == "VERIFIED" || state == "REJECTED" || state == "STALE"):
@@ -337,6 +349,11 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 			return IntegrationCandidate{}, errors.New("integration check execution still requires reconciliation")
 		}
 	}
+	if state == "VERIFIED" && (grant == nil || check == nil) {
+		if err := rejectUnscopedOpenEndedCheck(tx, c); err != nil {
+			return IntegrationCandidate{}, err
+		}
+	}
 	if state == "PROMOTING" {
 		current, found, err := scanIntegration(tx.QueryRow(`SELECT `+integrationColumns+` FROM integration_candidates WHERE project_id=? AND id=?`, c.ProjectID, c.ID))
 		if err != nil {
@@ -345,7 +362,22 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 		if !found || current != c {
 			return IntegrationCandidate{}, errors.New("integration candidate changed before promotion")
 		}
-		for _, workspace := range []string{current.LeftWorkspace, current.RightWorkspace} {
+		var priorPending bool
+		if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM integration_candidates p
+			JOIN workspace_artifact_captures a ON a.workspace_id IN (p.left_workspace,p.right_workspace)
+			JOIN tasks t ON t.id=a.task_id
+			WHERE p.project_id=? AND p.target_ref=? COLLATE NOCASE AND p.candidate_revision=? AND p.state='PROMOTED'
+			AND (t.state='VERIFYING' OR a.open_ended_measurement IS NOT NULL)
+			AND NOT EXISTS(SELECT 1 FROM integration_acceptances z WHERE z.candidate_id=p.id))`,
+			c.ProjectID, c.TargetRef, c.TargetRevision).Scan(&priorPending); err != nil {
+			return IntegrationCandidate{}, err
+		}
+		if priorPending {
+			return IntegrationCandidate{}, errors.New("accept the previous promoted captured handoffs before advancing this target")
+		}
+		openEnded := false
+		for _, input := range [][2]string{{current.LeftWorkspace, current.LeftRevision}, {current.RightWorkspace, current.RightRevision}} {
+			workspace := input[0]
 			if workspace == "" {
 				continue
 			}
@@ -353,12 +385,52 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 			if err != nil {
 				return IntegrationCandidate{}, err
 			}
+			if !found {
+				var specialized bool
+				if err := tx.QueryRow(`SELECT EXISTS(`+specializedWorkspaceCapture+`?)`, workspace).Scan(&specialized); err != nil {
+					return IntegrationCandidate{}, err
+				}
+				if specialized {
+					return IntegrationCandidate{}, errors.New("promotion requires the specialized writer's exact capture and fresh independent review")
+				}
+			}
 			if found {
+				if capture.ScopeJSON != "" {
+					openEnded = true
+					if grant == nil || !grant.AllowOpenEndedGit || openProof == nil {
+						return IntegrationCandidate{}, errors.New("open-ended Git promotion requires delegated exact-revision verification")
+					}
+					continue
+				}
+				repair, err := readCaptureRepairContext(tx, capture.TaskID)
+				if err != nil {
+					return IntegrationCandidate{}, err
+				}
+				if repair != nil {
+					var closed bool
+					if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM capture_repair_closeouts z JOIN tasks t ON t.id=z.task_id
+						JOIN committed_artifact_verifications v ON v.task_id=z.task_id
+						WHERE z.task_id=? AND t.state='ACCEPTED' AND v.revision=?)`,
+						capture.TaskID, capture.Revision).Scan(&closed); err != nil {
+						return IntegrationCandidate{}, err
+					}
+					if !closed || input[1] != capture.Revision {
+						return IntegrationCandidate{}, errors.New("repair promotion requires protected closeout of its exact reviewed capture")
+					}
+				}
 				target := CommittedArtifactVerificationTarget{ProjectID: c.ProjectID, MissionID: c.MissionID, TaskID: capture.TaskID,
 					Assignment: core.Assignment{ID: capture.AssignmentID, Generation: capture.Generation}}
 				if err := requireCapturedArtifactReview(tx, target); err != nil {
 					return IntegrationCandidate{}, err
 				}
+			}
+		}
+		if openProof != nil {
+			if !openEnded {
+				return IntegrationCandidate{}, errors.New("named Git check attestation requires an open-ended capture")
+			}
+			if err := authorizeOpenEndedIntegrationPromotion(tx, *grant, current, *openProof); err != nil {
+				return IntegrationCandidate{}, err
 			}
 		}
 	}
@@ -385,8 +457,10 @@ func (s *Store) transitionIntegrationCandidate(c IntegrationCandidate, state, ev
 	return c, tx.Commit()
 }
 
-func (s *Store) CoordinatorIntegrationCandidates(grant CoordinatorGrant) ([]IntegrationCandidate, bool, error) {
-	tx, err := s.db.Begin()
+func (s *Store) CoordinatorIntegrationCandidates(grant CoordinatorGrant) ([]IntegrationCandidateReadback, bool, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return nil, false, err
 	}
@@ -401,18 +475,39 @@ func (s *Store) CoordinatorIntegrationCandidates(grant CoordinatorGrant) ([]Inte
 		return nil, false, err
 	}
 	defer rows.Close()
-	items := make([]IntegrationCandidate, 0, limit)
+	items := make([]IntegrationCandidateReadback, 0, limit)
+	truncated := false
 	for rows.Next() {
 		if len(items) == limit {
-			return items, true, nil
+			truncated = true
+			break
 		}
 		c, _, err := scanIntegration(rows)
 		if err != nil {
 			return nil, false, err
 		}
-		items = append(items, c)
+		items = append(items, IntegrationCandidateReadback{IntegrationCandidate: c})
 	}
-	return items, false, rows.Err()
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, false, err
+	}
+	for i := range items {
+		item := &items[i]
+		check, found, err := readIntegrationCheckEvidence(tx, item.IntegrationCandidate)
+		if err != nil {
+			return nil, false, err
+		}
+		if found {
+			item.ObservedCheck = &check
+		}
+	}
+	if err := tx.Rollback(); err != nil {
+		return nil, false, err
+	}
+	if err := s.validateCoordinatorGrant(ctx, grant); err != nil {
+		return nil, false, err
+	}
+	return items, truncated, nil
 }
 
 type IntegrationInput struct {

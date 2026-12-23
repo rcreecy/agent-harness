@@ -30,11 +30,11 @@ type NativeAssignmentInventory struct {
 	Truncated   bool                     `json:"truncated"`
 }
 
-func InspectNativeAssignmentInventory(binding CoordinatorBinding, grant store.CoordinatorGrant) (NativeAssignmentInventory, error) {
-	return inspectNativeAssignmentInventory(binding, grant, nativecontrol.InspectWithTurn)
+func InspectNativeAssignmentInventory(ctx context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant) (NativeAssignmentInventory, error) {
+	return inspectNativeAssignmentInventory(ctx, binding, grant, nativecontrol.InspectWithTurn)
 }
 
-func inspectNativeAssignmentInventory(binding CoordinatorBinding, grant store.CoordinatorGrant,
+func inspectNativeAssignmentInventory(parent context.Context, binding CoordinatorBinding, grant store.CoordinatorGrant,
 	inspect func(context.Context, string, string, string) (nativecontrol.Inspection, error),
 ) (NativeAssignmentInventory, error) {
 	session, err := binding.ApprovedSession()
@@ -46,7 +46,7 @@ func inspectNativeAssignmentInventory(binding CoordinatorBinding, grant store.Co
 		return NativeAssignmentInventory{}, err
 	}
 	defer db.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
 	defer cancel()
 	items, more, err := db.CoordinatorNativeAssignmentInventory(ctx, grant)
 	if err != nil {
@@ -65,15 +65,15 @@ func inspectNativeAssignmentInventory(binding CoordinatorBinding, grant store.Co
 		if item.CurrentGrant && item.Enrollment != core.SessionEnrolled {
 			status.Execution = "ENROLLMENT_UNCONFIRMED"
 		}
-		if item.Enrollment == core.SessionEnrolled && (item.CurrentGrant || item.PriorWriterSession != "") {
+		if item.Enrollment == core.SessionEnrolled && (item.CurrentGrant || item.PriorNativeSession != "") {
 			status.Execution = "OBSERVATION_BUDGET_EXHAUSTED"
 			if ctx.Err() == nil {
 				started++
 				go func() {
 					var worker WorkerStatus
 					var err error
-					if item.PriorWriterSession != "" {
-						worker, err = inspectPriorAssignmentWriter(ctx, db, binding, grant, item, inspect)
+					if item.PriorNativeSession != "" {
+						worker, err = inspectPriorAssignmentWorker(ctx, db, binding, grant, item)
 					} else {
 						worker, err = inspectDelegatedWorkerWithContext(ctx, binding, grant, item.ReservationID, inspect)
 					}
@@ -103,7 +103,10 @@ collect:
 			break collect
 		}
 	}
-	validateCtx, cancelValidation := context.WithTimeout(context.Background(), 2*time.Second)
+	if err := parent.Err(); err != nil {
+		return NativeAssignmentInventory{}, err
+	}
+	validateCtx, cancelValidation := context.WithTimeout(parent, 2*time.Second)
 	defer cancelValidation()
 	current, truncated, err := db.CoordinatorNativeAssignmentInventory(validateCtx, grant)
 	if err != nil || truncated != more || !slices.Equal(current, items) {
@@ -119,19 +122,39 @@ collect:
 	return result, nil
 }
 
-func inspectPriorAssignmentWriter(ctx context.Context, db *store.Store, binding CoordinatorBinding, grant store.CoordinatorGrant,
-	item store.NativeAssignmentInventoryItem, inspect func(context.Context, string, string, string) (nativecontrol.Inspection, error),
+func inspectPriorAssignmentWorker(ctx context.Context, db *store.Store, binding CoordinatorBinding, grant store.CoordinatorGrant,
+	item store.NativeAssignmentInventoryItem,
 ) (WorkerStatus, error) {
 	w, err := db.Workspace(grant.ProjectID, item.WorkspaceID)
 	if err != nil || w.MissionID != grant.MissionID || w.Version != item.PriorWorkspaceVersion ||
-		!nativequeue.ValidThreadID(item.PriorWriterSession) || ValidateManagedWriterRoute(binding.Manifest, w, grant.WritableCodexProfile) != nil {
-		return WorkerStatus{}, errors.New("prior writer workspace cannot be verified")
+		!nativequeue.ValidThreadID(item.PriorNativeSession) {
+		return WorkerStatus{}, errors.New("prior worker workspace cannot be verified")
 	}
-	seen, err := inspect(ctx, grant.NativeSocket, w.Directory, item.PriorWriterSession)
+	var seen nativecontrol.Inspection
+	read := func() error {
+		var err error
+		profile := grant.WritableCodexProfile
+		if item.Role == core.RoleReviewer {
+			profile = grant.SnapshotReviewerProfile
+			err = ValidateSnapshotReviewerRoute(binding.Manifest, w, profile)
+		} else {
+			err = ValidateManagedWriterRoute(binding.Manifest, w, profile)
+		}
+		if err != nil {
+			return err
+		}
+		seen, err = nativecontrol.InspectProfileTurn(ctx, grant.NativeSocket, w.Directory, profile, item.PriorNativeSession)
+		return err
+	}
+	if w.Strategy == "GIT_WORKTREE" {
+		err = read()
+	} else {
+		err = nativecontrol.WithDirectoryIdentity(w.Directory, w.AdminID, read)
+	}
 	if err != nil {
 		return WorkerStatus{}, err
 	}
-	return WorkerStatus{Provision: store.NativeWorkerReservation{ID: item.ReservationID, NativeSessionID: item.PriorWriterSession},
+	return WorkerStatus{Provision: store.NativeWorkerReservation{ID: item.ReservationID, NativeSessionID: item.PriorNativeSession},
 		Enrollment: item.Enrollment, Execution: classifyNativeExecution(seen), Observation: &seen, CheckedAt: time.Now().UTC().Format(time.RFC3339Nano)}, nil
 }
 
@@ -146,14 +169,34 @@ func (status *NativeAssignmentStatus) applyObservation(worker WorkerStatus) {
 		}
 	}
 	if worker.Observation != nil && worker.Observation.Turn != nil {
+		if status.FreshExecution && status.StartedTurnID != worker.Observation.Turn.ID {
+			status.Execution = "FRESH_TURN_UNCORRELATED"
+			return
+		}
 		status.TurnID, status.TurnStatus = worker.Observation.Turn.ID, worker.Observation.Turn.Status
+		// Thread-level idle can lag the first turn. An exact fresh receipt
+		// and observed in-progress turn establish this assignment's activity.
+		if status.Execution == "OBSERVED_IDLE" && status.FreshExecution && status.ExecutionSlot == "HELD" &&
+			status.TurnStatus == "inProgress" && nativequeue.ValidThreadID(status.TurnID) &&
+			worker.Observation.State == nativecontrol.Observed && !worker.Observation.TurnUnavailable &&
+			status.ReservationID == worker.Provision.ID && worker.Enrollment == core.SessionEnrolled {
+			status.Execution = "OBSERVED_ACTIVE"
+		}
+		if status.Execution == "OBSERVED_IDLE" && status.FreshExecution && status.ArtifactHandoffMissing && status.ExecutionSlot == "HELD" &&
+			status.TurnStatus == "completed" && nativequeue.ValidThreadID(status.TurnID) && worker.Observation.State == nativecontrol.Observed &&
+			!worker.Observation.TurnUnavailable && worker.Observation.Goal == nil && status.ReservationID == worker.Provision.ID &&
+			worker.Enrollment == core.SessionEnrolled && nativequeue.ValidThreadID(worker.Provision.NativeSessionID) &&
+			(status.CurrentGrant || status.PriorNativeSession == worker.Provision.NativeSessionID) {
+			status.Execution = "COMPLETED_WITHOUT_HANDOFF"
+			status.OperatorAction = "Retain the workspace and request the protected disposition of this completed artifact writer before replacement."
+		}
 	}
 	if status.Execution != "WAITING_ON_APPROVAL" && status.Execution != "WAITING_ON_USER_INPUT" {
 		return
 	}
 	if worker.Observation == nil || worker.Observation.State != nativecontrol.Observed || worker.Observation.TurnUnavailable ||
 		!worker.Observation.WaitConfirmed || !nativequeue.ValidThreadID(status.TurnID) || status.TurnStatus != "inProgress" ||
-		(!status.CurrentGrant && (status.PriorWriterSession == "" || status.PriorWriterSession != worker.Provision.NativeSessionID)) ||
+		(!status.CurrentGrant && (status.PriorNativeSession == "" || status.PriorNativeSession != worker.Provision.NativeSessionID)) ||
 		status.ReservationID != worker.Provision.ID || worker.Enrollment != core.SessionEnrolled ||
 		!nativequeue.ValidThreadID(worker.Provision.NativeSessionID) {
 		status.Execution = "NATIVE_WAIT_UNCORRELATED"

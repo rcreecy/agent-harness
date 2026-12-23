@@ -19,7 +19,7 @@ func WithDirectoryIdentity(string, string, func() error) error {
 	return errors.New("verified directory custody requires Windows")
 }
 
-func WithDirectoryDeliverable(string, int, func([]byte, func() error) error) error {
+func WithDirectoryDeliverable(string, int, bool, func([]byte, func() error) error) error {
 	return errors.New("verified directory deliverable handling requires Windows")
 }
 

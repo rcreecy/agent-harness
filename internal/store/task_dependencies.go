@@ -26,6 +26,9 @@ func prerequisiteState(tx *sql.Tx, task core.Task) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if prerequisiteState == core.Superseded {
+			return "", errors.New("use the accepted replacement for a superseded prerequisite")
+		}
 		if prerequisiteState != core.Accepted {
 			state = core.Pending
 		}

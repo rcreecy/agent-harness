@@ -1,12 +1,31 @@
 package store
 
 import (
+	"context"
 	"database/sql"
 	"errors"
+	"math"
+
+	"agent-harness/internal/core"
 )
 
 var errUnattributedMissionDirective = errors.New("unresolved native directive scope could not be verified")
 var errBlockingTaskFindings = errors.New("task or project has an unresolved P0 or P1 finding")
+
+const missionBlockingFindings = `f.project_id=?1 AND f.impact IN ('P0','P1') AND f.status<>'DISPOSED'
+	AND (f.task_id IS NULL OR f.task_id='' OR EXISTS (
+		SELECT 1 FROM tasks t JOIN missions m ON m.id=t.mission_id
+		WHERE t.id=f.task_id AND m.project_id=f.project_id AND m.id=?2
+	))`
+
+const confirmedCaptureSupersession = `EXISTS(
+	SELECT 1 FROM capture_repair_closeouts c JOIN tasks repair ON repair.id=c.task_id AND repair.mission_id=t.mission_id
+	JOIN events disposition ON disposition.task_id=t.id AND disposition.generation=t.generation
+		AND disposition.kind='TASK_SUPERSEDED' AND disposition.payload=c.response
+	JOIN assignments prior ON prior.id=disposition.assignment_id AND prior.task_id=t.id
+		AND prior.generation=t.generation AND prior.state='RELEASED'
+	WHERE (c.source_task_id=t.id OR c.review_task_id=t.id) AND repair.state='ACCEPTED'
+)`
 
 func requireTaskFindingsResolved(tx *sql.Tx, taskID string) error {
 	var blocked bool
@@ -31,12 +50,7 @@ func missionCompletionBlockers(tx *sql.Tx, projectID, missionID string) (map[str
 		return nil, err
 	}
 	var findings int
-	err = tx.QueryRow(`SELECT count(*) FROM findings f
-		WHERE f.project_id=?1 AND f.impact IN ('P0','P1') AND f.status<>'DISPOSED'
-		AND (f.task_id IS NULL OR f.task_id='' OR EXISTS (
-			SELECT 1 FROM tasks t JOIN missions m ON m.id=t.mission_id
-			WHERE t.id=f.task_id AND m.project_id=f.project_id AND m.id=?2
-		))`, projectID, missionID).Scan(&findings)
+	err = tx.QueryRow(`SELECT count(*) FROM findings f WHERE `+missionBlockingFindings, projectID, missionID).Scan(&findings)
 	if err != nil {
 		return nil, err
 	}
@@ -46,6 +60,15 @@ func missionCompletionBlockers(tx *sql.Tx, projectID, missionID string) (map[str
 		return nil, err
 	}
 	blockers := map[string]int{"unresolved_directives": directives, "blocking_findings": findings, "unresolved_worker_provisions": provisions}
+	var unconfirmedSupersession int
+	if err := tx.QueryRow(`SELECT count(*) FROM tasks t JOIN missions m ON m.id=t.mission_id
+		WHERE m.project_id=? AND m.id=? AND t.state='SUPERSEDED' AND NOT `+confirmedCaptureSupersession, projectID, missionID).
+		Scan(&unconfirmedSupersession); err != nil {
+		return nil, err
+	}
+	if unconfirmedSupersession != 0 {
+		blockers["unconfirmed_supersessions"] = unconfirmedSupersession
+	}
 	goal, err := unresolvedNativeGoalEffect(tx, projectID, missionID, "")
 	if err != nil {
 		return nil, err
@@ -67,6 +90,22 @@ func missionCompletionBlockers(tx *sql.Tx, projectID, missionID string) (map[str
 	if retirements != 0 {
 		blockers["unresolved_writer_retirements"] = retirements
 	}
+	var freshWriters int
+	if err := tx.QueryRow(`SELECT count(*) FROM workspace_native_writers ww
+		JOIN native_worker_provisions p ON p.id=ww.reservation_id
+		JOIN tasks t ON t.id=ww.task_id AND t.mission_id=p.mission_id
+		JOIN assignments a ON a.id=ww.assignment_id AND a.task_id=t.id AND a.session_id=p.native_session_id AND a.generation=t.generation
+		JOIN fresh_writer_contexts f ON f.reservation_id=p.id AND f.generation=a.generation
+		WHERE p.project_id=? AND p.mission_id=? AND p.state='OBSERVED' AND p.role='implementation'
+		AND t.state IN ('ACCEPTED','SUPERSEDED')
+		AND NOT EXISTS(SELECT 1 FROM writable_worker_retirements r JOIN sessions s ON s.id=p.native_session_id
+			WHERE r.reservation_id=p.id AND r.finished_at IS NOT NULL AND s.status='RETIRED' AND s.project_id=p.project_id)`,
+		projectID, missionID).Scan(&freshWriters); err != nil {
+		return nil, err
+	}
+	if freshWriters != 0 {
+		blockers["unarchived_fresh_writers"] = freshWriters
+	}
 	var snapshotReviewers int
 	if err := tx.QueryRow(`SELECT count(*) FROM workspace_native_reviewers r JOIN native_worker_provisions p ON p.id=r.reservation_id
 		WHERE p.project_id=? AND p.mission_id=? AND p.state<>'FAILED_DEFINITE' AND r.archived=0`, projectID, missionID).Scan(&snapshotReviewers); err != nil {
@@ -83,6 +122,52 @@ func missionCompletionBlockers(tx *sql.Tx, projectID, missionID string) (map[str
 	if integrations != 0 {
 		blockers["unresolved_integration_effects"] = integrations
 	}
+	rows, err := tx.Query(`SELECT COALESCE(c.workspace_id,''),COALESCE(json_extract(r.response,'$.review_integration_target'),'') FROM tasks t JOIN missions m ON m.id=t.mission_id
+		JOIN committed_artifact_policies p ON p.task_id=t.id
+		LEFT JOIN workspace_artifact_captures c ON c.task_id=t.id AND c.generation=t.generation
+		LEFT JOIN capture_repair_closeouts r ON r.task_id=t.id
+		WHERE m.project_id=? AND m.id=? AND t.state='ACCEPTED' AND p.open_ended_scope IS NOT NULL
+		AND (json_array_length(p.open_ended_scope,'$.integration_checks')>0 OR COALESCE(json_extract(r.response,'$.review_integration_target'),'')<>'')`, projectID, missionID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	type deferredWorkspace struct{ id, target string }
+	var workspaces []deferredWorkspace
+	for rows.Next() {
+		var workspace deferredWorkspace
+		if err := rows.Scan(&workspace.id, &workspace.target); err != nil {
+			return nil, err
+		}
+		workspaces = append(workspaces, workspace)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	var deferredChecks int
+	for _, workspace := range workspaces {
+		capture, found, err := readWorkspaceArtifactCapture(tx, Workspace{ID: workspace.id, ProjectID: projectID})
+		if err != nil {
+			return nil, err
+		}
+		if !found || capture.State != "PRESERVED" {
+			deferredChecks++
+			continue
+		}
+		accepted, err := acceptedRequiredOpenEndedIntegration(tx, projectID, missionID, capture, workspace.target)
+		if err != nil {
+			return nil, err
+		}
+		if !accepted {
+			deferredChecks++
+		}
+	}
+	if deferredChecks != 0 {
+		blockers["unverified_integrated_checks"] = deferredChecks
+	}
 	return blockers, nil
 }
 
@@ -93,6 +178,79 @@ func hasMissionCompletionBlockers(blockers map[string]int) bool {
 		}
 	}
 	return false
+}
+
+// CoordinatorCompleteMission is the closeout route for a coordinator that has
+// current dispatch delegation. It cannot select or submit a directive.
+func (s *Store) CoordinatorCompleteMission(grant CoordinatorGrant, expectedVersion int) (map[string]any, error) {
+	if expectedVersion < 1 || grant.CodexExecutable == "" || grant.WorkspaceCleanupOnly() || grant.WriterArchiveRecoveryOnly() {
+		return nil, errors.New("mission completion requires dispatch delegation and the expected mission version")
+	}
+	var result map[string]any
+	err := s.WithDispatchLock(func() error {
+		var err error
+		result, err = s.completeMissionLocked(grant, expectedVersion)
+		return err
+	})
+	return result, err
+}
+
+func (s *Store) completeMissionLocked(grant CoordinatorGrant, expectedVersion int) (map[string]any, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	mission, err := requireCoordinatorGrantBinding(tx, grant)
+	if err != nil {
+		return nil, err
+	}
+	result := map[string]any{"project_id": grant.ProjectID, "mission_id": grant.MissionID,
+		"mission_state": mission.status, "mission_version": mission.version, "completion_state": "COMPLETED"}
+	if mission.status == core.MissionCompleted {
+		return result, nil
+	}
+	if mission.version != expectedVersion {
+		return nil, core.ErrStaleVersion
+	}
+	if err := ensureDispatchEnabled(tx); err != nil {
+		return nil, err
+	}
+	tasks, _, err := snapshotTaskStates(context.Background(), tx, grant.ProjectID, grant.MissionID)
+	if err != nil {
+		return nil, err
+	}
+	state, blockers := missionCompletionReadback(tx, grant.ProjectID, grant.MissionID, mission.status, tasks)
+	if state != "READY" {
+		result["completion_state"] = state
+		if len(blockers) > 0 {
+			result["completion_blockers"] = blockers
+		}
+		return result, nil
+	}
+	if err := recordMissionCompletion(tx, grant.MissionID, mission.status, mission.version, tasks[core.Superseded] > 0, result); err != nil {
+		return nil, err
+	}
+	return result, tx.Commit()
+}
+
+func recordMissionCompletion(tx *sql.Tx, missionID, state string, version int, superseded bool, result map[string]any) error {
+	if version == math.MaxInt {
+		return errors.New("mission version is exhausted")
+	}
+	updated, err := tx.Exec(`UPDATE missions SET status='COMPLETED',version=version+1 WHERE id=? AND status=? AND version=?`, missionID, state, version)
+	if err != nil {
+		return err
+	}
+	if count, err := updated.RowsAffected(); err != nil || count != 1 {
+		return core.ErrStaleVersion
+	}
+	result["action"], result["reason"] = "COMPLETE", "all mission tasks are accepted"
+	if superseded {
+		result["reason"] = "all mission tasks are accepted or superseded by an accepted repair"
+	}
+	result["mission_state"], result["mission_version"] = core.MissionCompleted, version+1
+	return insertMissionEvent(tx, missionID, "MISSION_COMPLETED", result)
 }
 
 func countUnresolvedDirectives(tx *sql.Tx, projectID, missionID, taskID string) (int, error) {

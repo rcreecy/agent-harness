@@ -5,8 +5,66 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
+
+func TestBaseSnapshotCleanupRequiresRetainedCommit(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	unretained := fixtureGitRun(t, f.git, f.repo, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+		"commit-tree", f.base+"^{tree}", "-m", "Unretained snapshot fixture")
+	g := committedArtifactGit{executable: f.git, root: f.repo}
+	err := withRetainedSnapshotBase(g, unretained, func(func() error) error {
+		t.Fatal("cleanup may not run for an unretained commit")
+		return nil
+	})
+	if err == nil || !strings.Contains(err.Error(), "remain reachable from a local branch") {
+		t.Fatalf("base snapshot cleanup did not fence an unretained exact revision: %v", err)
+	}
+}
+
+func TestSnapshotPreviewIdentifiesEmptyRootAfterRecordedCleanup(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	w := f.workspace(t, "prepare-snapshot", "--mission", f.mission, "--workspace-root", f.parent,
+		"--base", f.base, "--request-id", "cleanup-preview", "--confirm")
+	git := committedArtifactGit{executable: f.git, root: f.repo}
+	expect := func(want string) {
+		t.Helper()
+		got, err := previewRevisionSnapshot(git, w)
+		if err != nil || got != want {
+			t.Fatalf("preview = %q, %v, want %q", got, err, want)
+		}
+	}
+	const file = "verified artifact.txt"
+	if err := os.Remove(filepath.Join(w.Directory, file)); err != nil {
+		t.Fatal(err)
+	}
+	expect("SNAPSHOT_CONTENTS_UNCONFIRMED")
+	var err error
+	w, err = f.db.TransitionWorkspace(w, "CLEANUP_PENDING", w.AdminID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err = f.db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "fixture: directory remained after file removal")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expect("EMPTY_SNAPSHOT_AFTER_CLEANUP")
+	if err := os.WriteFile(filepath.Join(w.Directory, "foreign.txt"), []byte("preserve"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	expect("SNAPSHOT_CONTENTS_UNCONFIRMED")
+	if err := os.Rename(w.Directory, filepath.Join(f.parent, "original")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(w.Directory, 0700); err != nil {
+		t.Fatal(err)
+	}
+	expect("SNAPSHOT_DIRECTORY_IDENTITY_UNCONFIRMED")
+	if got, err := f.db.Workspace(w.ProjectID, w.ID); err != nil || got != w {
+		t.Fatalf("preview changed cleanup state: %+v, %v", got, err)
+	}
+}
 
 func TestWorkspaceRevisionSnapshotLifecycle(t *testing.T) {
 	f := newWorkspaceFixture(t)

@@ -687,6 +687,18 @@ func checkDirectoryWorkspaceThroughMCP(t *testing.T, ctx context.Context, harnes
 			t.Fatal(err)
 		}
 		defer routeDB.Close()
+		if _, err := routeDB.Exec("UPDATE evidence SET outcome='FAIL' WHERE id=?", id); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := db.DirectoryDeliverableWriter(grant, w.ID); err == nil {
+			t.Fatal("directory capture preflight selected a failed report")
+		}
+		if _, err := routeDB.Exec("UPDATE evidence SET outcome='PASS' WHERE id=?", id); err != nil {
+			t.Fatal(err)
+		}
+		if writer, err := db.DirectoryDeliverableWriter(grant, w.ID); err != nil || writer.SessionID != worker.NativeSessionID {
+			t.Fatalf("directory capture preflight lost the passing report: %+v, %v", writer, err)
+		}
 		if _, err := routeDB.Exec("UPDATE workspace_writer_runtime_routes SET socket_path=? WHERE reservation_id=?", grant.NativeSocket+".fixture", worker.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -1069,7 +1081,7 @@ func checkDependentDirectoryRead(t *testing.T, ctx context.Context, binding Coor
 }
 
 func replaceArtifactCoordinator(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, db *store.Store,
-	grant store.CoordinatorGrant,
+	grant store.CoordinatorGrant, extraGrantArgs ...string,
 ) (store.CoordinatorGrant, *productiveTaskObserver) {
 	t.Helper()
 	root := binding.Manifest.ProjectRoot
@@ -1104,11 +1116,12 @@ func replaceArtifactCoordinator(t *testing.T, ctx context.Context, harness, git 
 		Grant     store.CoordinatorGrant
 		Workspace string `json:"coordinator_workspace"`
 	}
-	out, err := exec.CommandContext(ctx, harness, "coordinator", "enable", "--project-root", root, "--mission", grant.MissionID,
+	args := []string{"coordinator", "enable", "--project-root", root, "--mission", grant.MissionID,
 		"--expected-version", fmt.Sprint(version.Version), "--max-concurrency", fmt.Sprint(grant.MaxConcurrency), "--dispatch-codex", grant.CodexExecutable,
 		"--worker-socket", grant.NativeSocket, "--writable-worker-profile", grant.WritableCodexProfile, "--workspace-writers", "--artifact-git", git,
 		"--workspace-pool", grant.WorkspacePrepareRoot, "--workspace-base", grant.WorkspacePrepareBase, "--allow-artifact-workspace",
-		"--allow-managed-writer-retirement", "--allow-workspace-cleanup", "--confirm").CombinedOutput()
+		"--allow-managed-writer-retirement", "--allow-workspace-cleanup", "--confirm"}
+	out, err := exec.CommandContext(ctx, harness, append(args, extraGrantArgs...)...).CombinedOutput()
 	if err != nil || json.Unmarshal(out, &issued) != nil || issued.Grant.SessionID != native.ThreadID {
 		t.Fatalf("artifact replacement grant failed: %s, %v", out, err)
 	}

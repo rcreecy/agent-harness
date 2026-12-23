@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -54,6 +55,7 @@ type CoordinatorGrant struct {
 	WorkspacePrepareBase       string `json:"workspace_prepare_base,omitempty"`
 	AllowUnusedWorktreeCleanup bool   `json:"allow_unused_worktree_cleanup,omitempty"`
 	AllowTeamArtifactAdmission bool   `json:"allow_team_artifact_admission,omitempty"`
+	AllowOpenEndedGit          bool   `json:"allow_open_ended_git,omitempty"`
 	SnapshotReviewerProfile    string `json:"snapshot_reviewer_profile,omitempty"`
 }
 
@@ -91,7 +93,7 @@ func readCoordinatorGrant(db interface {
 		(grant.AllowWorkspaceCleanup && !validWorkspaceCleanupGrant(grant)) ||
 		(grant.AllowSnapshotCleanup && !validSnapshotCleanupGrant(grant)) ||
 		!validWorkspacePreparationGrant(grant) || !validUnusedWorktreeCleanupGrant(grant) || !validScratchWorkspaceGrant(grant) ||
-		!validTeamArtifactAdmissionGrant(grant) ||
+		!validTeamArtifactAdmissionGrant(grant) || !validOpenEndedGitGrant(grant) ||
 		!validIntegrationPreparationGrant(grant) || !validIntegrationCheckGrant(grant) || (grant.AllowIntegrationAccept && grant.IntegrationTarget == "") ||
 		(grant.AllowWriterInterrupt && (grant.WritableCodexProfile == "" || grant.CodexExecutable == "")) ||
 		(grant.CodexExecutable != "" && (grant.InitializeMission || len(grant.CodexExecutable) > 4096 || !filepath.IsAbs(grant.CodexExecutable))) ||
@@ -245,6 +247,10 @@ func (g CoordinatorGrant) AllowsDirectoryWorkspace(strategy string) bool {
 		(strategy == "ARTIFACT_DIRECTORY" && g.AllowArtifactWorkspace)
 }
 
+func (g CoordinatorGrant) AllowsBaseSnapshot() bool {
+	return g.SnapshotReviewerProfile != "" && g.WorkspacePrepareRoot != "" && validWorkspacePreparationGrant(g)
+}
+
 func IsDirectoryWorkspace(strategy string) bool {
 	return strategy == "SCRATCH_DIRECTORY" || strategy == "ARTIFACT_DIRECTORY"
 }
@@ -269,7 +275,7 @@ func (s *Store) issueCoordinatorGrant(grant CoordinatorGrant, expectedVersion in
 		!filepath.IsAbs(grant.ArtifactGitExecutable) || grant.WorkspaceCleanupOnly() || grant.WriterArchiveRecoveryOnly()) {
 		return CoordinatorGrant{}, errors.New("snapshot reviewers require an initialized dispatch grant, private runtime, and approved Git")
 	}
-	if !validTeamArtifactAdmissionGrant(grant) {
+	if !validTeamArtifactAdmissionGrant(grant) || !validOpenEndedGitGrant(grant) {
 		return CoordinatorGrant{}, errors.New("team artifact admission requires an initialized mission with delegated Git verification")
 	}
 	if !validWorkspacePreparationGrant(grant) || !validScratchWorkspaceGrant(grant) {
@@ -442,7 +448,11 @@ func writeCoordinatorGrant(tx *sql.Tx, grant CoordinatorGrant, kind, reason stri
 // remains discoverable. Every mutation must recheck the grant in its own
 // transaction and require an eligible mission state.
 func (s *Store) ValidateCoordinatorGrant(grant CoordinatorGrant) error {
-	tx, err := s.db.Begin()
+	return s.validateCoordinatorGrant(context.Background(), grant)
+}
+
+func (s *Store) validateCoordinatorGrant(ctx context.Context, grant CoordinatorGrant) error {
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return err
 	}
@@ -562,6 +572,22 @@ func (s *Store) CoordinatorAdmitTask(grant CoordinatorGrant, requestID, objectiv
 // the granted mission. An empty workstream preserves the ungrouped admission
 // and replay contract.
 func (s *Store) CoordinatorAdmitTaskInWorkstream(grant CoordinatorGrant, requestID, objective, requiredGate, role string, dependencies []string, workstreamID string) (core.Task, error) {
+	return s.CoordinatorAdmitTaskWithProfile(grant, requestID, objective, requiredGate, role, dependencies, workstreamID, nil)
+}
+
+// CoordinatorAdmitTaskWithProfile pins a project-local specialist at admission.
+// The profile supplies instructions under the existing task and grant policy.
+func (s *Store) CoordinatorAdmitTaskWithProfile(grant CoordinatorGrant, requestID, objective, requiredGate, role string, dependencies []string, workstreamID string, profile *AgentDefinitionRef) (core.Task, error) {
+	return s.CoordinatorAdmitTaskWithArtifact(grant, requestID, objective, requiredGate, role, dependencies, workstreamID, profile, nil)
+}
+
+func (g CoordinatorGrant) FreshGitTaskAdmissionDelegated() bool {
+	return g.AllowTeamArtifactAdmission && g.AllowWorkspaceCapture && g.FreshWriterDelegated()
+}
+
+// CoordinatorAdmitTaskWithArtifact admits a pinned ordinary task and its
+// optional committed Git artifact policy in the same transaction.
+func (s *Store) CoordinatorAdmitTaskWithArtifact(grant CoordinatorGrant, requestID, objective, requiredGate, role string, dependencies []string, workstreamID string, profile *AgentDefinitionRef, artifact *TeamStageArtifact) (core.Task, error) {
 	if err := validateCoordinatorIdentifier("request", requestID); err != nil {
 		return core.Task{}, err
 	}
@@ -587,6 +613,12 @@ func (s *Store) CoordinatorAdmitTaskInWorkstream(grant CoordinatorGrant, request
 		return core.Task{}, err
 	}
 	payload := map[string]any{"objective": objective, "required_gate": requiredGate, "role": role, "prerequisites": ordered}
+	if profile != nil {
+		payload["agent_definition"] = *profile
+	}
+	if artifact != nil {
+		payload["artifact"] = *artifact
+	}
 	if workstreamID != "" {
 		if err := validateCoordinatorIdentifier("workstream", workstreamID); err != nil {
 			return core.Task{}, err
@@ -628,7 +660,33 @@ func (s *Store) CoordinatorAdmitTaskInWorkstream(grant CoordinatorGrant, request
 		return core.Task{}, err
 	}
 	if requiredGate == CommittedArtifactGate {
-		return core.Task{}, errCommittedArtifactPolicyRequired
+		if artifact == nil {
+			return core.Task{}, errCommittedArtifactPolicyRequired
+		}
+		if profile == nil || role != core.RoleImplementation || !grant.FreshGitTaskAdmissionDelegated() {
+			return core.Task{}, errors.New("committed artifact admission requires a pinned implementation profile and fresh Git task delegation")
+		}
+		if err := artifact.validate(); err != nil {
+			return core.Task{}, err
+		}
+		if err := grant.authorizeOpenEndedGit(artifact); err != nil {
+			return core.Task{}, err
+		}
+	} else if artifact != nil {
+		return core.Task{}, errors.New("artifact policy requires the committed artifact gate")
+	}
+	if profile != nil {
+		definition, err := readAgentDefinition(tx, mission.ProjectID, *profile)
+		if err != nil {
+			return core.Task{}, err
+		}
+		if definition.Role != role {
+			return core.Task{}, errors.New("agent definition is incompatible with the task role")
+		}
+		if err := definition.validateExecutionGate(requiredGate); err != nil {
+			return core.Task{}, err
+		}
+		task.NativeRequired = artifact != nil || definition.Runtime != (core.ProfileRuntime{})
 	}
 	if workstreamID != "" {
 		var bound bool
@@ -643,6 +701,17 @@ func (s *Store) CoordinatorAdmitTaskInWorkstream(grant CoordinatorGrant, request
 	if err := admitCoordinatorTask(tx, mission, grant, &task, workstreamID); err != nil {
 		return core.Task{}, err
 	}
+	if profile != nil {
+		if _, err := tx.Exec(`INSERT INTO task_profile_pins(task_id,project_id,name,version) VALUES(?,?,?,?)`,
+			task.ID, mission.ProjectID, profile.Name, profile.Version); err != nil {
+			return core.Task{}, err
+		}
+	}
+	if artifact != nil {
+		if err := insertCommittedArtifactPolicy(tx, task.ID, committedArtifactPolicy(*artifact)); err != nil {
+			return core.Task{}, err
+		}
+	}
 	now := time.Now().UTC().Format(time.RFC3339Nano)
 	if _, err := tx.Exec(`INSERT INTO idempotency(scope,request_id,payload_hash,response,created_at) VALUES(?,?,?,?,?)`,
 		scope, requestID, payloadHash, Marshal(task), now); err != nil {
@@ -655,7 +724,7 @@ func (s *Store) CoordinatorAdmitTaskInWorkstream(grant CoordinatorGrant, request
 }
 
 func admitCoordinatorTask(tx *sql.Tx, mission core.Mission, grant CoordinatorGrant, task *core.Task, workstreamID string) error {
-	if err := admitTask(tx, mission, task, requiresDelegatedNativeTask(grant, task.RequiredRole)); err != nil {
+	if err := admitTask(tx, mission, task, task.NativeRequired || requiresDelegatedNativeTask(grant, task.RequiredRole)); err != nil {
 		return err
 	}
 	if workstreamID != "" {

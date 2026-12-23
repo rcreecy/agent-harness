@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -11,6 +12,128 @@ import (
 
 	"agent-harness/internal/core"
 )
+
+// ObjectiveHistory is derived from the existing atomic amendment receipts.
+// The current mission may have advanced for reasons other than an amendment.
+type ObjectiveHistory struct {
+	MissionID      string            `json:"mission_id"`
+	MissionVersion int               `json:"mission_version"`
+	Objective      string            `json:"current_objective"`
+	Amendments     []ObjectiveChange `json:"amendments"`
+	Truncated      bool              `json:"truncated"`
+	Rationale      string            `json:"rationale"`
+}
+
+type ObjectiveChange struct {
+	RequestID string `json:"request_id"`
+	Version   int    `json:"mission_version"`
+	Objective string `json:"objective"`
+	Status    string `json:"status"`
+}
+
+func (s *Store) CoordinatorObjectiveHistory(grant CoordinatorGrant) (ObjectiveHistory, error) {
+	const maxChanges = 8
+	unavailable := errors.New("objective history unavailable in the granted mission")
+	if grant.WorkspaceCleanupOnly() || grant.WriterArchiveRecoveryOnly() || grant.InitializeMission {
+		return ObjectiveHistory{}, unavailable
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	tx, err := s.db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
+	if err != nil {
+		return ObjectiveHistory{}, err
+	}
+	defer tx.Rollback()
+	mission, err := requireCoordinatorGrantBinding(tx, grant)
+	if err != nil {
+		return ObjectiveHistory{}, unavailable
+	}
+	view := ObjectiveHistory{MissionID: mission.MissionID, MissionVersion: mission.version, Objective: mission.Objective, Amendments: []ObjectiveChange{}, Rationale: "UNAVAILABLE"}
+	scope := "coordinator_mission_amend/" + Marshal([2]string{mission.ProjectID, mission.MissionID})
+	const scopedEvents = `FROM events e WHERE e.kind='MISSION_OBJECTIVE_AMENDED'
+		AND CASE WHEN json_valid(e.payload) THEN json_extract(e.payload,'$.mission_id') END=?
+		AND CASE WHEN json_valid(e.payload) THEN json_extract(e.payload,'$.result.project_id') END=?`
+	var events, receipts int
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) `+scopedEvents, mission.MissionID, mission.ProjectID).Scan(&events); err != nil {
+		return ObjectiveHistory{}, unavailable
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM idempotency WHERE scope=?`, scope).Scan(&receipts); err != nil || receipts != events {
+		return ObjectiveHistory{}, unavailable
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT
+		CASE WHEN length(CAST(e.payload AS BLOB))<=32768 THEN e.payload END,
+		i.request_id, i.payload_hash, CASE WHEN length(CAST(i.response AS BLOB))<=32768 THEN i.response END
+		FROM events e LEFT JOIN idempotency i ON i.scope=?
+		AND i.request_id=CASE WHEN json_valid(e.payload) THEN json_extract(e.payload,'$.result.request_id') END
+		WHERE e.kind='MISSION_OBJECTIVE_AMENDED'
+		AND CASE WHEN json_valid(e.payload) THEN json_extract(e.payload,'$.mission_id') END=?
+		AND CASE WHEN json_valid(e.payload) THEN json_extract(e.payload,'$.result.project_id') END=?
+		ORDER BY json_extract(e.payload,'$.result.mission_version') DESC, e.id LIMIT ?`, scope, mission.MissionID, mission.ProjectID, maxChanges+1)
+	if err != nil {
+		return ObjectiveHistory{}, unavailable
+	}
+	defer rows.Close()
+	previous := 0
+	for rows.Next() {
+		var request, hash string
+		var body, eventBody sql.NullString
+		var event struct {
+			MissionID string `json:"mission_id"`
+			Kind      string `json:"kind"`
+			Result    struct {
+				ProjectID       string `json:"project_id"`
+				RequestID       string `json:"request_id"`
+				PreviousVersion int    `json:"previous_mission_version"`
+				Version         int    `json:"mission_version"`
+				GrantVersion    int    `json:"grant_version"`
+			} `json:"result"`
+		}
+		var receipt coordinatorMissionObjective
+		if err := rows.Scan(&eventBody, &request, &hash, &body); err != nil || !body.Valid || !eventBody.Valid ||
+			json.Unmarshal([]byte(eventBody.String), &event) != nil || event.Kind != "MISSION_OBJECTIVE_AMENDED" ||
+			event.MissionID != mission.MissionID || event.Result.ProjectID != mission.ProjectID ||
+			event.Result.RequestID != request || event.Result.GrantVersion < 1 ||
+			json.Unmarshal([]byte(body.String), &receipt) != nil || Marshal(receipt) != body.String ||
+			receipt.ProjectID != mission.ProjectID || receipt.MissionID != mission.MissionID ||
+			event.Result.Version != receipt.Version || event.Result.PreviousVersion != receipt.Version-1 ||
+			receipt.Version < 2 || receipt.Version > mission.version || previous != 0 && receipt.Version >= previous ||
+			(receipt.State != core.MissionActive && receipt.State != core.MissionBlocked && receipt.State != core.MissionPaused) ||
+			validateMissionObjective(receipt.Objective) != nil ||
+			validateCoordinatorIdentifier("request", request) != nil {
+			return ObjectiveHistory{}, unavailable
+		}
+		expected := sha256.Sum256([]byte(Marshal(map[string]any{"expected_version": receipt.Version - 1, "objective": receipt.Objective})))
+		if hex.EncodeToString(expected[:]) != hash {
+			return ObjectiveHistory{}, unavailable
+		}
+		previous = receipt.Version
+		if len(view.Amendments) == maxChanges {
+			view.Truncated = true
+			break
+		}
+		status := "SUPERSEDED"
+		if len(view.Amendments) == 0 {
+			if receipt.Objective != mission.Objective {
+				return ObjectiveHistory{}, unavailable
+			}
+			status = "CURRENT_OBJECTIVE"
+		}
+		view.Amendments = append(view.Amendments, ObjectiveChange{RequestID: request, Version: receipt.Version, Objective: receipt.Objective, Status: status})
+	}
+	if err := rows.Err(); err != nil {
+		return ObjectiveHistory{}, unavailable
+	}
+	if err := rows.Close(); err != nil {
+		return ObjectiveHistory{}, unavailable
+	}
+	if err := tx.Rollback(); err != nil {
+		return ObjectiveHistory{}, err
+	}
+	if err := s.validateCoordinatorGrant(ctx, grant); err != nil {
+		return ObjectiveHistory{}, unavailable
+	}
+	return view, nil
+}
 
 // IssueCoordinatorObjectiveGrant explicitly delegates objective amendment for
 // an existing mission. Optional native bindings retain their regular checks.

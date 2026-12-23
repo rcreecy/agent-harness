@@ -43,11 +43,56 @@ const productiveTaskReadyFile = "AGENT_HARNESS_PRODUCTIVE_MCP_READY_FILE"
 const productiveTaskApprovalBoundary = "AGENT_HARNESS_PRODUCTIVE_MCP_APPROVAL_BOUNDARY"
 const productiveTaskArtifactGit = "AGENT_HARNESS_PRODUCTIVE_MCP_ARTIFACT_GIT"
 const productiveTaskRecovery = "AGENT_HARNESS_PRODUCTIVE_MCP_RECOVERY"
+const productiveSpecialistExamples = "AGENT_HARNESS_PRODUCTIVE_SPECIALIST_EXAMPLES"
 const productiveTaskWriter = "AGENT_HARNESS_PRODUCTIVE_MCP_WRITER"
 const snapshotReviewerPolicyProbe = "AGENT_HARNESS_SNAPSHOT_REVIEWER_POLICY_PROBE"
+const freshWriterProbe = "AGENT_HARNESS_MXC_FRESH_WRITER_PROBE"
+const freshPreclaimProbe = "preclaim"
+const freshNativeRetryProbe = "native-retry"
+const freshPolicyMismatchProbe = "AGENT_HARNESS_FRESH_POLICY_MISMATCH_PROBE"
+const freshParallelGit = "parallel-git"
+const productiveFreshWriter = "fresh-writer"
+const productiveFreshHandoff = "fresh-handoff"
+const productiveFreshDelivery = "fresh-delivery"
+const productiveFreshOpenEnded = "fresh-open-ended"
+const productiveFreshApprovalTimeout = 6 * time.Minute
+const productiveHeadlessHandoffTimeout = 3 * time.Minute
+const productiveHeadlessClaimPolicy = "AGENT_HARNESS_PRODUCTIVE_HEADLESS_CLAIM_POLICY"
+const anonymousHeadlessPolicy = "anonymous-headless-policy"
+const signedInTransportRecovery = "signed-in-transport-recovery"
+const signedInTransportAttended = "AGENT_HARNESS_SIGNED_IN_TRANSPORT_ATTENDED"
 
 // TestProductiveHarnessTask requires separate authorization for one reviewer
 // turn and trust for its one disposable generated project MCP registration.
+func productiveDirectFreshWriter(writerMode, approvalMode string) bool {
+	return approvalMode == "direct" && productiveFreshWriterMode(writerMode)
+}
+
+func productiveHeadlessHandoff(writerMode, approvalMode string) bool {
+	return writerMode == productiveFreshHandoff && approvalMode == ""
+}
+
+func productiveAnonymousClaimHandoff(preflight, recovery, mode string) bool {
+	return preflight == "anonymous" && recovery == "workspace-writers" && mode == "handoff"
+}
+
+func productiveFreshWriterMode(mode string) bool {
+	return mode == productiveFreshWriter || mode == productiveFreshHandoff || productiveFreshDeliveryMode(mode)
+}
+
+func mixedOpenEndedFixture() bool {
+	return os.Getenv(freshWriterProbe) == freshOpenEndedRepair && os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed"
+}
+
+func reboundValidatorFixture() bool {
+	mode := os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE")
+	return os.Getenv(freshWriterProbe) == freshOpenEndedRepair && (mode == "rebound" || mode == "rebound-explicit")
+}
+
+func productiveFreshDeliveryMode(mode string) bool {
+	return mode == productiveFreshDelivery || mode == productiveFreshOpenEnded
+}
+
 func TestProductiveHarnessTask(t *testing.T) {
 	if mode := os.Getenv(productiveTaskConsoleHelper); mode == "anonymous" || mode == "visible" {
 		productiveReviewerConsoleHelper(t, mode)
@@ -57,8 +102,18 @@ func TestProductiveHarnessTask(t *testing.T) {
 		t.Skip("signed-in Harness Queue/MCP test requires explicit opt-in and a disposable authenticated profile")
 	}
 	preflight := os.Getenv(productiveTaskPreflight)
-	if preflight != "" && preflight != "anonymous" && preflight != "anonymous-tui" && preflight != "signed-in" && preflight != "signed-in-terminal" && preflight != "native-budget" {
+	signedInLoss := preflight == signedInTransportRecovery
+	attendedLoss := os.Getenv(signedInTransportAttended)
+	if attendedLoss != "" && (!signedInLoss || attendedLoss != "1") {
+		t.Fatal("attended transport recovery requires the exact signed-in loss selector")
+	}
+	if preflight != "" && !productiveTaskAnonymous(preflight) && preflight != "signed-in" && preflight != "signed-in-terminal" && preflight != "native-budget" && !signedInLoss {
 		t.Fatal("unsupported disposable MCP preflight")
+	}
+	if signedInLoss && (os.Getenv("AGENT_HARNESS_SIGNED_IN_TRANSPORT_LOSS") != "1" || os.Getenv("AGENT_HARNESS_NATIVE_TRANSPORT_LOSS") != "1" ||
+		os.Getenv(productiveTaskRecovery) != "workspace-writers" || os.Getenv(freshWriterProbe) != "recovery" || os.Getenv(productiveTaskArtifactGit) == "" ||
+		os.Getenv(productiveTaskWriter) != "" || os.Getenv(productiveHeadlessClaimPolicy) != "" || os.Getenv(snapshotReviewerPolicyProbe) != "" || conflictingProductiveHeadlessFixture() != "") {
+		t.Fatal("signed-in loss requires the exact one-reviewer recovery selector without permission overrides")
 	}
 	trialSetting := os.Getenv(productiveTaskApprovalTrial)
 	if trialSetting != "" && ((trialSetting != "1" && trialSetting != "direct") || preflight != "") {
@@ -67,6 +122,16 @@ func TestProductiveHarnessTask(t *testing.T) {
 	approvalTrial := trialSetting != ""
 	directTrial := trialSetting == "direct"
 	writerTrial := productiveTaskWriterEnabled()
+	if productiveHeadlessHandoff(os.Getenv(productiveTaskWriter), trialSetting) {
+		if selector := conflictingProductiveHeadlessFixture(); selector != "" {
+			t.Fatalf("headless handoff requires %s to be unset", selector)
+		}
+	}
+	if value := os.Getenv(productiveHeadlessClaimPolicy); value != "" &&
+		(value != "claim" || (!productiveHeadlessHandoff(os.Getenv(productiveTaskWriter), trialSetting) &&
+			preflight != anonymousHeadlessPolicy && !productiveAnonymousClaimHandoff(preflight, os.Getenv(productiveTaskRecovery), os.Getenv(freshWriterProbe)))) {
+		t.Fatal("the disposable claim policy requires the signed-in headless probe or an exact anonymous policy fixture")
+	}
 	if mode := os.Getenv(productiveTaskApprovalBoundary); mode != "" &&
 		(mode != "1" || preflight != "" || approvalTrial || writerTrial || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) != "") {
 		t.Fatal("approval-boundary observation requires a single signed-in reviewer with no approval client")
@@ -74,16 +139,26 @@ func TestProductiveHarnessTask(t *testing.T) {
 	if os.Getenv(snapshotReviewerPolicyProbe) != "" && (preflight != "anonymous" || os.Getenv(productiveTaskRecovery) != "workspace-writers") {
 		t.Fatal("snapshot reviewer policy probe requires the isolated anonymous managed workspace fixture")
 	}
-	if writerTrial && (approvalTrial || preflight != "" || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) == "") {
+	if os.Getenv(freshWriterProbe) != "" && ((preflight != "anonymous" && !signedInLoss) || os.Getenv(productiveTaskRecovery) != "workspace-writers") {
+		t.Fatal("fresh writer probe requires the isolated anonymous managed workspace fixture")
+	}
+	if loss := os.Getenv("AGENT_HARNESS_NATIVE_TRANSPORT_LOSS"); loss != "" && (loss != "1" || (os.Getenv(freshWriterProbe) != "recovery" && os.Getenv(freshWriterProbe) != "writing")) {
+		t.Fatal("transport loss requires an isolated anonymous recovery or writing fixture")
+	}
+	freshWriterApproval := productiveDirectFreshWriter(os.Getenv(productiveTaskWriter), trialSetting)
+	if productiveFreshDeliveryMode(os.Getenv(productiveTaskWriter)) && !freshWriterApproval {
+		t.Fatal("fresh delivery requires an explicitly selected direct attended trial")
+	}
+	if writerTrial && ((approvalTrial && !freshWriterApproval) || preflight != "" || os.Getenv(productiveTaskRecovery) != "" || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("productive writer test requires a signed-in isolated profile and artifact Git")
 	}
-	if os.Getenv(productiveTaskArtifactGit) != "" && !directTrial && preflight != "anonymous" && preflight != "native-budget" && !writerTrial {
+	if os.Getenv(productiveTaskArtifactGit) != "" && !directTrial && preflight != "anonymous" && preflight != "native-budget" && !writerTrial && !signedInLoss {
 		t.Fatal("artifact continuation requires anonymous preflight or the direct native approval trial")
 	}
 	if preflight == "native-budget" && os.Getenv(productiveTaskArtifactGit) == "" {
 		t.Fatal("native budget observation requires the isolated coordinator MCP fixture")
 	}
-	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt" && mode != "coordinator-replacement" && mode != "writable-worker" && mode != "writer-archive-recovery" && mode != "artifact-continuation" && mode != "runtime-outage" && mode != "workspace-writers") || preflight != "anonymous" || os.Getenv(productiveTaskArtifactGit) == "") {
+	if mode := os.Getenv(productiveTaskRecovery); mode != "" && ((mode != "1" && mode != "runtime-routes" && mode != "reviewer-interrupt" && mode != "coordinator-replacement" && mode != "writable-worker" && mode != "writer-archive-recovery" && mode != "artifact-continuation" && mode != "runtime-outage" && mode != "workspace-writers") || (preflight != "anonymous" && !signedInLoss) || os.Getenv(productiveTaskArtifactGit) == "") {
 		t.Fatal("recovery probes require the anonymous artifact preflight")
 	}
 	if os.Getenv(productiveTaskProcess) != "1" {
@@ -110,21 +185,49 @@ func TestProductiveHarnessTask(t *testing.T) {
 			t.Fatal(err)
 		}
 		timeout := 90 * time.Second
+		if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" || (os.Getenv(freshWriterProbe) == freshOpenEndedIntegration || os.Getenv(freshWriterProbe) == freshOpenEndedRepair) {
+			timeout = 145 * time.Second
+		}
+		if mixedOpenEndedFixture() {
+			timeout = 315 * time.Second
+		}
 		if approvalTrial {
 			timeout = 190 * time.Second
 		}
+		if freshWriterApproval {
+			timeout = productiveFreshApprovalTimeout + 10*time.Second
+		}
+		if productiveHeadlessHandoff(os.Getenv(productiveTaskWriter), trialSetting) {
+			timeout = productiveHeadlessHandoffTimeout + 10*time.Second
+		}
+		if signedInLoss {
+			timeout = 100 * time.Second
+			if attendedLoss == "1" {
+				timeout = 250 * time.Second
+			}
+		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
+		examples, err := filepath.Abs(filepath.Join("..", "..", "examples", "specialist-profiles.json"))
+		if err != nil {
+			t.Fatal(err)
+		}
 		cmd := exec.CommandContext(ctx, exe, "-test.run=^TestProductiveHarnessTask$", "-test.v", "-test.count=1")
 		cmd.Env = append(productiveTaskOSEnv(), productiveTaskProcess+"=1", "AGENT_HARNESS_PRODUCTIVE_MCP_TEST=1",
 			"TEMP="+os.TempDir(), "TMP="+os.TempDir(),
 			productiveTaskPreflight+"="+preflight,
 			productiveTaskApprovalTrial+"="+trialSetting,
+			productiveHeadlessClaimPolicy+"="+os.Getenv(productiveHeadlessClaimPolicy),
 			productiveTaskApprovalBoundary+"="+os.Getenv(productiveTaskApprovalBoundary),
 			productiveTaskReadyFile+"="+os.Getenv(productiveTaskReadyFile),
 			productiveTaskArtifactGit+"="+os.Getenv(productiveTaskArtifactGit),
 			productiveTaskRecovery+"="+os.Getenv(productiveTaskRecovery),
 			snapshotReviewerPolicyProbe+"="+os.Getenv(snapshotReviewerPolicyProbe),
+			freshWriterProbe+"="+os.Getenv(freshWriterProbe),
+			"AGENT_HARNESS_NATIVE_TRANSPORT_LOSS="+os.Getenv("AGENT_HARNESS_NATIVE_TRANSPORT_LOSS"),
+			"AGENT_HARNESS_SIGNED_IN_TRANSPORT_LOSS="+os.Getenv("AGENT_HARNESS_SIGNED_IN_TRANSPORT_LOSS"),
+			signedInTransportAttended+"="+attendedLoss,
+			freshPolicyMismatchProbe+"="+os.Getenv(freshPolicyMismatchProbe),
 			"AGENT_HARNESS_MXC_RETIREMENT_PROBE="+os.Getenv("AGENT_HARNESS_MXC_RETIREMENT_PROBE"),
 			"AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE="+os.Getenv("AGENT_HARNESS_MXC_PRESERVED_CLEANUP_PROBE"),
 			"AGENT_HARNESS_MXC_CAPTURE_REPLACEMENT_PROBE="+os.Getenv("AGENT_HARNESS_MXC_CAPTURE_REPLACEMENT_PROBE"),
@@ -135,6 +238,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			"AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE="+os.Getenv("AGENT_HARNESS_SCRATCH_WORKSPACE_PROBE"),
 			"AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE="+os.Getenv("AGENT_HARNESS_ARTIFACT_DIRECTORY_PROBE"),
 			productiveTaskWriter+"="+os.Getenv(productiveTaskWriter),
+			productiveSpecialistExamples+"="+examples,
 			"AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE="+profile,
 			"AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX="+os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX"),
 			"AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS="+os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS"))
@@ -145,7 +249,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 			}
 			cmd.Env = append(cmd.Env, "USERPROFILE="+home)
 		}
-		if approvalTrial || preflight == "signed-in-terminal" {
+		if approvalTrial || preflight == "signed-in-terminal" || attendedLoss == "1" {
 			// The test's diagnostics are redirected by the launcher. The TUI
 			// uses explicit input and display handles on the attached terminal.
 			cmd.Stdout, cmd.Stderr = os.Stdout, os.Stderr
@@ -164,7 +268,7 @@ func TestProductiveHarnessTask(t *testing.T) {
 }
 
 func productiveTaskAnonymous(preflight string) bool {
-	return preflight == "anonymous" || preflight == "anonymous-tui"
+	return preflight == "anonymous" || preflight == "anonymous-tui" || preflight == anonymousHeadlessPolicy
 }
 
 func productiveTaskOSEnv() []string {
@@ -179,6 +283,7 @@ func productiveTaskOSEnv() []string {
 
 func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	t.Helper()
+	signedInLoss := preflight == signedInTransportRecovery
 	profile := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_PROFILE")
 	codex := os.Getenv("AGENT_HARNESS_NATIVE_INSPECT_TEST_CODEX")
 	harness := os.Getenv("AGENT_HARNESS_PRODUCTIVE_TEST_HARNESS")
@@ -217,6 +322,34 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 			t.Fatal(err)
 		}
 	}
+	if signedInLoss {
+		for _, name := range []string{"AGENTS.md", "AGENTS.override.md"} {
+			if _, err := os.Lstat(filepath.Join(profile, name)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("signed-in loss requires a profile without global instructions")
+			}
+		}
+		configPath := filepath.Join(profile, "config.toml")
+		if info, err := os.Lstat(configPath); err == nil {
+			if !info.Mode().IsRegular() || info.Size() > 1024 || requireDirectCoordinatorPath(configPath) != nil {
+				t.Fatal("signed-in loss requires an isolated direct, bounded profile configuration")
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		before, err := os.ReadFile(configPath)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		if config := strings.TrimSpace(strings.ReplaceAll(string(before), "\r\n", "\n")); config != "" && config != "[tui]\nscreen_reader_detection_done = true" {
+			t.Fatal("signed-in loss requires the preverified minimal observation profile configuration")
+		}
+		t.Cleanup(func() {
+			after, readErr := os.ReadFile(configPath)
+			if (err == nil) != (readErr == nil) || (readErr != nil && !errors.Is(readErr, os.ErrNotExist)) || !bytes.Equal(before, after) {
+				t.Error("retained signed-in profile config changed during loss qualification")
+			}
+		})
+	}
 	t.Chdir(workspace)
 	for key, value := range map[string]string{"LOCALAPPDATA": appData, "APPDATA": appData, "CODEX_HOME": profile, "TEMP": lab, "TMP": lab} {
 		old, present := os.LookupEnv(key)
@@ -232,8 +365,23 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		})
 	}
 	timeout := 82 * time.Second
+	if os.Getenv("AGENT_HARNESS_INTEGRATION_CONTINUATION_PROBE") == "mixed" || (os.Getenv(freshWriterProbe) == freshOpenEndedIntegration || os.Getenv(freshWriterProbe) == freshOpenEndedRepair) {
+		timeout = 135 * time.Second
+	}
+	if mixedOpenEndedFixture() {
+		timeout = 305 * time.Second
+	}
 	if approvalTrial {
 		timeout = 180 * time.Second
+		if productiveDirectFreshWriter(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial)) {
+			timeout = productiveFreshApprovalTimeout
+		}
+	}
+	if productiveHeadlessHandoff(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial)) {
+		timeout = productiveHeadlessHandoffTimeout
+	}
+	if signedInLoss && os.Getenv(signedInTransportAttended) == "1" {
+		timeout = 240 * time.Second
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
@@ -255,7 +403,7 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if errors.Join(err, config.Close()) != nil {
 		t.Fatal("could not restrict the disposable MCP catalog to the authorized tools")
 	}
-	if os.Getenv(productiveTaskRecovery) == "workspace-writers" {
+	if os.Getenv(productiveTaskRecovery) == "workspace-writers" && !signedInLoss {
 		workerConfig := fmt.Sprintf("[mcp_servers.agent_harness]\ncommand = %q\nargs = [\"mcp\", \"--project\", %q, \"--db\", %q]\ncwd = %q\nenabled_tools = [\"task_delivery_status\", \"task_complete_native_handoff\"]\n",
 			harness, manifest.ProjectID, filepath.Join(manifest.StateRoot, "agent-harness.db"), filepath.Dir(harness))
 		if err := os.WriteFile(filepath.Join(profile, "config.toml"), []byte(workerConfig), 0600); err != nil {
@@ -265,14 +413,26 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	artifactGit := os.Getenv(productiveTaskArtifactGit)
 	var artifactRevision, artifactDigest string
 	trustedProjects := fmt.Sprintf(`%q={trust_level="trusted"}`, workspace)
+	stableWriting := os.Getenv(freshWriterProbe) == "writing"
+	if stableWriting {
+		for _, folder := range []string{"coordinator-stable-" + stableWritingAnchor, "coordinator-5"} {
+			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, filepath.Join(manifest.StateRoot, folder))
+		}
+	}
 	if artifactGit != "" {
 		artifactRevision, artifactDigest = prepareProductiveArtifact(t, ctx, artifactGit, workspace)
 		coordinatorWorkspace := filepath.Join(manifest.StateRoot, "coordinator-2")
 		trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, coordinatorWorkspace)
 		if mode := os.Getenv(productiveTaskRecovery); mode == "coordinator-replacement" || mode == "writer-archive-recovery" ||
-			os.Getenv(productiveTaskWriter) == "worktree-coordinator-replacement" || os.Getenv(productiveTaskWriter) == productiveReplacementSuccessor {
+			os.Getenv(productiveTaskWriter) == "worktree-coordinator-replacement" || os.Getenv(productiveTaskWriter) == productiveReplacementSuccessor ||
+			os.Getenv(freshWriterProbe) == "recovery" || isCaptureRepairFixture(os.Getenv(freshWriterProbe)) ||
+			os.Getenv(freshWriterProbe) == "steering" || os.Getenv(freshWriterProbe) == "replacement-handoff" ||
+			os.Getenv(freshWriterProbe) == freshParallelGit {
 			replacementWorkspace := filepath.Join(manifest.StateRoot, "coordinator-4")
 			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, replacementWorkspace)
+		}
+		if os.Getenv(freshWriterProbe) == "replacement-handoff" {
+			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, filepath.Join(manifest.StateRoot, "coordinator-6"))
 		}
 		if os.Getenv(productiveTaskWriter) == productiveReviewSuccessor {
 			trustedProjects += fmt.Sprintf(`,%q={trust_level="trusted"}`, filepath.Join(manifest.StateRoot, "coordinator-3"))
@@ -297,12 +457,31 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		// A TOML inline table preserves the exact Windows path as one key. The
 		// CLI's dotted key handling can split or retain quotes in path segments.
 		"-c", "projects={" + trustedProjects + "}"}
+	if productiveFreshDeliveryMode(os.Getenv(productiveTaskWriter)) || (isCaptureRepairFixture(os.Getenv(freshWriterProbe)) && !mixedOpenEndedFixture()) {
+		// The review and repair sequence can outlast the default idle unload window. The native
+		// background-terminal inventory needs a loaded thread. Retain it only
+		// inside this disposable server, which exits at the trial deadline.
+		args = append(args, "-c", fmt.Sprintf("thread_unload_delay_secs=%d", timeout/time.Second+1))
+	}
 	if productiveTaskAnonymous(preflight) {
 		args = append(args, "-c", `openai_base_url="http://127.0.0.1:0/v1"`, "-c", `chatgpt_base_url="http://127.0.0.1:0/backend-api/"`)
 	}
-	if productiveWorktreeWriters() {
-		args = append(args, "-c", fmt.Sprintf(`mcp_servers={agent_harness={command=%q,args=["mcp","--project",%q,"--db",%q],cwd=%q,enabled_tools=["task_delivery_status","task_complete_native_handoff"]}}`,
-			harness, manifest.ProjectID, filepath.Join(manifest.StateRoot, "agent-harness.db"), filepath.Dir(harness)))
+	headlessPolicyOnly := preflight == anonymousHeadlessPolicy
+	headlessHandoff := productiveHeadlessHandoff(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial))
+	anonymousClaim := os.Getenv(productiveHeadlessClaimPolicy) == "claim" &&
+		productiveAnonymousClaimHandoff(preflight, os.Getenv(productiveTaskRecovery), os.Getenv(freshWriterProbe))
+	mcpArgs := productiveClaimMCPArgs(manifest.ProjectID, filepath.Join(manifest.StateRoot, "agent-harness.db"))
+	if productiveWorktreeWriters() || headlessPolicyOnly || anonymousClaim || signedInLoss {
+		policy := ""
+		if os.Getenv(productiveHeadlessClaimPolicy) == "claim" {
+			policy = `,default_tools_approval_mode="writes",tools={task_complete_native_handoff={approval_mode="approve"}}`
+		}
+		argv, err := json.Marshal(mcpArgs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		args = append(args, "-c", fmt.Sprintf(`mcp_servers={agent_harness={command=%q,args=%s,cwd=%q,enabled_tools=["task_delivery_status","task_complete_native_handoff"]%s}}`,
+			harness, argv, filepath.Dir(harness), policy))
 	}
 	if productiveTaskWritableRecovery() || productiveTaskWriterEnabled() {
 		args = append(args, "-c", `windows.sandbox="mxc"`, "-c", "sandbox_workspace_write.network_access=false",
@@ -342,6 +521,15 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		t.Fatal(err)
 	}
 	defer observer.conn.CloseNow()
+	if headlessHandoff || headlessPolicyOnly || anonymousClaim {
+		if err := checkProductiveHeadlessClaimPolicy(ctx, observer, workspace, harness, mcpArgs); err != nil {
+			t.Fatal(err)
+		}
+		t.Log("effective Codex policy confirmed the project-bound two-tool allowlist and a single preauthorized claim tool")
+		if headlessPolicyOnly {
+			return
+		}
+	}
 	coordinator, err := nativecontrol.ProvisionPaused(ctx, socket, workspace)
 	if err != nil || coordinator.State != nativecontrol.Observed {
 		t.Fatalf("disposable native coordinator provision was not confirmed (%s)", coordinator.Reason)
@@ -381,10 +569,27 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 	if artifactGit == "" {
 		grant, err = db.IssueCoordinatorRuntimeGrant(plan.ProjectID, plan.MissionID, plan.SessionID, plan.Version, 1, codex, socket)
 	} else {
+		var stableConfig []byte
+		if stableWriting {
+			fixture.StableWorkspaceAnchor = stableWritingAnchor
+			plan, binding, control = openStableWritingFixture(t, ctx, harness, socket, profile, fixture, db, plan)
+			stableConfig, err = os.ReadFile(filepath.Join(binding.Workspace(plan.Version), ".codex", "config.toml"))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
 		grant = prepareProductiveArtifactGrant(t, ctx, harness, codex, socket, artifactGit, fixture, plan, artifactRevision)
-		control = connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), productiveTaskAnonymous(preflight))
+		if stableWriting {
+			after, err := os.ReadFile(filepath.Join(binding.Workspace(grant.Version), ".codex", "config.toml"))
+			if err != nil || !bytes.Equal(stableConfig, after) {
+				t.Fatalf("grant rotation changed the linked MCP configuration: %v", err)
+			}
+			adoptStableWritingGrant(t, ctx, control, grant)
+		} else {
+			control = connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), productiveTaskAnonymous(preflight))
+		}
 		t.Logf("native MCP caller %s accessed the workspace delegated to coordinator %s", control.threadID, grant.SessionID)
-		if approvalTrial {
+		if approvalTrial && !productiveDirectFreshWriter(os.Getenv(productiveTaskWriter), os.Getenv(productiveTaskApprovalTrial)) {
 			statusControl = connectProductiveArtifactCoordinator(t, ctx, socket, profile, binding.Workspace(grant.Version), false)
 		}
 	}
@@ -396,6 +601,26 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		return
 	}
 	if os.Getenv(productiveTaskRecovery) == "workspace-writers" {
+		if os.Getenv(freshWriterProbe) == freshParallelGit {
+			checkFreshParallelGit(t, ctx, harness, artifactGit, binding, db, grant, control)
+			return
+		}
+		if os.Getenv(freshWriterProbe) == "steering" {
+			checkFreshWorkstreamSteering(t, ctx, harness, artifactGit, binding, db, grant, control, artifactRevision)
+			return
+		}
+		if os.Getenv(freshWriterProbe) == "writing" {
+			checkFreshTechnicalWriting(t, ctx, harness, artifactGit, binding, db, grant, control, artifactRevision)
+			return
+		}
+		if mode := os.Getenv(freshWriterProbe); mode == "review" || mode == "recovery" {
+			checkNativeFreshReviewer(t, ctx, harness, artifactGit, binding, db, grant, control, artifactRevision, lab, appData)
+			return
+		}
+		if mode := os.Getenv(freshWriterProbe); mode == "1" || mode == "handoff" || isOpenEndedFixture(mode) || isCaptureRepairFixture(mode) || mode == "replacement-handoff" || mode == freshPreclaimProbe || mode == freshNativeRetryProbe {
+			checkNativeFreshWriter(t, ctx, binding, grant, control, lab, appData, true)
+			return
+		}
 		if os.Getenv(snapshotReviewerPolicyProbe) == "1" {
 			checkNativeSnapshotReviewerPolicy(t, ctx, harness, artifactGit, binding, grant, control, profile, artifactRevision)
 			return
@@ -416,6 +641,10 @@ func productiveTaskRun(t *testing.T, preflight string, approvalTrial bool) {
 		return
 	}
 	if productiveTaskWriterEnabled() {
+		if mode := os.Getenv(productiveTaskWriter); productiveFreshWriterMode(mode) {
+			checkNativeFreshWriter(t, ctx, binding, grant, control, lab, appData, false)
+			return
+		}
 		if os.Getenv(productiveTaskWriter) == productiveCaptureReview {
 			checkProductiveCaptureReview(t, ctx, binding, grant, control)
 			return
@@ -1164,9 +1393,11 @@ type productiveTaskRPCFrame struct {
 }
 
 type productiveTaskObserver struct {
+	afterRequestSend         func()
 	conn                     *websocket.Conn
 	request, frames          int
 	threadID, turnID         string
+	grantVersion             int
 	started, completed       productiveTaskTurn
 	toolCompletions          map[string]int
 	usage                    *productiveTaskUsage
@@ -1194,7 +1425,7 @@ type productiveTaskApproval struct {
 var productiveTaskAllowedTools = []string{"task_delivery_status", "task_delivery_ack", "task_checkpoint", "evidence_submit"}
 
 func productiveTaskCatalogTools() []string {
-	if os.Getenv(productiveTaskRecovery) == "artifact-continuation" || productiveWorktreeWriters() ||
+	if os.Getenv(productiveTaskPreflight) == signedInTransportRecovery || os.Getenv(productiveTaskRecovery) == "artifact-continuation" || productiveWorktreeWriters() ||
 		(os.Getenv(productiveTaskPreflight) == "" && !productiveTaskWriterEnabled()) {
 		return []string{"task_delivery_status", "task_complete_native_handoff"}
 	}
@@ -1352,10 +1583,13 @@ func (o *productiveTaskObserver) requestFrame(ctx context.Context, method string
 	if err := o.conn.Write(ctx, websocket.MessageText, data); err != nil {
 		return productiveTaskRPCFrame{}, fmt.Errorf("native %s send unconfirmed", method)
 	}
+	if o.afterRequestSend != nil {
+		o.afterRequestSend()
+	}
 	for {
 		frame, err := o.receive(ctx)
 		if err != nil {
-			return productiveTaskRPCFrame{}, err
+			return frame, err
 		}
 		if frame.Method != "" {
 			continue
@@ -1632,4 +1866,31 @@ func (o *productiveTaskObserver) readback(ctx context.Context, workspace, projec
 		return errors.New("native Goal readback did not remain paused after the exact worker turn")
 	}
 	return nil
+}
+
+func TestProductiveDirectFreshWriterSelection(t *testing.T) {
+	for _, mode := range []string{productiveFreshWriter, productiveFreshHandoff, productiveFreshDelivery, productiveFreshOpenEnded} {
+		if !productiveDirectFreshWriter(mode, "direct") || productiveDirectFreshWriter(mode, "") ||
+			productiveDirectFreshWriter(mode, "1") {
+			t.Fatalf("unexpected direct approval selection for %s", mode)
+		}
+	}
+	for _, mode := range []string{"", "interrupt", productiveReviewSuccessor, freshOpenEndedIntegration, freshOpenEndedRepair} {
+		if productiveDirectFreshWriter(mode, "direct") {
+			t.Fatalf("direct writer approval selected an unrelated probe: %q", mode)
+		}
+	}
+}
+
+func TestProductiveHeadlessHandoffSelection(t *testing.T) {
+	if !productiveHeadlessHandoff(productiveFreshHandoff, "") {
+		t.Fatal("the fresh handoff selector with no approval client must enable headless verification")
+	}
+	for _, mode := range []string{"", productiveFreshWriter, productiveFreshHandoff, productiveFreshDelivery, productiveFreshOpenEnded} {
+		for _, approval := range []string{"", "1", "direct"} {
+			if (mode != productiveFreshHandoff || approval != "") && productiveHeadlessHandoff(mode, approval) {
+				t.Fatalf("headless verification selected a different probe or an approval client: %q, %q", mode, approval)
+			}
+		}
+	}
 }

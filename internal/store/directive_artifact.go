@@ -1,6 +1,7 @@
 package store
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -29,7 +30,7 @@ func (s *Store) ReadSharedReviewArtifact(project string, a core.Assignment, outb
 		return SharedReviewArtifact{}, err
 	}
 	var task DirectiveTaskContext
-	if _, err := s.directiveStatus(project, a, outbox, true, &task); err != nil {
+	if _, err := s.directiveStatus(context.Background(), project, a, outbox, true, false, &task); err != nil {
 		return SharedReviewArtifact{}, err
 	}
 	for _, input := range task.Prerequisites {

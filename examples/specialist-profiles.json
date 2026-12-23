@@ -1,0 +1,38 @@
+[
+  {
+    "name": "implementation-engineer",
+    "expected_version": 0,
+    "role": "implementation",
+    "description": "Deliver a bounded feature or correction in the assigned workspace.",
+    "capabilities": "Implementation, focused regression verification and scoped repair.",
+    "instructions": "Read the task and accepted direct inputs. Establish the expected behavior and make the smallest coherent change. Use relevant tests as permitted. For a repair preserve the finding ID. Follow the assigned handoff and evidence gate.",
+    "outputs": "Candidate, changed behavior, checks actually observed, gaps and any repair finding ID."
+  },
+  {
+    "name": "code-reviewer",
+    "expected_version": 0,
+    "role": "reviewer",
+    "description": "Evaluate an exact change against its acceptance criteria.",
+    "capabilities": "Correctness, regression, concurrency and unnecessary complexity review.",
+    "instructions": "Inspect the assigned revision and requirements. Verify the evidence independently. Identify concrete failures and separate preferences. Keep the candidate unchanged. Report unavailable inputs and checks. Follow the assigned evidence gate.",
+    "outputs": "Exact revision, checks observed, verdict, findings with impact and supporting evidence, and unverified scope."
+  },
+  {
+    "name": "technical-writer",
+    "expected_version": 0,
+    "role": "implementation",
+    "description": "Draft or revise technical documentation from accepted sources.",
+    "capabilities": "Source-backed guides, reproducible examples and editorial remediation.",
+    "instructions": "Derive the audience from the brief. Use accepted inputs and put source references beside claims. Distinguish current behavior from plans. Account for each editorial finding. Follow the exact deliverable and digest contract.",
+    "outputs": "Deliverable, source references, and disposition of findings or unresolved gaps."
+  },
+  {
+    "name": "technical-editor",
+    "expected_version": 0,
+    "role": "reviewer",
+    "description": "Review draft and revised documentation against accepted sources.",
+    "capabilities": "Accuracy, usable procedures and verification of editorial corrections.",
+    "instructions": "Read the exact accepted draft or revision and its sources. Prioritize unsupported claims and unusable steps. Distinguish required corrections from suggestions. For final validation compare each finding with the changed text.",
+    "outputs": "Ranked findings or final verdict with exact source references and unverified claims."
+  }
+]

@@ -13,7 +13,7 @@ func Resume(m Manifest, expectedGeneration int, confirm bool) (Manifest, error) 
 	if !confirm {
 		return m, errors.New("explicit confirmation is required to resume dispatch")
 	}
-	if m.DispatchMode != "PAUSED" || m.LoopScheduleID != "" {
+	if m.DispatchMode != "PAUSED" || m.hasOutstandingMissionWake() {
 		return m, errors.New("resume requires paused dispatch and a reconciled mission wake")
 	}
 	if !rollbackAuthorityValid(m.RollbackOwner) || !m.CanaryVerified || !validCanaryEvidence(m, m.CanaryEvidence) ||

@@ -13,7 +13,36 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"agent-harness/internal/core"
 )
+
+func TestFreshThreadRuntimeMustMatchBeforeAndAfterAllocation(t *testing.T) {
+	workspace, profile := t.TempDir(), t.TempDir()
+	required := core.ProfileRuntime{Provider: "openai", Model: "fixture-model", ReasoningEffort: "low"}
+	replies := workspaceProbeReplies(profile, "mxc", "ready")
+	replies[1] = `{"id":2,"result":{"config":{"windows":{"sandbox":"mxc"},"model_provider":"openai","model":"fixture-model","model_reasoning_effort":"high"}}}`
+	var sent bytes.Buffer
+	run := func() ProvisionResult {
+		sent.Reset()
+		client := newRPCClient(strings.NewReader(strings.Join(replies, "\n")+"\n"), &sent)
+		return startThreadWithPolicy(context.Background(), client, workspace, profile, false, true, required, nil, nil)
+	}
+	if result := run(); result.State != Mismatch || result.Attempted ||
+		result.Reason != "delegated_runtime_does_not_match_profile_requirements" || strings.Contains(sent.String(), "thread/start") {
+		t.Fatalf("mismatched delegated runtime reached allocation: %+v", result)
+	}
+	replies[1] = strings.Replace(replies[1], `"high"`, `"low"`, 1)
+	start := strings.Replace(provisionStartReply(workspace), `"id":2`, `"id":4`, 1)
+	start = strings.Replace(start, `"result":{`, `"result":{"model":"fixture-model","modelProvider":"openai","reasoningEffort":"high",`, 1)
+	replies = append(replies, start, `{"id":5,"result":{"goal":null}}`)
+	result := run()
+	if result.State != Mismatch || !result.Attempted || result.ThreadID != testThread ||
+		result.Reason != "observed_runtime_does_not_match_profile_requirements" || result.Runtime == nil ||
+		result.Runtime.ReasoningEffort != "high" || strings.Contains(sent.String(), "turn/start") {
+		t.Fatalf("mismatched observed runtime escaped the allocation fence: %+v", result)
+	}
+}
 
 func TestProvisionStopsBeforeGoalWhenIdentityCheckpointFails(t *testing.T) {
 	workspace := t.TempDir()

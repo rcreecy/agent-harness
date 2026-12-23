@@ -1,6 +1,8 @@
 package activation
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -46,7 +48,11 @@ func ObservedProjectRuntime(database, projectID string) (string, SchedulerObserv
 	}
 	result.Registration = "NONE_RECORDED"
 	result.AutonomousContinuation = "NO_RECURRING_WAKE_RECORDED"
-	if manifest.LoopScheduleID != "" {
+	if manifest.LoopRegistrationPending {
+		result.Registration = "WAKE_REGISTRATION_UNCONFIRMED"
+		result.AutonomousContinuation = "WAKE_REGISTRATION_REQUIRES_RECONCILIATION"
+		result.WakeExpiresAt = manifest.LoopExpiresAt
+	} else if manifest.LoopScheduleID != "" {
 		result.Registration = "WAKE_RECORDED"
 		result.AutonomousContinuation = "COORDINATOR_WAKE_REQUIRES_MODEL_TURN"
 		if expires, err := time.Parse(time.RFC3339Nano, manifest.LoopExpiresAt); err == nil {
@@ -71,6 +77,20 @@ func ObservedReviewArtifactRoot(database, projectID string) (string, error) {
 		return "", errors.New("worker artifact read requires the installed project binding")
 	}
 	return (CoordinatorBinding{Manifest: m, Database: filepath.Join(m.StateRoot, "agent-harness.db")}).ReviewArtifactRoot()
+}
+
+// ObservedWorkerProjectRoot rechecks the installation before a worker reads
+// an accepted Git blob through the locally approved executable.
+func ObservedWorkerProjectRoot(database, projectID string) (string, error) {
+	m, ok := observedProjectManifest(database, projectID)
+	if !ok {
+		return "", errors.New("worker Git read requires the installed project binding")
+	}
+	binding, err := BindCoordinator(m.ProjectRoot)
+	if err != nil || binding.Manifest.ProjectID != projectID || !samePath(database, binding.Database) {
+		return "", errors.New("worker Git project root does not match the installed database")
+	}
+	return binding.Manifest.ProjectRoot, nil
 }
 
 func observedProjectManifest(database, projectID string) (Manifest, bool) {
@@ -162,12 +182,71 @@ func (b CoordinatorBinding) ReviewArtifactRoot() (string, error) {
 	return expected, nil
 }
 
-func (b CoordinatorBinding) Workspace(version int) string {
+func (b CoordinatorBinding) pinnedWorkspace(version int) string {
 	return filepath.Join(filepath.Dir(b.Database), fmt.Sprintf("coordinator-%d", version))
 }
 
+func (b CoordinatorBinding) stableWorkspace() (string, error) {
+	session, err := b.ApprovedSession()
+	if err != nil {
+		return "", err
+	}
+	anchor := b.Manifest.StableWorkspaceAnchor
+	if anchor == "" {
+		anchor = stableCoordinatorAnchor(session)
+	} else if decoded, err := hex.DecodeString(anchor); err != nil || len(decoded) != sha256.Size {
+		return "", errors.New("invalid stable workspace anchor")
+	}
+	return filepath.Join(filepath.Dir(b.Database), "coordinator-stable-"+anchor), nil
+}
+
+func stableCoordinatorAnchor(session string) string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(session)))
+}
+
+// HasStableWorkspace selects an explicitly prepared workspace for the current enrollment.
+func (b CoordinatorBinding) HasStableWorkspace() bool {
+	path, err := b.stableWorkspace()
+	if err != nil {
+		return false
+	}
+	config := filepath.Join(path, ".codex", "config.toml")
+	info, err := os.Lstat(config)
+	return err == nil && info.Mode().IsRegular() && requireDirectCoordinatorPath(config) == nil
+}
+
+func (b CoordinatorBinding) Workspace(version int) string {
+	if b.HasStableWorkspace() {
+		path, _ := b.stableWorkspace()
+		return path
+	}
+	return b.pinnedWorkspace(version)
+}
+
+// CheckWorkspace accepts the current enrollment's stable workspace or the exact legacy path.
 func (b CoordinatorBinding) CheckWorkspace(version int) error {
-	expected := b.Workspace(version)
+	if b.CheckStableWorkspace() == nil {
+		return nil
+	}
+	return b.CheckPinnedWorkspace(version)
+}
+
+func (b CoordinatorBinding) CheckStableWorkspace() error {
+	path, err := b.stableWorkspace()
+	if err != nil {
+		return err
+	}
+	if !b.HasStableWorkspace() {
+		return errors.New("stable coordinator workspace has not been prepared")
+	}
+	return checkCoordinatorWorkspace(path)
+}
+
+func (b CoordinatorBinding) CheckPinnedWorkspace(version int) error {
+	return checkCoordinatorWorkspace(b.pinnedWorkspace(version))
+}
+
+func checkCoordinatorWorkspace(expected string) error {
 	if err := requireDirectCoordinatorPath(expected); err != nil {
 		return err
 	}
@@ -185,7 +264,21 @@ func (b CoordinatorBinding) PrepareWorkspace(version int) (string, error) {
 	if version < 1 {
 		return "", errors.New("invalid coordinator grant version")
 	}
-	workspace := b.Workspace(version)
+	return b.prepareWorkspace(b.pinnedWorkspace(version), fmt.Sprintf("\"--grant-version\", \"%d\"", version))
+}
+
+func (b CoordinatorBinding) PrepareStableWorkspace() (string, error) {
+	workspace, err := b.stableWorkspace()
+	if err != nil {
+		return "", err
+	}
+	if !b.HasStableWorkspace() && b.Manifest.hasOutstandingMissionWake() {
+		return "", errors.New("stop the recorded mission wake before switching to the stable coordinator workspace")
+	}
+	return b.prepareWorkspace(workspace, `"--follow-grant"`)
+}
+
+func (b CoordinatorBinding) prepareWorkspace(workspace, args string) (string, error) {
 	configDir := filepath.Join(workspace, ".codex")
 	for _, dir := range []string{workspace, configDir} {
 		if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
@@ -201,8 +294,8 @@ func (b CoordinatorBinding) PrepareWorkspace(version int) (string, error) {
 	}
 	state := filepath.Dir(b.Database)
 	stateBase := filepath.Dir(filepath.Dir(filepath.Dir(state)))
-	config := fmt.Sprintf("[mcp_servers.agent_harness_control]\ncommand = %q\nargs = [\"mcp\", \"--coordinator-root\", %q, \"--grant-version\", \"%d\"]\ncwd = %q\nenv = { LOCALAPPDATA = %q }\n",
-		executable, b.Manifest.ProjectRoot, version, workspace, stateBase)
+	config := fmt.Sprintf("[mcp_servers.agent_harness_control]\ncommand = %q\nargs = [\"mcp\", \"--coordinator-root\", %q, %s]\ncwd = %q\nenv = { LOCALAPPDATA = %q }\n",
+		executable, b.Manifest.ProjectRoot, args, workspace, stateBase)
 	path := filepath.Join(configDir, "config.toml")
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if errors.Is(err, os.ErrExist) {

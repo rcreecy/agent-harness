@@ -99,6 +99,11 @@ func reserveWorkspaceWriter(tx *sql.Tx, grant CoordinatorGrant, reservation, wor
 	if scratchDirectory != "" && filepath.Dir(scratchDirectory) != grant.WorkspacePrepareRoot {
 		return errors.New("scratch worker reservation requires the current approved pool")
 	}
+	if scratchDirectory == "" {
+		if err := requireCrossMissionGitScope(tx, grant, task); err != nil {
+			return err
+		}
+	}
 	if _, err := tx.Exec(`INSERT INTO workspace_native_writers(workspace_id,reservation_id,task_id,requested_version,task_version) VALUES(?,?,?,?,?)`,
 		workspace, reservation, task, version, version); err != nil {
 		return err
@@ -126,6 +131,10 @@ func (s *Store) NativeWriterWorkspace(grant CoordinatorGrant, session string) (W
 }
 
 func (s *Store) ReplayWorkspaceWriter(grant CoordinatorGrant, request, workspace, task string, version int) (NativeWorkerReservation, bool, error) {
+	return s.replayWorkspaceWriter(grant, request, workspace, task, version, false)
+}
+
+func (s *Store) replayWorkspaceWriter(grant CoordinatorGrant, request, workspace, task string, version int, freshWriter bool) (NativeWorkerReservation, bool, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return NativeWorkerReservation{}, false, err
@@ -145,6 +154,9 @@ func (s *Store) ReplayWorkspaceWriter(grant CoordinatorGrant, request, workspace
 	writer, found, err := readWorkspaceWriter(tx, item.ID)
 	if err != nil || !found || writer.Workspace.ID != workspace || writer.TaskID != task || writer.RequestedVersion != version {
 		return NativeWorkerReservation{}, false, errors.New("workspace writer request is already bound to different inputs")
+	}
+	if err := requireExecutionRequestMode(tx, item.ID, freshWriter); err != nil {
+		return NativeWorkerReservation{}, false, err
 	}
 	item.WorkspaceID = workspace
 	return item, true, loadWorkerProvisionAuthority(tx, &item)
@@ -171,6 +183,18 @@ func attachWorkspaceAssignment(tx *sql.Tx, grant *CoordinatorGrant, assignment c
 	}
 	if err := requireScratchWriterPool(tx, *grant, assignment.SessionID); err != nil {
 		return err
+	}
+	var gitWriter bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM workspace_native_writers ww
+		JOIN native_worker_provisions p ON p.id=ww.reservation_id JOIN workspaces w ON w.id=ww.workspace_id
+		WHERE p.native_session_id=? AND p.project_id=? AND p.mission_id=? AND p.grant_version=? AND p.coordinator_session_id=?
+		AND w.strategy='GIT_WORKTREE')`, assignment.SessionID, grant.ProjectID, grant.MissionID, grant.Version, grant.SessionID).Scan(&gitWriter); err != nil {
+		return err
+	}
+	if gitWriter {
+		if err := requireCrossMissionGitScope(tx, *grant, assignment.TaskID); err != nil {
+			return err
+		}
 	}
 	result, err := tx.Exec(`UPDATE workspace_native_writers SET assignment_id=? WHERE assignment_id IS NULL
 		AND task_id=? AND task_version=? AND reservation_id IN (

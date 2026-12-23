@@ -2,6 +2,7 @@ package store
 
 import (
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -9,6 +10,44 @@ import (
 
 	"agent-harness/internal/core"
 )
+
+func TestCoordinatorObjectiveHistoryBoundsAndIntegrity(t *testing.T) {
+	s, planning, _ := sessionAuthorityFixture(t)
+	grant, err := s.IssueCoordinatorObjectiveGrant(planning.ProjectID, planning.MissionID, planning.SessionID, planning.Version, 2, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 10; i++ {
+		if _, err := s.CoordinatorAmendObjective(grant, fmt.Sprintf("amend-%d", i), i, fmt.Sprintf("objective %d", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view, err := s.CoordinatorObjectiveHistory(grant)
+	if err != nil || !view.Truncated || len(view.Amendments) != 8 || view.Amendments[0].RequestID != "amend-10" || view.Amendments[7].Version != 4 || view.Rationale != "UNAVAILABLE" {
+		t.Fatalf("objective history bounds: %+v %v", view, err)
+	}
+	scope := "coordinator_mission_amend/" + Marshal([2]string{grant.ProjectID, grant.MissionID})
+	if _, err := s.db.Exec(`UPDATE idempotency SET payload_hash=? WHERE scope=? AND request_id='amend-10'`, strings.Repeat("0", 64), scope); err != nil {
+		t.Fatal(err)
+	}
+	if view, err := s.CoordinatorObjectiveHistory(grant); err == nil || view.MissionID != "" {
+		t.Fatal("corrupt objective history treated as valid")
+	}
+	// Even an identical earlier objective cannot masquerade as current when
+	// the most recent atomic receipt or audit record is lost.
+	if _, err := s.db.Exec(`DELETE FROM idempotency WHERE scope=? AND request_id='amend-10'`, scope); err != nil {
+		t.Fatal(err)
+	}
+	if view, err := s.CoordinatorObjectiveHistory(grant); err == nil || view.MissionID != "" {
+		t.Fatal("missing amendment receipt treated as valid")
+	}
+	if _, err := s.db.Exec(`DELETE FROM events WHERE kind='MISSION_OBJECTIVE_AMENDED' AND json_extract(payload,'$.result.request_id')='amend-9'`); err != nil {
+		t.Fatal(err)
+	}
+	if view, err := s.CoordinatorObjectiveHistory(grant); err == nil || view.MissionID != "" {
+		t.Fatal("mismatched amendment event and receipt treated as valid")
+	}
+}
 
 func TestCoordinatorObjectiveAmendmentIsVersionedAndPreservesWork(t *testing.T) {
 	s, planning, task := sessionAuthorityFixture(t)

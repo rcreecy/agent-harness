@@ -9,6 +9,55 @@ import (
 	"agent-harness/internal/core"
 )
 
+func TestRestoredHandoffRetainsCustodyThroughResume(t *testing.T) {
+	source := openDispatchResumeFixture(t)
+	_, task, err := source.AdmitProjectTask("lab", "Retain the fixture handoff", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	assignment, err := source.Claim(task.ID, "coordinator", task.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := source.Checkpoint(assignment, "fixture handoff"); err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	backup, destination := filepath.Join(root, "backup.db"), filepath.Join(root, "restored", "state.db")
+	if err := source.Backup(backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := Restore(backup, destination); err != nil {
+		t.Fatal(err)
+	}
+	restored, err := Open(destination)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer restored.Close()
+	if _, err := restored.db.Exec(`CREATE TRIGGER ignore_restore_clear BEFORE DELETE ON runtime_state
+		WHEN OLD.key='restore_pending' BEGIN SELECT RAISE(IGNORE); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.ResumeDispatchWithManifest("lab", "coordinator", 2, func() (func() error, error) {
+		t.Fatal("resume projected activation with an uncleared restore marker")
+		return nil, nil
+	}); err == nil || !strings.Contains(err.Error(), "resumed dispatch state") {
+		t.Fatalf("resume accepted an ignored restore marker deletion: %v", err)
+	}
+	assertDispatchResumeState(t, restored, "PAUSED", 2, 0)
+	if _, err := restored.db.Exec(`DROP TRIGGER ignore_restore_clear`); err != nil {
+		t.Fatal(err)
+	}
+	if err := restored.ResumeDispatchWithManifest("lab", "coordinator", 2, nil); err != nil {
+		t.Fatalf("a handoff awaiting verification blocked restored dispatch: %v", err)
+	}
+	var state string
+	if err := restored.db.QueryRow(`SELECT state FROM assignments WHERE id=? AND generation=?`, assignment.ID, assignment.Generation).Scan(&state); err != nil || state != "HANDOFF" {
+		t.Fatalf("resume lost restored handoff custody: %q, %v", state, err)
+	}
+}
+
 func TestDispatchResumeUsesExactGenerationAndPreservesOwnership(t *testing.T) {
 	s := openDispatchResumeFixture(t)
 	mission, task, err := s.AdmitProjectTask("lab", "bounded work", "CANARY")

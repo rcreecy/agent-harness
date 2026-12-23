@@ -12,11 +12,68 @@ import (
 	"time"
 
 	"agent-harness/internal/core"
+	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/nativequeue"
 	"agent-harness/internal/observe"
 	"agent-harness/internal/scheduler"
 	"agent-harness/internal/store"
 )
+
+func TestSchedulerRouteReportsUnavailableSocket(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding := CoordinatorBinding{Database: filepath.Join(root, "agent-harness.db")}
+	grant := store.CoordinatorGrant{Version: 1, SessionID: "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa"}
+	if err := os.Mkdir(binding.Workspace(grant.Version), 0700); err != nil {
+		t.Fatal(err)
+	}
+	err = checkSchedulerCoordinator(t.Context(), binding, grant, filepath.Join(root, "missing.sock"))
+	if err == nil || !strings.Contains(err.Error(), "control_socket_unavailable") {
+		t.Fatalf("route must surface the scoped observation without assuming readiness: %v", err)
+	}
+}
+
+func TestSchedulerRouteAllowsCanaryVerifiedPersistedCoordinator(t *testing.T) {
+	m := Manifest{
+		CoordinatorSession: "coordinator", CanaryScheduleID: "schedule", CanaryVerified: true, TaskCanaryVerified: true,
+		CanaryEvidence: "native-session:coordinator;marker=AGENT_HARNESS_CANARY_OK;schedule:schedule",
+	}
+	grant := store.CoordinatorGrant{SessionID: m.CoordinatorSession}
+	view := nativecontrol.Inspection{State: nativecontrol.Observed, Thread: &nativecontrol.ThreadState{Status: "notLoaded"}}
+	if !schedulerCoordinatorRouteReady(view, m, grant) {
+		t.Fatal("verified persisted coordinator should be eligible for the scheduler route")
+	}
+	for name, mutate := range map[string]func(*Manifest, *store.CoordinatorGrant, *nativecontrol.Inspection){
+		"missing wake canary": func(m *Manifest, _ *store.CoordinatorGrant, _ *nativecontrol.Inspection) { m.CanaryVerified = false },
+		"missing task canary": func(m *Manifest, _ *store.CoordinatorGrant, _ *nativecontrol.Inspection) {
+			m.TaskCanaryVerified = false
+		},
+		"wrong canary evidence": func(m *Manifest, _ *store.CoordinatorGrant, _ *nativecontrol.Inspection) { m.CanaryEvidence = "other" },
+		"different coordinator": func(_ *Manifest, g *store.CoordinatorGrant, _ *nativecontrol.Inspection) { g.SessionID = "other" },
+		"workspace mismatch": func(_ *Manifest, _ *store.CoordinatorGrant, v *nativecontrol.Inspection) {
+			v.State = nativecontrol.Mismatch
+		},
+		"unknown route": func(_ *Manifest, _ *store.CoordinatorGrant, v *nativecontrol.Inspection) {
+			v.State = nativecontrol.Unknown
+		},
+		"ephemeral thread": func(_ *Manifest, _ *store.CoordinatorGrant, v *nativecontrol.Inspection) { v.Thread.Ephemeral = true },
+		"system error": func(_ *Manifest, _ *store.CoordinatorGrant, v *nativecontrol.Inspection) {
+			v.Thread.Status = "systemError"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			otherManifest, otherGrant, otherView := m, grant, view
+			thread := *view.Thread
+			otherView.Thread = &thread
+			mutate(&otherManifest, &otherGrant, &otherView)
+			if schedulerCoordinatorRouteReady(otherView, otherManifest, otherGrant) {
+				t.Fatal("unverified route was accepted")
+			}
+		})
+	}
+}
 
 func TestProjectWakeVerificationRequiresExactQueueReceipt(t *testing.T) {
 	m := Manifest{CanaryScheduleID: "sch_trial", CoordinatorSession: "coordinator"}
@@ -314,6 +371,7 @@ func TestWakeFinalizerPreservesNewerRegistration(t *testing.T) {
 	old.LoopMissionID, old.CoordinatorSession = "mission", "fixture-coordinator"
 	current := old
 	current.DispatchMode, current.LoopScheduleID = "ACTIVE", "new-wake"
+	current.LoopProjectNamespace = true
 	current.Revision += 3
 	path := filepath.Join(old.StateRoot, "manifest.json")
 	if err := writeManifest(path, current); err != nil {
@@ -326,8 +384,13 @@ func TestWakeFinalizerPreservesNewerRegistration(t *testing.T) {
 	if stored, err := readManifest(path); err != nil || stored.LoopScheduleID != current.LoopScheduleID || stored.Revision != current.Revision {
 		t.Fatalf("stale finalizer changed the registration: %+v, %v", stored, err)
 	}
+	legacyRoute := current
+	legacyRoute.LoopProjectNamespace = false
+	if unchanged, err := finalizeMissionLoopStop(legacyRoute); err != nil || !unchanged.LoopProjectNamespace || unchanged.Revision != current.Revision {
+		t.Fatalf("default namespace finalizer cleared the matching project registration: %+v, %v", unchanged, err)
+	}
 	cleared, err := finalizeMissionLoopStop(current)
-	if err != nil || cleared.LoopScheduleID != "" || cleared.DispatchMode != "ACTIVE" || cleared.Revision != current.Revision+1 {
+	if err != nil || cleared.LoopScheduleID != "" || cleared.LoopProjectNamespace || cleared.DispatchMode != "ACTIVE" || cleared.Revision != current.Revision+1 {
 		t.Fatalf("matching finalizer did not clear the exact wake: %+v, %v", cleared, err)
 	}
 	if replay, err := finalizeMissionLoopStop(current); err != nil || replay.Revision != cleared.Revision {
@@ -1167,13 +1230,24 @@ func TestMissionLoopRegistersOnlyForCurrentNativeDispatchGrant(t *testing.T) {
 		}
 		return nil
 	}
+	if err := checkCurrentMissionLoop(m.ProjectRoot, mission.MissionID, noRoute); err == nil ||
+		!strings.Contains(err.Error(), "fixture default route unavailable") {
+		t.Fatalf("read-only check hid the unavailable route: %v", err)
+	}
+	if err := checkCurrentMissionLoop(m.ProjectRoot, mission.MissionID, confirmed); err != nil {
+		t.Fatalf("read-only check could not verify the eligible route: %v", err)
+	}
+	afterCheck, err := readManifest(filepath.Join(m.StateRoot, "manifest.json"))
+	if err != nil || afterCheck.Revision != m.Revision || afterCheck.hasOutstandingMissionWake() {
+		t.Fatalf("route check wrote a wake binding: %+v, %v", afterCheck, err)
+	}
 	result, _, err := startMissionLoop(db, m, mission.MissionID, 5, 1, confirmed, func(_ context.Context, spec scheduler.TriggerSpec) (scheduler.Result, error) {
 		if spec.Thread != grant.SessionID || spec.Mission != grant.MissionID || spec.EveryMinutes != 5 {
 			t.Fatalf("unexpected wake scope: %+v", spec)
 		}
 		return scheduler.Result{ID: "fixture-schedule", Revision: 1}, nil
 	}, cancel)
-	if err != nil || result.LoopScheduleID != "fixture-schedule" || result.LoopMissionID != grant.MissionID {
+	if err != nil || result.LoopScheduleID != "fixture-schedule" || result.LoopMissionID != grant.MissionID || result.LoopProjectNamespace {
 		t.Fatalf("authorized wake was not recorded: %+v, %v", result, err)
 	}
 	_, status := ObservedProjectRuntime(filepath.Join(m.StateRoot, "agent-harness.db"), m.ProjectID)
@@ -1189,8 +1263,66 @@ func TestMissionLoopRegistersOnlyForCurrentNativeDispatchGrant(t *testing.T) {
 	if status.AutonomousContinuation != "RECORDED_WAKE_LEASE_EXPIRED" || status.Registration != "WAKE_RECORDED" {
 		t.Fatalf("expired lease was not kept distinct from historical registration: %+v", status)
 	}
-	if _, err := db.RevokeCoordinatorGrant(m.ProjectID, grant.Version); err != nil {
+	projectCanary := clearMissionLoop(expired)
+	projectCanary.CanaryProjectNamespace, projectCanary.CanaryNamespacePinned = true, true
+	path := filepath.Join(m.StateRoot, "manifest.json")
+	if err := writeManifest(path, projectCanary); err != nil {
 		t.Fatal(err)
+	}
+	projectLoop, _, err := startMissionLoop(db, projectCanary, mission.MissionID, 5, 1, confirmed, func(_ context.Context, spec scheduler.TriggerSpec) (scheduler.Result, error) {
+		if spec.Thread != grant.SessionID || spec.Mission != grant.MissionID || spec.EveryMinutes != 5 {
+			t.Fatalf("unexpected project wake scope: %+v", spec)
+		}
+		return scheduler.Result{ID: "project-schedule", Revision: 1}, nil
+	}, cancel)
+	stored, readErr := readManifest(path)
+	if err != nil || readErr != nil || !projectLoop.LoopProjectNamespace || !stored.LoopProjectNamespace ||
+		stored.LoopScheduleID != "project-schedule" || stored.LoopScheduleRevision != 1 {
+		t.Fatalf("isolated wake route was not persisted: %+v, start=%v, read=%v", stored, err, readErr)
+	}
+	next := clearMissionLoop(stored)
+	next.Revision++
+	if err := writeManifest(path, next); err != nil {
+		t.Fatal(err)
+	}
+	lostReply := errors.New("fixture lost registration reply")
+	pending, _, err := startMissionLoop(db, next, mission.MissionID, 5, 1, confirmed, func(_ context.Context, spec scheduler.TriggerSpec) (scheduler.Result, error) {
+		intent, err := readManifest(path)
+		if err != nil || !intent.LoopRegistrationPending || !intent.LoopProjectNamespace || intent.LoopMissionID != mission.MissionID ||
+			intent.Revision != spec.Generation || intent.LoopExpiresAt != spec.Expires.Format(time.RFC3339Nano) {
+			t.Fatalf("submission ran without a durable scoped registration intent: %+v, %v", intent, err)
+		}
+		return scheduler.Result{}, lostReply
+	}, cancel)
+	if !errors.Is(err, lostReply) || !pending.LoopRegistrationPending || pending.LoopScheduleID != "" {
+		t.Fatalf("unknown recurring registration lost its intent: %+v, %v", pending, err)
+	}
+	_, status = ObservedProjectRuntime(filepath.Join(m.StateRoot, "agent-harness.db"), m.ProjectID)
+	if status.Registration != "WAKE_REGISTRATION_UNCONFIRMED" || status.WakeExpiresAt != pending.LoopExpiresAt {
+		t.Fatalf("unknown recurring registration was hidden: %+v", status)
+	}
+	if _, _, err := startMissionLoop(db, pending, mission.MissionID, 5, 1, confirmed, ensure, cancel); err == nil {
+		t.Fatal("unconfirmed registration allowed another scheduler call")
+	}
+	if _, _, err := StopMissionLoop(pending, true); err == nil || !strings.Contains(err.Error(), "recorded lease expires") {
+		t.Fatalf("unconfirmed registration cleared before expiry: %v", err)
+	}
+	pending.LoopExpiresAt = time.Now().Add(-time.Minute).UTC().Format(time.RFC3339Nano)
+	if err := writeManifest(path, pending); err != nil {
+		t.Fatal(err)
+	}
+	cleared, stopped, err := StopMissionLoop(pending, true)
+	if err != nil || stopped.Status != "registration_lease_expired" || cleared.hasOutstandingMissionWake() || cleared.LoopProjectNamespace {
+		t.Fatalf("expired unconfirmed registration was not reconciled: %+v, %+v, %v", cleared, stopped, err)
+	}
+	if err := checkCurrentMissionLoop(m.ProjectRoot, mission.MissionID, func(_ context.Context, _ CoordinatorBinding, checked store.CoordinatorGrant) error {
+		if checked != grant {
+			t.Fatalf("route check selected the wrong authority: %+v", checked)
+		}
+		_, err := db.RevokeCoordinatorGrant(m.ProjectID, grant.Version)
+		return err
+	}); !errors.Is(err, core.ErrStaleVersion) {
+		t.Fatalf("route check returned success after grant revocation: %v", err)
 	}
 	if _, _, err := startMissionLoop(db, m, mission.MissionID, 5, 1, noRoute, ensure, cancel); err == nil {
 		t.Fatal("revoked grant reached the scheduler")
@@ -1233,6 +1365,15 @@ func TestEnrollmentApprovalReadsCurrentManifestBeforeUpdatingCoordinator(t *test
 	defer db.Close()
 	if err := db.RequireEnrolledRole(m.ProjectID, enrollment.SessionID, core.RoleCoordinator); err == nil {
 		t.Fatal("rejected replacement obtained coordinator enrollment")
+	}
+	current.LoopScheduleID = ""
+	current.LoopRegistrationPending = true
+	current.Revision++
+	if err := writeManifest(path, current); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := Approve(current, enrollment.Code); err == nil || !strings.Contains(err.Error(), "stop the recorded mission wake") {
+		t.Fatalf("coordinator replacement bypassed the pending registration: %v", err)
 	}
 	current = clearMissionLoop(current)
 	current.RollbackOwner = "fixture operator;procedure=preserve current manifest"
@@ -1316,11 +1457,11 @@ func TestCoordinatorReplacementRevokesOldAuthority(t *testing.T) {
 		}
 		return scheduler.Result{ID: id, Status: wakeState}, nil
 	}
-	if _, _, err := approveEnrollment(m, replacement.Code, inspectWake); err == nil {
+	if _, _, err := approveEnrollment(m, replacement.Code, false, inspectWake, nativecontrol.Inspect); err == nil {
 		t.Fatal("an unconfirmed wake did not fence replacement")
 	}
 	wakeState = "completed_unknown"
-	updated, _, err := approveEnrollment(m, replacement.Code, inspectWake)
+	updated, _, err := approveEnrollment(m, replacement.Code, false, inspectWake, nativecontrol.Inspect)
 	if err != nil || updated.CoordinatorSession != replacement.SessionID || len(updated.ApprovedSessions) != 1 ||
 		updated.ApprovedSessions[0] != replacement.SessionID || updated.DispatchMode != "PAUSED" || updated.CanaryVerified ||
 		updated.TaskCanaryVerified || updated.CanaryScheduleID != "" || updated.CanaryEvidence != "" {
@@ -1355,6 +1496,249 @@ func TestCoordinatorReplacementRevokesOldAuthority(t *testing.T) {
 		return Manifest{}, scheduler.Result{}, nil
 	}); err == nil {
 		t.Fatal("stale coordinator wake registration was not rejected")
+	}
+}
+
+func TestNativeStableTransferRequiresCompletedMissionAndRecoversProjection(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("CODEX_HOME", "")
+	m, err := Setup(t.TempDir(), "disposable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := SelfEnroll(m, "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa", core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _, err = Approve(m, old.Code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := BindCoordinator(m.ProjectRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := binding.PrepareStableWorkspace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(workspace, ".codex", "config.toml")
+	before, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	mission, task, err := db.AdmitProjectTask(m.ProjectID, "Completed disposable mission", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorGrant(m.ProjectID, mission.MissionID, old.SessionID, 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := SelfEnroll(m, "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb", core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	previousView := nativecontrol.Inspection{State: nativecontrol.Mismatch, Reason: "thread_workspace_mismatch"}
+	replacementView := nativecontrol.Inspection{State: nativecontrol.Observed, Thread: &nativecontrol.ThreadState{Status: "notLoaded"}}
+	inspect := func(_ context.Context, _, expected, session string) (nativecontrol.Inspection, error) {
+		if expected != workspace {
+			t.Fatalf("native transfer inspected the wrong workspace: %s", expected)
+		}
+		switch session {
+		case old.SessionID:
+			return previousView, nil
+		case replacement.SessionID:
+			return replacementView, nil
+		default:
+			t.Fatalf("native transfer inspected unrelated session %s", session)
+			return nativecontrol.Inspection{}, nil
+		}
+	}
+	approveTransfer := func() (Manifest, Enrollment, error) {
+		return approveEnrollment(m, replacement.Code, true, nil, inspect)
+	}
+	if _, _, err := approveTransfer(); err == nil {
+		t.Fatal("open native mission allowed stable transfer")
+	}
+	a, err := db.Claim(task.ID, old.SessionID, task.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Checkpoint(a, "fixture checkpoint"); err != nil {
+		t.Fatal(err)
+	}
+	evidence, err := db.SubmitEvidence(a, "TEST", "OBSERVED", "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Accept(a, evidence); err != nil {
+		t.Fatal(err)
+	}
+	if result, err := db.ContinueMission(m.ProjectID, mission.MissionID, "fixture-complete"); err != nil || result["mission_state"] != core.MissionCompleted {
+		t.Fatalf("mission did not complete: %+v %v", result, err)
+	}
+	m.DispatchMode, m.CanaryVerified, m.TaskCanaryVerified = "ACTIVE", true, true
+	m.CanaryScheduleID, m.CanaryEvidence = "verified-old-wake", "old coordinator evidence"
+	m.LoopScheduleID = "recorded-loop"
+	manifestPath := filepath.Join(m.StateRoot, "manifest.json")
+	if err := writeManifest(manifestPath, m); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := approveTransfer(); err == nil {
+		t.Fatal("stable transfer bypassed outstanding wake")
+	}
+	m = clearMissionLoop(m)
+	if err := writeManifest(manifestPath, m); err != nil {
+		t.Fatal(err)
+	}
+	previousView = nativecontrol.Inspection{State: nativecontrol.Observed, Thread: &nativecontrol.ThreadState{Status: "idle"}}
+	if _, _, err := approveTransfer(); err == nil {
+		t.Fatal("previous coordinator still in workspace allowed stable transfer")
+	}
+	previousView = nativecontrol.Inspection{State: nativecontrol.Mismatch, Reason: "thread_workspace_mismatch"}
+	replacementView = nativecontrol.Inspection{State: nativecontrol.Mismatch, Reason: "thread_workspace_mismatch"}
+	if _, _, err := approveTransfer(); err == nil {
+		t.Fatal("replacement outside workspace allowed stable transfer")
+	}
+	replacementView = nativecontrol.Inspection{State: nativecontrol.Observed, Thread: &nativecontrol.ThreadState{Status: "notLoaded"}}
+	temp := manifestPath + ".tmp"
+	if err := os.Mkdir(temp, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := approveTransfer(); err == nil {
+		t.Fatal("injected projection failure did not surface")
+	}
+	if err := os.Remove(temp); err != nil {
+		t.Fatal(err)
+	}
+	enrollmentTemp := filepath.Join(m.StateRoot, "enrollment.json.tmp")
+	if err := os.Mkdir(enrollmentTemp, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := approveTransfer(); err == nil {
+		t.Fatal("injected enrollment projection failure did not surface")
+	}
+	if err := os.Remove(enrollmentTemp); err != nil {
+		t.Fatal(err)
+	}
+	// The persisted manifest and enrolled role prove the already authorized transfer.
+	replacementView = nativecontrol.Inspection{State: nativecontrol.Unknown}
+	updated, enrolled, err := approveTransfer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if enrolled.Status != "APPROVED" || updated.Revision != m.Revision+1 {
+		t.Fatalf("enrollment projection replay repeated transfer: %+v %+v", enrolled, updated)
+	}
+	fresh, err := BindCoordinator(m.ProjectRoot)
+	if err != nil || fresh.Workspace(grant.Version) != workspace || updated.CoordinatorSession != replacement.SessionID || updated.DispatchMode != "PAUSED" || updated.CanaryVerified || updated.TaskCanaryVerified {
+		t.Fatalf("stable transfer did not preserve workspace and reset canaries: %+v %v", updated, err)
+	}
+	after, err := os.ReadFile(config)
+	if err != nil || string(after) != string(before) {
+		t.Fatal("stable transfer changed the existing MCP configuration")
+	}
+	if db.ValidateCoordinatorGrant(grant) == nil || db.RequireEnrolledRole(m.ProjectID, old.SessionID, core.RoleCoordinator) == nil {
+		t.Fatal("stable transfer retained old coordinator authority")
+	}
+	if err := db.RequireEnrolledRole(m.ProjectID, replacement.SessionID, core.RoleCoordinator); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestNativeStableTransferOfUnstartedBlockedPlanningProject(t *testing.T) {
+	t.Setenv("LOCALAPPDATA", t.TempDir())
+	t.Setenv("CODEX_HOME", "")
+	m, err := Setup(t.TempDir(), "disposable")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := SelfEnroll(m, "aaaaaaaa-aaaa-4aaa-aaaa-aaaaaaaaaaaa", core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, _, err = Approve(m, old.Code)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binding, err := BindCoordinator(m.ProjectRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := binding.PrepareStableWorkspace()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := store.Open(binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	first, task, err := db.AdmitProjectTask(m.ProjectID, "Parser planning", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, peer, err := db.AdmitProjectTask(m.ProjectID, "Guide planning", "TEST")
+	if err != nil {
+		t.Fatal(err)
+	}
+	grant, err := db.IssueCoordinatorGrant(m.ProjectID, first.MissionID, old.SessionID, 0, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.BlockTask(m.ProjectID, task.ID, task.Version, "DEPENDENCY", "inert fixture", "future verification"); err != nil {
+		t.Fatal(err)
+	}
+	replacement, err := SelfEnroll(m, "bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb", core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inspect := func(_ context.Context, _, expected, session string) (nativecontrol.Inspection, error) {
+		if expected != workspace {
+			t.Fatal("wrong workspace")
+		}
+		switch session {
+		case old.SessionID:
+			return nativecontrol.Inspection{State: nativecontrol.Mismatch, Reason: "thread_workspace_mismatch"}, nil
+		case replacement.SessionID:
+			return nativecontrol.Inspection{State: nativecontrol.Observed, Thread: &nativecontrol.ThreadState{Status: "idle"}}, nil
+		default:
+			t.Fatal("unrelated session")
+			return nativecontrol.Inspection{}, nil
+		}
+	}
+	if _, _, err := approveEnrollment(m, replacement.Code, true, nil, inspect); err == nil {
+		t.Fatal("ready peer permitted transfer")
+	}
+	if _, err := db.BlockTask(m.ProjectID, peer.ID, peer.Version, "DEPENDENCY", "inert fixture", "future verification"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.RequireStableCoordinatorTransfer(m.ProjectID, old.SessionID, replacement.SessionID, false); err == nil {
+		t.Fatal("unstarted transfer bypassed explicit planning guard")
+	}
+	updated, _, err := approveEnrollment(m, replacement.Code, true, nil, inspect)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updated.CoordinatorSession != replacement.SessionID || updated.DispatchMode != "MANUAL" {
+		t.Fatal("unexpected transfer scope")
+	}
+	newBinding, err := BindCoordinator(m.ProjectRoot)
+	if err != nil || newBinding.Workspace(grant.Version) != workspace {
+		t.Fatal("stable workspace lost", err)
+	}
+	if err := db.ValidateCoordinatorGrant(grant); err == nil {
+		t.Fatal("displaced planning grant retained authority")
+	}
+	view, err := db.ProjectSnapshot(m.ProjectID)
+	if err != nil || view.AssignmentCapacity["live_assignments"] != 0 || view.TaskStates["BLOCKED"] != 2 {
+		t.Fatal("transfer changed blocked tasks or assignment capacity", err)
 	}
 }
 

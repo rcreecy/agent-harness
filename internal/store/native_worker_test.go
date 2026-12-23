@@ -264,6 +264,10 @@ func TestNativeWorkerProvisionFencesPauseAndAttempts(t *testing.T) {
 	if _, err := s.ReserveNativeWorker(grant, "while-paused", core.RoleReviewer); err == nil || !strings.Contains(err.Error(), "enabled runtime dispatch") {
 		t.Fatalf("native attempt while dispatch paused = %v", err)
 	}
+	mission, err := s.CoordinatorMissionProgress(grant)
+	if err != nil || mission.NativeExecution != (MissionNativeExecution{ProvisionAttempts: nativeWorkerAttemptLimit}) {
+		t.Fatalf("grant replacement lost recorded prior provisioning attempts: %+v, %v", mission.NativeExecution, err)
+	}
 }
 
 func TestNativeWorkerProvisionHonorsOperatorBudget(t *testing.T) {

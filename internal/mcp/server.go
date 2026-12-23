@@ -1,8 +1,7 @@
 package mcp
 
 import (
-	"bufio"
-	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
@@ -19,6 +18,14 @@ import (
 const MaxMessageBytes = 256 * 1024
 
 type Server struct {
+	observationContext context.Context
+	// Only approved disposable manual planning connections and fixtures enable this adapter.
+	ProjectReadMembershipEnabled bool
+	ConfirmProjectReadMembership func() error
+	RotateMission                func(target, request string, revision int) (store.MissionRotationReceipt, error)
+	RefreshCoordinator           func(method, tool string) (*Server, func() error, error)
+	RequireGrantVersion          bool
+
 	ConfirmPendingWorkspaceCleanup func() (string, error)
 
 	Store                         *store.Store
@@ -37,13 +44,17 @@ type Server struct {
 	AcceptIntegration             func(id, revision string, continueAfter bool) (store.IntegrationAcceptance, error)
 	ProvisionReviewer             func(requestID string) (store.NativeWorkerReservation, error)
 	ProvisionSnapshotReviewer     func(requestID, workspaceID, taskID string, version int) (store.NativeWorkerReservation, error)
+	LaunchFreshSnapshotReviewer   func(requestID, workspaceID, taskID string, version int, resume bool) (map[string]any, error)
+	RecoverFreshExecution         func(reservationID string) (map[string]any, error)
+	SettleCaptureReview           func(reservationID, evidenceID string, failedOnly bool) (map[string]any, error)
 	PrepareCaptureSnapshot        func(requestID, sourceWorkspaceID, reviewTaskID string) (store.Workspace, error)
 	ProvisionImplementation       func(requestID string) (store.NativeWorkerReservation, error)
 	ProvisionWorkspaceWriter      func(request, workspaceID, taskID string, version int) (store.NativeWorkerReservation, error)
+	LaunchFreshWriter             func(request, workspaceID, taskID string, version int, resume bool) (map[string]any, error)
 	AdoptUnassignedWriter         func(reservationID string) (store.NativeWorkerReservation, error)
 	PrepareWorkspace              func(request, workstreamID, strategy string) (store.Workspace, error)
 	InspectWorker                 func(reservationID string) (any, error)
-	InspectNativeAssignments      func() (activation.NativeAssignmentInventory, error)
+	InspectNativeAssignments      func(context.Context) (activation.NativeAssignmentInventory, error)
 	RetireReviewer                func(reservationID string) (any, error)
 	RetireUnusedWriter            func(reservationID string) (any, error)
 	InterruptReviewer             func(reservationID, turnID, requestID string) (store.NativeInterruptAttempt, error)
@@ -57,6 +68,9 @@ type Server struct {
 	RetireCompletedManagedWriter  func(reservationID string, cleanup bool) (any, error)
 	ProjectRuntime                func() (string, activation.SchedulerObservation)
 	ReviewArtifactRoot            func() (string, error)
+	ReadCommittedPrerequisite     func(store.CommittedPrerequisiteTarget) ([]byte, error)
+	MeasureWorkerDeliverable      func(store.Workspace) (store.DirectoryDeliverableMeasurement, error)
+	ReadAcceptedCommittedArtifact func(taskID, evidenceID, path string) (store.AcceptedCommittedArtifact, error)
 	RuntimeID                     string
 	ProcessID                     int
 	ProcessStartedAt              string
@@ -87,45 +101,50 @@ type response struct {
 	Error   interface{} `json:"error,omitempty"`
 }
 
-func (s *Server) Serve(in io.Reader, out io.Writer) error {
-	scanner := bufio.NewScanner(in)
-	scanner.Buffer(make([]byte, 4096), MaxMessageBytes)
-	enc := json.NewEncoder(out)
-	for scanner.Scan() {
-		line := scanner.Bytes()
-		if len(line) == 0 {
-			continue
+func (s *Server) Serve(in io.Reader, out io.Writer) (serveErr error) {
+	reader := newRPCReader(in, s.Coordinator != nil || s.RefreshCoordinator != nil)
+	defer func() {
+		reader.close()
+		if serveErr != nil {
+			if closer, ok := in.(io.Closer); ok {
+				_ = closer.Close()
+			}
 		}
-		var req request
-		decoder := json.NewDecoder(bytes.NewReader(line))
-		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(&req); err != nil {
-			if err := enc.Encode(response{JSONRPC: "2.0", Error: rpcError(-32700, "invalid JSON")}); err != nil {
+	}()
+	enc := json.NewEncoder(out)
+	// Requests, including all mutations and grant adoption, still execute serially.
+	for frame := range reader.frames {
+		if reader.overloaded() {
+			return errRPCQueueFull
+		}
+		if frame.invalid != nil {
+			if err := enc.Encode(frame.invalid); err != nil {
 				return err
 			}
 			continue
 		}
-		var trailing interface{}
-		if err := decoder.Decode(&trailing); err != io.EOF || !validID(req.ID) {
-			if len(req.ID) > 0 {
-				if err := enc.Encode(response{JSONRPC: "2.0", ID: nil, Error: rpcError(-32600, "invalid request framing or id")}); err != nil {
-					return err
-				}
+		req := frame.req
+		if frame.ctx != nil && frame.ctx.Err() != nil {
+			reader.finish(frame)
+			continue
+		}
+		server, adopt, err := s.requestServer(req.Method, req.Params)
+		var result interface{}
+		if err == nil {
+			if frame.ctx != nil {
+				scoped := *server
+				scoped.observationContext = frame.ctx
+				server = &scoped
 			}
+			result, err = server.dispatch(req.Method, req.Params)
+		}
+		if frame.ctx != nil && frame.ctx.Err() != nil {
+			reader.finish(frame)
 			continue
 		}
-		if req.JSONRPC != "2.0" || req.Method == "" {
-			if len(req.ID) > 0 {
-				if err := enc.Encode(response{JSONRPC: "2.0", ID: rawID(req.ID), Error: rpcError(-32600, "invalid request")}); err != nil {
-					return err
-				}
-			}
-			continue
+		if err == nil && adopt != nil {
+			err = adopt()
 		}
-		if strings.HasPrefix(req.Method, "notifications/") || len(req.ID) == 0 {
-			continue
-		}
-		result, err := s.dispatch(req.Method, req.Params)
 		resp := response{JSONRPC: "2.0", ID: rawID(req.ID)}
 		if err != nil {
 			resp.Error = rpcError(-32602, err.Error())
@@ -135,16 +154,42 @@ func (s *Server) Serve(in io.Reader, out io.Writer) error {
 		if err := enc.Encode(resp); err != nil {
 			return err
 		}
+		reader.finish(frame)
+		if err == nil && adopt != nil {
+			if err := enc.Encode(map[string]string{"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}); err != nil {
+				return err
+			}
+		}
 	}
-	return scanner.Err()
+	return <-reader.err
+}
+
+func (s *Server) requestServer(method string, raw json.RawMessage) (*Server, func() error, error) {
+	if s.RefreshCoordinator == nil || method != "tools/list" && method != "tools/call" {
+		return s, nil, nil
+	}
+	var envelope map[string]json.RawMessage
+	if method == "tools/call" {
+		_ = json.Unmarshal(raw, &envelope)
+	}
+	return s.RefreshCoordinator(method, coordinatorCallName(envelope))
+}
+
+func coordinatorCallName(envelope map[string]json.RawMessage) string {
+	name := firstString(envelope, "name", "tool", "tool_name", "toolName")
+	return name[strings.LastIndexByte(name, '/')+1:]
 }
 
 func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, error) {
 	switch method {
 	case "initialize":
+		tools := map[string]interface{}{}
+		if s.RefreshCoordinator != nil {
+			tools["listChanged"] = true
+		}
 		return map[string]interface{}{
 			"protocolVersion": "2024-11-05",
-			"capabilities":    map[string]interface{}{"tools": map[string]interface{}{}},
+			"capabilities":    map[string]interface{}{"tools": tools},
 			"serverInfo":      map[string]string{"name": "agent-harness", "version": "0.1.0"},
 		}, nil
 	case "tools/list":
@@ -155,11 +200,11 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			map[string]interface{}{"name": "reconcile_get", "description": "List bounded READY work for the registered session role.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string", "limit": "string"}, "project_id", "session_id", "limit")},
 			map[string]interface{}{"name": "task_claim", "description": "Claim one READY task for an explicitly registered session with version and role fencing. Apply any returned agent definition only within the task and authorized policies.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "session_id": "string", "expected_version": "string", "request_id": "string"}, "project_id", "task_id", "session_id", "expected_version", "request_id")},
 			map[string]interface{}{"name": "task_writer_heartbeat", "description": "Record a bounded heartbeat for the exact local MCP runtime that claimed an assignment; this never authorizes takeover.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id")},
-			map[string]interface{}{"name": "task_delivery_status", "description": "Read exact live delivery, required gate and prerequisite references. A submitted queue includes a cooperative receipt_digest for the exact binding. Supply prerequisite_artifact_id for a shared text report or prerequisite_deliverable_id for shared base64 file bytes. Sharing requires an explicit approval and a direct dependency.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "prerequisite_artifact_id": "string", "prerequisite_deliverable_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id"), "annotations": map[string]bool{"readOnlyHint": true, "openWorldHint": false}},
+			map[string]interface{}{"name": "task_delivery_status", "description": "Read exact live delivery, required gate and prerequisite references. A submitted queue includes a cooperative receipt_digest for the exact binding. For a fresh execution, set wait_for_receipt to the string true to wait up to 30 seconds for the original native receipt, with no other selector. Expiry leaves the delivery state unchanged. Set measure_deliverable to the string true to read your fresh artifact directory's deliverable SHA-256 and size before handoff, with no prerequisite selector. Otherwise request one direct prerequisite by prerequisite_artifact_id for an approved shared report, prerequisite_deliverable_id for an approved shared file, or prerequisite_git_evidence_id for an exact accepted Git blob or the frozen rejected capture of this authorized fresh repair. For open-ended Git, also provide prerequisite_git_path to select one measured file. Reading a rejected capture does not accept it. A fresh direct capture reviewer can select its exact pinned file with review_capture_path to read bounded measured Git bytes without shell commands. This read does not attest a review.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "wait_for_receipt": "string", "measure_deliverable": "string", "prerequisite_artifact_id": "string", "prerequisite_deliverable_id": "string", "prerequisite_git_evidence_id": "string", "prerequisite_git_path": "string", "review_capture_path": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id"), "annotations": map[string]bool{"readOnlyHint": true, "openWorldHint": false}},
 			map[string]interface{}{"name": "task_delivery_ack", "description": "Record a bounded observed native receipt for a submitted task directive; this is cooperative same-user evidence, not authentication.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "outbox_id": "string", "queued_message_id": "string", "receipt_digest": "string", "request_id": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "outbox_id", "queued_message_id", "receipt_digest", "request_id")},
-			map[string]interface{}{"name": "task_complete_native_handoff", "description": "Record the exact delivery receipt, checkpoint and worker claim atomically. Omit receipt_digest to derive the cooperative receipt from the exact queue binding. For an INDEPENDENT_REVIEW PASS claim with review_text up to 16 KiB, omit digest to have Harness compute SHA-256. Directory workspaces require review_text on PASS. For ARTIFACT_DIRECTORY, add one line 'deliverable-sha256: ' and the lowercase SHA-256 of the fixed deliverable file. Repeat the same inputs after a lost response. Independent acceptance is separate.", "inputSchema": nativeHandoffSchema(), "annotations": map[string]bool{"readOnlyHint": false, "idempotentHint": true, "openWorldHint": false}},
+			map[string]interface{}{"name": "task_complete_native_handoff", "description": "Record the exact delivery receipt, checkpoint and worker claim atomically. Omit receipt_digest to derive the cooperative receipt from the exact queue binding. For an INDEPENDENT_REVIEW PASS or FAIL claim with review_text up to 16 KiB, omit digest to have Harness compute SHA-256. For a fresh open-ended Git task, submit COMMITTED_ARTIFACT with UNKNOWN and omit digest. Harness measures candidate files separately. Directory workspaces require review_text on PASS. For ARTIFACT_DIRECTORY, add one line 'deliverable-sha256: ' and the lowercase SHA-256 of the fixed deliverable file. Repeat the same inputs after a lost response. Independent acceptance is separate.", "inputSchema": nativeHandoffSchema(), "annotations": map[string]bool{"readOnlyHint": false, "idempotentHint": true, "openWorldHint": false}},
 			map[string]interface{}{"name": "status_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
-			map[string]interface{}{"name": "task_get", "description": "Read one task status in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
+			map[string]interface{}{"name": "task_get", "description": "Read one task status and its exact profile pin, when present, in the explicitly scoped project.", "inputSchema": objectSchema(map[string]string{"project_id": "string", "task_id": "string"})},
 			map[string]interface{}{"name": "observation_get", "description": "Read the latest metadata-only hook observation for a registered session and project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "session_id": "string"}, "project_id", "session_id")},
 			map[string]interface{}{"name": "knowledge_query", "description": "Read proposed, provenance-bearing knowledge within the explicitly scoped project.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "terms": "string"}, "project_id", "terms")},
 			map[string]interface{}{"name": "task_checkpoint", "description": "Record a bounded checkpoint for a registered assignment.", "inputSchema": objectSchemaRequired(map[string]string{"project_id": "string", "task_id": "string", "assignment_id": "string", "generation": "string", "session_id": "string", "payload": "string"}, "project_id", "task_id", "assignment_id", "generation", "session_id", "payload")},
@@ -175,7 +220,18 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			}
 			available = readTools
 			if s.Coordinator.ProjectID == s.Project {
-				available = append(available, s.coordinatorTools()...)
+				for _, tool := range s.coordinatorTools() {
+					if s.RequireGrantVersion {
+						fields := tool.(map[string]any)
+						if fields["name"] != "coordinator_context" {
+							schema := fields["inputSchema"].(map[string]any)
+							schema["properties"].(map[string]any)["grant_version"] = map[string]any{"type": "integer", "minimum": 1, "description": "Grant version returned by coordinator_context."}
+							required, _ := schema["required"].([]string)
+							schema["required"] = append(required, "grant_version")
+						}
+					}
+					available = append(available, tool)
+				}
 			}
 		}
 		return map[string]interface{}{"tools": available}, nil
@@ -184,10 +240,7 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		if err := json.Unmarshal(raw, &envelope); err != nil {
 			return nil, errors.New("tool call parameters must be an object")
 		}
-		name := firstString(envelope, "name", "tool", "tool_name", "toolName")
-		if slash := strings.LastIndexByte(name, '/'); slash >= 0 {
-			name = name[slash+1:]
-		}
+		name := coordinatorCallName(envelope)
 		if name == "" {
 			return nil, errors.New("tool name is required")
 		}
@@ -195,6 +248,15 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 		argsRaw := envelope["arguments"]
 		if len(argsRaw) == 0 {
 			argsRaw = envelope["input"]
+		}
+		if s.RequireGrantVersion && strings.HasPrefix(name, "coordinator_") && name != "coordinator_context" {
+			var fields map[string]json.RawMessage
+			var version int
+			if json.Unmarshal(argsRaw, &fields) != nil || json.Unmarshal(fields["grant_version"], &version) != nil || (s.Coordinator == nil || version != s.Coordinator.Version) {
+				return nil, errors.New("coordinator grant version is required and must match coordinator_context")
+			}
+			delete(fields, "grant_version")
+			argsRaw, _ = json.Marshal(fields)
 		}
 		if len(argsRaw) > 0 && string(argsRaw) != "null" {
 			if err := json.Unmarshal(argsRaw, &arguments); err != nil {
@@ -206,12 +268,12 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			Arguments map[string]interface{}
 		}{Name: name, Arguments: arguments}
 		switch p.Name {
-		case "coordinator_context", "coordinator_integration_candidates", "coordinator_integration_inputs", "coordinator_integration_prepare", "coordinator_integration_check", "coordinator_integration_accept", "coordinator_integration_accept_and_continue", "coordinator_workspace_capture_artifact", "coordinator_initialize", "coordinator_amend_objective", "coordinator_task_admit", "coordinator_set_concurrency",
-			"coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock", "coordinator_reconcile", "coordinator_fill_capacity", "coordinator_provision_reviewer", "coordinator_provision_snapshot_reviewer", "coordinator_provision_implementation",
-			"coordinator_workstreams", "coordinator_workstream_create", "coordinator_workstream_set_hold", "coordinator_worker_status", "coordinator_native_assignments", "coordinator_retry_prelaunch", "coordinator_provision_workspace_writer", "coordinator_workspace_prepare", "coordinator_prepare_capture_snapshot", "coordinator_adopt_unassigned_writer", "coordinator_capture_directory_deliverable", "coordinator_read_directory_deliverable",
-			"coordinator_teams", "coordinator_team_definition", "coordinator_team_publish", "coordinator_team_publish_reference", "coordinator_team_instantiate", "coordinator_team_set_state", "coordinator_review_artifact", "coordinator_continue_approved_review", "coordinator_review_continuation_status",
+		case "coordinator_rotate_mission", "coordinator_project_resolve", "coordinator_project_briefing", "coordinator_project_history", "coordinator_director_plan", "coordinator_director_briefing", "coordinator_governance", "coordinator_capacity_plan", "coordinator_task_neighborhood", "coordinator_context", "coordinator_integration_candidates", "coordinator_integration_inputs", "coordinator_integration_prepare", "coordinator_integration_check", "coordinator_integration_accept", "coordinator_integration_accept_and_continue", "coordinator_workspace_capture_artifact", "coordinator_initialize", "coordinator_amend_objective", "coordinator_task_admit", "coordinator_set_concurrency",
+			"coordinator_task_set_priority", "coordinator_task_block", "coordinator_task_unblock", "coordinator_reconcile", "coordinator_fill_capacity", "coordinator_provision_reviewer", "coordinator_provision_snapshot_reviewer", "coordinator_launch_fresh_reviewer", "coordinator_recover_fresh_execution", "coordinator_settle_capture_review", "coordinator_settle_failed_capture_review", "coordinator_provision_implementation",
+			"coordinator_workstreams", "coordinator_workstream_create", "coordinator_workstream_set_hold", "coordinator_worker_status", "coordinator_native_assignments", "coordinator_approval_inbox", "coordinator_retry_prelaunch", "coordinator_provision_workspace_writer", "coordinator_launch_fresh_writer", "coordinator_workspace_prepare", "coordinator_prepare_capture_snapshot", "coordinator_adopt_unassigned_writer", "coordinator_capture_directory_deliverable", "coordinator_read_directory_deliverable",
+			"coordinator_teams", "coordinator_team_definition", "coordinator_team_publish", "coordinator_team_publish_reference", "coordinator_team_instantiate", "coordinator_team_set_state", "coordinator_review_artifact", "coordinator_read_committed_artifact", "coordinator_continue_approved_review", "coordinator_review_continuation_status",
 			"coordinator_agent_definitions", "coordinator_agent_definition", "coordinator_agent_publish",
-			"coordinator_worker_dispatch_hold", "coordinator_set_worker_dispatch_hold", "coordinator_verify_artifact", "coordinator_verify_and_continue", "coordinator_set_mission_paused",
+			"coordinator_worker_dispatch_hold", "coordinator_set_worker_dispatch_hold", "coordinator_verify_artifact", "coordinator_verify_and_continue", "coordinator_set_mission_paused", "coordinator_mission_complete",
 			"coordinator_retire_reviewer", "coordinator_interrupt_reviewer", "coordinator_interrupt_writer", "coordinator_retire_unused_writer", "coordinator_pause_managed_writer_goal", "coordinator_workspace_cleanup_preview", "coordinator_workspace_cleanup", "coordinator_workspace_cleanup_pass", "coordinator_workspace_set_retention", "coordinator_workspace_history", "coordinator_workspace_storage", "coordinator_retire_completed_managed_writer":
 			return s.callCoordinatorTool(p.Name, argsRaw)
 		}
@@ -360,6 +422,61 @@ func (s *Server) dispatch(method string, raw json.RawMessage) (interface{}, erro
 			outboxID, _ := p.Arguments["outbox_id"].(string)
 			if p.Name == "task_delivery_status" {
 				assignment := core.Assignment{TaskID: taskID, ID: assignmentID, Generation: generation, SessionID: sessionID}
+				if choice, supplied := p.Arguments["wait_for_receipt"]; supplied {
+					for _, selector := range []string{"measure_deliverable", "prerequisite_artifact_id", "prerequisite_deliverable_id", "prerequisite_git_evidence_id", "prerequisite_git_path", "review_capture_path"} {
+						if _, together := p.Arguments[selector]; together {
+							return nil, errors.New("receipt wait cannot select other delivery data")
+						}
+					}
+					if choice != "true" {
+						return nil, errors.New("wait_for_receipt must be the string true")
+					}
+					result, err := s.Store.AwaitFreshDirectiveReceipt(project, assignment, outboxID, store.MaxFreshReceiptWait)
+					if err != nil {
+						return nil, err
+					}
+					return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(result)}}, "isError": false}, nil
+				}
+				if choice, supplied := p.Arguments["measure_deliverable"]; supplied {
+					for _, selector := range []string{"prerequisite_git_evidence_id", "prerequisite_artifact_id", "prerequisite_deliverable_id", "review_capture_path"} {
+						if _, together := p.Arguments[selector]; together {
+							return nil, errors.New("deliverable measurement cannot select a prerequisite")
+						}
+					}
+					if choice != "true" {
+						return nil, errors.New("measure_deliverable must be the string true")
+					}
+					result, err := s.Store.MeasureWorkerDirectoryDeliverable(project, assignment, outboxID, s.MeasureWorkerDeliverable)
+					if err != nil {
+						return nil, err
+					}
+					return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(result)}}, "isError": false}, nil
+				}
+				if path, supplied := p.Arguments["review_capture_path"].(string); supplied {
+					for _, selector := range []string{"prerequisite_git_evidence_id", "prerequisite_git_path", "prerequisite_artifact_id", "prerequisite_deliverable_id"} {
+						if _, together := p.Arguments[selector]; together {
+							return nil, errors.New("choose exactly one review capture or prerequisite input")
+						}
+					}
+					result, err := s.Store.ReadReviewCapture(project, assignment, outboxID, path, s.ReadCommittedPrerequisite)
+					if err != nil {
+						return nil, err
+					}
+					return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(result)}}, "isError": false}, nil
+				}
+				if evidence, supplied := p.Arguments["prerequisite_git_evidence_id"].(string); supplied {
+					_, report := p.Arguments["prerequisite_artifact_id"]
+					_, file := p.Arguments["prerequisite_deliverable_id"]
+					if report || file {
+						return nil, errors.New("choose exactly one prerequisite input")
+					}
+					path, _ := p.Arguments["prerequisite_git_path"].(string)
+					result, err := s.Store.ReadCommittedPrerequisite(project, assignment, outboxID, evidence, path, s.ReadCommittedPrerequisite)
+					if err != nil {
+						return nil, err
+					}
+					return map[string]interface{}{"content": []interface{}{map[string]interface{}{"type": "text", "text": store.Marshal(result)}}, "isError": false}, nil
+				}
 				if id, supplied := p.Arguments["prerequisite_deliverable_id"].(string); supplied {
 					if _, together := p.Arguments["prerequisite_artifact_id"]; together || strings.TrimSpace(id) == "" {
 						return nil, errors.New("choose exactly one prerequisite deliverable or report")
@@ -535,7 +652,8 @@ func validateArguments(tool string, args map[string]interface{}) error {
 		allowed["review_text"] = true
 		allowed["digest"] = true
 		allowed["receipt_digest"] = true
-		if args["review_text"] == nil || args["review_text"] == "" {
+		if (args["review_text"] == nil || args["review_text"] == "") &&
+			!(args["kind"] == store.CommittedArtifactGate && args["outcome"] == "UNKNOWN") {
 			required["digest"] = true
 		}
 		for _, key := range nativeHandoffFields {
@@ -547,8 +665,16 @@ func validateArguments(tool string, args map[string]interface{}) error {
 		if tool == "task_delivery_ack" {
 			fields = append(fields, "queued_message_id", "receipt_digest", "request_id")
 		} else {
+			allowed["wait_for_receipt"] = true
+			allowed["measure_deliverable"] = true
 			allowed["prerequisite_artifact_id"] = true
 			allowed["prerequisite_deliverable_id"] = true
+			allowed["prerequisite_git_evidence_id"] = true
+			allowed["prerequisite_git_path"] = true
+			allowed["review_capture_path"] = true
+			if _, selectsPath := args["prerequisite_git_path"]; selectsPath {
+				required["prerequisite_git_evidence_id"] = true
+			}
 		}
 		for _, key := range fields {
 			required[key] = true
@@ -627,11 +753,10 @@ func objectSchemaRequired(properties map[string]string, required ...string) map[
 }
 
 func rawID(raw json.RawMessage) interface{} {
-	var v interface{}
-	if json.Unmarshal(raw, &v) == nil {
-		return v
+	if len(raw) == 0 {
+		return nil
 	}
-	return nil
+	return raw
 }
 
 func validID(raw json.RawMessage) bool {
@@ -639,12 +764,16 @@ func validID(raw json.RawMessage) bool {
 		return true
 	}
 	var value interface{}
-	if json.Unmarshal(raw, &value) != nil {
+	decoder := json.NewDecoder(strings.NewReader(string(raw)))
+	decoder.UseNumber()
+	if decoder.Decode(&value) != nil {
 		return false
 	}
-	switch value.(type) {
-	case string, float64:
+	switch v := value.(type) {
+	case string:
 		return true
+	case json.Number:
+		return !strings.ContainsAny(string(v), ".eE")
 	default:
 		return false
 	}

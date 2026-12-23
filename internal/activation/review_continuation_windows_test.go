@@ -361,7 +361,7 @@ func checkReviewReplacement(t *testing.T, ctx context.Context, harness, git stri
 }
 
 func replaceManagedCoordinatorFixture(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,
-	grant store.CoordinatorGrant, pool, base string,
+	grant store.CoordinatorGrant, pool, base string, additionalGrantFlags ...string,
 ) store.CoordinatorGrant {
 	t.Helper()
 	native, err := nativecontrol.ProvisionPaused(ctx, grant.NativeSocket, binding.Manifest.ProjectRoot)
@@ -394,6 +394,7 @@ func replaceManagedCoordinatorFixture(t *testing.T, ctx context.Context, harness
 	if pool != "" {
 		rotateArgs = append(rotateArgs, "--workspace-pool", pool, "--workspace-base", base)
 	}
+	rotateArgs = append(rotateArgs, additionalGrantFlags...)
 	rotate := exec.CommandContext(ctx, harness, rotateArgs...)
 	var replacement struct{ Grant store.CoordinatorGrant }
 	if out, err := rotate.CombinedOutput(); err != nil || json.Unmarshal(out, &replacement) != nil || replacement.Grant.Version != grant.Version+2 ||

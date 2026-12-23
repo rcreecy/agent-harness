@@ -165,7 +165,7 @@ func TestTeamWorkflowRejectsOversizedEncodedDefinitionAndUnsupportedNativeGate(t
 		}
 		stages = append(stages, stage)
 	}
-	if _, err := orderTeamStages(stages); err != nil {
+	if _, err := OrderTeamStages(stages); err != nil {
 		t.Fatalf("fixture is invalid before encoding: %v", err)
 	}
 	if _, err := s.CoordinatorPublishTeamDefinition(grant, "oversized", 0, stages); err == nil {

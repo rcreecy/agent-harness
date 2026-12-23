@@ -20,8 +20,8 @@ const snapshotBytes = 64 << 20
 const snapshotFiles = 4096
 
 type snapshotEntry struct {
-	path, oid string
-	size      int64
+	path, oid, mode string
+	size            int64
 }
 
 // Materialize raw, hash-checked Git blobs without checkout filters, hooks, a
@@ -91,7 +91,7 @@ func integrationSnapshotTree(g committedArtifactGit, revision string) ([]snapsho
 			}
 			seen[key] = current
 		}
-		entries = append(entries, snapshotEntry{path, fields[2], size})
+		entries = append(entries, snapshotEntry{path: path, oid: fields[2], mode: fields[0], size: size})
 		total += size
 	}
 	return entries, total, nil

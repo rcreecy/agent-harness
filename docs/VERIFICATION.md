@@ -34,6 +34,17 @@ The [control plane acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md) m
 | AH-024 | V-INTEGRATION-01–02 | Semantic conflict, stale target and exact remediation verification |
 | AH-025 | V-TEAM-01–04 | Versioned reusable organizations, cross-team work and permission negatives |
 | AH-026 | V-END-TO-END-01, V-ENDURANCE-01 | Single connected coordinator, actual elapsed/usage measures, interventions and final obligations |
+| AH-027 | DR-01–05 | Connected Desktop mission management, coordinator replacement, continuation, accurate status and headless delivery |
+| AH-028 | EX-01–07, EX-09–11, PR-01–04, MG-01–03 | Observed fresh native execution, immutable context, safe replay, policy fences and mixed-mode recovery |
+| AH-029 | EX-08, EX-12, TM-05–06 | Capacity-one progress through preserved handoff to a fresh reviewer, exact integration safeguards, budget and cleanup evidence |
+| AH-030 | TM-01–06, PR-02–04 | Exact workflow and profile versions, software review and repair, writing and editorial verification |
+| AH-031 | G01–G06, G10 | Scoped committed task projection, evidence provenance, deterministic caps, rollback isolation and unchanged admission and recovery |
+| AH-033 | AP-01–02 and observation portions of AP-06, AP-09–15, AP-17, AP-20, AP-24–25 | Isolated typed framing, scoped fixture audit, explicit unknowns, passive presentation, current-grant read and restore fence. Native-response and actual installed/signed-in qualification remain open. |
+| AH-032 | F01–F09 | Framework-only governance, symmetric authority, independent reasons, notice and replay fences, scoped recovery, two synthetic effect models and zero live bindings |
+
+Record respecification gate outcomes in the [task-first acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md#task-first-execution). Native launch, productive handoff, independent acceptance and connected supervision require distinct observations.
+
+**DR-05.** In a disposable connected Desktop mission, submit one outcome and grant bounded execution authority. Observe a fresh writer and independent reviewer complete their routine handoffs through the private runtime, with exact revisions and receipts. Continue into an eligible downstream stage and retire workers through the coordinator. The acceptance run MUST record zero worker terminals and zero routine per-worker Director actions. Rotate the approved grant in the same linked Desktop workspace and verify that calls stop until the coordinator reads its new context and that calls stamped with the displaced grant still fail after refresh or reconnect. Verify that the coordinator recovers prior work through its original references. A separate negative case MUST surface an operation that exceeds the grant through the coordinator, with a bounded decision or a blocked outcome. Verify that native permissions and revision-bound independent acceptance still hold. Record material decisions and routine actions separately. Attended terminal diagnostics provide evidence for their specific native gates only.
 
 ## Test cases (normative behavior)
 
@@ -58,7 +69,7 @@ The [control plane acceptance ledger](development/CONTROL-PLANE-ACCEPTANCE.md) m
 | V-17 | Required gate FAIL/UNKNOWN, stale policy/revision, unresolved P0/P1 blocks acceptance; all current required PASS leads one terminal acceptance; duplicate acceptance no side effect. |
 | V-18 | P2/P3 improvement cannot block when not required; acceptance triggers handoff and no further dispatch; budget exhaustion with failed gate escalates, not accepts. Stop continuation bounded and disabled on outage. |
 | V-19 | Actual queue to explicitly enrolled active/idle/unloaded disposable native thread (as supported); record command result vs correlated observed turn; warning-success and unavailable cases not falsely confirmed. |
-| V-20 | Duplicate intent, queue timeout/lost response, stale/expired directive, human interrupt, native resume failure; no blind resend or auto-resume. Fixture and actual observations separate. |
+| V-20 | Duplicate intent, queue timeout/lost response, stale/expired directive, human interrupt, native resume failure; no blind resend or auto-resume. A fresh receipt wait MUST retain the live original assignment and reject stale scope or a restore fence. Prove the read observes an exact delayed receipt without holding database locks or changing delivery, then the original handoff path remains available. Fixture and actual observations separate. |
 | V-21 | Locate existing scheduler, record version/source/interface, review safety/lifecycle tests and isolated namespace; do not modify existing jobs or infer behavior. Missing source -> explicit blocker. |
 | V-22 | Actual isolated scheduler trigger fires and is observed, duplicates coalesce, cancel/expiry/restart/missed trigger verified, unavailable target handled, no pre-existing job changes; no competing timer. |
 | V-23 | One task complete while another eligible -> dispatch/reconcile; peer waiting while independent work ready -> progress; all genuinely blocked -> exact trigger; no actionable work -> no wake/busywork. |

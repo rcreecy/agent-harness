@@ -20,6 +20,7 @@ import (
 	"agent-harness/internal/core"
 	"agent-harness/internal/nativecontrol"
 	"agent-harness/internal/store"
+	"golang.org/x/sys/windows"
 )
 
 func checkCaptureSnapshotReview(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding, db *store.Store,
@@ -207,7 +208,9 @@ func checkCaptureSnapshotReview(t *testing.T, ctx context.Context, harness, git 
 	delivery, err := db.DirectiveStatusForWorker(grant.ProjectID, assignment, outbox)
 	observed, _ := delivery["task_context"].(store.DirectiveTaskContext)
 	if err != nil || observed.SnapshotRevision != capture.Revision || observed.SnapshotCapture == nil ||
-		*observed.SnapshotCapture != (store.DirectiveSnapshotCapture{SourceTaskID: capture.TaskID, Path: capture.Path, SHA256: capture.SHA256}) {
+		*observed.SnapshotCapture != (store.DirectiveSnapshotCapture{
+			SourceWorkspaceID: capture.WorkspaceID, SourceTaskID: capture.TaskID, Path: capture.Path, SHA256: capture.SHA256,
+		}) {
 		t.Fatalf("exact capture provenance missing from reviewer context: %+v, %v", observed, err)
 	}
 	t.Logf("coordinator used preserved writer fixture capture %s to prepare snapshot %s and queue reviewer %s to %s. Observed exact SHA-256 %s in the snapshot and assignment context.", capture.Revision, snapshot.ID, reviewer.NativeSessionID, queue, capture.SHA256)
@@ -221,6 +224,7 @@ func checkCaptureSnapshotReview(t *testing.T, ctx context.Context, harness, git 
 	if _, err := db.TransitionIntegrationCandidate(candidate, "PROMOTING", candidate.Evidence); err != nil {
 		t.Fatalf("settled exact snapshot review did not release the promotion gate: %v", err)
 	}
+	admit("late-capture-review", source.WorkstreamID)
 	if _, err := db.CoordinatorReserveCaptureSnapshot(grant, "late-review-fixture", source.ID, task.ID); err == nil ||
 		!strings.Contains(err.Error(), "before integration promotion begins") {
 		t.Fatalf("fresh review reservation crossed the durable promotion intent: %v", err)
@@ -313,13 +317,16 @@ func checkAcceptedSnapshotCleanup(t *testing.T, ctx context.Context, harness, gi
 		t.Fatalf("failed preservation check spent a cleanup attempt: %+v, %v", current, err)
 	}
 	driftSource(false)
-	inject, err := sql.Open("sqlite", binding.Database)
+	snapshotPath, err := windows.UTF16PtrFromString(snapshot.Directory)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer inject.Close()
-	if _, err := inject.Exec(`CREATE TRIGGER snapshot_fixture_fail_cleanup BEFORE UPDATE OF state ON workspaces
-		WHEN OLD.strategy='READ_ONLY_SNAPSHOT' AND NEW.state='REMOVED' BEGIN SELECT RAISE(ABORT,'fixture cleanup readback failure'); END`); err != nil {
+	// Simulate an exited review whose terminal still holds the snapshot cwd.
+	// Entries can be removed, but that handle prevents deleting the root.
+	handle, err := windows.CreateFile(snapshotPath, windows.FILE_LIST_DIRECTORY,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE, nil, windows.OPEN_EXISTING,
+		windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
+	if err != nil {
 		t.Fatal(err)
 	}
 	passArgs := map[string]any{"request_id": "cleanup-accepted-snapshot", "limit": 1}
@@ -330,6 +337,42 @@ func checkAcceptedSnapshotCleanup(t *testing.T, ctx context.Context, harness, gi
 		}
 	}
 	const passTool = "coordinator_workspace_cleanup_pass"
+	err = callProductiveCoordinator(ctx, control, passTool, passArgs, &pass)
+	closeErr := windows.CloseHandle(handle)
+	if err != nil || closeErr != nil || len(pass.Workspaces) != 1 ||
+		pass.Workspaces[0].ID != snapshot.ID || pass.Workspaces[0].State != "CLEANUP_RETRY" {
+		t.Fatalf("open directory handle did not fence final removal: %+v, %v, %v", pass, err, closeErr)
+	}
+	if entries, err := os.ReadDir(snapshot.Directory); err != nil || len(entries) != 0 {
+		t.Fatalf("partial cleanup did not leave the exact empty directory: %v, %v", entries, err)
+	}
+	partial, err := db.Workspace(grant.ProjectID, snapshot.ID)
+	if err != nil || partial.Attempts != 1 || partial.AdminID != snapshot.AdminID {
+		t.Fatalf("partial cleanup lost the original identity or attempt: %+v, %v", partial, err)
+	}
+	marker := filepath.Join(snapshot.Directory, "unrelated-replacement.txt")
+	if err := os.WriteFile(marker, []byte("unrelated"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := callProductiveCoordinator(ctx, control, passTool, passArgs, &pass); err != nil ||
+		len(pass.Workspaces) != 1 || pass.Workspaces[0].State != "CLEANUP_RETRY" {
+		t.Fatalf("cleanup replay did not preserve the populated snapshot: %+v, %v", pass, err)
+	}
+	if data, err := os.ReadFile(marker); err != nil || string(data) != "unrelated" {
+		t.Fatalf("cleanup replay changed the unrelated file: %q, %v", data, err)
+	}
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	inject, err := sql.Open("sqlite", binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inject.Close()
+	if _, err := inject.Exec(`CREATE TRIGGER snapshot_fixture_fail_cleanup BEFORE UPDATE OF state ON workspaces
+		WHEN OLD.strategy='READ_ONLY_SNAPSHOT' AND NEW.state='REMOVED' BEGIN SELECT RAISE(ABORT,'fixture cleanup readback failure'); END`); err != nil {
+		t.Fatal(err)
+	}
 	if err := callProductiveCoordinator(ctx, control, passTool, passArgs, &pass); err != nil || len(pass.Workspaces) != 1 ||
 		pass.Workspaces[0].ID != snapshot.ID || pass.Workspaces[0].State != "UNCONFIRMED" {
 		t.Fatalf("cleanup pass did not retain the exact interrupted removal: %+v, %v", pass, err)
@@ -343,12 +386,15 @@ func checkAcceptedSnapshotCleanup(t *testing.T, ctx context.Context, harness, gi
 	if err := os.Mkdir(snapshot.Directory, 0700); err != nil {
 		t.Fatal(err)
 	}
-	marker := filepath.Join(snapshot.Directory, "unrelated-replacement.txt")
+	if err := callProductiveCoordinator(ctx, control, passTool, passArgs, &pass); err != nil || len(pass.Workspaces) != 1 ||
+		pass.Workspaces[0].ID != snapshot.ID || pass.Workspaces[0].State != "UNCONFIRMED" {
+		t.Fatalf("cleanup replay accepted an empty replacement directory: %+v, %v", pass, err)
+	}
 	if err := os.WriteFile(marker, []byte("unrelated"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if err := callProductiveCoordinator(ctx, control, passTool, passArgs, &pass); err != nil || len(pass.Workspaces) != 1 ||
-		pass.Workspaces[0].ID != snapshot.ID || pass.Workspaces[0].State != "CLEANUP_PENDING" {
+		pass.Workspaces[0].ID != snapshot.ID || pass.Workspaces[0].State != "CLEANUP_RETRY" {
 		t.Fatalf("cleanup replay did not preserve the occupied path: %+v, %v", pass, err)
 	}
 	if data, err := os.ReadFile(marker); err != nil || string(data) != "unrelated" {
@@ -365,7 +411,7 @@ func checkAcceptedSnapshotCleanup(t *testing.T, ctx context.Context, harness, gi
 		pass.Workspaces[0].ID != snapshot.ID || pass.Workspaces[0].State != "UNCONFIRMED" {
 		t.Fatalf("snapshot absence bypassed verification of its preserved source: %+v, %v", pass, err)
 	}
-	if pending, err := db.Workspace(grant.ProjectID, snapshot.ID); err != nil || pending.State != "CLEANUP_PENDING" || pending.Attempts != 1 {
+	if pending, err := db.Workspace(grant.ProjectID, snapshot.ID); err != nil || pending.State != "CLEANUP_RETRY" || pending.Attempts != 1 {
 		t.Fatalf("drifted source changed the cleanup obligation: %+v, %v", pending, err)
 	}
 	reconcile := exec.CommandContext(ctx, harness, "workspace", "reconcile", "--project-root", binding.Manifest.ProjectRoot, "--git", git, "--id", snapshot.ID)
@@ -400,7 +446,7 @@ func checkAcceptedSnapshotCleanup(t *testing.T, ctx context.Context, harness, gi
 	if stored, err := db.CoordinatorNativeReviewArtifact(grant, assignment.TaskID, evidenceID); err != nil || stored.Text != body {
 		t.Fatalf("snapshot cleanup lost the retained review: %+v, %v", stored, err)
 	}
-	t.Logf("scoped MCP observed archive of reviewer %s and removed snapshot %s. Replay preserved an occupied path and refused absence confirmation during source drift. MCP startup confirmed removal after source restoration, with one recorded attempt. Submitted review %s remained readable.", reviewer.NativeSessionID, snapshot.ID, evidenceID)
+	t.Logf("scoped MCP finished the original empty snapshot after a Windows directory lock cleared. Replay preserved an occupied path and refused absence confirmation during source drift. MCP startup confirmed removal after source restoration, with one recorded attempt. Submitted review %s remained readable.", evidenceID)
 }
 
 func checkNativeSnapshotReviewerPolicy(t *testing.T, ctx context.Context, harness, git string, binding CoordinatorBinding,

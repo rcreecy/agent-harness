@@ -2,8 +2,11 @@ package main
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"time"
 
 	"agent-harness/internal/activation"
@@ -12,10 +15,11 @@ import (
 	"agent-harness/internal/store"
 )
 
-// The caller holds the workspace lock. Keep the first effect and its custody
-// checks under the dispatch fence, with subsequent calls limited to readback.
+// The caller holds the workspace lock. Keep removal and its custody checks
+// under the dispatch fence. After the first attempt, only the empty root of
+// that exact snapshot may be removed by an explicit cleanup call.
 func cleanupCoordinatorSnapshot(db *store.Store, binding activation.CoordinatorBinding, grant store.CoordinatorGrant,
-	w store.Workspace, version int,
+	w store.Workspace, version int, allowEmptyCompletion bool,
 ) (store.Workspace, error) {
 	m := binding.Manifest
 	pool := filepath.Dir(w.Directory)
@@ -53,13 +57,14 @@ func cleanupCoordinatorSnapshot(db *store.Store, binding activation.CoordinatorB
 			defer root.Close()
 			withPreservedSource := func(action func(func() error) error) error {
 				return withIntegrationGitConfig(g, func() error {
-					if !artifactGitOID.MatchString(proof.Capture.Revision) {
-						return errors.New("snapshot cleanup requires an exact preserved Git revision")
+					if proof.BaseRevision != "" {
+						return withRetainedSnapshotBase(g, proof.BaseRevision, action)
 					}
-					if err := verifyPreservedCleanupArtifact(g, proof.Workspace, proof.Capture); err != nil {
+					refs, err := verifyCaptureSnapshotSource(g, proof.CaptureSnapshotSource)
+					if err != nil {
 						return err
 					}
-					return holdVerifiedGitRefs(g, []string{proof.Capture.Ref}, proof.Capture.Revision, action)
+					return holdGitRefExpectations(g, refs, action)
 				})
 			}
 			switch w.State {
@@ -72,15 +77,45 @@ func cleanupCoordinatorSnapshot(db *store.Store, binding activation.CoordinatorB
 				if w.State != "QUARANTINED" && w.Attempts < 1 {
 					return errors.New("snapshot has no recorded cleanup attempt")
 				}
-				if _, err := root.Lstat(w.ID); !errors.Is(err, os.ErrNotExist) {
+				info, err := root.Lstat(w.ID)
+				if err != nil && !errors.Is(err, os.ErrNotExist) {
 					return err
+				}
+				if err == nil && (!allowEmptyCompletion || w.State == "QUARANTINED" || !info.IsDir() || w.AdminID == "") {
+					return nil
 				}
 				return withPreservedSource(func(stillHeld func() error) error {
 					if err := stillHeld(); err != nil {
 						return err
 					}
+					if info != nil {
+						dir, err := root.Open(w.ID)
+						if err != nil {
+							return err
+						}
+						_, readErr := dir.Readdirnames(1)
+						closeErr := dir.Close()
+						if readErr == nil && closeErr == nil {
+							return nil
+						}
+						if !errors.Is(readErr, io.EOF) || closeErr != nil {
+							return errors.Join(readErr, closeErr)
+						}
+						if err := nativecontrol.RemoveEmptyDirectory(w.Directory, w.AdminID, func() error {
+							named, err := hasNamedWorkspaceStream(w.Directory)
+							if err != nil || named {
+								return errors.New("snapshot directory has unconfirmed streams")
+							}
+							return stillHeld()
+						}); err != nil {
+							return err
+						}
+					}
 					if _, err := root.Lstat(w.ID); !errors.Is(err, os.ErrNotExist) {
 						return errors.New("snapshot path reappeared or absence could not be confirmed")
+					}
+					if err := stillHeld(); err != nil {
+						return err
 					}
 					w, err = db.TransitionWorkspace(w, "REMOVED", w.AdminID, "exact snapshot directory is absent and source is preserved")
 					return err
@@ -100,6 +135,25 @@ func cleanupCoordinatorSnapshot(db *store.Store, binding activation.CoordinatorB
 		})
 	})
 	return w, err
+}
+
+func withRetainedSnapshotBase(g committedArtifactGit, base string, action func(func() error) error) error {
+	if err := verifyWorkspaceBase(g, base); err != nil {
+		return err
+	}
+	if _, err := os.Lstat(filepath.Join(g.root, ".git", "info", "grafts")); !errors.Is(err, os.ErrNotExist) {
+		return errors.New("base snapshot cleanup requires unmodified Git ancestry")
+	}
+	list, err := g.workspaceGit(4096, "for-each-ref", "--contains="+base, "--count=1", "--format=%(refname) %(objectname) %(symref)", "refs/heads/")
+	fields := strings.Fields(string(list))
+	if err != nil || len(fields) != 2 || !strings.HasPrefix(fields[0], "refs/heads/") || !artifactGitOID.MatchString(fields[1]) {
+		return errors.New("base snapshot cleanup requires its revision to remain reachable from a local branch")
+	}
+	ref, tip := fields[0], fields[1]
+	if _, err := g.workspaceGit(0, "check-ref-format", ref); err != nil {
+		return errors.New("base snapshot cleanup could not confirm the retaining branch")
+	}
+	return holdGitRefExpectations(g, []gitRefExpectation{{ref: ref, revision: tip}}, action)
 }
 
 func snapshotCleanupInPool(m activation.Manifest, grant store.CoordinatorGrant, w store.Workspace) bool {
@@ -152,8 +206,8 @@ func prepareCoordinatorCaptureSnapshot(db *store.Store, binding activation.Coord
 			if w.State != "RESERVED" && w.State != "PROVISIONING" && w.State != "READY" {
 				return nil
 			}
-			source, capture, err := db.CoordinatorCaptureSnapshotSource(grant, sourceID)
-			if err != nil || !sameArtifactPath(source.Repository, m.ProjectRoot) || capture.Revision != w.BaseRevision {
+			proof, err := db.CoordinatorCaptureSnapshotSource(grant, w, sourceID, taskID)
+			if err != nil || !sameArtifactPath(proof.Workspace.Repository, m.ProjectRoot) {
 				return errors.New("capture snapshot source or revision changed")
 			}
 			return withIntegrationGitConfig(g, func() error {
@@ -161,8 +215,8 @@ func prepareCoordinatorCaptureSnapshot(db *store.Store, binding activation.Coord
 					if err := check(); err != nil {
 						return err
 					}
-					if err := verifyPreservedCleanupArtifact(g, source, capture); err != nil {
-						return errors.New("capture snapshot requires the observed exact preserved writer artifact")
+					if _, err := verifyCaptureSnapshotSource(g, proof); err != nil {
+						return err
 					}
 					if w.State == "READY" {
 						return snapshotRevisionVerifier(m.ProjectRoot, grant.ArtifactGitExecutable)(w)
@@ -174,6 +228,29 @@ func prepareCoordinatorCaptureSnapshot(db *store.Store, binding activation.Coord
 		})
 	})
 	return w, err
+}
+
+func verifyCaptureSnapshotSource(g committedArtifactGit, proof store.CaptureSnapshotSource) ([]gitRefExpectation, error) {
+	if err := verifyPreservedCleanupArtifact(g, proof.Workspace, proof.Capture); err != nil {
+		return nil, err
+	}
+	refs := []gitRefExpectation{{ref: proof.Capture.Ref, revision: proof.Capture.Revision}}
+	if proof.IntegrationID == "" {
+		return refs, nil
+	}
+	if !workspaceIDPattern.MatchString(proof.IntegrationID) || !artifactGitOID.MatchString(proof.Revision) {
+		return nil, errors.New("capture snapshot requires a valid accepted integration ref and revision")
+	}
+	ref := (store.IntegrationCandidate{ID: proof.IntegrationID}).Ref()
+	observed, err := workspaceCandidateRef(g, ref)
+	if err != nil || observed != proof.Revision {
+		return nil, errors.New("capture snapshot requires the exact accepted integration ref")
+	}
+	artifact, err := g.observeIntegratedCapture(proof.Revision, proof.Capture)
+	if err != nil || artifact.SHA256 != proof.Capture.SHA256 {
+		return nil, errors.New("accepted integration revision no longer verifies the preserved artifact")
+	}
+	return append(refs, gitRefExpectation{ref: ref, revision: proof.Revision}), nil
 }
 
 func snapshotRevisionVerifier(root, git string) func(store.Workspace) error {
@@ -229,7 +306,33 @@ func previewRevisionSnapshot(g committedArtifactGit, w store.Workspace) (string,
 		}
 		return "QUARANTINED", nil
 	}
-	return inspectRevisionSnapshot(g, w)
+	disposition, err := inspectRevisionSnapshot(g, w)
+	if err != nil || disposition != "SNAPSHOT_CONTENTS_UNCONFIRMED" || w.Attempts < 1 ||
+		(w.State != "CLEANUP_PENDING" && w.State != "CLEANUP_RETRY") {
+		return disposition, err
+	}
+	// A prior cleanup may have removed every file before a Windows handle
+	// blocked final directory removal. Report the empty root without
+	// granting custody or changing the requirements of the cleanup call.
+	empty := false
+	err = nativecontrol.WithDirectoryIdentity(w.Directory, w.AdminID, func() error {
+		dir, err := os.Open(w.Directory)
+		if err != nil {
+			return err
+		}
+		_, readErr := dir.Readdirnames(1)
+		closeErr := dir.Close()
+		if errors.Is(readErr, io.EOF) && closeErr == nil {
+			named, err := hasNamedWorkspaceStream(w.Directory)
+			empty = err == nil && !named
+			return err
+		}
+		return errors.Join(readErr, closeErr)
+	})
+	if err == nil && empty {
+		return "EMPTY_SNAPSHOT_AFTER_CLEANUP", nil
+	}
+	return disposition, nil
 }
 
 func manageRevisionSnapshot(db *store.Store, g committedArtifactGit, w store.Workspace, operation string, confirm bool) (store.Workspace, error) {
@@ -370,11 +473,71 @@ func retireRevisionSnapshot(db *store.Store, g committedArtifactGit, w store.Wor
 			return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "snapshot preservation fence could not be confirmed")
 		}
 	}
-	if err := root.RemoveAll(w.ID); err != nil {
+	if err := removeRevisionSnapshot(g, w, confirmPreservation); err != nil {
 		return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "snapshot removal could not be confirmed")
 	}
 	if _, err := root.Lstat(w.ID); !errors.Is(err, os.ErrNotExist) {
 		return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "snapshot directory absence could not be confirmed")
 	}
+	if confirmPreservation != nil {
+		if err := confirmPreservation(); err != nil {
+			return db.TransitionWorkspace(w, "CLEANUP_RETRY", w.AdminID, "snapshot preservation fence could not confirm final removal")
+		}
+	}
 	return db.TransitionWorkspace(w, "REMOVED", w.AdminID, "exact snapshot directory is absent")
+}
+
+func removeRevisionSnapshot(g committedArtifactGit, w store.Workspace, confirmPreservation func() error) error {
+	if confirmPreservation == nil {
+		confirmPreservation = func() error { return nil }
+	}
+	if err := nativecontrol.WithDirectoryIdentity(w.Directory, w.AdminID, func() error {
+		disposition, err := inspectRevisionSnapshot(g, w)
+		if err != nil || disposition != "ELIGIBLE" {
+			return errors.New("snapshot contents could not be confirmed under directory custody")
+		}
+		child, err := os.OpenRoot(w.Directory)
+		if err != nil {
+			return err
+		}
+		defer child.Close()
+		entries, _, err := integrationSnapshotTree(g, w.BaseRevision)
+		if err != nil {
+			return err
+		}
+		parents := map[string]bool{".": true}
+		var directories []string
+		var total int64
+		for _, entry := range entries {
+			for dir := filepath.Dir(entry.path); !parents[dir]; dir = filepath.Dir(dir) {
+				parents[dir] = true
+				directories = append(directories, dir)
+			}
+			if named, err := hasNamedWorkspaceStream(filepath.Join(w.Directory, entry.path)); err != nil || named {
+				return errors.New("snapshot file has unconfirmed streams")
+			}
+			if err := compareWorkspaceBlob(child, entry.path, entry.mode, entry.oid, &total); err != nil {
+				return err
+			}
+			if err := confirmPreservation(); err != nil {
+				return err
+			}
+			if err := child.Remove(entry.path); err != nil {
+				return err
+			}
+		}
+		sort.Slice(directories, func(i, j int) bool { return len(directories[i]) > len(directories[j]) })
+		for _, dir := range directories {
+			if err := confirmPreservation(); err != nil {
+				return err
+			}
+			if err := child.Remove(dir); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	return nativecontrol.RemoveEmptyDirectory(w.Directory, w.AdminID, confirmPreservation)
 }

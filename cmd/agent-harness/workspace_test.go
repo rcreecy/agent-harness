@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"time"
 
 	"agent-harness/internal/activation"
+	"agent-harness/internal/core"
 	"agent-harness/internal/store"
 )
 
@@ -78,6 +80,88 @@ func (f workspaceFixture) prepare(t *testing.T, request string) store.Workspace 
 		t.Fatalf("unexpected provision: %+v", w)
 	}
 	return w
+}
+
+func TestArchivedUnhandedGitCleanRelease(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	w := f.prepare(t, "unhanded")
+	project, session, reservation, turn := f.binding.Manifest.ProjectID, core.NewID(), core.NewID(), core.NewID()
+	_, task, err := f.db.AdmitCommittedArtifactTask(project, f.mission, "unhanded fixture", core.RoleImplementation, "fixture.go", strings.Repeat("a", 64), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.EnrollSessionForProjectRole(session, project, core.RoleImplementation); err != nil {
+		t.Fatal(err)
+	}
+	a, outbox, _, err := f.db.ClaimAndQueueTaskDirective(task.ID, session, project, task.Version, "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.SetOutboxSubmittedUnknown(outbox, turn); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.RecoverStaleAssignment(project, task.ID, a.Generation, "fixture completed without handoff"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ReconcileUnknownOutbox(project, outbox, "fixture-disposition", "fixture terminal observation"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.PauseDispatch(); err != nil {
+		t.Fatal(err)
+	}
+	// Model verified native archive records; the file inventory and Git removal are real.
+	fixture, err := sql.Open("sqlite", f.binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer fixture.Close()
+	execute := func(query string, args ...any) {
+		t.Helper()
+		if _, err := fixture.Exec(query, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	execute(`UPDATE outbox SET payload=json_set(payload,'$.receipt_kind','native_turn','$.queued_message_id',?) WHERE id=?`, turn, outbox)
+	execute(`INSERT INTO native_worker_provisions(id,project_id,mission_id,grant_version,coordinator_session_id,request_id,role,state,native_session_id,created_at,finished_at)
+		VALUES(?,?,?,1,'fixture-coordinator','fixture','implementation','OBSERVED',?,'fixture','fixture')`, reservation, project, f.mission, session)
+	execute(`INSERT INTO workspace_native_writers(workspace_id,reservation_id,task_id,requested_version,task_version,assignment_id) VALUES(?,?,?,?,?,?)`, w.ID, reservation, task.ID, task.Version, task.Version, a.ID)
+	execute(`INSERT INTO fresh_writer_contexts(reservation_id,generation,manifest,digest,outbox_id,started_turn_id) VALUES(?,?,'fixture','fixture',?,?)`, reservation, a.Generation, outbox, turn)
+	execute(`INSERT INTO writable_worker_retirements(reservation_id,requested_at,finished_at,repair_outbox_id,repair_turn_id,runtime_socket,runtime_profile,repair_attempt_id)
+		VALUES(?,'fixture','fixture',?,?,'fixture-socket','fixture-profile','fixture-attempt')`, reservation, outbox, turn)
+	execute(`UPDATE sessions SET status='RETIRED' WHERE id=?`, session)
+	args := []string{"--id", w.ID, "--archived-unhanded-outbox", outbox}
+	if preview := f.run(t, "preview", args...); !bytes.Contains(preview.Bytes(), []byte("ELIGIBLE")) {
+		t.Fatalf("clean archived worktree was not eligible: %s", preview.String())
+	}
+	dirty := filepath.Join(w.Directory, "retain.txt")
+	if err := os.WriteFile(dirty, []byte("retain this file"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runWorkspace("retire", append([]string{"--project-root", f.repo, "--git", f.git, "--confirm"}, args...), &bytes.Buffer{}); err == nil {
+		t.Fatal("protected release removed a changed worktree")
+	}
+	if b, err := os.ReadFile(dirty); err != nil || string(b) != "retain this file" {
+		t.Fatalf("changed worktree was not preserved: %q %v", b, err)
+	}
+	if err := os.Remove(dirty); err != nil {
+		t.Fatal(err)
+	}
+	// Lost finalization: actual removal occurs once, then absence-only reconcile.
+	execute(`CREATE TRIGGER fixture_lost_unhanded_finalization BEFORE UPDATE OF state ON workspaces WHEN NEW.state='REMOVED' BEGIN SELECT RAISE(ABORT,'fixture'); END`)
+	if err := runWorkspace("retire", append([]string{"--project-root", f.repo, "--git", f.git, "--confirm"}, args...), &bytes.Buffer{}); err == nil {
+		t.Fatal("fixture failed to interrupt cleanup finalization")
+	}
+	if _, err := os.Lstat(w.Directory); !os.IsNotExist(err) {
+		t.Fatalf("real clean worktree removal was not observed: %v", err)
+	}
+	execute(`DROP TRIGGER fixture_lost_unhanded_finalization`)
+	removed := f.workspace(t, "reconcile", args...)
+	if removed.State != "REMOVED" || removed.Attempts != 1 {
+		t.Fatalf("cleanup did not reconcile exact attempt: %+v", removed)
+	}
+	if target, err := f.db.ManagedWriterRepairForArchive(project, outbox, turn, true); err != nil || !target.Archived || target.Workspace.ID != w.ID {
+		t.Fatalf("archived original evidence lost: %+v %v", target, err)
+	}
 }
 
 func TestWorkspaceGitLifecycle(t *testing.T) {

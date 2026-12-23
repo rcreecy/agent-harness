@@ -41,6 +41,94 @@ func TestNativeAssignmentApprovalNeedsInProgressTurn(t *testing.T) {
 	}
 }
 
+func TestFreshAssignmentApprovalRequiresRecordedTurn(t *testing.T) {
+	const turn = "1a111111-1111-4111-8111-111111111111"
+	worker := WorkerStatus{
+		Provision:  store.NativeWorkerReservation{ID: "fixture", NativeSessionID: "2b222222-2222-4222-8222-222222222222"},
+		Enrollment: core.SessionEnrolled, Execution: "WAITING_ON_APPROVAL",
+		Observation: &nativecontrol.Inspection{State: nativecontrol.Observed, WaitConfirmed: true,
+			Turn: &nativecontrol.TurnState{ID: turn, Status: "inProgress"}},
+	}
+	for _, started := range []string{"", "3c333333-3333-4333-8333-333333333333", turn} {
+		status := NativeAssignmentStatus{NativeAssignmentInventoryItem: store.NativeAssignmentInventoryItem{
+			FreshExecution: true, StartedTurnID: started, CurrentGrant: true, ReservationID: "fixture",
+		}}
+		status.applyObservation(worker)
+		if started == turn {
+			if status.Execution != "WAITING_ON_APPROVAL" || status.OperatorAction == "" {
+				t.Fatalf("recorded fresh turn approval was not surfaced: %+v", status)
+			}
+		} else if status.Execution != "FRESH_TURN_UNCORRELATED" || status.OperatorAction != "" || status.TurnID != "" {
+			t.Fatalf("uncorrelated fresh turn was presented as the task's approval: %+v", status)
+		}
+	}
+}
+
+func TestFreshAssignmentUsesExactTurnWhenThreadStatusLags(t *testing.T) {
+	const turn = "1a111111-1111-4111-8111-111111111111"
+	for _, tc := range []struct {
+		name, recorded, observed, slot, want string
+		fresh                                bool
+	}{
+		{"exact active turn", turn, "inProgress", "HELD", "OBSERVED_ACTIVE", true},
+		{"different turn", "3c333333-3333-4333-8333-333333333333", "inProgress", "HELD", "FRESH_TURN_UNCORRELATED", true},
+		{"terminal turn", turn, "completed", "HELD", "OBSERVED_IDLE", true},
+		{"settled slot", turn, "inProgress", "RELEASED", "OBSERVED_IDLE", true},
+		{"legacy assignment", "", "inProgress", "HELD", "OBSERVED_IDLE", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := NativeAssignmentStatus{NativeAssignmentInventoryItem: store.NativeAssignmentInventoryItem{
+				FreshExecution: tc.fresh, StartedTurnID: tc.recorded, ExecutionSlot: tc.slot, ReservationID: "fixture",
+			}}
+			status.applyObservation(WorkerStatus{Provision: store.NativeWorkerReservation{ID: "fixture"},
+				Enrollment: core.SessionEnrolled, Execution: "OBSERVED_IDLE",
+				Observation: &nativecontrol.Inspection{State: nativecontrol.Observed,
+					Turn: &nativecontrol.TurnState{ID: turn, Status: tc.observed}}})
+			if status.Execution != tc.want {
+				t.Fatalf("assignment execution = %q, want %q", status.Execution, tc.want)
+			}
+		})
+	}
+}
+
+func TestCompletedArtifactWriterRequiresExactObservedUnhandedTurn(t *testing.T) {
+	const turn = "1a111111-1111-4111-8111-111111111111"
+	const workerID = "2b222222-2222-4222-8222-222222222222"
+	for _, tc := range []struct {
+		name, recorded, turnStatus           string
+		missing, current, prior, unavailable bool
+		goal                                 *nativecontrol.GoalState
+		want                                 bool
+	}{
+		{name: "completed without handoff", recorded: turn, turnStatus: "completed", missing: true, current: true, want: true},
+		{name: "matching prior route", recorded: turn, turnStatus: "completed", missing: true, prior: true, want: true},
+		{name: "handoff recorded", recorded: turn, turnStatus: "completed", current: true},
+		{name: "active", recorded: turn, turnStatus: "inProgress", missing: true, current: true},
+		{name: "different turn", recorded: workerID, turnStatus: "completed", missing: true, current: true},
+		{name: "unavailable", recorded: turn, turnStatus: "completed", missing: true, current: true, unavailable: true},
+		{name: "unconfirmed route", recorded: turn, turnStatus: "completed", missing: true},
+		{name: "goal present", recorded: turn, turnStatus: "completed", missing: true, current: true, goal: &nativecontrol.GoalState{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			status := NativeAssignmentStatus{NativeAssignmentInventoryItem: store.NativeAssignmentInventoryItem{
+				ReservationID: "fixture", FreshExecution: true, StartedTurnID: tc.recorded, ExecutionSlot: "HELD",
+				ArtifactHandoffMissing: tc.missing, CurrentGrant: tc.current,
+			}}
+			if tc.prior {
+				status.PriorNativeSession = workerID
+			}
+			status.applyObservation(WorkerStatus{Provision: store.NativeWorkerReservation{ID: "fixture", NativeSessionID: workerID},
+				Enrollment: core.SessionEnrolled, Execution: "OBSERVED_IDLE", Observation: &nativecontrol.Inspection{
+					State: nativecontrol.Observed, TurnUnavailable: tc.unavailable, Goal: tc.goal,
+					Turn: &nativecontrol.TurnState{ID: turn, Status: tc.turnStatus},
+				}})
+			if (status.Execution == "COMPLETED_WITHOUT_HANDOFF") != tc.want || (status.OperatorAction != "") != tc.want {
+				t.Fatalf("completed handoff recovery status: %+v", status)
+			}
+		})
+	}
+}
+
 func TestNativeAssignmentGoalResourcesPreserveUnobservedAndAbsentStates(t *testing.T) {
 	budget := int64(100)
 	goal := &nativecontrol.GoalState{Status: "paused", TokenBudget: &budget}

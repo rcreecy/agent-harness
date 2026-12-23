@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,149 @@ import (
 	"agent-harness/internal/core"
 	"agent-harness/internal/store"
 )
+
+func TestProtectedLatePromotionRecovery(t *testing.T) {
+	f := newWorkspaceFixture(t)
+	project := f.binding.Manifest.ProjectID
+	const session = "protected-recovery-coordinator"
+	if _, err := f.db.SetProjectConcurrency(project, 1, 3); err != nil {
+		t.Fatal(err)
+	}
+	enrollment, err := activation.SelfEnroll(f.binding.Manifest, session, core.RoleCoordinator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := activation.Approve(f.binding.Manifest, enrollment.Code); err != nil {
+		t.Fatal(err)
+	}
+	const ref = "refs/heads/agent-harness/protected-recovery"
+	fixtureGitRun(t, f.git, f.repo, "update-ref", ref, f.base)
+	left, first := prepareIntegrationArtifactInput(t, f, "one.txt", "first")
+	right, second := prepareIntegrationArtifactInput(t, f, "two.txt", "second")
+	guide, _ := prepareIntegrationArtifactInput(t, f, "guide.txt", "guide")
+	c := prepareIntegrationCheckFixture(t, f, ref, "prior-pair", left, right)
+	grant, err := f.db.IssueCoordinatorIntegrationGrant(store.CoordinatorGrant{ProjectID: project, MissionID: f.mission, SessionID: session,
+		MaxConcurrency: 2, ArtifactGitExecutable: f.git, IntegrationTarget: ref, AllowIntegrationAccept: true}, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	workspace, err := f.binding.PrepareWorkspace(grant.Version)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(workspace)
+	g := committedArtifactGit{executable: f.git, root: f.repo}
+	c, err = verifyIntegration(f.db, g, c, true, "independent pair verification")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err = promoteIntegration(f.db, g, c)
+	if err != nil || c.State != "PROMOTED" {
+		t.Fatalf("prior promotion: %+v %v", c, err)
+	}
+	successor, err := prepareCoordinatorIntegration(f.db, f.binding, grant, "guide-successor", guide.ID, "", c.Revision)
+	if err != nil || successor.State != "READY" {
+		t.Fatalf("successor preparation: %+v %v", successor, err)
+	}
+	successor, err = verifyIntegration(f.db, g, successor, true, "independent successor verification")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := promoteIntegration(f.db, g, successor); err == nil || !strings.Contains(err.Error(), "accept the previous") {
+		t.Fatalf("advanced target before prior acceptance: %v", err)
+	}
+	if got := fixtureGitRun(t, f.git, f.repo, "rev-parse", ref); got != c.Revision {
+		t.Fatal("blocked promotion moved target")
+	}
+	// Seed the exact legacy ordering defect only in this disposable fixture.
+	inject, err := sql.Open("sqlite", f.binding.Database)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer inject.Close()
+	if _, err := inject.Exec(`UPDATE integration_candidates SET state='PROMOTED' WHERE id=?`, successor.ID); err != nil {
+		t.Fatal(err)
+	}
+	successor.State = "PROMOTED"
+	fixtureGitRun(t, f.git, f.repo, "update-ref", ref, successor.Revision, c.Revision)
+	if _, err := acceptCoordinatorIntegration(f.db, f.binding, grant, c.ID, c.Revision, false); err == nil {
+		t.Fatal("ordinary acceptance accepted a stale target")
+	}
+	var recover = func(version int, successorID, successorRevision string) (store.IntegrationAcceptance, error) {
+		var out strings.Builder
+		err := runIntegration("recover-acceptance", []string{"--project-root", f.repo, "--git", f.git, "--id", c.ID, "--revision", c.Revision,
+			"--successor-id", successorID, "--successor-revision", successorRevision, "--expected-grant", fmt.Sprint(version),
+			"--confirm", "--confirm-exclusive-git-custody"}, &out)
+		var result store.IntegrationAcceptance
+		if err == nil {
+			err = json.Unmarshal([]byte(out.String()), &result)
+		}
+		return result, err
+	}
+	if _, err := recover(grant.Version, successor.ID, successor.Revision); err == nil {
+		t.Fatal("recovered through unaccepted successor")
+	}
+	if _, err := acceptCoordinatorIntegration(f.db, f.binding, grant, successor.ID, successor.Revision, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recover(grant.Version+1, successor.ID, successor.Revision); err == nil {
+		t.Fatal("recovered under wrong grant")
+	}
+	fixtureGitRun(t, f.git, f.repo, "update-ref", ref, f.base, successor.Revision)
+	if _, err := recover(grant.Version, successor.ID, successor.Revision); err == nil {
+		t.Fatal("recovered after external target movement")
+	}
+	fixtureGitRun(t, f.git, f.repo, "update-ref", ref, successor.Revision, f.base)
+	fixtureGitRun(t, f.git, f.repo, "update-ref", successor.Ref(), f.base, successor.Revision)
+	if _, err := recover(grant.Version, successor.ID, successor.Revision); err == nil {
+		t.Fatal("recovered after successor ref changed")
+	}
+	fixtureGitRun(t, f.git, f.repo, "update-ref", successor.Ref(), successor.Revision, f.base)
+	leftRef := "refs/agent-harness/candidates/" + left.ID
+	fixtureGitRun(t, f.git, f.repo, "update-ref", leftRef, f.base, c.LeftRevision)
+	if _, err := recover(grant.Version, successor.ID, successor.Revision); err == nil {
+		t.Fatal("recovered after source capture ref changed")
+	}
+	fixtureGitRun(t, f.git, f.repo, "update-ref", leftRef, c.LeftRevision, f.base)
+	if _, err := inject.Exec(`INSERT INTO runtime_state(key,value) VALUES('restore_pending','1')`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recover(grant.Version, successor.ID, successor.Revision); err == nil || !strings.Contains(err.Error(), "restore custody") {
+		t.Fatalf("recovered under restore fence: %v", err)
+	}
+	if _, err := inject.Exec(`DELETE FROM runtime_state WHERE key='restore_pending'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inject.Exec(`CREATE TRIGGER fail_late_second BEFORE INSERT ON committed_artifact_verifications WHEN NEW.task_id='` + second.ID + `' BEGIN SELECT RAISE(ABORT,'fixture interrupts recovery'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recover(grant.Version, successor.ID, successor.Revision); err == nil || !strings.Contains(err.Error(), "fixture interrupts recovery") {
+		t.Fatalf("failed recovery write did not roll back: %v", err)
+	}
+	for _, task := range []core.Task{first, second} {
+		if state, err := f.db.StatusForProject(task.ID, project); err != nil || state["state"] != core.Verifying {
+			t.Fatalf("failed recovery changed task: %+v %v", state, err)
+		}
+	}
+	if _, err := inject.Exec(`DROP TRIGGER fail_late_second`); err != nil {
+		t.Fatal(err)
+	}
+	accepted, err := recover(grant.Version, successor.ID, successor.Revision)
+	if err != nil || accepted.Revision != c.Revision || accepted.LeftEvidence == "" || accepted.RightEvidence == "" {
+		t.Fatalf("protected recovery: %+v %v", accepted, err)
+	}
+	if again, err := recover(grant.Version, successor.ID, successor.Revision); err != nil || again != accepted {
+		t.Fatalf("replay changed recovery: %+v %v", again, err)
+	}
+	for _, task := range []core.Task{first, second} {
+		if state, err := f.db.StatusForProject(task.ID, project); err != nil || state["state"] != core.Accepted {
+			t.Fatalf("recovery failed to accept task: %+v %v", state, err)
+		}
+	}
+	if got := fixtureGitRun(t, f.git, f.repo, "rev-parse", ref); got != successor.Revision {
+		t.Fatal("recovery moved final target")
+	}
+}
 
 func TestCoordinatorAcceptsExactPromotedArtifactPair(t *testing.T) {
 	f := newWorkspaceFixture(t)
